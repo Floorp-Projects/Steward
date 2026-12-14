@@ -2,7 +2,7 @@ import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
 import { FailureReview, type PendingChange } from "./FailureReview.tsx";
 import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
 import { createRoot } from "react-dom/client";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
 import { type Classification, Classify } from "./Classify.tsx";
 import { Outcomes } from "./Outcomes.tsx";
@@ -10,6 +10,13 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const Reconsider = lazy(() =>
+  import("./Reconsider.tsx").catch(() => ({
+    default: () => (
+      <p role="alert">提案フォームを読み込めません。再読み込みしてください。</p>
+    ),
+  }))
+);
 const labels: Record<string, string> = {
   "github-check": "GitHub 確認待ち",
   "intake-reviewed": "受付情報を照合",
@@ -139,6 +146,7 @@ type State = summary.Summary & {
     stopping: boolean;
     retryAt: number | null;
     reopening: boolean;
+    proposed?: boolean;
   }[];
   historyNext: number | null;
   auditNext: number | null;
@@ -491,6 +499,19 @@ function App() {
                         </td>
                         <td data-label="セッション">
                           {j.roles.map(name).join(" · ") || "—"}
+                          {!error && grants.includes("decision") &&
+                            j.proposed !== undefined && (
+                            <Suspense fallback="提案を読み込み中…">
+                              <Reconsider
+                                key={j.revision}
+                                proposed={j.proposed}
+                                issue={j.issue}
+                                revision={j.revision}
+                                locked={locked || mode === "emergency"}
+                                load={load}
+                              />
+                            </Suspense>
+                          )}
                           {!data.demo && !error && !!j.links?.length && (
                             <nav
                               className="case-links"

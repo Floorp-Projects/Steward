@@ -132,6 +132,8 @@ await new ContractQuota({
     }),
 }, queue.contracts).refresh(new AbortController().signal);
 let nonce = "";
+queue.receive(opened(9));
+queue.observeHumanState(9, "closed", 1);
 const handle = dashboardServer({
   knowledge,
   contractScope,

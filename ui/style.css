@@ -521,6 +521,20 @@ time {
 .outcomes .flow dl div {
   flex-wrap: wrap;
 }
+.jobs summary {
+  cursor: pointer;
+  color: #155e75;
+  padding-block: 8px;
+}
+.reconsider {
+  white-space: normal;
+  max-width: 22rem;
+  margin-top: 14px;
+  padding: 12px;
+  background: #f1f6fa;
+  border-radius: 8px;
+  font-size: 14px;
+}
 .classification {
   display: flex;
   align-items: center;
