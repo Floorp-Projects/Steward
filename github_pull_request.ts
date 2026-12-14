@@ -382,7 +382,7 @@ export function githubPullRequests(
           );
         };
         const bodyDigest = await digest(draft.body);
-        const dispatch = (number: number | null) => {
+        const recordDraft = (number: number | null) => {
           allow();
           const { issue, id, head, base, sha, title } = draft;
           const intent = Object.freeze({
@@ -406,7 +406,7 @@ export function githubPullRequests(
         };
         const guarded = (req: Request) => {
           if (req.method === "GET") allow();
-          else dispatch(null);
+          else recordDraft(null);
           return request(req);
         };
         const issue = await readIssue(
@@ -427,7 +427,12 @@ export function githubPullRequests(
         );
         const found = await find(guarded, draft, botId);
         const receipt = await match(draft, found);
-        if (receipt) return receipt;
+        if (receipt && found) {
+          // An exact existing draft needs no write. Keep its identity so a
+          // lost queue acknowledgement can be reconciled without approval.
+          recordDraft(found.number);
+          return receipt;
+        }
         if (recheck) await recheck();
         const { title, body, head, base } = draft;
         let result: unknown;
@@ -437,7 +442,7 @@ export function githubPullRequests(
               typeof updates.replaceIfUnchanged === "function",
           );
           const outcome = await bounded((signal) => {
-            dispatch(found.number);
+            recordDraft(found.number);
             return updates.replaceIfUnchanged(
               Object.freeze(
                 {

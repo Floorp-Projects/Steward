@@ -1,3 +1,4 @@
+import type { PublishedDraft } from "./github_publication_store.ts";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BranchIntent } from "./github_branch.ts";
@@ -175,6 +176,73 @@ export function recordBranch(
 const branchOperations =
   "SELECT operation FROM github_branch_writes UNION SELECT operation FROM github_branch_rejections UNION SELECT operation FROM github_branch_history";
 
+function matchesDraft(i: BranchIntent, p: PublishedDraft) {
+  return p.repo === i.repo && p.botId === i.botId && p.id === i.operation &&
+    p.issue === i.issue &&
+    p.key === "Floorp/github/" + i.issue + "/" + i.operation &&
+    p.head === i.head && p.base === i.base && p.sha === i.sha &&
+    p.approvedDigest === i.digest &&
+    typeof p.digest === "string" && /^[0-9a-f]{64}$/.test(p.digest) &&
+    (i.previousReceipt === null
+      ? p.number === null || (Number.isSafeInteger(p.number) && p.number > 0)
+      : p.number === JSON.parse(i.previousReceipt).number);
+}
+
+// Old installations may have a separately provisioned branch. Once a
+// reservation exists, neither disabling the writer nor losing its response
+// authorizes switching the approval that backed a PR.
+export function publicationBound(
+  db: DatabaseSync,
+  operation: number,
+  p: PublishedDraft,
+) {
+  if (
+    !db.prepare(`SELECT 1 FROM github_branch_history WHERE operation=?
+  UNION ALL SELECT 1 FROM github_branch_writes WHERE operation=?
+  UNION ALL SELECT 1 FROM github_branch_rejections WHERE operation=? LIMIT 1`)
+      .get(operation, operation, operation)
+  ) return true;
+  const history = branchHistory(db, operation);
+  return !!history.intent && history.confirmed &&
+    matchesDraft(history.intent, p);
+}
+
+function inspectPublications(
+  db: DatabaseSync,
+  operation: number,
+  history: ReturnType<typeof branchHistory>,
+) {
+  const op = db.prepare(
+    "SELECT generation,tries,receipt FROM operations WHERE id=?",
+  ).get(operation)!;
+  let matched = false;
+  for (
+    const row of db.prepare(
+      "SELECT * FROM github_publication_writes WHERE operation=?",
+    ).iterate(operation)
+  ) {
+    const p: PublishedDraft = JSON.parse(String(row.intent));
+    if (
+      !history.confirmed || !history.intent || !matchesDraft(history.intent, p)
+    ) throw Error("Draft approval mismatch");
+    if (
+      row.generation !== op.generation || row.tries !== op.tries ||
+      op.receipt === null
+    ) continue;
+    const receipt = JSON.parse(String(op.receipt));
+    if (
+      receipt.repo !== p.repo || receipt.id !== p.id ||
+      receipt.issue !== p.issue || receipt.sha !== p.sha ||
+      receipt.base !== p.base || receipt.head !== p.head ||
+      receipt.digest !== p.digest ||
+      !Number.isSafeInteger(receipt.number) || receipt.number < 1 ||
+      (p.number !== null && receipt.number !== p.number)
+    ) throw Error("Draft receipt mismatch");
+    matched = true;
+  }
+  if (op.receipt !== null && !matched) throw Error("Missing draft reservation");
+}
+
 export function inspectBranches(db: DatabaseSync) {
   const counts = { pending: 0, confirmed: 0, rejected: 0 };
   for (
@@ -183,6 +251,7 @@ export function inspectBranches(db: DatabaseSync) {
     ).iterate()
   ) {
     const history = branchHistory(db, Number(row.operation));
+    inspectPublications(db, Number(row.operation), history);
     counts.rejected += history.rejections;
     if (history.intent) counts[history.confirmed ? "confirmed" : "pending"]++;
   }

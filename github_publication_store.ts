@@ -1,3 +1,4 @@
+import { publicationBound } from "./github_branch_evidence.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { Operation } from "./outbox.ts";
 
@@ -28,6 +29,7 @@ export class PublicationStore {
     if (op.target !== "github" || op.event !== "qa" || !op.uncertain) {
       return false;
     }
+    if (!publicationBound(this.db, op.id, intent)) return false;
     return !!this.db.prepare(
       `INSERT OR IGNORE INTO github_publication_writes
       SELECT id,generation,tries,? FROM operations WHERE id=? AND generation=? AND tries=?
@@ -51,6 +53,12 @@ export class PublicationStore {
        AND o.target='github' AND o.event='qa' AND o.receipt IS NULL
        AND o.error='delivery uncertain'`,
     ).get(op.id, op.generation, op.tries, op.issue, op.payload);
-    if (row) return JSON.parse(String(row.intent));
+    if (row) {
+      const intent = JSON.parse(String(row.intent));
+      if (!publicationBound(this.db, op.id, intent)) {
+        throw Error("Unverified draft approval");
+      }
+      return intent;
+    }
   }
 }

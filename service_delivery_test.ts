@@ -1,3 +1,4 @@
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
 import {
@@ -322,7 +323,34 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     approved = null;
     const reconciliation = services();
     delete reconciliation.github!.drafts;
-    await deliverServices(db.q, reconciliation, signal);
+    // A real draft at the expected URL cannot attest a different approval.
+    const detached = new DatabaseSync(path);
+    try {
+      const original = detached.prepare(
+        "SELECT intent FROM github_publication_writes WHERE operation=?",
+      ).get(op.id)!.intent as string;
+      detached.prepare(
+        "UPDATE github_publication_writes SET intent=? WHERE operation=?",
+      ).run(
+        JSON.stringify({
+          ...JSON.parse(original),
+          approvedDigest: "sha256:" + "a".repeat(64),
+        }),
+        op.id,
+      );
+      await deliverServices(db.q, reconciliation, signal);
+      eq(db.q.outbox.pending("github")[0]?.uncertain, true);
+      eq(writes, 1);
+      detached.prepare(
+        "UPDATE github_publication_writes SET intent=? WHERE operation=?",
+      ).run(original, op.id);
+    } finally {
+      detached.close();
+    }
+    restart();
+    const restored = services();
+    delete restored.github!.drafts;
+    await deliverServices(db.q, restored, signal);
     eq(db.q.outbox.pending().length, 0);
     await pass();
     const beforeWrites = cloud.writes.length;
@@ -340,6 +368,26 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
         .length,
       2,
     );
+    const peer = new DatabaseSync(path);
+    const inspect = () => {
+      const copy = path + ".copy";
+      eq(peer.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy, 0);
+      Deno.copyFileSync(path, copy);
+      try {
+        return inspectSnapshot(copy, snapshotDigest(copy));
+      } finally {
+        Deno.removeSync(copy);
+      }
+    };
+    try {
+      eq(inspect()?.branchConfirmed, 1);
+      peer.prepare(
+        "UPDATE operations SET receipt=json_set(receipt,'$.number',-1) WHERE id=?",
+      ).run(op.id);
+      eq(inspect(), null);
+    } finally {
+      peer.close();
+    }
   } finally {
     db.close();
     Deno.removeSync(path);

@@ -981,3 +981,17 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     Deno.removeSync(path);
   }
 });
+
+Deno.test("投稿前の照合で同じ下書きを発見したら再投稿せず、承認撤回後も元の番号で照合する", async () => {
+  const remote = new GitHubFixture();
+  const preview = await previewPublication(op, target);
+  remote.saved = { title: preview.title, body: preview.body };
+  const adapter = remote.adapter();
+  const receipt = await adapter.apply(key, op);
+  eq(JSON.parse(receipt).number, 19);
+  eq(remote.writes.length, 0);
+  eq(remote.publications.saved(op)?.number, 19);
+  remote.approved = null;
+  eq((await adapter.lookup(key, op)).kind, "confirmed");
+  eq(remote.writes.length, 0);
+});
