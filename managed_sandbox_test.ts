@@ -1253,3 +1253,55 @@ Deno.test("管理通信の計測中に要求が破棄された場合は古い正
     db.close();
   }
 });
+
+Deno.test("再照合で計測バッファが再利用されても受領時点の値だけを保存する", () => {
+  const { db, runtime, binding } = setup();
+  try {
+    const manager = new WorkspaceManager(db, runtime, binding);
+    eq(manager.start("1/1").state, "started");
+    const list = runtime.list;
+    const reading = {
+      generation: "1/1",
+      nonce: "a",
+      network: false,
+      usage: { ...usage },
+    };
+    runtime.measure = () => {
+      runtime.list = () => {
+        reading.usage.seconds = 99;
+        reading.network = true;
+        return list();
+      };
+      return reading;
+    };
+    const sample = manager.sample("1/1", "a");
+    eq(sample?.network, false);
+    eq(sample?.usage.seconds, usage.seconds);
+    eq(
+      db.prepare("SELECT elapsed FROM manager_slots").get()?.elapsed,
+      usage.seconds,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("正常値の書き込み中に期限が切れたら確定を取り消し計測未確認のままにする", () => {
+  const { db, runtime, binding } = setup();
+  try {
+    const manager = new WorkspaceManager(db, runtime, binding);
+    eq(manager.start("1/1").state, "started");
+    const current = () =>
+      db.prepare("SELECT elapsed FROM manager_slots").get()?.elapsed !==
+        usage.seconds;
+    eq(manager.sample("1/1", "a", current), null);
+    eq(
+      db.prepare("SELECT measurement_pending FROM manager_slots").get()
+        ?.measurement_pending,
+      1,
+    );
+    eq(new WorkspaceManager(db, runtime, binding).sample("1/1", "b"), null);
+  } finally {
+    db.close();
+  }
+});

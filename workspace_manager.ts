@@ -431,14 +431,16 @@ export class WorkspaceManager {
     const result = this.runtime.measure(generation, nonce);
     if (
       !result || !("nonce" in result) || result.nonce !== nonce ||
-      result.generation !== generation || typeof result.network !== "boolean" ||
-      !measured(result.usage)
+      result.generation !== generation
     ) return null;
+    // A runtime can reuse its measurement buffer during the next list().
+    const network = result.network, usage = { ...result.usage };
+    if (typeof network !== "boolean" || !measured(usage)) return null;
     // Commit the first adverse reading before replying. A lost response or
     // a later low reading cannot rehabilitate this generation.
-    const violation = result.network
+    const violation = network
       ? "network"
-      : within(result.usage, this.binding.profile.limits, false)
+      : within(usage, this.binding.profile.limits, false)
       ? null
       : "resource";
     if (!violation) {
@@ -449,20 +451,33 @@ export class WorkspaceManager {
         !current()
       ) return null;
     }
-    const recorded = this.db.prepare(
-      `UPDATE manager_slots SET measurement_pending=0,
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const recorded = this.db.prepare(
+        `UPDATE manager_slots SET measurement_pending=0,
       restriction=CASE WHEN elapsed>? THEN 'clock' ELSE ? END,
       elapsed=MAX(elapsed,?)
       WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL AND profile_mismatch=0 AND measurement_pending=1
       AND NOT EXISTS(SELECT 1 FROM manager_slots WHERE contradiction=1)
       RETURNING restriction`,
-    ).get(
-      result.usage.seconds,
-      violation,
-      result.usage.seconds,
-      generation,
-    );
-    if (!recorded || recorded.restriction === "clock") return null;
-    return { generation, usage: result.usage, network: result.network };
+      ).get(
+        usage.seconds,
+        violation,
+        usage.seconds,
+        generation,
+      );
+      // Waiting for a writer can consume the remaining response budget.
+      // Preserve adverse evidence even if the recipient has already left.
+      if (recorded && recorded.restriction === null && !current()) {
+        this.db.exec("ROLLBACK");
+        return null;
+      }
+      this.db.exec("COMMIT");
+      if (!recorded || recorded.restriction === "clock") return null;
+      return { generation, usage, network };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 }
