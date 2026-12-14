@@ -118,8 +118,8 @@ Deno.test("停止・保留・機密での読み書きを拒否し、照合中に
     const read = store.restore(q, job, "review");
     const write = store.save(q, job, "review", "s", fixture);
     q.setMode("paused");
-    await rejects(read);
-    await rejects(write);
+    // Both digests can settle first. Observe both rejections before yielding.
+    await Promise.all([rejects(read), rejects(write)]);
     q.setMode("emergency");
     await rejects(store.restore(q, job, "review"));
     q.setMode("running");
