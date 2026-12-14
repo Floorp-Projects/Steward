@@ -8,7 +8,8 @@ class Conflict extends Error {}
 // inventories use objects and the two single-item columns for collision checks.
 export class LegacyStore {
   constructor(private db: DatabaseSync) {
-    db.exec(`CREATE TABLE IF NOT EXISTS objects(ref TEXT PRIMARY KEY, snapshot TEXT);
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS objects(ref TEXT PRIMARY KEY, snapshot TEXT);
     CREATE TABLE IF NOT EXISTS legacy(
       issue INTEGER PRIMARY KEY,thread TEXT UNIQUE,report TEXT,request TEXT,owner TEXT);
     CREATE TABLE IF NOT EXISTS handoffs(
@@ -21,7 +22,8 @@ export class LegacyStore {
     CREATE TRIGGER IF NOT EXISTS owner_changed AFTER UPDATE OF owner ON legacy
     WHEN NEW.owner <> OLD.owner BEGIN
       UPDATE handoffs SET generation=generation+1 WHERE issue=NEW.issue;
-    END;`);
+    END;`,
+    );
   }
 
   import(legacy: unknown, candidate: unknown) {
