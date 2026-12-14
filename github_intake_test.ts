@@ -235,7 +235,7 @@ Deno.test("最新の照合でも仕様判断の保留や人間の Close を勝�
         ...state,
         updatedAt: next,
       }),
-      "held",
+      "stale",
     );
     eq(q.get(1)?.stage, "closed");
     eq(q.claim(), null);
@@ -328,5 +328,172 @@ Deno.test("旧版で分類待ちの受信は再接続時に引き継ぎ、現況
   } finally {
     q.close();
     Deno.removeSync(path);
+  }
+});
+
+Deno.test("Close の前からの独立した保留を、再開後の編集と再起動をまたいで復元する", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    q.receive(opened(1));
+    q.release(q.claim()!, "saved", {
+      stage: "blocked",
+      hold: "spec",
+      reason: "knowledge/1/conflict/2",
+    });
+    q.github.observe(closed);
+    eq(
+      q.github.confirm(1, 1, "normal", {
+        ...state,
+        state: "closed",
+        updatedAt: next,
+      }),
+      "closed",
+    );
+    eq(q.get(1)?.stage, "closed");
+    q.github.observe({
+      ...start,
+      delivery: "reopen",
+      action: "reopened",
+      updatedAt: "2026-12-10T12:00:08Z",
+    });
+    q.github.observe({
+      ...start,
+      delivery: "edit",
+      action: "edited",
+      updatedAt: later,
+    });
+    q.close();
+    q = new Queue(path);
+    eq(q.github.get(1)?.action, "edited");
+    eq(
+      q.github.confirm(1, 3, "normal", { ...state, updatedAt: later }),
+      "held",
+    );
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.hold, "spec");
+    eq(q.get(1)?.reason, "knowledge/1/conflict/2");
+    eq(q.claim(), null);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("回答・QA・レビュー待ちは通常の編集を確認しても、待機条件と元の予約を維持する", () => {
+  for (const stage of ["reporter", "qa", "review"] as const) {
+    const q = new Queue();
+    try {
+      q.receive(opened(1));
+      const job = q.claim()!;
+      if (stage === "reporter") {
+        q.release(job, "saved", { stage, reason: "ask/ja/version" });
+      } else {
+        q.release(job, "saved", { stage: "qa", sha: sample.sha });
+        q.expect(1, sample.sha, sample.run);
+        if (stage === "review") eq(q.result(1, sample), "review");
+      }
+      const before = q.get(1)!, pending = q.outbox.pending().map((op) => op.id);
+      q.github.observe({ ...start, action: "edited" });
+      eq(q.finish(1, sample.sha), false);
+      eq(q.result(1, sample), "ignored");
+      eq(q.github.confirm(1, 1, "normal", state), "held");
+      const current = q.get(1)!;
+      eq(current.stage, stage);
+      eq(current.expected, before.expected);
+      eq(current.reason, before.reason);
+      eq(
+        q.outbox.pending().filter((op) => pending.includes(op.id)).length,
+        pending.length,
+      );
+      eq(q.claim(), null);
+      if (stage === "qa") eq(q.result(1, sample), "review");
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("最新の編集があっても再開の根拠が残る。古い再開の後着や編集だけでは解除しない", () => {
+  const q = new Queue();
+  try {
+    q.github.observe(start);
+    q.github.confirm(1, 1, "normal", state);
+    q.github.observe(closed);
+    eq(
+      q.github.confirm(1, 2, "normal", {
+        ...state,
+        state: "closed",
+        updatedAt: next,
+      }),
+      "closed",
+    );
+    q.github.observe({ ...start, action: "reopened", delivery: "old-reopen" });
+    q.github.observe({
+      ...start,
+      action: "edited",
+      delivery: "edit",
+      updatedAt: later,
+    });
+    eq(
+      q.github.confirm(1, 4, "normal", { ...state, updatedAt: later }),
+      "stale",
+    );
+    eq(q.github.get(1)?.revision, 4);
+    q.github.observe({
+      ...start,
+      action: "reopened",
+      delivery: "reopen",
+      updatedAt: "2026-12-10T12:00:06Z",
+    });
+    eq(
+      q.github.confirm(1, 5, "normal", { ...state, updatedAt: later }),
+      "queued",
+    );
+    eq(q.claim()?.issue, 1);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("過去の再開通知は一度だけ消費し、次の人間の Close を編集で解除しない", () => {
+  const q = new Queue();
+  try {
+    q.github.observe(start);
+    q.github.confirm(1, 1, "normal", state);
+    q.github.observe(closed);
+    q.github.confirm(1, 2, "normal", {
+      ...state,
+      state: "closed",
+      updatedAt: next,
+    });
+    q.github.observe({
+      ...start,
+      action: "reopened",
+      delivery: "r",
+      updatedAt: later,
+    });
+    eq(
+      q.github.confirm(1, 3, "normal", { ...state, updatedAt: later }),
+      "queued",
+    );
+    eq(q.observeHumanState(1, "closed", 100), true);
+    q.github.observe({
+      ...start,
+      action: "edited",
+      delivery: "edit",
+      updatedAt: "2026-12-10T12:02:00Z",
+    });
+    eq(
+      q.github.confirm(1, 4, "normal", {
+        ...state,
+        updatedAt: "2026-12-10T12:02:00Z",
+      }),
+      "stale",
+    );
+    eq(q.get(1)?.stage, "closed");
+  } finally {
+    q.close();
   }
 });

@@ -50,6 +50,10 @@ export class GitHubIntake {
       issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
       updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS github_waiting ON github_intake(issue) WHERE pending=1 AND tracked=1;
+      CREATE TABLE IF NOT EXISTS github_transitions(
+        issue INTEGER PRIMARY KEY, state TEXT NOT NULL,updatedAt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS github_waits(
+        issue INTEGER PRIMARY KEY,stage TEXT NOT NULL,hold TEXT,reason TEXT,expected TEXT);
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
   }
@@ -72,6 +76,23 @@ export class GitHubIntake {
   restricted(issue: number) {
     return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
       AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);
+  }
+  private transition(
+    issue: number,
+    state: "open" | "closed" | "confirmed-open",
+    updatedAt: string,
+  ) {
+    this.db.prepare(`INSERT INTO github_transitions VALUES(?,?,?)
+      ON CONFLICT(issue) DO UPDATE SET state=excluded.state,updatedAt=excluded.updatedAt
+      WHERE excluded.updatedAt>=github_transitions.updatedAt`).run(
+      issue,
+      state,
+      updatedAt,
+    );
+  }
+  private remember(j: Job) {
+    this.db.prepare("INSERT OR IGNORE INTO github_waits VALUES(?,?,?,?,?)")
+      .run(j.issue, j.stage, j.hold, j.reason, j.expected);
   }
   observe(n: Notice) {
     const { issue, delivery, action, updatedAt, state, assigned } = n;
@@ -103,6 +124,10 @@ export class GitHubIntake {
       const retain = old?.updatedAt && (String(old.updatedAt) > updatedAt ||
         (action === "opened" && old.updatedAt === updatedAt));
       const revision = Number(old?.revision ?? 0) + 1;
+      // Edits and assignment changes must not erase an earlier explicit reopen.
+      if (action === "reopened" || state === "closed") {
+        this.transition(issue, state, updatedAt);
+      }
       this.db.prepare(`INSERT OR REPLACE INTO github_intake
         (issue,revision,action,updatedAt,state,assigned,tracked,pending) VALUES(?,?,?,?,?,?,?,1)`)
         .run(
@@ -144,6 +169,7 @@ export class GitHubIntake {
             .run(issue);
         }
       } else if (current.stage !== "closed" && current.stage !== "blocked") {
+        if (current.stage !== "queued") this.remember(current);
         this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
           reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
       }
@@ -167,6 +193,9 @@ export class GitHubIntake {
       const confidential = decision === "security";
       if (current?.stage === "working" && !confidential) return "stopping";
       if (!confidential) {
+        const transition = this.db.prepare(
+          "SELECT state FROM github_transitions WHERE issue=?",
+        ).get(issue);
         if (
           decision !== "normal" || !snapshot || snapshot.issue !== issue ||
           !timestamp(snapshot.updatedAt) ||
@@ -175,6 +204,8 @@ export class GitHubIntake {
           this.db.prepare("SELECT mode FROM settings").get()?.mode ===
             "emergency" ||
           !["User", "Bot", "other"].includes(snapshot.author) ||
+          (snapshot.state === "open" && (transition?.state === "closed" ||
+            (current?.stage === "closed" && transition?.state !== "open"))) ||
           (row.updatedAt && (snapshot.updatedAt < String(row.updatedAt) ||
             (snapshot.updatedAt === row.updatedAt &&
               (snapshot.state !== row.state ||
@@ -187,6 +218,14 @@ export class GitHubIntake {
       ).get(issue);
       if (!current && !first) throw Error("Intake missing");
       const closed = snapshot?.state === "closed";
+      if (snapshot && !confidential) {
+        // Consume the reopen so an edit cannot reuse it after a future close.
+        this.transition(
+          issue,
+          closed ? "closed" : "confirmed-open",
+          snapshot.updatedAt,
+        );
+      }
       let result: Result = confidential
         ? "security"
         : closed
@@ -194,14 +233,33 @@ export class GitHubIntake {
         : snapshot?.assigned
         ? "assigned"
         : "queued";
-      // Do not remove an independent spec, quota, handoff or human hold.
-      if (
-        current && !confidential && !closed && (
-          (current.stage === "closed" && row.action !== "reopened") ||
-          (current.stage === "blocked" && current.hold !== "github-check" &&
-            current.hold !== "assigned")
+      const independent = current?.stage === "blocked" &&
+        current.hold !== "github-check" && current.hold !== "assigned";
+      if (closed && current && independent) this.remember(current);
+      if (!confidential && !closed && independent) result = "held";
+      if (confidential || closed || snapshot?.assigned) {
+        // A confirmed close or change of ownership invalidates the old QA/reply
+        // workflow. Independent decision holds must survive a later reopen.
+        this.db.prepare(
+          "DELETE FROM github_waits WHERE issue=? AND (?=1 OR stage!='blocked')",
+        ).run(issue, Number(confidential));
+      }
+      const paused = this.db.prepare("SELECT * FROM github_waits WHERE issue=?")
+        .get(issue);
+      if (paused && !closed && !confidential && !snapshot?.assigned) {
+        this.db.prepare(
+          "UPDATE jobs SET stage=?,hold=?,reason=?,expected=? WHERE issue=?",
         )
-      ) result = "held";
+          .run(
+            paused.stage,
+            paused.hold,
+            paused.reason,
+            paused.expected,
+            issue,
+          );
+        this.db.prepare("DELETE FROM github_waits WHERE issue=?").run(issue);
+        result = "held";
+      }
       if (current?.stage === "working" && confidential) {
         // Redact immediately but keep the occupied slot until the host confirms cleanup.
         this.db.prepare(
@@ -235,7 +293,7 @@ export class GitHubIntake {
           issue,
         );
       // Suppress obsolete publications. Keep uncertain attempts available for receipt lookup.
-      if (confidential || current) {
+      if (confidential || (current && (closed || snapshot?.assigned))) {
         this.db.prepare(
           `UPDATE operations SET withdrawn=1 WHERE issue=? AND receipt IS NULL
           AND (?=1 OR target IN ('github','discord'))`,
@@ -245,7 +303,7 @@ export class GitHubIntake {
         ? "opened"
         : result === "closed"
         ? "human-closed"
-        : result === "queued" && current?.stage === "closed"
+        : current?.stage === "closed" && !confidential
         ? "human-reopened"
         : result === "queued"
         ? "resumed"
