@@ -457,3 +457,110 @@ Deno.test("同じ SHA の再着手と再起動を挟んでも QA・必須 CI を
     Deno.removeSync(path);
   }
 });
+
+for (const suspended of [false, true]) {
+  Deno.test(`新しい QA の必須 CI が古くても旧合格を無効化し、再起動後に訂正版だけを採用 編集保留=${suspended}`, () => {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    try {
+      q.receive(opened(1));
+      q.release(q.claim()!, "branch", { stage: "qa", sha: plan.sha });
+      const prior = { ...plan, checkRuns };
+      const success = { ...report, checks: [build, test] };
+      eq(schedule(q, 1, prior), true);
+      eq(assess(q, 1, success), "review");
+      const notice = () =>
+        q.outbox.pending().some((o) =>
+          o.target === "discord" && o.event === "result" &&
+          JSON.parse(o.payload).job.stage === "review"
+        );
+      eq(notice(), true);
+      if (suspended) eq(q.github.observe(edit), true);
+
+      // The scheduler already knows attempt 3 and the new test workflow.
+      // Its build snapshot still points to an obsolete execution.
+      const latestTest = { ...checkRuns.test, attempt: 4 };
+      const stale = {
+        ...prior,
+        attempt: 3,
+        checkRuns: {
+          build: { ...checkRuns.build, attempt: 1 },
+          test: latestTest,
+        },
+      };
+      eq(schedule(q, 1, stale), false);
+      eq(notice(), false);
+      const revision = q.revision(1);
+      eq(schedule(q, 1, stale), false);
+      eq(q.revision(1), revision);
+      eq(q.finish(1, plan.sha), false);
+      eq(q.plan(1, "10/3"), undefined);
+      eq(assess(q, 1, success), "ignored");
+      eq(
+        rescheduleCheck(q, 1, identity, "build", {
+          runId: 101,
+          attempt: 5,
+        }),
+        false,
+      );
+      q.close();
+      q = new Queue(path);
+      eq(schedule(q, 1, { ...prior, attempt: 2 }), false);
+      eq(schedule(q, 1, { ...prior, attempt: 3 }), false);
+      const fixed = { ...stale, checkRuns: { ...checkRuns, test: latestTest } };
+      eq(schedule(q, 1, { ...fixed, required: ["test"] }), false);
+      eq(q.revision(1), revision);
+      if (suspended) {
+        eq(q.get(1)?.hold, "github-check");
+        eq(
+          q.github.confirm(1, 1, "normal", { ...edit, author: "User" }),
+          "held",
+        );
+      }
+      eq(q.get(1)?.stage, "qa");
+      eq(q.get(1)?.expected, null);
+      eq(q.get(1)?.reason, "required CI schedule incomplete");
+      eq(q.finish(1, plan.sha), false);
+      eq(notice(), false);
+      eq(schedule(q, 1, fixed), true);
+      eq(schedule(q, 1, fixed), false);
+      eq(q.get(1)?.expected, "10/3");
+      eq(q.get(1)?.reason, null);
+      eq(
+        assess(q, 1, {
+          ...success,
+          attempt: 3,
+          checks: [build, { ...test, ...latestTest }],
+          artifacts: report.artifacts.map((a) => ({ ...a, attempt: 3 })),
+        }),
+        "review",
+      );
+      eq(notice(), true);
+      eq(schedule(q, 1, stale), false);
+      eq(q.get(1)?.stage, "review");
+      eq(notice(), true);
+    } finally {
+      q.close();
+      Deno.removeSync(path);
+    }
+  });
+}
+
+Deno.test("必須 CI の欠落で保留した実行より新しい正常な予約を優先し、後着の旧訂正を拒否", () => {
+  const q = start();
+  try {
+    eq(schedule(q, 1, { ...plan, checkRuns }), true);
+    eq(assess(q, 1, { ...report, checks: [build, test] }), "review");
+    eq(q.github.observe(edit), true);
+    eq(schedule(q, 1, { ...plan, runId: 12 }), false);
+    eq(schedule(q, 1, { ...plan, runId: 11, checkRuns }), false);
+    eq(schedule(q, 1, { ...plan, runId: 13, checkRuns }), true);
+    eq(schedule(q, 1, { ...plan, runId: 12, checkRuns }), false);
+    eq(q.github.confirm(1, 1, "normal", { ...edit, author: "User" }), "held");
+    eq(q.get(1)?.expected, "13/1");
+    eq(q.finish(1, plan.sha), false);
+  } finally {
+    q.close();
+  }
+});

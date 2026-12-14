@@ -102,6 +102,8 @@ export class Queue {
     BEGIN UPDATE mode_revision SET revision=revision+1 WHERE id=1; END;
     CREATE TABLE IF NOT EXISTS failure_signals(issue INTEGER,condition TEXT,PRIMARY KEY(issue,condition));
     CREATE TABLE IF NOT EXISTS plans(issue INTEGER,run TEXT,plan TEXT,PRIMARY KEY(issue,run));
+    CREATE TABLE IF NOT EXISTS qa_schedule_waits(
+      issue INTEGER NOT NULL,sha TEXT NOT NULL,plan TEXT NOT NULL,PRIMARY KEY(issue,sha));
     CREATE TABLE IF NOT EXISTS case_records(
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,kind TEXT NOT NULL,record TEXT NOT NULL,
       PRIMARY KEY(issue,attempt,kind));
@@ -677,13 +679,14 @@ export class Queue {
     run: string | null,
     event: "expect" | "head" | "check-rerun",
     detail: string,
+    reason: string | null = null,
   ) {
     if (event === "head") this.outbox.withdrawWork(issue);
     this.db.prepare("UPDATE jobs SET sha=? WHERE issue=?").run(sha, issue);
     const table = suspended ? "github_waits" : "jobs";
     this.db.prepare(
-      `UPDATE ${table} SET expected=?,stage='qa',reason=NULL WHERE issue=?`,
-    ).run(run, issue);
+      `UPDATE ${table} SET expected=?,stage='qa',reason=? WHERE issue=?`,
+    ).run(run, reason, issue);
     if (!suspended) return this.log(issue, event, detail);
     this.outbox.withdrawReview(issue);
     this.recordHistory(issue, event, detail);
@@ -1112,6 +1115,83 @@ export class Queue {
     ).get(issue, run);
     return row ? JSON.parse(String(row.plan)) : undefined;
   }
+  // A trusted QA scheduling event can precede its current CI snapshot. Remember
+  // the newest observation separately: an incomplete plan must never be usable
+  // by assess(), but a delayed older schedule must not replace it either.
+  private checkSchedule(
+    issue: number,
+    sha: string,
+    plan?: import("./actions.ts").Plan,
+  ) {
+    type Plan = import("./actions.ts").Plan;
+    type Run = Pick<Plan, "runId" | "attempt">;
+    const order = (a: Run, b: Run) =>
+      a.runId - b.runId || a.attempt - b.attempt;
+    const contract = (p: Plan) =>
+      JSON.stringify([
+        p.enabled,
+        p.version,
+        p.build,
+        p.required.toSorted(),
+        p.cases.map((c) => [c.os, c.name]),
+        p.excluded.windows,
+        p.excluded.macos,
+        p.excluded.linux,
+      ]);
+    const saved = this.db.prepare(
+      "SELECT plan FROM qa_schedule_waits WHERE issue=? AND sha=?",
+    ).get(issue, sha);
+    const waiting = saved && JSON.parse(String(saved.plan)) as Plan;
+    if (
+      waiting && (!plan || order(waiting, plan) > 0 ||
+        (order(waiting, plan) === 0 && contract(waiting) !== contract(plan)))
+    ) {
+      return "ignored";
+    }
+    const newest = new Map<string, Run>();
+    const valid = (pin?: Run): pin is Run =>
+      !!pin &&
+      [pin.runId, pin.attempt].every((n) => Number.isSafeInteger(n) && n > 0);
+    const remember = (p: Plan) => {
+      let advanced = false;
+      for (const name of p.required) {
+        const pin = p.checkRuns?.[name], prior = newest.get(name);
+        if (valid(pin) && (!prior || order(pin, prior) > 0)) {
+          newest.set(name, pin);
+          advanced = true;
+        }
+      }
+      return advanced;
+    };
+    if (waiting) remember(waiting);
+    // Keep ordering across failure, rework, returning to an earlier SHA and restart.
+    for (
+      const row of this.db.prepare(
+        "SELECT plan FROM plans WHERE issue=? AND json_extract(plan,'$.sha')=?",
+      ).iterate(issue, sha)
+    ) {
+      const old = JSON.parse(String(row.plan)) as Plan;
+      if (!plan || order(old, plan) >= 0) return "ignored";
+      remember(old);
+    }
+    if (!plan || !newest.size) return "ready";
+    const incomplete = plan.required.some((name) => {
+      const pin = plan.checkRuns?.[name], prior = newest.get(name);
+      return !valid(pin) || (prior && order(pin, prior) < 0);
+    });
+    if (!incomplete) return "ready";
+    // Preserve advances in other checks even when one of the pins is stale.
+    const advanced = remember(plan);
+    if (waiting && order(plan, waiting) === 0 && !advanced) return "ignored";
+    const record = JSON.stringify({
+      ...plan,
+      checkRuns: Object.fromEntries(newest),
+    });
+    this.db.prepare(
+      "INSERT OR REPLACE INTO qa_schedule_waits VALUES(?,?,?)",
+    ).run(issue, sha, record);
+    return "incomplete";
+  }
   expect(
     issue: number,
     sha: string,
@@ -1122,26 +1202,19 @@ export class Queue {
     return this.tx(() => {
       const state = this.reviewState(issue);
       if (!state || state.job.sha !== sha) return false;
-      // Keep the ordering evidence even after failure, a new attempt, a head
-      // change back to this SHA, or a restart with jobs.expected cleared.
-      for (
-        const row of this.db.prepare(
-          "SELECT plan FROM plans WHERE issue=? AND json_extract(plan,'$.sha')=?",
-        ).iterate(issue, sha)
-      ) {
-        const old = JSON.parse(String(row.plan)) as import("./actions.ts").Plan;
-        if (
-          !plan || old.runId > plan.runId ||
-          (old.runId === plan.runId && old.attempt >= plan.attempt)
-        ) return false;
-        for (const name of plan.required) {
-          const prior = old.checkRuns?.[name];
-          const pin = plan.checkRuns?.[name];
-          if (
-            prior && (!pin || prior.runId > pin.runId ||
-              (prior.runId === pin.runId && prior.attempt > pin.attempt))
-          ) return false;
-        }
+      const status = this.checkSchedule(issue, sha, plan);
+      if (status === "ignored") return false;
+      if (status === "incomplete") {
+        this.reviseQA(
+          issue,
+          state.suspended,
+          sha,
+          null,
+          "expect",
+          JSON.stringify({ sha, run, status }),
+          "required CI schedule incomplete",
+        );
+        return false;
       }
       if (
         !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
@@ -1150,6 +1223,9 @@ export class Queue {
         ).changes
       ) return false;
       if (plan) {
+        this.db.prepare(
+          "DELETE FROM qa_schedule_waits WHERE issue=? AND sha=?",
+        ).run(issue, sha);
         this.db.prepare("INSERT INTO plans VALUES(?,?,?)").run(
           issue,
           run,
