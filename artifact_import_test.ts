@@ -1,3 +1,4 @@
+import { inspectCapacity } from "./artifact_capacity.ts";
 import { Queue } from "./queue.ts";
 import { collectArtifacts, incomingFiles } from "./artifact_import.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -277,4 +278,116 @@ Deno.test("並行取得時に先行する確定原本を保持し、競合内容
     }, signal);
     check(r?.existing === 1 && r.conflict === 1 && r.stored === 0);
     check(Deno.readFileSync(output + "/6.zip")[0] === 3);
+  }));
+const enough = () => 1000000n;
+Deno.test("他の試行も含めて容量上限を適用し、既存分は再取得せず、増枠後は保留分だけ取り込む", () =>
+  fixture(async ({ input, output, copy }) => {
+    Deno.writeFileSync(input + "/5.zip", first);
+    Deno.writeFileSync(input + "/6.zip", second);
+    Deno.writeFileSync(output + "/5.zip", first);
+    Deno.writeFileSync(output + "/7.zip", second);
+    const provider = incomingFiles(input);
+    const calls: number[] = [];
+    const collect = (maxStoredBytes: number, minFreeBytes = 1) =>
+      collectArtifacts(
+        copy,
+        { ...target, capacity: { maxStoredBytes, minFreeBytes } },
+        output,
+        (id, s) => {
+          calls.push(id);
+          return provider(id, s);
+        },
+        signal,
+        enough,
+      );
+    const r = await collect(70005);
+    check(
+      r?.existing === 1 && r.capacityHeld === 1 && r.unavailable === 1 &&
+        !calls.length,
+    );
+    const low = await collect(70006, Number.MAX_SAFE_INTEGER);
+    check(low?.capacityHeld === 1 && !calls.length);
+    const ok = await collect(70006);
+    check(
+      ok?.stored === 1 && ok.existing === 1 && ok.capacityHeld === 0 &&
+        calls.join() === "6",
+    );
+    const status = inspectCapacity(output, {
+      maxStoredBytes: 70006,
+      minFreeBytes: 1,
+    }, enough);
+    check(
+      status?.storedBytes === 70006 && status.files === 3 &&
+        status.remainingBytes === 0,
+    );
+    check(!await collect(-1) && !await collect(70006, -1));
+    check((await collect(70006))?.existing === 2 && calls.join() === "6");
+  }));
+Deno.test("取り込み中に保管先の残量が変わったら正式名で公開せず、再試行できる", () =>
+  fixture(async ({ input, output, copy }) => {
+    Deno.writeFileSync(input + "/5.zip", first);
+    Deno.writeFileSync(input + "/6.zip", second);
+    const policy = { maxStoredBytes: 70003, minFreeBytes: 1 };
+    const read = incomingFiles(input);
+    const result = await collectArtifacts(
+      copy,
+      { ...target, capacity: policy },
+      output,
+      (id, s) => {
+        if (id === 5) {
+          Deno.writeFileSync(output + "/7.zip", new Uint8Array(70000));
+        }
+        return read(id, s);
+      },
+      signal,
+      enough,
+    );
+    check(result?.capacityHeld === 1 && result.stored === 1);
+    check(
+      staged(output).map((e) => e.name).sort().join() === "6.zip,7.zip",
+    );
+    remove(output + "/7.zip");
+    const retry = await collectArtifacts(
+      copy,
+      { ...target, capacity: policy },
+      output,
+      read,
+      signal,
+      enough,
+    );
+    check(retry?.existing === 1 && retry.stored === 1);
+  }));
+Deno.test("残量取得不能と取得途中の空き不足で保留し、正式名も一時ファイルも残さない", () =>
+  fixture(async ({ input, output, copy }) => {
+    Deno.writeFileSync(input + "/5.zip", first);
+    Deno.writeFileSync(input + "/6.zip", second);
+    const capacity = { maxStoredBytes: 70003, minFreeBytes: 100 };
+    let reads = 0;
+    const fetch = incomingFiles(input);
+    const run = (space: () => bigint) =>
+      collectArtifacts(
+        copy,
+        { ...target, capacity },
+        output,
+        (id, s) => {
+          reads++;
+          return fetch(id, s);
+        },
+        signal,
+        space,
+      );
+    for (
+      const bad of [() => -1n, () => {
+        throw Error("measurement unavailable");
+      }, () => 102n]
+    ) {
+      check((await run(bad))?.capacityHeld === 2 && reads === 0);
+    }
+    let n = 0;
+    const held = await run(() => ++n === 1 ? 70100n : 99n);
+    check(
+      held?.capacityHeld === 2 && Number(reads) === 1 &&
+        staged(output).length === 0,
+    );
+    check((await run(enough))?.stored === 2);
   }));

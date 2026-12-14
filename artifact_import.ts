@@ -1,3 +1,10 @@
+import {
+  type ArchiveCapacity,
+  capacityArgs,
+  type FreeBytes,
+  inspectCapacity,
+  validCapacity,
+} from "./artifact_capacity.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   type Copy,
@@ -11,6 +18,7 @@ type Target = {
   run: number;
   attempt: number;
   maxBytes: number;
+  capacity?: ArchiveCapacity;
 };
 type Entry = { id: number; bytes: number; digest: string };
 type Source = (
@@ -141,10 +149,16 @@ async function collectOne(
   entry: Entry,
   read: Source,
   signal: AbortSignal,
+  capacity?: ArchiveCapacity,
+  measure?: FreeBytes,
 ) {
   const final = directory + "/" + entry.id + ".zip";
   const prior = existing(final, entry);
   if (prior) return prior;
+  if (capacity) {
+    const before = inspectCapacity(directory, capacity, measure);
+    if (!before || before.remainingBytes < entry.bytes) return "capacityHeld";
+  }
   const temp = directory + "/.steward-import.part";
   let created = false;
   try {
@@ -163,6 +177,13 @@ async function collectOne(
     }
     // Verify the bytes on disk after closing the writer.
     if (existing(temp, entry) !== "existing") return "unavailable";
+    if (capacity) {
+      const after = inspectCapacity(directory, capacity, measure);
+      if (
+        !after || after.stagingBytes !== entry.bytes || after.overLimit ||
+        after.belowReserve
+      ) return "capacityHeld";
+    }
     // A link publishes the completed file without replacing a concurrent
     // winner. A filesystem without this guarantee cannot publish an archive.
     signal.throwIfAborted();
@@ -184,12 +205,17 @@ export async function collectArtifacts(
   directory: string,
   read: Source,
   signal: AbortSignal,
+  measure?: FreeBytes,
 ) {
   try {
     if (
       signal.aborted || !directory.trim() ||
       !Deno.lstatSync(directory).isDirectory
     ) return null;
+    const capacity = target.capacity === undefined
+      ? undefined
+      : { ...target.capacity };
+    if (capacity && !validCapacity(capacity)) return null;
     const entries = selected(copy, target);
     if (!entries) return null;
     // A dedicated directory has exactly one writer. Process death releases
@@ -213,12 +239,21 @@ export async function collectArtifacts(
       existing: 0,
       conflict: 0,
       unavailable: 0,
+      capacityHeld: 0,
       releaseAllowed: false as const,
     };
     for (const entry of entries) {
       if (signal.aborted) return null;
       try {
-        const state = await collectOne(directory, entry, read, signal);
+        const state = await collectOne(
+          directory,
+          entry,
+          read,
+          signal,
+          capacity,
+          measure,
+        );
+        if (state === "capacityHeld") counts.unavailable++;
         counts[state]++;
       } catch {
         counts.unavailable++;
@@ -253,24 +288,25 @@ export function incomingFiles(directory: string): Source {
 }
 
 if (import.meta.main) {
-  const [path, digest, repo, run, attempt, limit, input, output] = Deno.args;
-  const result =
-    Deno.args.length === 8 && [repo, run, attempt, limit].every((s) =>
-        /^[1-9]\d*$/.test(s)
-      )
-      ? await collectArtifacts(
-        { path, digest },
-        {
-          repository: Number(repo),
-          run: Number(run),
-          attempt: Number(attempt),
-          maxBytes: Number(limit),
-        },
-        output,
-        incomingFiles(input),
-        new AbortController().signal,
-      )
-      : null;
+  const [path, digest, repo, run, attempt, limit, input, output, max, min] =
+    Deno.args;
+  const capacity = Deno.args.length === 8 ? undefined : capacityArgs(max, min);
+  const result = [8, 10].includes(Deno.args.length) && capacity !== null &&
+      [repo, run, attempt, limit].every((s) => /^[1-9]\d*$/.test(s))
+    ? await collectArtifacts(
+      { path, digest },
+      {
+        repository: Number(repo),
+        run: Number(run),
+        attempt: Number(attempt),
+        maxBytes: Number(limit),
+        capacity,
+      },
+      output,
+      incomingFiles(input),
+      new AbortController().signal,
+    )
+    : null;
   if (result) console.log(JSON.stringify(result));
   else console.error("Archive intake unconfirmed.");
   if (!result || result.conflict || result.unavailable) Deno.exitCode = 1;
