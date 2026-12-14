@@ -166,5 +166,5 @@ export function discordGateway(
       lane.active.delete(lookup);
     }
   }
-  return { dispatch, close };
+  return { dispatch, close, signal, sequence: () => last };
 }

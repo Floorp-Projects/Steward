@@ -1,4 +1,5 @@
 import { discordGateway } from "./discord_gateway.ts";
+import { attachDiscordSocket } from "./discord_socket.ts";
 import { MockServices } from "./outbox.ts";
 import { deliverServices } from "./service_delivery.ts";
 import { DiscordFixture } from "./testing/services.ts";
@@ -1058,6 +1059,143 @@ function gateway(s: ReturnType<typeof setup>, generation = initial.generation) {
     signal: new AbortController().signal,
   });
 }
+class TestSocket extends EventTarget {
+  readyState = 1;
+  sent: string[] = [];
+  send(data: string) {
+    this.sent.push(data);
+  }
+  close() {
+    this.readyState = 3;
+  }
+  receive(data: unknown) {
+    this.dispatchEvent(
+      new MessageEvent("message", { data: JSON.stringify(data) }),
+    );
+  }
+}
+function connected(s: ReturnType<typeof setup>) {
+  const socket = new TestSocket(), g = gateway(s);
+  const results: string[] = [];
+  let now = 0;
+  let timer: { at: number; fire: () => void } | undefined;
+  const connection = attachDiscordSocket(socket, g, {
+    heartbeatMs: 100,
+    readyTimeoutMs: 200,
+    observe: (kind) => results.push(kind),
+  }, {
+    now: () => now,
+    jitter: () => 0.25,
+    schedule(fire, delay) {
+      if (timer) throw Error("Duplicate heartbeat");
+      timer = { at: now + delay, fire };
+      return () => {
+        timer = undefined;
+      };
+    },
+  });
+  const advance = (time: number, fire = true) => {
+    now = time;
+    if (fire && timer && timer.at <= now) timer.fire();
+  };
+  return { socket, results, g, connection, advance, pending: () => !!timer };
+}
+
+Deno.test("Gateway は READY 前後で最新番号を通知し、追加要求でも応答期限を延ばさず、遅い ACK を拒否", () =>
+  scenario(async (s) => {
+    const { socket, results, advance, pending, g } = connected(s);
+    advance(24);
+    check(socket.sent.length === 0);
+    advance(25);
+    check(socket.sent[0] === '{"op":1,"d":null}');
+    socket.receive({ op: 11, d: null });
+    socket.receive(ready);
+    await Promise.resolve();
+    check(results[0] === "ready");
+    socket.receive(frame(2, "IGNORED"));
+    advance(125);
+    check(socket.sent[1] === '{"op":1,"d":2}');
+    advance(220);
+    socket.receive({ op: 1, d: null });
+    check(socket.sent[2] === socket.sent[1]);
+    advance(225, false);
+    socket.receive({ op: 11, d: null });
+    socket.receive(frame(3));
+    check(
+      g.signal.aborted && !pending() && socket.readyState === 3 &&
+        s.fake.calls === 0,
+    );
+    check(results.at(-1) === "disconnected");
+  }));
+
+Deno.test("Gateway の READY 期限切れ、再接続要求、通信異常、世代終了で旧接続を再使用しない", () =>
+  scenario(async (s) => {
+    for (
+      const reason of [
+        "timeout",
+        "reconnect",
+        "invalid",
+        "error",
+        "stop",
+        "resume",
+        "malformed",
+      ]
+    ) {
+      const { socket, advance, pending, results, g } = connected(s);
+      if (reason === "timeout") advance(201);
+      else {
+        socket.receive(ready);
+        await Promise.resolve();
+        if (reason === "error") socket.dispatchEvent(new Event("error"));
+        if (reason === "stop") g.close();
+        if (reason === "resume") socket.receive(frame(2, "RESUMED"));
+        if (reason === "reconnect") socket.receive({ op: 7 });
+        if (reason === "invalid") socket.receive({ op: 9 });
+        if (reason === "malformed") {
+          socket.dispatchEvent(new MessageEvent("message", { data: "{" }));
+        }
+      }
+      socket.receive(frame(3));
+      check(g.signal.aborted && !pending() && socket.readyState === 3);
+      check(results.filter((k) => k === "disconnected").length === 1);
+      let rejected = false;
+      try {
+        attachDiscordSocket(socket, gateway(s), {
+          heartbeatMs: 20,
+          readyTimeoutMs: 20,
+          observe: () => {},
+        });
+      } catch {
+        rejected = true;
+      }
+      check(rejected);
+    }
+    check(s.fake.calls === 0);
+  }));
+
+Deno.test("Gateway 応答消失で照合中の指示を中断し、復旧後も同じ投稿を実行しない", () =>
+  scenario(async (s) => {
+    const { socket, advance, g } = connected(s);
+    const original = s.options.request;
+    const waiting = Promise.withResolvers<Response>();
+    s.options.request = () => waiting.promise;
+    s.fake.text = "/pause";
+    socket.receive(ready);
+    socket.receive(frame(2));
+    advance(25);
+    advance(125);
+    check(g.signal.aborted);
+    waiting.resolve(new Response(null, { status: 503 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check(s.inbox.outcome(initial) === "unconfirmed");
+    s.options.request = original;
+    const next = gateway(s);
+    await next.dispatch("live", ready);
+    check((await next.dispatch("live", frame(2))).kind === "duplicate");
+    check(s.q.mode() === "running");
+    next.close();
+  }));
+
 Deno.test("新着の接続・Bot・世代・本人を確認し、履歴・再開・本文の指示を権限に使わない", () =>
   scenario(async (s) => {
     for (
