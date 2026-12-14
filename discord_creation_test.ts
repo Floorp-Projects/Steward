@@ -541,6 +541,9 @@ Deno.test("スレッド作成予約より古い受付のコピー、宛先や試
       Deno.writeTextFileSync(manifest, JSON.stringify(legacy));
       const db = new DatabaseSync(path);
       try {
+        const threads = new DiscordDeliveryStore(db).threads;
+        eq(threads.importInventory(legacy, legacy).ok, false);
+        eq(threads.get(legacy.threads[0].issue), null);
         eq(
           new DiscordDeliveryStore(db).threads.import(legacy, legacy).ok,
           true,

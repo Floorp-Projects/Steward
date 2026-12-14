@@ -131,7 +131,15 @@ export class LegacyStore {
     atomic(db, () => initializeRegistrations(db));
   }
 
+  // Batch registration is also used after native provisioning. It cannot
+  // certify coverage. Use importInventory before starting new creations.
   import(legacy: unknown, candidate: unknown) {
+    return this.register(legacy, candidate, false);
+  }
+  importInventory(legacy: unknown, candidate: unknown) {
+    return this.register(legacy, candidate, true);
+  }
+  private register(legacy: unknown, candidate: unknown, whole: boolean) {
     const checked = matchMigration(legacy, candidate);
     if (!checked.ok) return checked;
     this.db.exec("BEGIN IMMEDIATE");
@@ -143,6 +151,23 @@ export class LegacyStore {
         )
       ) {
         throw new Conflict();
+      }
+      // Both exports can omit the same issue. A confirmed whole inventory
+      // must also cover every prior registration in this transaction.
+      if (whole) {
+        if (
+          this.db.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_creations'",
+          ).get() &&
+          this.db.prepare("SELECT 1 FROM discord_creations LIMIT 1").get()
+        ) throw new Conflict();
+        for (
+          const row of this.db.prepare("SELECT issue FROM legacy").iterate()
+        ) {
+          if (
+            typeof row.issue !== "number" || !checked.threads.has(row.issue)
+          ) throw new Conflict();
+        }
       }
       let inserted = 0;
       for (const [issue, thread] of checked.threads) {

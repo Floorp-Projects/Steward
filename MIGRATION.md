@@ -51,10 +51,16 @@ deno test --allow-read=./.test --allow-write=./.test legacy_migration_test.ts ou
 を使う。登録前に配信すると、通常の新規宛先 `discord/<issue>`
 が使われる。既存スレッドへの配信は登録と担当の切替を確認してから試す。
 
-1. `threads.import(legacy, candidate)` で再度照合し、初期担当 `legacy`、世代 0
+1. 新規作成の開始前は `threads.importInventory(legacy, candidate)`
+   で再度照合し、初期担当 `legacy`、世代 0
    で一括登録する。既存の別アカウント、異なる登録内容、識別子の衝突、登録先に既にある
    Discord 宛先などで競合したら `conflict`
    とし、その回の登録を全件取り消す。既存データは保持する。
+   旧側と候補の両方で同じ案件が抜けた場合も、登録済みの案件と照合して拒否する。
+   初回登録前から両側に存在しない案件は検出できない。新規スレッドの作成予約や受領が
+   ある場合も全件取込を止める。作成済みの宛先と旧側を区別するには受付と配信の
+   停止コピーを使った照合が必要。従来の `threads.import` は個別の追加登録用で、
+   旧側の全件を引き継いだ証拠には使えない。
 2. `threads.get(issue)`
    で現在の担当と世代、参照、処理状態を確認する。`switchOwner(issue, from, generation)`
    は現在の担当と世代が一致した場合だけ担当を反転し、世代を 1 増やす。

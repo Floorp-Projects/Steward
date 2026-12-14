@@ -299,6 +299,38 @@ Deno.test("旧スレッドの添付・依頼・未処理返信を再起動後も
   }
 });
 
+Deno.test("移行後は両側の一覧で同じ案件が抜けても再登録せず、全件を含む追加だけを許可", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let db = new DatabaseSync(path);
+  try {
+    const initial = new LegacyStore(db);
+    eq(initial.import(legacy, candidate).ok, true);
+    eq(initial.switchOwner(first.issue, "legacy", 0), true);
+    db.close();
+    db = new DatabaseSync(path);
+    const store = new LegacyStore(db);
+    const third = { ...second, issue: 900003, thread: "thread-3" };
+    for (const threads of [[second], [third, second], [first, third]]) {
+      const batch = { ...legacy, threads };
+      eq(store.importInventory(batch, structuredClone(batch)).ok, false);
+      eq(store.get(third.issue), null);
+      eq(store.get(first.issue)?.owner, "steward");
+    }
+    const complete = { ...legacy, threads: [third, second, first] };
+    const result = store.importInventory(complete, {
+      ...candidate,
+      threads: [...candidate.threads, third],
+    });
+    eq(result.ok && result.inserted, 1);
+    eq(store.get(first.issue)?.owner, "steward");
+    eq(store.get(third.issue)?.owner, "legacy");
+  } finally {
+    db.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("別の取込で識別子が衝突したら先行行も取り消し、旧記録を保持", () => {
   const m = new MockServices();
   try {
