@@ -237,10 +237,12 @@ export class Outbox {
     if (rows.length !== 1) return null;
     return { id: Number(rows[0].id), receipt: String(rows[0].receipt) };
   }
-  pending(): Operation[] {
+  pending(target?: Target): Operation[] {
     const rows = this.db.prepare(
-      `SELECT * FROM operations WHERE ${outstanding} ORDER BY id`,
-    ).all();
+      `SELECT * FROM operations WHERE ${outstanding} ${
+        target === undefined ? "" : "AND target=?"
+      } ORDER BY id`,
+    ).all(...(target === undefined ? [] : [target]));
     return rows.map((row) => ({
       ...row,
       // Old versions incremented tries before sending and could crash before setting error.
@@ -248,7 +250,7 @@ export class Outbox {
     } as unknown as Operation));
   }
   // Dashboard aggregate only. Never load payloads, receipt keys or error text.
-  deliverySummary() {
+  deliverySummary(target?: Target) {
     return this.db.prepare(
       `SELECT target, COUNT(*) AS pending,
          SUM(CASE WHEN tries>0 AND error IS NOT 'not sent' THEN 1 ELSE 0 END) AS uncertain,
@@ -256,8 +258,10 @@ export class Outbox {
        FROM operations JOIN jobs USING(issue)
        WHERE ${outstanding} AND jobs.hold IS NOT 'security'
        AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=jobs.issue AND pending=1)
-       GROUP BY target ORDER BY target`,
-    ).all().map((row) => ({
+       ${
+        target === undefined ? "" : "AND target=?"
+      } GROUP BY target ORDER BY target`,
+    ).all(...(target === undefined ? [] : [target])).map((row) => ({
       target: String(row.target),
       pending: Number(row.pending),
       uncertain: Number(row.uncertain),
@@ -367,9 +371,9 @@ export class Outbox {
   }
   // Both drivers use the same ordered pass. Each statement finishes before
   // yielding to the adapter. An unresolved row blocks only its service and issue.
-  private *deliveries(route?: Route, featurePages = false) {
+  private *deliveries(route?: Route, featurePages = false, target?: Target) {
     const blocked = new Set<string>();
-    for (const candidate of this.pending()) {
+    for (const candidate of this.pending(target)) {
       const stream = streamKey(candidate, featurePages);
       if (blocked.has(stream)) continue;
       if (
@@ -424,8 +428,8 @@ export class Outbox {
   drainAsync(adapter: AsyncAdapter) {
     return this.drainRoutes(() => adapter);
   }
-  async drainRoutes(route: Route, featurePages = false) {
-    for (const call of this.deliveries(route, featurePages)) {
+  async drainRoutes(route: Route, featurePages = false, target?: Target) {
+    for (const call of this.deliveries(route, featurePages, target)) {
       try {
         call.complete(await call.adapter![call.method](call.key, call.op));
       } catch (error) {

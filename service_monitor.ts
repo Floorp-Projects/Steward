@@ -4,6 +4,7 @@ import { importBacklogPage } from "./github_scheduling.ts";
 import { reviewAnswer } from "./github_answers.ts";
 import { deliverServices, type Services } from "./service_delivery.ts";
 import type { Queue } from "./queue.ts";
+import type { Target } from "./outbox.ts";
 
 type ServicesByName = {
   backlog: { request: typeof fetch };
@@ -17,6 +18,7 @@ type Schedule = {
   [K in Name]?: { intervalMs: number; config: ServicesByName[K] };
 };
 type Status = {
+  target?: Target;
   service: Name;
   state: "processed" | "waiting" | "unavailable" | "idle";
 };
@@ -31,20 +33,23 @@ export async function monitorServices(
   record: (status: Status) => void,
 ) {
   const { backlog, openings, answers, formal, delivery } = schedule;
-  const tasks = new Map<
-    Name,
-    { intervalMs: number; run: () => Promise<Status["state"]> }
-  >();
+  const tasks: {
+    service: Name;
+    target?: Target;
+    intervalMs: number;
+    run: () => Promise<Status["state"]>;
+  }[] = [];
   function add(
     name: Name,
     intervalMs: number,
     run: () => Promise<Status["state"]>,
+    target?: Target,
   ) {
     if (
       !Number.isSafeInteger(intervalMs) || intervalMs < 1 ||
       intervalMs > 0x7fffffff
     ) throw Error("Invalid interval");
-    tasks.set(name, { intervalMs, run });
+    tasks.push({ service: name, target, intervalMs, run });
   }
   let page = 1, opening = 0, answer = 0, qa = 0;
   if (backlog) {
@@ -100,19 +105,33 @@ export async function monitorServices(
     });
   }
   if (delivery) {
-    add("delivery", delivery.intervalMs, async () => {
-      await deliverServices(q, {
-        ...delivery.config,
-        formal: formal?.config.inputs ?? delivery.config.formal,
-      }, signal);
-      return q.outbox.deliverySummary().some((r) => r.pending)
-        ? "waiting"
-        : "idle";
-    });
+    const { tracking, knowledge, github, discord } = delivery.config;
+    const targets: Target[] = [];
+    if (tracking) targets.push("jira");
+    if (tracking || knowledge) targets.push("confluence");
+    if (github) targets.push("github");
+    if (discord) targets.push("discord");
+    if (!targets.length) throw Error("No delivery destination configured");
+    for (const target of targets) {
+      add("delivery", delivery.intervalMs, async () => {
+        await deliverServices(
+          q,
+          {
+            ...delivery.config,
+            formal: formal?.config.inputs ?? delivery.config.formal,
+          },
+          signal,
+          target,
+        );
+        return q.outbox.deliverySummary(target).some((r) => r.pending)
+          ? "waiting"
+          : "idle";
+      }, target);
+    }
   }
-  if (!tasks.size) throw Error("No service configured");
+  if (!tasks.length) throw Error("No service configured");
   await Promise.all(
-    Array.from(tasks, async ([service, { intervalMs, run }]) => {
+    tasks.map(async ({ service, target, intervalMs, run }) => {
       let reporting = false;
       while (!signal.aborted) {
         let state: Status["state"] = "waiting";
@@ -127,9 +146,10 @@ export async function monitorServices(
         if (signal.aborted) return;
         if (!reporting) {
           reporting = true;
-          void Promise.resolve().then(() => record({ service, state })).catch(
-            () => {},
-          ).finally(() => reporting = false);
+          void Promise.resolve().then(() => record({ service, state, target }))
+            .catch(
+              () => {},
+            ).finally(() => reporting = false);
         }
         await new Promise<void>((resolve) => {
           const timer = setTimeout(done, intervalMs);

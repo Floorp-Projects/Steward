@@ -16,7 +16,7 @@ import {
   knowledgeReady,
 } from "./knowledge_delivery.ts";
 import { githubPullRequests, type Publication } from "./github_pull_request.ts";
-import type { Operation } from "./outbox.ts";
+import type { Operation, Target } from "./outbox.ts";
 import { type Queue, REPO } from "./queue.ts";
 import {
   investigationReady,
@@ -83,15 +83,17 @@ export async function deliverServices(
   q: Queue,
   services: Services,
   signal: AbortSignal,
+  target?: Target,
 ) {
   const mode = q.modeRevision();
   const { github, discord, knowledge, formal } = services;
-  const tracking = services.tracking &&
-    {
+  const tracking = target !== "discord" && services.tracking
+    ? {
       ...services.tracking,
       site: structuredClone(services.tracking.site),
       stages: structuredClone(services.tracking.stages),
-    };
+    }
+    : undefined;
   const scope = tracking && await trackingScope(tracking.site);
   if (signal.aborted || mode !== q.modeRevision()) return;
   const version = (op: Readonly<Operation>) =>
@@ -155,48 +157,62 @@ export async function deliverServices(
       return {
         ready,
         featurePages: true,
-        githubIssue: github?.transitions && githubTransitions(
-          q,
-          github.transitions,
-          github.request,
-          github.botId,
-          canPublish,
-        ),
-        knowledge: knowledge && knowledgeDelivery(knowledge.ledger, {
-          ...knowledge,
-          canWrite: (op, creating) =>
-            knowledge.canWrite({ ...op }, creating) === true && canPublish(op),
-          canRetain,
-        }),
-        tracking: tracking && trackingAdapter(tracking.ledger, {
-          ...tracking,
-          outbox: q.outbox,
-          canWrite: (op, creating) =>
-            tracking.canWrite({ ...op }, creating) === true && canPublish(op),
-        }),
-        discord: discord &&
-          discordDelivery(discord.store, {
+        githubIssue:
+          (target === undefined || target === "github") && github?.transitions
+            ? githubTransitions(
+              q,
+              github.transitions,
+              github.request,
+              github.botId,
+              canPublish,
+            )
+            : undefined,
+        knowledge:
+          (target === undefined || target === "confluence") && knowledge
+            ? knowledgeDelivery(knowledge.ledger, {
+              ...knowledge,
+              canWrite: (op, creating) =>
+                knowledge.canWrite({ ...op }, creating) === true &&
+                canPublish(op),
+              canRetain,
+            })
+            : undefined,
+        tracking: target !== "github" && tracking
+          ? trackingAdapter(tracking.ledger, {
+            ...tracking,
+            outbox: q.outbox,
+            canWrite: (op, creating) =>
+              tracking.canWrite({ ...op }, creating) === true && canPublish(op),
+          })
+          : undefined,
+        discord: (target === undefined || target === "discord") && discord
+          ? discordDelivery(discord.store, {
             ...discord,
             canPublish,
             verifyReview: (op) =>
               formal
                 ? confirmReviewNotice(q, op.issue, op.payload, formal, signal)
                 : Promise.resolve(false),
-          }),
-        question: github?.questions
-          ? githubQuestions({ ...github, version, canPublish })
+          })
           : undefined,
-        proposal: github && githubPullRequests({
-          publications: q.github.publications,
-          reviewed: github.drafts?.reviewed ?? (() => null),
-          updates: github.drafts?.updates,
-          request: github.request,
-          botId: github.botId,
-          canPublish,
-        }),
+        question:
+          (target === undefined || target === "github") && github?.questions
+            ? githubQuestions({ ...github, version, canPublish })
+            : undefined,
+        proposal: (target === undefined || target === "github") && github
+          ? githubPullRequests({
+            publications: q.github.publications,
+            reviewed: github.drafts?.reviewed ?? (() => null),
+            updates: github.drafts?.updates,
+            request: github.request,
+            botId: github.botId,
+            canPublish,
+          })
+          : undefined,
       };
     },
     signal,
     services.readOpening,
+    target,
   );
 }

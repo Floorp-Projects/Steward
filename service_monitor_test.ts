@@ -133,7 +133,18 @@ Deno.test("起動前に全間隔を検証。緊急停止中は照会も行わず
   try {
     const rejected = await monitorServices(
       q,
-      { backlog, delivery: { config: {}, intervalMs: 0 } },
+      {
+        backlog,
+        delivery: {
+          config: {
+            github: {
+              botId: 2,
+              request: () => Promise.reject(Error("unexpected")),
+            },
+          },
+          intervalMs: 0,
+        },
+      },
       stop.signal,
       () => {},
     ).catch(() => true);
@@ -181,6 +192,67 @@ Deno.test("一覧の取得中に緊急停止と再開を挟んだ古い応答は
     eq(states.join(), "unavailable");
     eq(q.github.get(53), undefined);
   } finally {
+    q.close();
+  }
+});
+Deno.test("Jira が待機中でも調査ページが進み、復旧後は双方のリンクを一度だけ記録", async () => {
+  const q = new Queue(),
+    ledger = new TrackingLedger(":memory:"),
+    cloud = new TrackingFixture();
+  const stop = new AbortController(), gate = Promise.withResolvers<void>();
+  let delayed = false, released = false;
+  const observed = new Set<string>();
+  const guard = setTimeout(() => {
+    gate.resolve();
+    stop.abort();
+  }, 1400);
+  try {
+    q.receive({
+      action: "opened",
+      repository: { full_name: REPO },
+      issue: { number: 88, state: "open" },
+    });
+    const config = {
+      tracking: {
+        ...cloud.options(q),
+        ledger,
+        spaceKey: "DEMO",
+        send: async (r: Request) => {
+          if (new URL(r.url).pathname.startsWith("/rest/") && !delayed) {
+            delayed = true;
+            await gate.promise;
+          }
+          return await cloud.http(r);
+        },
+      },
+    };
+    await monitorServices(
+      q,
+      { delivery: { intervalMs: 3, config } },
+      stop.signal,
+      ({ target }) => {
+        if (target) observed.add(target);
+        if (cloud.pageIds.length && delayed && !cloud.tasks.length) {
+          released = true;
+          gate.resolve();
+        }
+        if (
+          released &&
+          ledger.confirmed("confluence", 88)?.intent.peerId === "23" &&
+          ledger.confirmed("jira", 88)?.intent.peerId === "25"
+        ) stop.abort();
+      },
+    );
+    eq(released, true);
+    eq([...observed].sort().join(), "confluence,jira");
+    eq(cloud.tasks.length, 1);
+    eq(cloud.pageIds.length, 1);
+    eq(ledger.confirmed("confluence", 88)?.intent.peerId, "23");
+    eq(ledger.confirmed("jira", 88)?.intent.peerId, "25");
+    eq(cloud.comments.length, 1);
+  } finally {
+    clearTimeout(guard);
+    ledger.close();
     q.close();
   }
 });
