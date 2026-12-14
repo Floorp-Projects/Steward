@@ -1,8 +1,7 @@
-import { attachDiscordSocket } from "./discord_socket.ts";
+import { discordConnections } from "./discord_connection.ts";
 import {
   check,
   frame,
-  gateway,
   initial,
   ready,
   room,
@@ -13,7 +12,8 @@ import {
 // Neither endpoint has credentials; all Discord REST reads use synthetic data.
 export async function socketSmoke() {
   const state = setup();
-  const g = gateway(state);
+  const owner = new AbortController();
+  let count = 0;
   const complete = Promise.withResolvers<void>();
   const stalled = Promise.withResolvers<Response>();
   const send = state.options.request;
@@ -35,6 +35,7 @@ export async function socketSmoke() {
     }
     const { socket, response } = Deno.upgradeWebSocket(request);
     peer = socket;
+    const first = ++count === 1;
     socket.onopen = () => {
       socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 1000 } }));
     };
@@ -45,17 +46,19 @@ export async function socketSmoke() {
           check(event.data === "fixture-identify");
           identified = true;
           socket.send(JSON.stringify(ready));
-          socket.send(JSON.stringify(frame(2)));
+          if (!first) {
+            socket.send(JSON.stringify(frame(2, undefined, { id: "102" })));
+          }
           return;
         }
         const heartbeat = JSON.parse(event.data);
         check(heartbeat.op === 1 && Object.keys(heartbeat).length === 2);
         socket.send(JSON.stringify({ op: 11, d: null }));
-        if (waiting && !confirmed && heartbeat.d === 2) {
+        if (waiting && !confirmed && heartbeat.d === 4) {
           confirmed = true;
           socket.send(
             JSON.stringify(
-              frame(3, undefined, { id: "101", channel_id: room.channelId }),
+              frame(5, undefined, { id: "101", channel_id: room.channelId }),
             ),
           );
         }
@@ -65,47 +68,80 @@ export async function socketSmoke() {
     };
     return response;
   });
-  const socket = new WebSocket(
-    "ws://127.0.0.1:" + server.addr.port + "/fixture",
+  const controller = discordConnections(
+    state.q,
+    state.worker,
+    state.inbox,
+    state.options,
+    {
+      accountId: initial.accountId,
+      guildId: initial.guildId,
+      signal: owner.signal,
+      generations: new Map([[initial.channelId, initial.generation], [
+        room.channelId,
+        room.generation,
+      ]]),
+      open: () =>
+        new WebSocket("ws://127.0.0.1:" + server.addr.port + "/fixture"),
+      timeoutMs: 2000,
+      identify(socket) {
+        socket.send("fixture-identify");
+        return true;
+      },
+      observe(kind) {
+        try {
+          if (owner.signal.aborted) return;
+          if (kind === "ready") {
+            if (count === 1) {
+              check(current?.release() && peer);
+              peer.close();
+            }
+            return;
+          }
+          if (kind === "disconnected" && count === 1) {
+            peer = undefined;
+            current = controller.connect();
+            check(current);
+            return;
+          }
+          check(count === 2 && peer);
+          if (kind === "unconfirmed") {
+            check(!waiting && !state.fake.calls && current?.release());
+            peer.send(JSON.stringify(frame(3, undefined, { id: "102" })));
+          } else if (kind === "duplicate") {
+            check(!waiting && !state.fake.calls);
+            peer.send(JSON.stringify(frame(4)));
+          } else if (kind === "accepted") complete.resolve();
+          else throw Error("Unexpected Gateway outcome");
+        } catch (e) {
+          complete.reject(e);
+        }
+      },
+    },
   );
+  let current: ReturnType<typeof controller.connect>;
   const timer = setTimeout(
     () => complete.reject(Error("Gateway exercise expired")),
     5000,
   );
   try {
-    socket.onerror = () =>
-      complete.reject(Error("Gateway exercise unavailable"));
-    socket.onopen = () => {
-      attachDiscordSocket(socket, g, {
-        identify: () => {
-          socket.send("fixture-identify");
-          return true;
-        },
-        readyTimeoutMs: 2000,
-        observe: (kind) => {
-          if (kind === "accepted") complete.resolve();
-          else if (kind !== "ready") {
-            complete.reject(Error("Unexpected Gateway outcome"));
-          }
-        },
-      });
-    };
+    current = controller.connect();
+    check(current);
     await complete.promise;
     check(confirmed && state.q.mode() === "emergency");
     check(
       state.inbox.outcome({ ...initial, ...room, messageId: "101" }) ===
         "accepted",
     );
-    g.close();
+    owner.abort();
     stalled.resolve(new Response(null, { status: 503 }));
     await new Promise((resolve) => setTimeout(resolve, 0));
     check(state.inbox.outcome(initial) === "unconfirmed");
-    return "Gateway loopback OK: HELLO, simulated identification, heartbeat, stalled case lookup, independent emergency stop, shutdown";
+    return "Gateway loopback OK: HELLO, simulated identification, fresh connection, held replay, heartbeat, stalled case lookup, independent emergency stop, shutdown";
   } finally {
     clearTimeout(timer);
-    g.close();
+    owner.abort();
     stalled.resolve(new Response(null, { status: 503 }));
-    socket.close();
     peer?.close();
     await server.shutdown();
     await server.finished;
