@@ -1060,3 +1060,128 @@ Deno.test("別の監視元で観測した通信違反の理由を再起動後の
     q.close();
   }
 });
+Deno.test("構成の逸脱を観測した応答が消失しても、構成の復元や管理側再起動で実行を再許可しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { db, active, runtime, client, server, binding, time } = setup(path);
+  let connection = db, exchange = server;
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    const supervisor = new Supervisor(q, client((a, b) => exchange(a, b)));
+    eq(supervisor.tick({ quotaAvailable: true }), "started");
+    const lifetime = supervisor.worker.lifetime("1/1");
+    active.get("1/1")!.uid++;
+    const lost = client((a, b) => {
+      server(a, b);
+      return undefined;
+    });
+    eq(lost.inventory().state, "unknown");
+    active.get("1/1")!.uid--;
+    db.close();
+    connection = new DatabaseSync(path);
+    exchange = managementHandler(
+      new WorkspaceManager(connection, runtime, binding),
+      time,
+    );
+    eq(client(exchange).inventory().state, "unknown");
+    throws(() => client(exchange).sample("1/1"));
+    const retire = runtime.retire;
+    runtime.retire = () => unknown;
+    eq(supervisor.tick({ quotaAvailable: true }), "stopping");
+    eq(lifetime.aborted, true);
+    eq(q.get(2)?.attempt, 0);
+    runtime.retire = retire;
+    eq(supervisor.tick({ quotaAvailable: true }), "stopped");
+    eq(q.get(1)?.reason, "workspace profile changed");
+    eq(supervisor.tick({ quotaAvailable: true }), "started");
+    eq(q.workingJob()?.issue, 2);
+  } finally {
+    q.close();
+    connection.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("不完全な一覧でも既知の稼働を未作成として扱わず、終了済み世代の再出現を保持", () => {
+  const { db, runtime, client, active } = setup();
+  try {
+    const control = client(), list = runtime.list;
+    eq(control.start("1/1", defaults).state, "started");
+    eq(control.retire("1/1").state, "retired");
+    active.set("1/1", profile);
+    runtime.list = () => Object.assign(list(), { complete: false });
+    eq(control.inventory().state, "unknown");
+    active.clear();
+    runtime.list = list;
+    eq(control.start("2/1", defaults).state, "unknown");
+    eq(control.retire("1/1").state, "retired");
+    runtime.create = () => unknown;
+    eq(control.start("2/1", defaults).state, "unknown");
+    active.set("2/1", profile);
+    runtime.list = () => Object.assign(list(), { complete: false });
+    eq(control.cleanupInventory("2/1").state, "unknown");
+    active.clear();
+    runtime.list = list;
+    eq(control.retire("2/1").state, "unknown");
+  } finally {
+    db.close();
+  }
+});
+Deno.test("別世代の再出現を記録したら現世代だけが一覧に戻っても作業を続けない", () => {
+  const { db, client, active } = setup();
+  try {
+    const control = client();
+    eq(control.start("1/1", defaults).state, "started");
+    eq(control.retire("1/1").state, "retired");
+    eq(control.start("2/1", defaults).state, "started");
+    active.set("1/1", profile);
+    eq(control.inventory().state, "unknown");
+    active.delete("1/1");
+    eq(control.inventory().state, "unknown");
+    throws(() => control.sample("2/1"));
+    eq(control.retire("2/1").state, "retired");
+    eq(control.start("3/1", defaults).state, "unknown");
+    eq(control.retire("1/1").state, "retired");
+    eq(control.start("3/1", defaults).state, "started");
+  } finally {
+    db.close();
+  }
+});
+Deno.test("構成履歴のない旧台帳は初回だけ移行し、従来の超過理由を消さず新規世代に引き継がない", () => {
+  for (const exceeded of [false, true]) {
+    const { db, runtime, binding, client, time } = setup();
+    try {
+      const current = client();
+      eq(current.start("1/1", defaults).state, "started");
+      const good = runtime.measure;
+      if (exceeded) {
+        runtime.measure = (generation, nonce) => ({
+          generation,
+          nonce,
+          network: true,
+          usage,
+        });
+      }
+      current.sample("1/1");
+      runtime.measure = good;
+      db.exec("ALTER TABLE manager_slots DROP COLUMN profile_mismatch");
+      const restart = () =>
+        client(
+          managementHandler(new WorkspaceManager(db, runtime, binding), time),
+        );
+      const migrated = restart();
+      const state = migrated.inventory();
+      eq(state.state, "unknown");
+      eq(
+        state.state === "unknown" ? state.denial?.reason : null,
+        exceeded ? "network" : "legacy",
+      );
+      eq(migrated.retire("1/1").state, "retired");
+      eq(migrated.start("2/1", defaults).state, "started");
+      eq(restart().inventory().state, "active");
+    } finally {
+      db.close();
+    }
+  }
+});

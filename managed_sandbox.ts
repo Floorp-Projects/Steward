@@ -175,7 +175,7 @@ export class ManagedSandbox implements Sandbox {
         const { generation, reason } = r.denial;
         if (
           validGeneration(generation) &&
-          ["network", "resource", "clock", "legacy"].includes(reason)
+          ["network", "resource", "clock", "legacy", "profile"].includes(reason)
         ) return { ...unknown, denial: { generation, reason } };
         return unknown;
       }

@@ -43,7 +43,7 @@ type Deleted = Extract<Retirement, { state: "retired" }> & {
 // creates on retirement. No command, path, credential or environment is an input.
 export interface WorkspaceRuntime {
   list(): {
-    complete: true;
+    complete: boolean;
     // Revocation must remain observable even when its reply to the manager
     // was lost. Physical presence does not attest that access is still live.
     workspaces: {
@@ -117,6 +117,7 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
           phase IN ('creating','live','fenced','retiring','retired')),
         elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0),
         restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy')),
+        profile_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(profile_mismatch IN (0,1)),
         observed INTEGER NOT NULL DEFAULT 0,
         revoked INTEGER NOT NULL DEFAULT 0,
         contradiction INTEGER NOT NULL DEFAULT 0,
@@ -156,7 +157,9 @@ export class WorkspaceManager {
     // only. A restart never resets the high-water mark for current schemas.
     const columns = () =>
       db.prepare("PRAGMA table_info(manager_slots)").all().map((c) => c.name);
-    if (!columns().includes("elapsed")) {
+    if (
+      !columns().includes("elapsed") || !columns().includes("profile_mismatch")
+    ) {
       db.exec("BEGIN IMMEDIATE");
       try {
         if (!columns().includes("elapsed")) {
@@ -164,6 +167,12 @@ export class WorkspaceManager {
           ALTER TABLE manager_slots ADD COLUMN elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0);
           ALTER TABLE manager_slots ADD COLUMN restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy'));
           UPDATE manager_slots SET restriction='legacy' WHERE phase!='retired';`);
+        }
+        if (!columns().includes("profile_mismatch")) {
+          db.exec(
+            `ALTER TABLE manager_slots ADD COLUMN profile_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(profile_mismatch IN (0,1));
+          UPDATE manager_slots SET restriction='legacy' WHERE phase!='retired' AND restriction IS NULL;`,
+          );
         }
         db.exec("COMMIT");
       } finally {
@@ -178,46 +187,68 @@ export class WorkspaceManager {
     return this.db.prepare("SELECT * FROM manager_slots WHERE generation=?")
       .get(id);
   }
-  private observed(id: string, listed = false, revoked = false) {
+  private observed(
+    id: string,
+    listed = false,
+    revoked = false,
+    mismatch = false,
+  ) {
     // A workspace seen after deletion invalidates even a previously confirmed
     // exit. Do not accept an old receipt again just because the list clears.
     this.db.prepare(
-      `UPDATE manager_slots SET observed=1, revoked=MAX(revoked,?), contradiction=CASE
+      `UPDATE manager_slots SET observed=1, revoked=MAX(revoked,?),profile_mismatch=MAX(profile_mismatch,?), contradiction=CASE
         WHEN phase='retired' AND (?=1 OR outcome='never-started') THEN 1
         ELSE contradiction END
-        WHERE generation=? AND (observed=0 OR phase='retired' OR revoked<?)`,
-    ).run(Number(revoked), Number(listed), id, Number(revoked));
+        WHERE generation=? AND (observed=0 OR phase='retired' OR revoked<? OR profile_mismatch<?)`,
+    ).run(
+      Number(revoked),
+      Number(mismatch),
+      Number(listed),
+      id,
+      Number(revoked),
+      Number(mismatch),
+    );
   }
   private inspect(cleanup = false): Inventory {
     const list = this.runtime.list();
-    if (
-      !list || !("complete" in list) || list.complete !== true ||
-      !Array.isArray(list.workspaces)
-    ) return unknown;
-    if (!list.workspaces.length) return { state: "idle" };
-    if (list.workspaces.length > 1) {
-      // The list cannot authorize any action, but sightings of known
-      // generations still contradict claims that they never ran.
+    if (!list || !("workspaces" in list) || !Array.isArray(list.workspaces)) {
+      return unknown;
+    }
+    // Partial and multi-workspace observations never grant permission or
+    // establish absence. Positive evidence must still survive a restart.
+    if (list.complete !== true || list.workspaces.length > 1) {
       for (const item of list.workspaces) {
         if (validGeneration(item?.generation)) {
-          this.observed(item.generation, true, item.accessRevoked === true);
+          this.observed(
+            item.generation,
+            true,
+            item.accessRevoked === true,
+            !sameProfile(item.profile, this.binding.profile),
+          );
         }
       }
       return unknown;
     }
+    if (!list.workspaces.length) return { state: "idle" };
     const { generation, profile, accessRevoked } = list.workspaces[0];
     if (!validGeneration(generation)) return unknown;
     const row = this.row(generation);
     if (!row) return unknown;
-    if (!row.observed || row.phase === "retired" || accessRevoked === true) {
-      this.observed(generation, true, accessRevoked === true);
+    const mismatch = !sameProfile(profile, this.binding.profile);
+    if (
+      !row.observed || row.phase === "retired" || accessRevoked === true ||
+      mismatch
+    ) {
+      this.observed(generation, true, accessRevoked === true, mismatch);
     }
     if (!cleanup && (row.phase === "retired" || accessRevoked !== false)) {
       return unknown;
     }
     // A policy mismatch never grants execution. It must still be possible
     // to clean up the exact known generation under an explicit retire request.
-    if (!cleanup && !sameProfile(profile, this.binding.profile)) return unknown;
+    if (!cleanup && mismatch) {
+      return { state: "unknown", denial: { generation, reason: "profile" } };
+    }
     return { state: "active", generation };
   }
   inventory() {
@@ -232,11 +263,17 @@ export class WorkspaceManager {
     if (result.state !== "active") return result;
     const row = this.row(result.generation);
     if (row?.phase !== "live" || row.revoked !== 0) return unknown;
-    const reason = row.restriction;
+    if (
+      this.db.prepare(
+        "SELECT 1 FROM manager_slots WHERE contradiction=1 LIMIT 1",
+      ).get()
+    ) return unknown;
+    const reason = row.restriction ??
+      (row.profile_mismatch === 0 ? null : "profile");
     if (reason !== null) {
       if (
         reason !== "network" && reason !== "resource" && reason !== "clock" &&
-        reason !== "legacy"
+        reason !== "legacy" && reason !== "profile"
       ) return unknown;
       return {
         ...unknown,
@@ -268,7 +305,7 @@ export class WorkspaceManager {
     if (
       actual.state !== "active" || actual.generation !== generation ||
       !this.db.prepare(
-        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0",
+        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0 AND profile_mismatch=0 AND NOT EXISTS (SELECT 1 FROM manager_slots WHERE contradiction=1)",
       ).run(generation).changes
     ) return unknown;
     return { state: "started", generation };
@@ -372,7 +409,7 @@ export class WorkspaceManager {
     const recorded = this.db.prepare(`UPDATE manager_slots SET
       restriction=CASE WHEN elapsed>? THEN 'clock' ELSE ? END,
       elapsed=MAX(elapsed,?)
-      WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL
+      WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL AND profile_mismatch=0
       RETURNING restriction`).get(
       result.usage.seconds,
       violation,

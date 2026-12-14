@@ -21,7 +21,7 @@ export type Inventory =
   | (Unknown & {
     denial?: {
       generation: string;
-      reason: "network" | "resource" | "clock" | "legacy";
+      reason: "network" | "resource" | "clock" | "legacy" | "profile";
     };
   });
 export type StartReceipt = { state: "started"; generation: string } | Unknown;
@@ -225,6 +225,8 @@ export class Worker {
       inventory.denial?.generation === generation
     ) {
       switch (inventory.denial.reason) {
+        case "profile":
+          return "workspace profile changed";
         case "network":
           return "network not permitted";
         case "resource":
