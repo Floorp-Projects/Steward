@@ -104,6 +104,16 @@ def exercise(browser, base, width, screenshots=None):
         expect(monitors.get_by_role("listitem").filter(has_text="正式 QA")).to_contain_text("記録なし")
         expect(monitors.get_by_text(re.compile("指示を再送せず"))).to_be_visible()
         expect(monitors.get_by_text(re.compile("返信は元投稿と送信予約"))).to_be_visible()
+        # Both warnings must remain legible without a clipped or orphaned last line.
+        warning = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳").locator("p.attention")
+        assert warning.evaluate("""p => {
+            if (p.scrollWidth > p.clientWidth) return false;
+            const range = document.createRange();
+            range.selectNodeContents(p);
+            const lines = [...range.getClientRects()].filter(r => r.width > 0);
+            const em = parseFloat(getComputedStyle(p).fontSize);
+            return lines.length > 0 && lines.every(r => r.width >= 4 * em);
+        }""")
         assert monitors.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             item = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳")

@@ -248,6 +248,11 @@ h2 {
   line-height: 1.6;
   border-radius: 4px;
 }
+.monitor-report li p.attention > span {
+  display: block;
+  text-wrap: balance;
+  word-break: auto-phrase;
+}
 .flow p,
 .services p {
   margin-top: 10px;
