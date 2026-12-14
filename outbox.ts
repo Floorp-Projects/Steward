@@ -262,6 +262,22 @@ export class Outbox {
     if (rows.length !== 1) return null;
     return { id: Number(rows[0].id), receipt: String(rows[0].receipt) };
   }
+  receivedInvestigation(
+    issue: number,
+    id: number,
+    receipt: string,
+  ): Operation | undefined {
+    const row = this.db.prepare(
+      `SELECT o.id,o.issue,o.target,o.event,o.payload,o.tries,o.generation
+      FROM operations o JOIN jobs j USING(issue)
+      WHERE o.id=? AND o.issue=? AND o.target='confluence' AND o.receipt=?
+      AND o.event IN ('baseline','proposal','result') AND o.withdrawn=0
+      AND j.hold IS NOT 'security'
+      AND NOT EXISTS (SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)`,
+    )
+      .get(id, issue, receipt);
+    if (row) return { ...row, uncertain: false } as unknown as Operation;
+  }
   pending(target?: Target): Operation[] {
     const rows = this.db.prepare(
       `SELECT * FROM operations WHERE ${outstanding} ${

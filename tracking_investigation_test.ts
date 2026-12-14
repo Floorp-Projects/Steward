@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { type Plan, schedule } from "./actions.ts";
 import { recordBaseline, recordProposal } from "./case_record.ts";
 import { opened } from "./demo.ts";
@@ -15,6 +16,7 @@ import {
   investigationStatus,
   previewInvestigation,
   readInvestigation,
+  restoreInvestigation,
   trackingAdapter,
   type TrackingOptions,
 } from "./tracking.ts";
@@ -404,6 +406,56 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
       }),
     );
     mock.page = mock.page.replace("再起動", "手編集");
+    const restore = (
+      op: Operation,
+      canRead = (_issue: number) => true,
+      reviewer = "curator",
+    ) =>
+      restoreInvestigation(q.outbox, ledger, op.issue, op.id, {
+        site,
+        canRead,
+        reviewer,
+      });
+    for (const op of entries) {
+      const record = await restore(op);
+      check(
+        record?.source === "local-history" &&
+          record.entry === previewInvestigation(op, site, "curator").entry,
+      );
+      check(record.coverage === ledger.investigation(key(op))!.record.coverage);
+      check(!await restore(op, () => false));
+      check(!await restore(op, () => true, "other"));
+    }
+    const last = entries[3];
+    let grants = 1;
+    check(!await restore(last, () => grants-- > 0));
+    check(!await restore(progress));
+    check(
+      !await restoreInvestigation(q.outbox, ledger, issue, last.id, {
+        site: { ...site, parentId: "123" },
+        canRead: () => true,
+        reviewer: "curator",
+      }),
+    );
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("UPDATE operations SET payload=payload||' ' WHERE id=?").run(
+        last.id,
+      );
+      check(!await restore(last));
+      db.prepare("UPDATE operations SET payload=?,receipt='wrong' WHERE id=?")
+        .run(last.payload, last.id);
+      check(!await restore(last));
+      db.prepare("UPDATE operations SET receipt=? WHERE id=?").run(
+        ledger.investigation(key(last))!.result.receipt,
+        last.id,
+      );
+      check(!!await restore(last));
+      db.prepare("UPDATE jobs SET hold='security' WHERE issue=?").run(issue);
+      check(!await restore(last));
+    } finally {
+      db.close();
+    }
     check(!await readInvestigation(ledger, key(entries[0]), read));
     check(!await readInvestigation(ledger, key(entries[3]), read));
     check(mock.writes.length === writes);

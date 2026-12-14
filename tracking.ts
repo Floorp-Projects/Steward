@@ -20,6 +20,7 @@ import {
   approvedInvestigation,
   type InvestigationPolicy,
   isInvestigation,
+  previewInvestigation,
 } from "./tracking_investigation.ts";
 export {
   type InvestigationApproval,
@@ -44,6 +45,55 @@ export type TrackingOptions = InvestigationPolicy & PriorityPolicy & {
 
 export function trackingScope(site: CloudSite): Promise<string> {
   return hash(scopeData(site));
+}
+
+// Explicit historical export only. Never substitute this for live verification
+// of the page, the CI artifacts, or the current QA gate.
+export async function restoreInvestigation(
+  outbox: Outbox,
+  ledger: TrackingLedger,
+  issue: number,
+  id: number,
+  options: {
+    site: CloudSite;
+    canRead: (issue: number) => boolean;
+    reviewer: string;
+  },
+) {
+  try {
+    const site = structuredClone(options.site);
+    const { reviewer, canRead } = options;
+    const key = "Floorp/confluence/" + issue + "/" + id;
+    ensure(canRead(issue) === true);
+    const scope = await trackingScope(site);
+    const step = ledger.investigation(key);
+    ensure(
+      step && step.issue === issue && step.scope === scope &&
+        canRead(issue) === true,
+    );
+    const op = outbox.receivedInvestigation(issue, id, step.result.receipt);
+    ensure(op);
+    const preview = previewInvestigation(op, site, reviewer);
+    const { digest, attempt, coverage, event } = step.record;
+    ensure(
+      preview.digest === digest && preview.attempt === attempt &&
+        preview.coverage === coverage && preview.event === event,
+    );
+    return {
+      source: "local-history" as const,
+      issue,
+      id,
+      event,
+      attempt,
+      coverage,
+      entry: preview.entry,
+      receipt: step.result.receipt,
+      version: step.result.version,
+      page: step.result.id,
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Recheck the historical append against the latest page without needing
