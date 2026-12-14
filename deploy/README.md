@@ -413,7 +413,34 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection,./incomi
 競合は収集元と保管先の由来を確認してから同じ条件で再実行する。
 台帳不一致・排他取得失敗などで集計できない場合も終了コード 1。
 成功は保存の確認に限る。次の正式 QA で対象と承認を再照合する。
-保存期間、容量監視、別媒体への退避と廃棄は別途運用で定める。
+保存期間、容量のしきい値、定期監視と通知、別媒体への退避と廃棄は運用で定める。
+
+### QA 保管先の容量確認
+
+以下は保管先全体の論理サイズを 1 GiB までとし、保存後もボリュームに 256 MiB
+以上の空きを残す例。二つの値はバイト単位で指定する。
+最初のコマンドは読み取りだけで、ファイル名や原本の内容を出力しない。
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./originals --allow-sys=statfs artifact_capacity.ts ./originals 1073741824 268435456
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection,./incoming,./originals --allow-write=./originals --allow-sys=statfs artifact_import.ts ./inspection/queue.sqlite "sha256:<キューの取得時ハッシュ>" 1 1001 2 67108864 ./incoming ./originals 1073741824 268435456
+```
+
+- `storedBytes` は他の試行と一時ファイルを含む合計。空の専用ロックだけを除き、
+  ハードリンクは名前ごとに数える。`files` は対象件数、`stagingBytes`
+  は一時ファイルのサイズ。
+- `remainingBytes` は設定上限までの残りと最低空き容量を引いた残りの小さい方。
+  最小値は 0。`overLimit` は上限超過、`belowReserve`
+  は最低空き容量の不足を示す。 確認コマンドの終了値は余裕ありで 0、残り 0 で
+  2。測定不能、権限不足、 サブディレクトリなど通常ファイル以外があれば 1。
+- 取り込みの末尾二引数は対で指定する。省略時は従来の試行単位の上限だけが有効。
+  指定時は新規取得前と正式名の確定前に保管先全体を確認し、転送中も 64 KiB
+  ごとにボリュームの空きを確認する。測定不能や容量不足で保留した件数は
+  `capacityHeld` に示し、`unavailable` にも含める。既存原本は削除しない。
+  容量回復後に同じ条件で未保存分を再取得する。
+
+測定値はその時点の観測で、容量を予約しない。別の書き込み、ファイルシステムの
+割り当て単位や管理領域の分も考慮して余裕を持たせる。
 
 ### 保存した QA 原本の再照合
 
