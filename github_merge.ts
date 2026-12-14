@@ -1,0 +1,88 @@
+import { type FormalSources, sameFormalReview } from "./formal_qa.ts";
+import { readPublicGitHub } from "./github_reader.ts";
+import { timestamp } from "./github_intake.ts";
+import { type Queue, REPO } from "./queue.ts";
+import type { Locale } from "./public_reply.ts";
+
+export type MergePolicy = {
+  targetBranch: string;
+  // A trusted directory confirms human authority as of the merge. It returns
+  // an audit reference, never a login or a raw profile.
+  authority: (
+    userId: number,
+    mergedAt: string,
+    commit: string,
+  ) => Promise<string | null>;
+};
+
+type Pull = {
+  number?: unknown;
+  state?: unknown;
+  draft?: unknown;
+  merged?: unknown;
+  merged_at?: unknown;
+  merge_commit_sha?: unknown;
+  merged_by?: { type?: unknown; id?: unknown };
+  head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } };
+  base?: { ref?: unknown; repo?: { full_name?: unknown } };
+};
+
+// No merge request is issued. The approved PR number comes from the persisted
+// QA record. A merge commit and the tested head need not have the same SHA.
+export async function confirmHumanMerge(
+  q: Queue,
+  issue: number,
+  locale: Locale,
+  policy: MergePolicy,
+  sources: FormalSources,
+  signal: AbortSignal,
+  request: typeof fetch,
+) {
+  const revision = q.revision(issue), modeRevision = q.modeRevision();
+  const proof = q.reviewProof(issue);
+  const changed = () =>
+    signal.aborted || q.mode() !== "running" ||
+    q.modeRevision() !== modeRevision ||
+    q.revision(issue) !== revision || q.github.restricted(issue) ||
+    q.get(issue)?.stage !== "review";
+  if (!proof || !policy.targetBranch.trim() || changed()) return false;
+  try {
+    const pull = await readPublicGitHub(
+      `pulls/${proof.pr}`,
+      signal,
+      request,
+    ) as Pull;
+    const id = pull?.merged_by?.id,
+      mergedAt = pull?.merged_at,
+      commit = pull?.merge_commit_sha;
+    if (
+      changed() || pull?.number !== proof.pr || pull.state !== "closed" ||
+      pull.merged !== true || pull.draft !== false ||
+      pull.head?.repo?.full_name !== REPO ||
+      pull.head.ref !== "steward/" + issue || pull.head.sha !== proof.sha ||
+      pull.base?.repo?.full_name !== REPO ||
+      pull.base.ref !== policy.targetBranch ||
+      pull.merged_by?.type !== "User" || typeof id !== "number" ||
+      !Number.isSafeInteger(id) || id <= 0 ||
+      !timestamp(mergedAt) || Date.parse(mergedAt) > Date.now() ||
+      typeof commit !== "string" || !/^[a-f0-9]{40}$/.test(commit)
+    ) return false;
+    const authority = await policy.authority(id, mergedAt, commit);
+    if (
+      typeof authority !== "string" || !/^[\w.:-]{1,128}$/.test(authority) ||
+      changed()
+    ) return false;
+    if (!await sameFormalReview(q, issue, sources) || changed()) return false;
+    return q.finish(issue, proof.sha, locale, {
+      revision,
+      modeRevision,
+      pr: proof.pr,
+      run: proof.run,
+      commit,
+      mergedAt,
+      authority,
+    });
+  } catch {
+    return false;
+  }
+}

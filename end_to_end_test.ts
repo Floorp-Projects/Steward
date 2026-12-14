@@ -1,4 +1,11 @@
-import { assessArchives, type Plan, schedule } from "./actions.ts";
+import { type Plan, schedule } from "./actions.ts";
+import {
+  assessFormalQA,
+  formalContext,
+  type FormalFacts,
+  type FormalSources,
+} from "./formal_qa.ts";
+import { confirmHumanMerge } from "./github_merge.ts";
 import {
   recordBaseline,
   recordProposal,
@@ -55,28 +62,45 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     ...build,
     enabled: true,
     required: ["build"],
+    checkRuns: { build: { runId: 701, attempt: 2 } },
     cases: [{ os: "windows", name: "tabs" }],
     excluded: { linux: "Windows only", macos: "Windows only" },
   };
   const digest =
     "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-  const report: Parameters<typeof assessArchives>[2] = {
-    ...run,
-    repo: REPO,
-    mode: "enforce",
-    checks: [{ sha: run.sha, name: "build", status: "passed" }],
-    artifacts: [{
-      ...run,
-      ...build,
-      ...plan.cases[0],
-      id: 9,
-      digest,
+  const facts: FormalFacts = {
+    change: {
+      repo: REPO,
+      issue,
+      pr: 98,
+      sha: run.sha,
+      base: "b".repeat(40),
+      diffDigest: "sha256:" + "c".repeat(64),
+      implementers: ["builder"],
+    },
+    checks: [{
+      repo: REPO,
+      sha: run.sha,
+      name: "build",
+      runId: 701,
+      attempt: 2,
       status: "passed",
     }],
-    regression: true,
-    resolved: true,
-    independent: true,
-    clear: true,
+    qa: {
+      repo: REPO,
+      issue,
+      plan,
+      mode: "enforce",
+      conclusion: "passed",
+      artifacts: [{
+        ...run,
+        ...build,
+        ...plan.cases[0],
+        id: 9,
+        digest,
+        status: "passed",
+      }],
+    },
   };
   const archives = new Map([[9, {
     ...run,
@@ -168,8 +192,32 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     q.outbox.drain(mock);
     eq(q.outbox.pending().length, 0);
     eq(q.finish(issue, run.sha), false);
-    eq(await assessArchives(q, issue, report, archives), "review");
-    eq(await assessArchives(q, issue, report, archives), "ignored");
+    const context = (await formalContext(q, issue, facts))!.digest;
+    const finding = { outcome: "passed", caseIndex: 0 } as const;
+    const sources: FormalSources = {
+      change: () => Promise.resolve(facts.change),
+      requiredChecks: () => Promise.resolve(facts.checks),
+      latestQA: () => Promise.resolve(facts.qa),
+      verification: () =>
+        Promise.resolve({
+          id: "verify-1",
+          actor: "validator",
+          context,
+          criteria: [finding],
+          regression: finding,
+        }),
+      review: () =>
+        Promise.resolve({
+          id: "review-1",
+          actor: "reviewer",
+          context,
+          unresolvedMajor: 0,
+          verdict: "approved",
+        }),
+      archive: (id) => Promise.resolve(archives.get(id) ?? null),
+    };
+    eq(await assessFormalQA(q, issue, sources), "review");
+    eq(await assessFormalQA(q, issue, sources), "ignored");
     q.outbox.drain(mock);
     const review = mock.effects().find((e) =>
       e.ref === "discord/" + issue && e.event === "result"
@@ -178,8 +226,92 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(mock.effects().some((e) => e.event === "closed"), false);
     eq(q.finish(issue, "b".repeat(40)), false);
 
-    // Only the test supplies the synthetic human merge confirmation.
-    eq(q.finish(issue, run.sha), true);
+    // A bare SHA cannot close a formal review, even across a restart.
+    eq(q.finish(issue, run.sha), false);
+    q.close();
+    q = new Queue(local);
+    const repo = { full_name: REPO };
+    const merged = {
+      number: facts.change.pr,
+      state: "closed",
+      draft: false,
+      merged: true,
+      merged_by: { type: "User", id: 6 },
+      merged_at: "2026-01-01T12:00:00Z",
+      merge_commit_sha: "d".repeat(40),
+      base: { ref: "stable", repo },
+      head: { ref: "steward/" + issue, sha: run.sha, repo },
+    };
+    const confirm = (data: unknown, check: FormalSources = sources) =>
+      confirmHumanMerge(
+        q,
+        issue,
+        "ja",
+        {
+          targetBranch: "stable",
+          authority: (id) => Promise.resolve(id === 6 ? "approved-23" : null),
+        },
+        check,
+        new AbortController().signal,
+        (input, init) => {
+          eq(
+            String(input),
+            "https://api.github.com/repos/" + REPO + "/pulls/98",
+          );
+          eq(init?.method, "GET");
+          return Promise.resolve(Response.json(data));
+        },
+      );
+    for (
+      const patch of [
+        { number: 99 },
+        { merged: false },
+        { draft: true },
+        { state: "open" },
+        { merged_at: null },
+        { merged_by: { type: "Bot", id: 6 } },
+        { merged_by: { type: "User", id: 7 } },
+        { base: { ...merged.base, ref: "other" } },
+        { head: { ...merged.head, repo: { full_name: "wrong" } } },
+        { head: { ...merged.head, sha: "e".repeat(40) } },
+        { head: { ...merged.head, ref: "steward/2" } },
+        { merge_commit_sha: null },
+      ]
+    ) eq(await confirm({ ...merged, ...patch }), false);
+    eq(
+      await confirm(merged, {
+        ...sources,
+        review: () => Promise.resolve(null),
+      }),
+      false,
+    );
+    eq(
+      await confirm(merged, {
+        ...sources,
+        requiredChecks: () =>
+          Promise.resolve([{ ...facts.checks[0], attempt: 3 }]),
+      }),
+      false,
+    );
+    eq(
+      await confirm(merged, {
+        ...sources,
+        verification: () => {
+          q.requestMode("emergency");
+          q.requestMode("running");
+          return sources.verification(issue);
+        },
+      }),
+      false,
+    );
+    eq(q.get(issue)?.stage, "review");
+    eq(q.outbox.pending().length, 0);
+    eq(await confirm(merged), true);
+    eq(await confirm(merged), false);
+    const record = JSON.parse(String(q.history().at(-1)?.detail));
+    eq(record.confirmation.commit, merged.merge_commit_sha);
+    eq(record.confirmation.authority, "approved-23");
+    eq(record.confirmation.pr, facts.change.pr);
     eq(q.finish(issue, run.sha), false);
     eq(q.get(issue)?.stage, "closed");
     q.outbox.drain(mock);
@@ -211,6 +343,9 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(pr.summary.after, "selection preserved");
     eq(pr.summary.risks, "restore order on restart");
     eq(pr.sha, run.sha);
+    const notice = String(posts("github")[1].body);
+    eq(notice.includes("リリースは未確認"), true);
+    eq(notice.includes("approved-23"), false);
     eq(JSON.stringify(pr).includes("internal"), false);
     for (const target of ["jira", "confluence"]) {
       const records = posts(target).filter((e) => e.event === "proposal");

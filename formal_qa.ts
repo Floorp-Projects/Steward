@@ -122,7 +122,10 @@ export async function formalContext(
   facts: FormalFacts,
 ) {
   const job = q.get(issue);
-  if (job?.stage !== "qa" || job.sha !== facts.change.sha) return null;
+  if (
+    !job || !["qa", "review"].includes(job.stage) ||
+    job.sha !== facts.change.sha
+  ) return null;
   const baseline = q.caseRecord(job, "baseline");
   const proposal = q.caseRecord(job, "proposal");
   if (
@@ -280,4 +283,24 @@ export async function assessFormalQA(
   } catch {
     return hold("formal evidence unavailable");
   }
+}
+
+// Re-check the exact decisions and input set before closing a merged change.
+// The measured archive digests are already persisted with this review.
+export async function sameFormalReview(
+  q: Queue,
+  issue: number,
+  sources: FormalSources,
+) {
+  const proof = q.reviewProof(issue);
+  if (!proof) return false;
+  const p = q.plan(issue, proof.run) as Plan | undefined;
+  if (!p || !pinned(p)) return false;
+  const latest = await collect(sources, issue);
+  if (!current(issue, p, latest.facts)) return false;
+  const context = await formalContext(q, issue, latest.facts);
+  if (!context) return false;
+  const decision = decisions(latest, context);
+  return decision.reviewed && decision.verified &&
+    canonical(decision.provenance) === canonical(proof.provenance);
 }

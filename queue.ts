@@ -398,10 +398,60 @@ export class Queue {
       return true;
     });
   }
-  finish(issue: number, mergedSha: string, locale: Locale = "en") {
+  reviewProof(issue: number) {
+    const job = this.get(issue);
+    if (job?.stage !== "review" || !job.sha || !job.expected || job.hold) {
+      return;
+    }
+    const row = this.db.prepare(
+      "SELECT detail FROM history WHERE issue=? AND event='result' ORDER BY id DESC LIMIT 1",
+    ).get(issue);
+    if (!row) return;
+    const result = JSON.parse(String(row.detail));
+    const proof = result.evidence?.provenance;
+    if (
+      result.stage !== "review" || result.run !== job.expected ||
+      result.sha !== job.sha ||
+      !proof || !Number.isSafeInteger(proof.pr) || proof.pr <= 0 ||
+      !proof.verification || !proof.review
+    ) return;
+    return {
+      sha: job.sha,
+      run: job.expected,
+      pr: proof.pr as number,
+      provenance: proof as Record<string, unknown>,
+    };
+  }
+  finish(
+    issue: number,
+    mergedSha: string,
+    locale: Locale = "en",
+    confirmation?: {
+      revision: number;
+      modeRevision: number;
+      pr: number;
+      run: string;
+      commit: string;
+      mergedAt: string;
+      authority: string;
+    },
+  ) {
     const message = mergedNotice(locale);
     if (!message) return false;
     return this.tx(() => {
+      if (this.mode() !== "running" || this.github.restricted(issue)) {
+        return false;
+      }
+      const proof = this.reviewProof(issue);
+      // Only the legacy synthetic review path accepts a bare SHA.
+      if (
+        confirmation
+          ? (!proof || confirmation.pr !== proof.pr ||
+            confirmation.run !== proof.run ||
+            this.revision(issue) !== confirmation.revision ||
+            this.modeRevision() !== confirmation.modeRevision)
+          : !!proof
+      ) return false;
       if (
         !this.db.prepare(
           "UPDATE jobs SET stage='closed',reason='merged and verified' WHERE issue=? AND stage='review' AND sha=?",
@@ -410,7 +460,12 @@ export class Queue {
       this.log(
         issue,
         "closed",
-        JSON.stringify({ kind: "merged", sha: mergedSha, message }),
+        JSON.stringify({
+          kind: "merged",
+          sha: mergedSha,
+          message,
+          confirmation,
+        }),
       );
       return true;
     });
