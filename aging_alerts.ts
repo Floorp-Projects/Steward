@@ -44,6 +44,29 @@ export class AgingAlerts {
       db.exec("UPDATE operations SET withdrawn=1 WHERE " + invalid);
     }
   }
+  // All age-based decisions use the same eligibility and unique intake.
+  // Project only the timestamp needed from the intake record.
+  private receipts(after: number, limit: number, issue?: number) {
+    return this.db.prepare(
+      `SELECT j.issue,j.stage,h.ts,CASE WHEN h.detail='' THEN ''
+ WHEN json_valid(h.detail) THEN json_object('received',json_extract(h.detail,'$.received')) END AS detail FROM jobs j
+ LEFT JOIN github_intake g USING(issue)
+ JOIN history h ON h.id=(SELECT min(id) FROM history WHERE issue=j.issue AND event IN ('opened','backlog') HAVING count(*)=1)
+ WHERE j.issue>? AND j.stage!='closed' AND j.hold IS NOT 'security' AND j.hold IS NOT 'human-closed'
+ AND g.pending IS NOT 1 AND g.state IS NOT 'closed'
+ ${issue === undefined ? "" : "AND j.issue=?"} ORDER BY j.issue LIMIT ?`,
+    ).iterate(after, ...(issue === undefined ? [] : [issue]), limit);
+  }
+  ages(now: Date, issue?: number) {
+    const at = Math.floor(now.getTime() / 1000);
+    if (!Number.isFinite(at)) throw Error("Invalid observation time");
+    const result = new Map<number, number>();
+    for (const row of this.receipts(0, -1, issue)) {
+      const start = receivedSeconds(row.ts, row.detail);
+      if (start <= at) result.set(Number(row.issue), at - start);
+    }
+    return result;
+  }
   scan(thresholdSeconds: number, limit: number, after = 0, now = new Date()) {
     validateAging(thresholdSeconds, limit);
     const at = Math.floor(now.getTime() / 1000);
@@ -54,14 +77,7 @@ export class AgingAlerts {
       if (
         this.db.prepare("SELECT mode FROM settings").get()?.mode !== "running"
       ) return { added: 0, next: after };
-      const rows = this.db.prepare(
-        `SELECT j.issue,j.stage,h.ts,h.detail FROM jobs j
- LEFT JOIN github_intake g USING(issue)
- JOIN history h ON h.id=(SELECT min(id) FROM history WHERE issue=j.issue AND event IN ('opened','backlog') HAVING count(*)=1)
- WHERE j.issue>? AND j.stage!='closed' AND j.hold IS NOT 'security' AND j.hold IS NOT 'human-closed'
- AND g.pending IS NOT 1 AND g.state IS NOT 'closed'
- ORDER BY j.issue LIMIT ?`,
-      ).all(after, limit);
+      const rows = [...this.receipts(after, limit)];
       let added = 0;
       const reserve = this.db.prepare(
         "INSERT OR IGNORE INTO signals(issue,token) VALUES(?,?)",

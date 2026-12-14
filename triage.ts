@@ -1,37 +1,13 @@
 import type { Queue } from "./queue.ts";
-import { receivedSeconds } from "./metrics.ts";
-
-function ages(q: Queue, now: Date) {
-  const at = Math.floor(now.getTime() / 1000);
-  if (!Number.isFinite(at)) throw Error("Invalid observation time");
-  const open = new Set(
-    q.visibleJobs().filter((j) => j.stage !== "closed").map(
-      (j) => j.issue,
-    ),
-  );
-  const result = new Map<number, number>();
-  const seen = new Set<number>();
-  for (const { issue, event, ts, detail } of q.history()) {
-    if (
-      !open.has(Number(issue)) || (event !== "opened" && event !== "backlog")
-    ) continue;
-    if (seen.has(Number(issue))) {
-      result.delete(Number(issue));
-      continue;
-    }
-    seen.add(Number(issue));
-    const start = receivedSeconds(ts, detail);
-    if (start <= at) result.set(Number(issue), at - start);
-  }
-  return result;
-}
 
 // The observation window is supplied by the operator. Never change priority on age alone.
 export function aging(q: Queue, thresholdSeconds: number, now = new Date()) {
   if (!Number.isSafeInteger(thresholdSeconds) || thresholdSeconds <= 0) {
     throw Error("Invalid threshold");
   }
-  return [...ages(q, now)].filter(([, age]) => age >= thresholdSeconds)
+  return [...q.agingAlerts.ages(now)].filter(([, age]) =>
+    age >= thresholdSeconds
+  )
     .map(([issue, ageSeconds]) => ({ issue, ageSeconds }))
     .sort((a, b) => b.ageSeconds - a.ageSeconds || a.issue - b.issue);
 }
@@ -69,7 +45,7 @@ export function prioritize(
       typeof v === "string" && v.trim()
     )
   ) return false;
-  const ageSeconds = ages(q, now).get(issue);
+  const ageSeconds = q.agingAlerts.ages(now, issue).get(issue);
   if (ageSeconds === undefined) return false;
   const factors = Object.freeze({
     severity,

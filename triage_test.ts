@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { aging, prioritize } from "./triage.ts";
@@ -15,22 +16,26 @@ const facts = {
   other: "omit",
 };
 function setup() {
-  const q = new Queue();
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), db = new DatabaseSync(path);
   q.receive(opened(1));
   q.receive(opened(2), true);
   q.receive(opened(3), false, "hidden", "security");
   q.receive(opened(4), false, "owner", "assigned");
-  const history = q.history.bind(q);
-  q.history = () =>
-    history().map((h) => ({
-      ...h,
-      ts: h.issue === 2 ? "2026-01-01 00:00:30" : "2026-01-01 00:00:00",
-    }));
-  return q;
+  db.exec(
+    "UPDATE history SET ts=CASE WHEN issue=2 THEN '2026-01-01 00:00:30' ELSE '2026-01-01 00:00:00' END",
+  );
+  const close = () => {
+    db.close();
+    q.close();
+    Deno.removeSync(path);
+  };
+  return { q, db, close };
 }
 
 Deno.test("滞留は指定した経過秒数以上の案件のみ。機密・時刻不明・完了は含めない", () => {
-  const q = setup();
+  const { q, close } = setup();
   try {
     eq(aging(q, 120, now).map((a) => a.issue).join(), "1,4");
     eq(aging(q, 90, now).map((a) => a.issue).join(), "1,4,2");
@@ -48,12 +53,12 @@ Deno.test("滞留は指定した経過秒数以上の案件のみ。機密・時
       eq(rejected, true);
     }
   } finally {
-    q.close();
+    close();
   }
 });
 
 Deno.test("自動順位は経過を含む判断材料と理由を保存し、手動順位・先行更新・古い判断を保護", () => {
-  const q = setup();
+  const { q, close } = setup();
   try {
     const evaluate = () => ({ priority: 1, reason: "frequent" });
     const revision = q.revision(1);
@@ -125,15 +130,17 @@ Deno.test("自動順位は経過を含む判断材料と理由を保存し、手
     );
     eq(q.get(2)?.priority, 3);
   } finally {
-    q.close();
+    close();
   }
 });
 Deno.test("受付が複数ある案件は滞留にも順位判定にも採用しない", () => {
-  const q = setup();
+  const { q, db, close } = setup();
   try {
-    const rows = q.history();
     for (const ts of ["2026-01-01 00:00:01", "invalid"]) {
-      q.history = () => [...rows, { ...rows[0], event: "backlog", ts }];
+      db.exec("DELETE FROM history WHERE issue=1 AND event='backlog'");
+      db.prepare(
+        "INSERT INTO history(issue,event,ts,detail) VALUES(1,'backlog',?,'')",
+      ).run(ts);
       eq(aging(q, 1, now).some((j) => j.issue === 1), false);
       eq(
         prioritize(q, 1, q.revision(1), facts, () => {
@@ -143,11 +150,11 @@ Deno.test("受付が複数ある案件は滞留にも順位判定にも採用し
       );
     }
   } finally {
-    q.close();
+    close();
   }
 });
 Deno.test("判定中に一時停止と再開を挟んだ古い自動順位を確定しない", () => {
-  const q = setup();
+  const { q, close } = setup();
   try {
     eq(
       prioritize(q, 1, q.revision(1), facts, () => {
@@ -160,6 +167,31 @@ Deno.test("判定中に一時停止と再開を挟んだ古い自動順位を確
     eq(q.get(1)?.priority, 3);
     eq(q.outbox.pending().some((o) => o.event === "priority"), false);
   } finally {
-    q.close();
+    close();
+  }
+});
+Deno.test("自動順位の判定材料と滞留一覧は全案件の履歴や本文を読み出さない", () => {
+  const { q, close } = setup();
+  try {
+    q.history = () => {
+      throw Error("full history requested");
+    };
+    q.visibleJobs = () => {
+      throw Error("full job list requested");
+    };
+    eq(aging(q, 90, now).map((x) => x.issue).join(), "1,4,2");
+    eq(
+      prioritize(
+        q,
+        1,
+        q.revision(1),
+        facts,
+        ({ ageSeconds }) => ({ priority: 2, reason: String(ageSeconds) }),
+        now,
+      ),
+      true,
+    );
+  } finally {
+    close();
   }
 });
