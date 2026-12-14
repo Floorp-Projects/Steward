@@ -982,6 +982,7 @@ Deno.test("Gateway の READY 期限切れ、再接続要求、通信異常、世
         "error",
         "stop",
         "resume",
+        "invalidAck",
         "malformed",
       ]
     ) {
@@ -995,6 +996,10 @@ Deno.test("Gateway の READY 期限切れ、再接続要求、通信異常、世
         if (reason === "resume") socket.receive(frame(2, "RESUMED"));
         if (reason === "reconnect") socket.receive({ op: 7 });
         if (reason === "invalid") socket.receive({ op: 9 });
+        if (reason === "invalidAck") {
+          advance(25);
+          socket.receive({ op: 11, d: false });
+        }
         if (reason === "malformed") {
           socket.dispatchEvent(new MessageEvent("message", { data: "{" }));
         }
@@ -1015,6 +1020,20 @@ Deno.test("Gateway の READY 期限切れ、再接続要求、通信異常、世
       check(rejected);
     }
     check(s.fake.calls === 0);
+  }));
+
+Deno.test("同期照合が Gateway 応答期限を越えたらタイマー実行前にも指示を確定しない", () =>
+  scenario(async (s) => {
+    const { socket, advance, g } = connected(s);
+    s.fake.text = "/pause";
+    socket.receive(ready);
+    advance(25);
+    s.fake.beforeLatest = () => advance(126, false);
+    socket.receive(frame(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check(g.signal.aborted);
+    check(s.q.mode() === "running");
+    check(s.inbox.outcome(initial) === "unconfirmed");
   }));
 
 Deno.test("Gateway 応答消失で照合中の指示を中断し、復旧後も同じ投稿を実行しない", () =>

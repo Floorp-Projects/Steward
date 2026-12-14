@@ -88,7 +88,8 @@ export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
   function beat() {
     const now = timing.now();
     // An extra heartbeat request must not extend an outstanding ACK deadline.
-    if (!awaiting++) ackBy = now + heartbeatMs;
+    if (awaiting === 0) ackBy = now + heartbeatMs;
+    awaiting++;
     next = now + heartbeatMs;
     try {
       socket.send(JSON.stringify({ op: 1, d: gateway.sequence() ?? null }));
@@ -106,10 +107,13 @@ export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
     try {
       if (typeof event.data !== "string") return close();
       const frame = JSON.parse(event.data);
-      if (!frame || !Number.isSafeInteger(frame.op)) return close();
+      if (!active() || !frame || !Number.isSafeInteger(frame.op)) {
+        return close();
+      }
       if (frame.op === 11) {
-        if (!awaiting) return close();
-        if (!--awaiting) ackBy = Infinity;
+        if (!awaiting || frame.d !== null) return close();
+        awaiting--;
+        if (awaiting === 0) ackBy = Infinity;
         schedule();
         return;
       }
@@ -121,7 +125,7 @@ export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
       if (frame.op !== 0) return close();
       // dispatch validates READY and advances the sequence synchronously.
       // Do not await REST checks before accepting edits or emergency commands.
-      const result = gateway.dispatch("live", frame);
+      const result = gateway.dispatch("live", frame, active);
       if (!closed && !ready && gateway.sequence() !== undefined) {
         ready = true;
         schedule();

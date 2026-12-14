@@ -59,6 +59,7 @@ export function discordGateway(
   async function dispatch(
     source: "live" | "history" | "replay",
     value: unknown,
+    current?: () => boolean,
   ) {
     if (signal.aborted) return stopped;
     if (source !== "live") return ignored;
@@ -161,6 +162,7 @@ export function discordGateway(
         inputs,
         notice,
         AbortSignal.any([signal, lookup.stop.signal]),
+        { current },
       );
     } finally {
       lane.active.delete(lookup);

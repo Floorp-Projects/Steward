@@ -271,6 +271,7 @@ async function authorizedRead(
     cleanup.abort();
   }
 }
+type IntakeGuard = "overloaded" | { current?: () => boolean };
 export async function receiveDiscord(
   q: Queue,
   worker: Worker,
@@ -278,10 +279,10 @@ export async function receiveDiscord(
   options: DiscordInputs,
   notice: DiscordNotice,
   signal: AbortSignal,
-  capacity?: "overloaded",
+  guard?: IntakeGuard,
 ): Promise<Result> {
   try {
-    return await handle(q, worker, inbox, options, notice, signal, capacity);
+    return await handle(q, worker, inbox, options, notice, signal, guard);
   } catch {
     return { kind: "unconfirmed" };
   }
@@ -293,7 +294,7 @@ async function handle(
   options: DiscordInputs,
   notice: DiscordNotice,
   signal: AbortSignal,
-  capacity?: "overloaded",
+  guard?: IntakeGuard,
 ): Promise<Result> {
   const n = { ...notice };
   const denied = { kind: "denied" } as const;
@@ -333,11 +334,15 @@ async function handle(
   const revision = target ? q.revision(target.issue) : undefined,
     mode = q.modeRevision();
   if (!inbox.claim(n, target?.issue)) return { kind: "duplicate" };
-  if (capacity === "overloaded") {
+  if (guard === "overloaded") {
     inbox.finish(n, "unconfirmed");
     return unavailable;
   }
   const expires = performance.now() + options.timeoutMs;
+  // A synchronous lookup may outlast the socket deadline before its timer runs.
+  const live = () =>
+    !signal.aborted && (guard?.current?.() ?? true) &&
+    performance.now() < expires;
   let receipt: ReturnType<DiscordInbox["startCommand"]>;
   try {
     const { roles, text, attachments, directory, user, review } =
@@ -350,7 +355,7 @@ async function handle(
         expires,
         { q, inbox },
       );
-    check(route() && !signal.aborted && performance.now() < expires);
+    check(route() && live());
     const command = attachments.length ? null : parse(text);
     if (
       !user || (!target && command?.action !== "emergency") ||
@@ -367,10 +372,10 @@ async function handle(
     const needsDecision = (command && command.action !== "view") ||
       (action &&
         (reviewedRevision !== undefined || !user.grants.includes(action)));
-    check(route());
+    check(route() && live());
     if (target && user.grants.length) {
       check(inbox.delivery.bindIncoming(target));
-      check(!signal.aborted && performance.now() < expires && route());
+      check(route() && live());
     }
     if (needsDecision) {
       receipt = inbox.startCommand(n, target?.issue);
@@ -378,7 +383,7 @@ async function handle(
     }
     // Read-only requests leave no applying marker if this process stops.
     // The inbox rechecks ownership when saving the answer and reservation.
-    check(!signal.aborted && performance.now() < expires);
+    check(live());
     const result = discordThread(q, worker, inbox.delivery.threads, directory, {
       source: "live",
       receipt,
@@ -426,6 +431,7 @@ async function handle(
           consult: result.kind === "status" && result.consult,
           answer: response.text,
         };
+        check(live());
         if (
           !inbox.finish(n, result.kind, attachments, {
             issue,
