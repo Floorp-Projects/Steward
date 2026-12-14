@@ -32,6 +32,18 @@ export type Pending = {
   action: typeof pendingActions[number];
   updatedAt: string | null;
 };
+export type Opening = {
+  issue: number;
+  revision: number;
+  updatedAt: string;
+  assigned: boolean;
+};
+type OpeningProof = {
+  modeRevision: number;
+  authority: string;
+  record: number;
+  contentDigest: string;
+};
 type Result =
   | "queued"
   | "assigned"
@@ -45,6 +57,13 @@ export function timestamp(v: unknown): v is string {
   return typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(v) &&
     Number.isFinite(Date.parse(v)) &&
     new Date(v).toISOString() === v.replace("Z", ".000Z");
+}
+
+function validatePage(limit: number, after: number) {
+  if (
+    !Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) ||
+    limit < 1 || limit > 100
+  ) throw Error("Invalid page");
 }
 
 // The revision is local to this issue. Delivery IDs are only deduplication keys.
@@ -63,6 +82,14 @@ export class GitHubIntake {
       issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
       updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS github_waiting ON github_intake(issue) WHERE pending=1 AND tracked=1;
+      CREATE TABLE IF NOT EXISTS github_opening_reviews(
+        id INTEGER PRIMARY KEY, issue INTEGER NOT NULL UNIQUE,
+        revision INTEGER NOT NULL, updatedAt TEXT NOT NULL, assigned INTEGER NOT NULL,
+        authority TEXT NOT NULL, record INTEGER NOT NULL, contentDigest TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK(verdict IN ('normal','security')),
+        UNIQUE(authority,record));
+      CREATE INDEX IF NOT EXISTS github_opening_handoffs
+        ON github_opening_reviews(id) WHERE verdict='security';
       CREATE TABLE IF NOT EXISTS github_transitions(
         issue INTEGER PRIMARY KEY, state TEXT NOT NULL,updatedAt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS github_waits(
@@ -80,10 +107,7 @@ export class GitHubIntake {
     });
   }
   list(limit = 100, after = 0) {
-    if (
-      !Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) ||
-      limit < 1 || limit > 100
-    ) throw Error("Invalid page");
+    validatePage(limit, after);
     return this.db.prepare(
       `SELECT issue,revision,action,updatedAt FROM github_intake
       WHERE pending=1 AND tracked=1 AND issue>? ORDER BY issue LIMIT ?`,
@@ -94,6 +118,39 @@ export class GitHubIntake {
       `SELECT issue,revision,action,updatedAt FROM github_intake
       WHERE issue=? AND pending=1 AND tracked=1`,
     ).get(issue) as Pending | undefined;
+  }
+  // A prior edit, a delayed open after another notification, a backlog
+  // import, and a synthetic/legacy inbox row all require operator review.
+  openings(limit: number, after = 0): Opening[] {
+    validatePage(limit, after);
+    return this.db.prepare(`
+      SELECT g.issue,g.revision,g.updatedAt,g.assigned FROM github_intake g
+      JOIN inbox i USING(issue)
+      WHERE g.pending=1 AND g.tracked=1 AND g.action='opened' AND g.revision=1
+        AND g.state='open' AND g.assigned=i.assigned AND i.backlog=0
+        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.issue=g.issue)
+        AND g.issue>? ORDER BY g.issue LIMIT ?
+    `).all(after, limit).map((r) => ({
+      issue: Number(r.issue),
+      revision: Number(r.revision),
+      updatedAt: String(r.updatedAt),
+      assigned: r.assigned === 1,
+    }));
+  }
+  // Private operator references only. A row is not a delivery receipt.
+  privateHandoffs(limit = 100, after = 0) {
+    validatePage(limit, after);
+    return this.db.prepare(`
+      SELECT id,issue,revision,updatedAt,authority,record FROM github_opening_reviews
+      WHERE verdict='security' AND id>? ORDER BY id LIMIT ?
+    `).all(after, limit).map((r) => ({
+      id: Number(r.id),
+      issue: Number(r.issue),
+      revision: Number(r.revision),
+      updatedAt: String(r.updatedAt),
+      authority: String(r.authority),
+      record: Number(r.record),
+    }));
   }
   approvedVersion(issue: number): string | null {
     const row = this.db.prepare(
@@ -341,12 +398,14 @@ export class GitHubIntake {
     });
   }
 
-  // Called by a trusted local operator. Quarantine does not require a public API read.
+  // Manual quarantine does not require a public API read. Automation has
+  // additional constraints and commits its evidence with the classification.
   confirm(
     issue: number,
     revision: number,
     decision: "normal" | "security",
     snapshot?: IssueState,
+    opening?: OpeningProof,
   ): Result {
     return this.tx<Result>(() => {
       const row = this.db.prepare(
@@ -394,6 +453,40 @@ export class GitHubIntake {
               (snapshot.state !== row.state ||
                 Number(snapshot.assigned) !== row.assigned)))) ||
           ["deleted", "transferred"].includes(String(row.action))
+        ) return "stale";
+      }
+      if (opening) {
+        if (
+          current || revision !== 1 || row.action !== "opened" ||
+          row.state !== "open" ||
+          !snapshot || snapshot.issue !== issue || snapshot.state !== "open" ||
+          !timestamp(snapshot.updatedAt) ||
+          snapshot.updatedAt !== row.updatedAt ||
+          typeof snapshot.assigned !== "boolean" ||
+          Number(snapshot.assigned) !== row.assigned ||
+          typeof opening.authority !== "string" ||
+          !/^[\w.:-]{1,100}$/.test(opening.authority) ||
+          !Number.isSafeInteger(opening.record) || opening.record <= 0 ||
+          typeof opening.contentDigest !== "string" ||
+          !/^sha256:[a-f0-9]{64}$/.test(opening.contentDigest) ||
+          !this.db.prepare(`INSERT OR IGNORE INTO github_opening_reviews
+            (issue,revision,updatedAt,assigned,authority,record,contentDigest,verdict)
+            SELECT ?,?,?,?,?,?,?,? FROM inbox WHERE issue=? AND assigned=? AND backlog=0
+              AND (SELECT mode FROM settings WHERE id=1)='running'
+              AND (SELECT revision FROM mode_revision WHERE id=1)=?`)
+            .run(
+              issue,
+              revision,
+              snapshot.updatedAt,
+              Number(snapshot.assigned),
+              opening.authority,
+              opening.record,
+              opening.contentDigest,
+              decision,
+              issue,
+              Number(snapshot.assigned),
+              opening.modeRevision,
+            ).changes
         ) return "stale";
       }
       const first = this.db.prepare(
@@ -500,7 +593,7 @@ export class GitHubIntake {
         "INSERT INTO audit(actor,action,before,after,allowed) VALUES(?,?,?,?,1)",
       )
         .run(
-          "local/intake",
+          opening ? "automatic/intake" : "local/intake",
           "classify",
           JSON.stringify({ issue, revision }),
           result,
