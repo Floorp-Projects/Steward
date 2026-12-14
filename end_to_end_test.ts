@@ -6,6 +6,7 @@ import {
 } from "./case_record.ts";
 import { opened } from "./demo.ts";
 import { receiver } from "./github.ts";
+import { reviewIntake } from "./review_intake.ts";
 import { MockServices } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
 import { Supervisor } from "./supervisor.ts";
@@ -93,16 +94,29 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq((await send(q)).status, 202);
     eq(supervisor.tick({ quotaAvailable: true }), "idle");
     eq(q.outbox.pending().length, 0);
-    eq(
-      q.github.confirm(issue, 1, "normal", {
-        issue,
-        updatedAt: "2026-12-10T12:00:00Z",
+    let calls = 0;
+    const read: typeof fetch = () => {
+      calls++;
+      return Promise.resolve(Response.json({
+        number: issue,
+        repository_url: "https://api.github.com/repos/" + REPO,
+        updated_at: "2026-12-10T12:00:00Z",
         state: "open",
-        author: "User",
-        assigned: false,
-      }),
-      "queued",
-    );
+        user: { type: "User" },
+        assignees: [],
+      }));
+    };
+    const reviewInput = await reviewIntake(q, ["inspect", String(issue)], read);
+    if (!reviewInput.ok || !("ref" in reviewInput)) {
+      throw Error("Missing intake review");
+    }
+    eq(supervisor.tick({ quotaAvailable: true }), "idle");
+    const classified = await reviewIntake(q, ["accept", reviewInput.ref], read);
+    if (!classified.ok || !("result" in classified)) {
+      throw Error("Review failed");
+    }
+    eq(classified.result, "queued");
+    eq(calls, 2);
     eq(supervisor.tick({ quotaAvailable: true }), "started");
     eq(host.active?.id, issue + "/1");
     const job = q.get(issue)!;
