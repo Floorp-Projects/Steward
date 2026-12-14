@@ -636,9 +636,42 @@ export class Queue {
       return true;
     });
   }
+  private expiredChoice(issue: number) {
+    const pending = this.roles.latestQuestion(issue);
+    return pending && !pending.decision ? pending.reason : null;
+  }
+  private suspendChoice(issue: number) {
+    const job = this.get(issue);
+    if (!job || job.hold || !["qa", "review"].includes(job.stage)) return false;
+    const reason = this.expiredChoice(issue);
+    if (!reason) return false;
+    this.outbox.withdrawWork(issue);
+    this.outbox.withdrawReview(issue);
+    this.db.prepare(
+      "UPDATE jobs SET stage='blocked',hold='spec',expected=NULL,reason=? WHERE issue=?",
+    ).run(reason, issue);
+    this.log(
+      issue,
+      "blocked",
+      JSON.stringify({ stage: "blocked", hold: "spec", reason }),
+    );
+    return true;
+  }
+  // The original dependency can change in another case without an event
+  // on this issue. Recheck even when no PR has been published yet.
+  suspendExpiredChoice(issue: number, modeRevision: number) {
+    if (!this.expiredChoice(issue)) return false;
+    return this.tx(() =>
+      this.mode() !== "emergency" && this.modeRevision() === modeRevision &&
+      !this.github.restricted(issue) && this.suspendChoice(issue)
+    );
+  }
   reviewProof(issue: number) {
     const job = this.get(issue);
-    if (job?.stage !== "review" || !job.sha || !job.expected || job.hold) {
+    if (
+      job?.stage !== "review" || !job.sha || !job.expected || job.hold ||
+      this.expiredChoice(issue)
+    ) {
       return;
     }
     const row = this.db.prepare(
@@ -683,6 +716,7 @@ export class Queue {
       }
       const proof = this.reviewProof(issue);
       // Only the legacy synthetic review path accepts a bare SHA.
+      if (this.suspendChoice(issue)) return false;
       if (
         confirmation
           ? (!proof || confirmation.pr !== proof.pr ||
@@ -1408,6 +1442,17 @@ export class Queue {
           summary,
         }),
       );
+      if (
+        status === "approved" || status === "conflict" || status === "obsolete"
+      ) {
+        const affected = this.db.prepare(`SELECT DISTINCT j.issue FROM jobs j
+          JOIN role_observations r ON r.issue=j.issue AND r.question IS NOT NULL
+          WHERE j.stage IN ('qa','review') AND j.hold IS NULL AND
+          (j.issue=? OR EXISTS(SELECT 1 FROM knowledge k
+            WHERE k.id=json_extract(r.detail,'$.reuse.note') AND k.feature=?))`)
+          .all(issue, feature);
+        for (const row of affected) this.suspendChoice(Number(row.issue));
+      }
       return true;
     });
   }
@@ -1608,6 +1653,10 @@ export class Queue {
           hold: "github-check",
           reason: "GitHub update",
         };
+      }
+      if (next.stage === "qa") {
+        const reason = this.expiredChoice(job.issue);
+        if (reason) next = { stage: "blocked", hold: "spec", reason };
       }
       const changed = this.db.prepare(
         `UPDATE jobs SET stage=?,expected=NULL,checkpoint=?,sha=coalesce(?,sha),reason=?,hold=?
@@ -1868,6 +1917,7 @@ export class Queue {
     return this.tx(() => {
       const state = this.reviewState(issue);
       if (!state || state.job.sha !== sha) return false;
+      if (this.suspendChoice(issue)) return false;
       const status = this.checkSchedule(issue, sha, plan);
       if (status === "ignored") return false;
       if (status === "incomplete") {
@@ -2024,6 +2074,7 @@ export class Queue {
       ) {
         return "ignored";
       }
+      if (this.suspendChoice(issue)) return "ignored";
       const previous = this.db.prepare(
         "SELECT detail FROM history WHERE issue=? AND event='result' ORDER BY id DESC LIMIT 1",
       ).get(issue);

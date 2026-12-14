@@ -203,6 +203,10 @@ export async function reviewFormalPage(
     if (stopped()) break;
     const issue = Number(row.issue);
     cursor = issue;
+    if (q.suspendExpiredChoice(issue, modeRevision)) {
+      counts.invalidated++;
+      continue;
+    }
     const { job, pr, revision } = q.readView(() => ({
       job: q.get(issue),
       pr: q.dashboardPublications(issue)[0]?.publication,

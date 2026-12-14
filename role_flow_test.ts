@@ -1,3 +1,4 @@
+import { reviewFormalPage } from "./formal_monitor.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
 import {
@@ -205,6 +206,86 @@ Deno.test("判断を適用した後でも最終レビュー中の仕様改訂で
     q.close();
   }
 });
+
+for (const phase of ["stopping", "qa", "review", "lost"]) {
+  Deno.test(
+    "仕様判断が実装後に失効したら未送信の PR 予約を撤回し旧合格を使わず再確認する " +
+      phase,
+    async () => {
+      const { q, worker, job, driver, host } = setup();
+      try {
+        const inspect = driver.inspect;
+        driver.inspect = ask;
+        eq(await runRoleFlow(q, worker, job, driver), "blocked");
+        const source = q.roles.latestQuestion(7)!.source;
+        eq(q.roles.decide(admin, job, 9, 0, "choice", source), true);
+        const next = worker.start()!;
+        driver.inspect = inspect;
+        host.confirm = phase !== "stopping";
+        eq(
+          await runRoleFlow(q, worker, next, driver),
+          phase === "stopping" ? "stopping" : "qa",
+        );
+        if (phase !== "stopping") {
+          eq(q.expect(7, sample.sha, sample.run), true);
+          if (phase === "review") eq(q.result(7, sample), "review");
+          eq(q.outbox.pending("github").some((op) => op.event === "qa"), true);
+        }
+        let writes = 0, confirmed = false;
+        const dispatch = () =>
+          q.outbox.drainRoutes(
+            () => ({
+              apply() {
+                writes++;
+                throw Error("Acknowledgement lost");
+              },
+              lookup() {
+                return confirmed
+                  ? { kind: "confirmed", receipt: "synthetic-receipt" }
+                  : { kind: "unknown" };
+              },
+            }),
+            false,
+            "github",
+          );
+        if (phase === "lost") await dispatch();
+        eq(
+          q.note(7, "tabs", "obsolete", "changed", "editor", "obsolete"),
+          true,
+        );
+        if (phase === "stopping") {
+          host.confirm = true;
+          eq(worker.recover(), true);
+        }
+        eq(q.get(7)?.hold, "spec");
+        eq(q.get(7)?.expected, null);
+        eq(q.result(7, sample), "ignored");
+        eq(q.finish(7, sample.sha), false);
+        if (phase === "lost") {
+          await dispatch();
+          eq(q.outbox.pending("github")[0].uncertain, true);
+          confirmed = true;
+          await dispatch();
+          eq(writes, 1);
+          eq(q.get(7)?.hold, "spec");
+        }
+        eq(q.outbox.pending("github").some((op) => op.event === "qa"), false);
+        eq(
+          q.outbox.pending("discord").some((op) => op.event === "result"),
+          false,
+        );
+        eq(q.roles.decide(admin, next, 10, 1, "stale", source), false);
+        const updated = q.roles.pendingChoice(7)!;
+        eq(updated.needsReconfirmation, true);
+        eq(q.roles.decide(admin, next, 10, 1, "changed", updated.source), true);
+        eq(q.get(7)?.stage, "queued");
+        eq(q.outbox.pending("github").length, 0);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
 
 Deno.test("接続開始と中断が重なり接続元が例外を返しても中断対象を一度だけ解放", async () => {
   const { q, worker, driver, job } = setup();
@@ -975,6 +1056,17 @@ for (const role of ["investigate", "implement"]) {
         );
         eq(response.status, 200);
         eq(restored.roles.latestQuestion(7)?.decision?.choice, 0);
+        const subsequent = next.start()!;
+        eq(subsequent.issue, 7);
+        const driver2 = driverFixture().driver;
+        driver2.open = (r) => fake("retry/" + r.role, [], []);
+        eq(await runRoleFlow(restored, next, subsequent, driver2), "qa");
+        eq(restored.outbox.pending("github").length, 1);
+        if (role === "implement") {
+          restored.note(9, "tabs", "conflict", "changed", "editor", "changed");
+          eq(restored.get(7)?.hold, "spec");
+          eq(restored.outbox.pending("github").length, 0);
+        }
         restored.github.observe({
           issue: 9,
           action: "edited",
@@ -984,6 +1076,31 @@ for (const role of ["investigate", "implement"]) {
           updatedAt: "2026-12-01T00:00:00Z",
         });
         eq(restored.roles.latestQuestion(7)?.decision, null);
+        if (role === "investigate") {
+          const unexpected = (): never => {
+            throw Error("No PR should be inspected");
+          };
+          const sweep = await reviewFormalPage(restored, {
+            limit: 1,
+            timeoutMs: 1000,
+            inputs: {
+              caseFile: unexpected,
+              pullState: unexpected,
+              change: unexpected,
+              definition: unexpected,
+              runs: unexpected,
+              verification: unexpected,
+              review: unexpected,
+              results: unexpected,
+              index: unexpected,
+              original: unexpected,
+            },
+          }, new AbortController().signal);
+          eq(sweep.invalidated, 1);
+          eq(restored.get(7)?.hold, "spec");
+          eq(restored.outbox.pending("github").length, 0);
+        }
+        eq(restored.roles.pendingChoice(7), undefined);
       } finally {
         restored.close();
         Deno.removeSync(path);

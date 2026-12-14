@@ -228,6 +228,9 @@ async function deliverPass(
       return github?.questions === true && j.stage === "reporter" &&
         j.attempt === JSON.parse(op.payload)?.job?.attempt;
     }
+    if (op.event === "qa" && q.suspendExpiredChoice(op.issue, mode)) {
+      return false;
+    }
     const doc = github?.drafts?.reviewed(op.id);
     return op.event === "qa" && !!doc && doc.issue === op.issue &&
       (j.stage === "qa" || j.stage === "review") && doc.sha === j.sha &&
