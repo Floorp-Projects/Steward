@@ -298,7 +298,7 @@ export function githubTransitions(
         return { kind: "unknown" };
       }
     },
-    async apply(key, input) {
+    async apply(key, input, recheck) {
       const op = Object.freeze({ ...input });
       let submitted = false;
       try {
@@ -319,6 +319,7 @@ export function githubTransitions(
             (d.from === "open" ||
               (raw.closed_by?.id === botId && raw.closed_by.type === "Bot")),
         );
+        if (recheck) await recheck();
         const result = await bounded((signal) => {
           guard();
           check(q.github.stateWrites.save(op, d));

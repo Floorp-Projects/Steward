@@ -1,0 +1,181 @@
+import { type OpeningDecision, reviewOpenings } from "./github_openings.ts";
+import { Queue, REPO } from "./queue.ts";
+import { startVerified } from "./github_scheduling.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+import { deliverServices } from "./service_delivery.ts";
+import { TrackingFixture } from "./testing/services.ts";
+import { TrackingLedger } from "./tracking_ledger.ts";
+import { snapshot } from "./controls.ts";
+
+const issue = 88, updatedAt = "2026-10-01T00:00:00Z", authority = "approved";
+const approved: OpeningDecision = {
+  issue,
+  repo: REPO,
+  updatedAt,
+  authority,
+  contentDigest: "sha256:" + "a".repeat(64),
+  record: 12,
+  assigned: false,
+  revision: 1,
+  verdict: "normal",
+  author: "User",
+  state: "open",
+};
+const changed: OpeningDecision = {
+  ...approved,
+  contentDigest: "sha256:" + "b".repeat(64),
+};
+const signal = new AbortController().signal;
+const request = () =>
+  Promise.resolve(
+    Response.json({
+      number: issue,
+      repository_url: "https://api.github.com/repos/" + REPO,
+      state: "open",
+      assignees: [],
+      user: { type: "User" },
+      updated_at: updatedAt,
+    }),
+  );
+function eq(a: unknown, b: unknown) {
+  if (a !== b) throw Error("expected " + b + " got " + a);
+}
+async function classify(q: Queue) {
+  q.github.observe({
+    issue,
+    updatedAt,
+    assigned: false,
+    state: "open",
+    delivery: "new",
+    action: "opened",
+  });
+  const result = await reviewOpenings(q, {
+    authority,
+    request,
+    limit: 10,
+    timeoutMs: 500,
+    classify: () => Promise.resolve(approved),
+  }, signal);
+  eq(result.queued, 1);
+  eq(q.openingProof(issue)?.record, 12);
+}
+const options = { request, signal, quotaAvailable: () => true };
+Deno.test("自動受付の着手直前は独立した内容確認が必要。同秒編集・保留・担当変更や別の分類を拒否", async () => {
+  for (
+    const value of [
+      null,
+      changed,
+      { ...approved, assigned: true },
+      { ...approved, verdict: "security" as const },
+      { ...approved, authority: "changed" },
+      { ...approved, record: 13 },
+      approved,
+    ]
+  ) {
+    const q = new Queue(), host = new MockGVisor();
+    try {
+      await classify(q);
+      const result = await startVerified(q, new Worker(q, host), {
+        ...options,
+        readOpening: () => Promise.resolve(value),
+      });
+      eq(result.state, value === approved ? "started" : "held");
+      eq(q.get(issue)?.attempt, value === approved ? 1 : 0);
+      eq(!!host.active, value === approved);
+      if (value !== approved) {
+        eq(snapshot(q, { id: "operator", grants: ["view"] }).jobs.length, 0);
+      }
+    } finally {
+      q.close();
+    }
+  }
+});
+Deno.test("自動受付の再起動後に照合元が不在でも無条件の作業・配信に戻らず、送信予算を保持", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const ledger = new TrackingLedger(":memory:");
+  try {
+    await classify(q);
+    q.close();
+    q = new Queue(path);
+    const cloud = new TrackingFixture();
+    const tracking = { ...cloud.options(q), ledger, spaceKey: "DEMO" };
+    await deliverServices(q, { tracking }, signal);
+    eq(cloud.reads, 0);
+    for (let i = 0; i < 4; i++) {
+      await deliverServices(q, {
+        tracking,
+        readOpening: () => Promise.reject(Error("unavailable")),
+      }, signal);
+    }
+    eq(cloud.writes.length, 0);
+    eq(q.outbox.pending().every((o) => o.tries === 0 && !o.uncertain), true);
+    await deliverServices(q, {
+      tracking,
+      readOpening: () => Promise.resolve(approved),
+    }, signal);
+    eq(cloud.writes.length, 2);
+    eq(
+      (await startVerified(q, new Worker(q, new MockGVisor()), options)).state,
+      "held",
+    );
+  } finally {
+    ledger.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("送信準備中に判定が変われば同秒でも書き込まず、作業中の世代も停止対象にする", async () => {
+  const q = new Queue(), ledger = new TrackingLedger(":memory:");
+  try {
+    await classify(q);
+    const worker = new Worker(q, new MockGVisor());
+    const result = await startVerified(q, worker, {
+      ...options,
+      readOpening: () => Promise.resolve(approved),
+    });
+    if (result.state !== "started") throw Error("Expected start");
+    const cloud = new TrackingFixture();
+    let reads = 0;
+    await deliverServices(q, {
+      tracking: { ...cloud.options(q), ledger, spaceKey: "DEMO" },
+      readOpening: () => {
+        reads++;
+        return Promise.resolve(cloud.reads ? changed : approved);
+      },
+    }, signal);
+    eq(reads, 2);
+    eq(cloud.writes.length, 0);
+    eq(q.outbox.pending().every((o) => o.tries === 0), true);
+    eq(!!q.stopPlan(result.job), true);
+    eq(worker.recover(issue + "/1"), true);
+    eq(q.get(issue)?.hold, "github-check");
+    eq(q.github.get(issue)?.revision, 2);
+  } finally {
+    ledger.close();
+    q.close();
+  }
+});
+Deno.test("初回掲載後の応答喪失は確認元の停止中でも照合だけを許可", async () => {
+  const q = new Queue(), ledger = new TrackingLedger(":memory:");
+  try {
+    await classify(q);
+    const cloud = new TrackingFixture();
+    const tracking = { ...cloud.options(q), ledger, spaceKey: "DEMO" };
+    cloud.lose = true;
+    await deliverServices(q, {
+      tracking,
+      readOpening: () => Promise.resolve(approved),
+    }, signal);
+    eq(q.outbox.pending().some((o) => o.uncertain), true);
+    const writes = cloud.writes.length;
+    cloud.lose = false;
+    await deliverServices(q, { tracking }, signal);
+    eq(cloud.writes.length, writes);
+    eq(q.outbox.pending().some((o) => o.uncertain), false);
+  } finally {
+    ledger.close();
+    q.close();
+  }
+});

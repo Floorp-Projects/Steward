@@ -44,6 +44,7 @@ type Discord = Omit<Parameters<typeof discordDelivery>[1], "canPublish"> & {
   store: DiscordDeliveryStore;
 };
 export type Services = {
+  readOpening?: import("./github_content.ts").OpeningReader;
   tracking?: Tracking;
   knowledge?: Omit<KnowledgeOptions, "canRetain"> & { ledger: KnowledgeLedger };
   github?: GitHub;
@@ -137,43 +138,48 @@ export async function deliverServices(
       (j.stage === "qa" || j.stage === "review") && doc.sha === j.sha &&
       current === doc.issueUpdatedAt && matchesCase(doc, tracking, scope);
   };
-  await deliverConfigured(q, (check) => {
-    const canPublish: DispatchCheck = (op) => ready(op) && check(op);
-    return {
-      ready,
-      featurePages: true,
-      githubIssue: github?.transitions && githubTransitions(
-        q,
-        github.transitions,
-        github.request,
-        github.botId,
-        canPublish,
-      ),
-      knowledge: knowledge && knowledgeDelivery(knowledge.ledger, {
-        ...knowledge,
-        canWrite: (op, creating) =>
-          knowledge.canWrite({ ...op }, creating) === true && canPublish(op),
-        canRetain,
-      }),
-      tracking: tracking && trackingAdapter(tracking.ledger, {
-        ...tracking,
-        outbox: q.outbox,
-        canWrite: (op, creating) =>
-          tracking.canWrite({ ...op }, creating) === true && canPublish(op),
-      }),
-      discord: discord &&
-        discordDelivery(discord.store, { ...discord, canPublish }),
-      question: github?.questions
-        ? githubQuestions({ ...github, version, canPublish })
-        : undefined,
-      proposal: github && githubPullRequests({
-        publications: q.github.publications,
-        reviewed: github.drafts?.reviewed ?? (() => null),
-        updates: github.drafts?.updates,
-        request: github.request,
-        botId: github.botId,
-        canPublish,
-      }),
-    };
-  }, signal);
+  await deliverConfigured(
+    q,
+    (check) => {
+      const canPublish: DispatchCheck = (op) => ready(op) && check(op);
+      return {
+        ready,
+        featurePages: true,
+        githubIssue: github?.transitions && githubTransitions(
+          q,
+          github.transitions,
+          github.request,
+          github.botId,
+          canPublish,
+        ),
+        knowledge: knowledge && knowledgeDelivery(knowledge.ledger, {
+          ...knowledge,
+          canWrite: (op, creating) =>
+            knowledge.canWrite({ ...op }, creating) === true && canPublish(op),
+          canRetain,
+        }),
+        tracking: tracking && trackingAdapter(tracking.ledger, {
+          ...tracking,
+          outbox: q.outbox,
+          canWrite: (op, creating) =>
+            tracking.canWrite({ ...op }, creating) === true && canPublish(op),
+        }),
+        discord: discord &&
+          discordDelivery(discord.store, { ...discord, canPublish }),
+        question: github?.questions
+          ? githubQuestions({ ...github, version, canPublish })
+          : undefined,
+        proposal: github && githubPullRequests({
+          publications: q.github.publications,
+          reviewed: github.drafts?.reviewed ?? (() => null),
+          updates: github.drafts?.updates,
+          request: github.request,
+          botId: github.botId,
+          canPublish,
+        }),
+      };
+    },
+    signal,
+    services.readOpening,
+  );
 }

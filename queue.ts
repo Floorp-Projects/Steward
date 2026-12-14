@@ -1079,6 +1079,27 @@ export class Queue {
       return true;
     });
   }
+  // Only the initial automatic classification is covered by this proof.
+  // Later intake revisions have their own explicit review path.
+  openingProof(issue: number) {
+    const row = this.db.prepare(
+      `SELECT r.id,r.issue,r.revision,r.updatedAt,r.assigned,
+          r.authority,r.record,r.contentDigest
+      FROM github_opening_reviews r JOIN github_intake g USING(issue,revision)
+      WHERE r.issue=? AND r.verdict='normal' AND g.pending=0`,
+    ).get(issue);
+    if (!row) return;
+    return {
+      id: Number(row.id),
+      issue,
+      revision: Number(row.revision),
+      updatedAt: String(row.updatedAt),
+      assigned: row.assigned === 1,
+      authority: String(row.authority),
+      record: Number(row.record),
+      contentDigest: String(row.contentDigest),
+    };
+  }
   deferClaim(expected: ClaimCandidate, snapshot: IssueState) {
     return this.tx(() => {
       if (

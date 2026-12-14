@@ -116,7 +116,7 @@ export function githubQuestions(
         return { kind: "unknown" };
       }
     },
-    async apply(key, input) {
+    async apply(key, input, recheck) {
       let dispatched = false;
       try {
         const op = Object.freeze({ ...input });
@@ -135,6 +135,7 @@ export function githubQuestions(
         check(
           !state.assigned && state.state === "open" && state.updatedAt === at,
         );
+        if (recheck) await recheck();
         const result = await githubJson(
           send,
           "/issues/" + q.issue + "/comments",

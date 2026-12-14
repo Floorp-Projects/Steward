@@ -204,7 +204,7 @@ export function knowledgeDelivery(
   }
   return {
     lookup,
-    async apply(key, input) {
+    async apply(key, input, recheck) {
       const op = { ...input };
       if (ledger.get(key)) {
         const known = await lookup(key, op);
@@ -230,6 +230,7 @@ export function knowledgeDelivery(
           prior,
           expectedBodyHash: digestOf(write.expected),
         };
+        if (recheck) await recheck();
         ensure(
           approved(ledger, op, context).digest === preview.digest &&
             canWrite({ ...op }, !prior) === true,

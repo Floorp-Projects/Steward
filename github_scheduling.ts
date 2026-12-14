@@ -1,5 +1,6 @@
 import { IssueReadError, readIssue, readOpenIssues } from "./github_reader.ts";
 import type { Queue } from "./queue.ts";
+import { type OpeningReader, verifyOpening } from "./github_content.ts";
 import { StartUnconfirmed, type Worker } from "./worker.ts";
 
 type Input = { request: typeof fetch; signal: AbortSignal };
@@ -33,7 +34,8 @@ const issueRetryMs = 60_000;
 export async function startVerified(
   q: Queue,
   worker: Worker,
-  { signal, request, quotaAvailable }: Input & {
+  { signal, request, quotaAvailable, readOpening }: Input & {
+    readOpening?: OpeningReader;
     quotaAvailable: () => boolean;
   },
 ) {
@@ -56,6 +58,14 @@ export async function startVerified(
       current.updatedAt !== candidate.updatedAt
     ) {
       // Older imports with no verified baseline must be reviewed once.
+      return q.deferClaim(candidate, current)
+        ? { state: "held" } as const
+        : { state: "stale" } as const;
+    }
+    const proof = q.openingProof(candidate.issue);
+    if (proof && !await verifyOpening(q, proof, readOpening, signal)) {
+      if (signal.aborted) return { state: "aborted" } as const;
+      if (q.github.get(candidate.issue)) return { state: "held" } as const;
       return q.deferClaim(candidate, current)
         ? { state: "held" } as const
         : { state: "stale" } as const;

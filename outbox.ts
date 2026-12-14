@@ -21,13 +21,20 @@ export interface AsyncAdapter {
   // Read only. "absent" requires proof that the previous attempt cannot commit.
   lookup(key: string, op: Operation): Lookup | Promise<Lookup>;
   // Atomically apply once. Throw NotSent only for a definitive rejection.
-  apply(key: string, op: Operation): string | Promise<string>;
+  apply(
+    key: string,
+    op: Operation,
+    recheck?: () => Promise<void>,
+  ): string | Promise<string>;
 }
 export interface Adapter extends AsyncAdapter {
   lookup(key: string, op: Operation): Lookup;
   apply(key: string, op: Operation): string;
 }
 export class NotSent extends Error {}
+// No dispatch was attempted. Restore this try and retire the temporary
+// generation so that a concurrent lookup cannot apply to a later attempt.
+export class BeforeDispatch extends NotSent {}
 type Route = (op: Readonly<Operation>) => AsyncAdapter | undefined;
 
 function operationKey(op: Operation) {
@@ -327,7 +334,14 @@ export class Outbox {
         },
         failed: (error: unknown) => {
           // A failed lookup is never evidence of non-delivery.
-          if (!lookup && error instanceof NotSent) this.rejected(op);
+          if (!lookup && error instanceof BeforeDispatch) {
+            this.db.prepare(
+              `UPDATE operations SET tries=tries-1,generation=generation+1,
+              error=CASE WHEN tries=1 THEN NULL ELSE 'not sent' END
+              WHERE id=? AND tries=? AND generation=? AND receipt IS NULL
+              AND error='delivery uncertain'`,
+            ).run(op.id, op.tries, op.generation);
+          } else if (!lookup && error instanceof NotSent) this.rejected(op);
         },
       } as const;
     }

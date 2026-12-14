@@ -357,10 +357,10 @@ export function githubPullRequests(
       }
       return { kind: "unknown" };
     },
-    async apply(key, input) {
+    async apply(key, input, recheck) {
       if (!proposal(input)) {
         if (!other) throw new NotSent("Draft route required");
-        return await other.apply(key, input);
+        return await other.apply(key, input, recheck);
       }
       const op = Object.freeze({ ...input });
       let dispatched = false;
@@ -428,6 +428,7 @@ export function githubPullRequests(
         const found = await find(guarded, draft, botId);
         const receipt = await match(draft, found);
         if (receipt) return receipt;
+        if (recheck) await recheck();
         const { title, body, head, base } = draft;
         let result: unknown;
         if (found) {

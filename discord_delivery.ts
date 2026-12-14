@@ -257,10 +257,10 @@ export function discordDelivery(
   }
   return {
     lookup,
-    async apply(key, input) {
+    async apply(key, input, recheck) {
       if (input.target !== "discord") {
         if (!other) throw new NotSent("Discord route required");
-        return await other.apply(key, input);
+        return await other.apply(key, input, recheck);
       }
       const op = { ...input };
       if (store.get(key)) {
@@ -287,6 +287,7 @@ export function discordDelivery(
         check(bot?.id === t.accountId && bot.bot === true && current());
         path = "/channels/" + t.threadId;
         const channel = await json(request, path);
+        if (recheck) await recheck();
         check(
           channel?.id === t.threadId && channel.parent_id === t.channelId &&
             channel.guild_id === t.guildId &&

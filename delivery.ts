@@ -1,5 +1,7 @@
 import type { AsyncAdapter, Operation } from "./outbox.ts";
 import type { Queue } from "./queue.ts";
+import { BeforeDispatch, NotSent } from "./outbox.ts";
+import { type OpeningReader, verifyOpening } from "./github_content.ts";
 
 export type DispatchCheck = (op: Readonly<Operation>) => boolean;
 export type Routes = {
@@ -22,6 +24,7 @@ export async function deliverConfigured(
   q: Queue,
   configure: (check: DispatchCheck) => Routes,
   signal: AbortSignal,
+  readOpening?: OpeningReader,
 ) {
   const version = q.modeRevision();
   const stopped = () =>
@@ -39,19 +42,50 @@ export async function deliverConfigured(
         return;
       }
     }
-    switch (op.target) {
-      case "jira":
-        return routes.tracking;
-      case "confluence":
-        return op.event === "knowledge" ? routes.knowledge : routes.tracking;
-      case "github":
-        return op.event === "qa"
-          ? routes.proposal
-          : op.event === "reporter"
-          ? routes.question
-          : routes.githubIssue;
-      case "discord":
-        return routes.discord;
-    }
+    const route = () => {
+      switch (op.target) {
+        case "jira":
+          return routes.tracking;
+        case "confluence":
+          return op.event === "knowledge" ? routes.knowledge : routes.tracking;
+        case "github":
+          return op.event === "qa"
+            ? routes.proposal
+            : op.event === "reporter"
+            ? routes.question
+            : routes.githubIssue;
+        case "discord":
+          return routes.discord;
+      }
+    };
+    const adapter = route();
+    if (!adapter || op.uncertain) return adapter;
+    const proof = q.openingProof(op.issue);
+    if (!proof) return adapter;
+    if (!readOpening) return;
+    return {
+      lookup: (key, input) => adapter.lookup(key, input),
+      async apply(key, input) {
+        let withheld = false;
+        const recheck = async () => {
+          if (
+            stopped() || !await verifyOpening(q, proof, readOpening, signal) ||
+            stopped()
+          ) {
+            withheld = true;
+            throw new BeforeDispatch("Opening could not be verified");
+          }
+        };
+        // Reject before any remote preparation, including custom adapters.
+        // Built-in writers repeat the check after asynchronous preparation.
+        await recheck();
+        try {
+          return await adapter.apply(key, input, recheck);
+        } catch (error) {
+          if (withheld && error instanceof NotSent) throw new BeforeDispatch();
+          throw error;
+        }
+      },
+    };
   }, routes.featurePages);
 }

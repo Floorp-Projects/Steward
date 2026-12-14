@@ -32,6 +32,7 @@ type Outcome =
   | "observation-unavailable"
   | "supervision-failed";
 type MonitorOptions = {
+  readOpening?: import("./github_content.ts").OpeningReader;
   intervalMs: number;
   observationMs: number;
   observe: Observation;
@@ -97,6 +98,7 @@ export async function monitorVerified(
       if (signal.aborted) return;
       clearTimeout(timeout);
       const state = await supervisor.tickVerified(observation, {
+        readOpening: options.readOpening,
         request,
         quotaAvailable,
         signal,

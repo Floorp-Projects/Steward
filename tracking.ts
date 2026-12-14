@@ -212,7 +212,7 @@ export function trackingAdapter(
 
   return {
     lookup,
-    async apply(key, input) {
+    async apply(key, input, recheck) {
       const op = { ...input };
       if (ledger.get(key)) {
         const known = await lookup(key, op);
@@ -288,6 +288,7 @@ export function trackingAdapter(
           expectedBodyHash: await hash(write.expected),
           investigation,
         };
+        if (recheck) await recheck();
         if (investigation) {
           ensure(
             approvedInvestigation(op, policy).digest === investigation.digest,
