@@ -662,6 +662,22 @@ Deno.test("返信予約の障害は同じ案件だけを保留し、後続ペー
       remote.posts.length === 1 && q.outbox.pending("discord")[0].uncertain,
     );
     options.respond = true;
+    const inventory = {
+      ...fixture.legacy,
+      threads: [...Array.from({ length: 101 }, (_, i) => 3000 + i), 5000].map(
+        (issue) => ({
+          ...fixture.legacy.threads[1],
+          issue,
+          thread: "thread-" + issue,
+        }),
+      ),
+    };
+    check(
+      inbox.delivery.threads.import(inventory, structuredClone(inventory)).ok,
+    );
+    for (const t of inventory.threads) {
+      check(inbox.delivery.threads.switchOwner(t.issue, "legacy", 0));
+    }
     const stage = (id: number, job: number) => {
       const n = { ...initial, messageId: String(id) };
       check(inbox.claim(n, job) && inbox.begin(n));
@@ -701,3 +717,32 @@ Deno.test("返信予約の障害は同じ案件だけを保留し、後続ペー
     );
     check(ids.join() === "2000,4000");
   }));
+
+Deno.test("指示の実行と切り戻しを別接続で排他し、停止後は照合まで担当を維持", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let s = setup(path);
+  const peer = new DatabaseSync(path);
+  try {
+    const other = new DiscordInbox(peer), threads = other.delivery.threads;
+    const stale = { ...initial, messageId: "405" };
+    check(s.inbox.claim(stale, issue));
+    check(s.inbox.claim(initial, issue) && s.inbox.begin(initial));
+    check(!threads.switchOwner(issue, "steward", 1));
+    s.close();
+    s = setup(path);
+    check(!threads.switchOwner(issue, "steward", 1));
+    check(s.inbox.outcome(initial) === "unconfirmed");
+    check(!s.inbox.begin(initial));
+    check(other.finish(initial, "unconfirmed"));
+    check(threads.switchOwner(issue, "steward", 1));
+    check(!s.inbox.begin(stale));
+    check(threads.switchOwner(issue, "legacy", 2));
+    check(!s.inbox.begin(stale));
+    check(!s.inbox.claim(initial, issue));
+  } finally {
+    peer.close();
+    s.close();
+    Deno.removeSync(path);
+  }
+});

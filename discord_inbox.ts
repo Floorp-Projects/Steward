@@ -33,6 +33,12 @@ export class DiscordInbox {
       CREATE TABLE IF NOT EXISTS discord_staged_cursor(
         id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL);
       INSERT OR IGNORE INTO discord_staged_cursor VALUES(1,0);
+      CREATE INDEX IF NOT EXISTS discord_applying ON discord_incoming(issue)
+        WHERE outcome='applying';
+      CREATE TRIGGER IF NOT EXISTS discord_command_busy BEFORE UPDATE OF owner ON legacy
+      WHEN NEW.owner<>OLD.owner AND EXISTS(
+        SELECT 1 FROM discord_incoming WHERE issue=OLD.issue AND outcome='applying')
+      BEGIN SELECT RAISE(IGNORE); END;
       CREATE INDEX IF NOT EXISTS discord_questions ON discord_incoming(issue,generation)
         WHERE outcome='clarify';
     `);
@@ -96,9 +102,16 @@ export class DiscordInbox {
         return "unconfirmed";
     }
   }
+  // The owner check and the durable applying marker must share a write lock.
+  // An interrupted command stays fenced until its process has stopped and
+  // its outcome has been reconciled. The emergency room has no issue.
   begin(n: Envelope) {
     return !!this.db.prepare(`UPDATE discord_incoming SET outcome='applying'
-      WHERE message=? AND account=? AND guild=? AND channel=? AND generation=? AND outcome='checking'`)
+      WHERE message=? AND account=? AND guild=? AND channel=? AND generation=? AND outcome='checking'
+      AND (issue IS NULL OR EXISTS (
+        SELECT 1 FROM legacy l JOIN handoffs h USING(issue)
+        WHERE l.issue=discord_incoming.issue AND l.owner='steward'
+          AND h.generation=discord_incoming.generation))`)
       .run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation)
       .changes;
   }
