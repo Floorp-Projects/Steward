@@ -1,4 +1,3 @@
-import { exerciseCommand } from "./testing/reply_recovery.ts";
 import { control } from "./controls.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { DatabaseSync } from "node:sqlite";

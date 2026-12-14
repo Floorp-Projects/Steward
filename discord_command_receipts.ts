@@ -92,3 +92,42 @@ export function storedReceipt(row: Record<string, unknown>) {
     ),
   };
 }
+// The caller owns a detached inbox or has confirmed all receivers stopped.
+// Never run an input, reserve a reply, or change the posting owner here.
+export function recoverCommandDecisions(
+  db: DatabaseSync,
+  read: (receipt: CommandReceipt) => ReturnType<typeof readDecision>,
+) {
+  const counts = { accepted: 0, denied: 0, held: 0 };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const changes = () =>
+      Number(db.prepare("SELECT total_changes() AS total").get()!.total);
+    const before = changes();
+    const rows = db.prepare(`SELECT i.*,a.attempt FROM discord_incoming i
+     LEFT JOIN discord_attempts a USING(message) WHERE outcome='applying'`)
+      .all();
+    const finish = db.prepare(
+      "UPDATE discord_incoming SET outcome=? WHERE message=? AND outcome='applying'",
+    );
+    for (const row of rows) {
+      const saved = storedReceipt(row);
+      const result = saved && read(saved.receipt);
+      if (!result) {
+        counts.held++;
+        continue;
+      }
+      if (finish.run(result, row.message).changes !== 1) {
+        throw Error("Decision changed");
+      }
+      counts[result]++;
+    }
+    if (changes() - before !== counts.accepted + counts.denied) {
+      throw Error("Unexpected recovery write");
+    }
+    db.exec("COMMIT");
+    return counts;
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
+  }
+}

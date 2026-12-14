@@ -1,0 +1,123 @@
+import data from "./legacy.synthetic.json" with { type: "json" };
+import { DatabaseSync } from "node:sqlite";
+import { Queue } from "./queue.ts";
+import { DiscordInbox } from "./discord_inbox.ts";
+import { control } from "./controls.ts";
+import { snapshotDigest } from "./snapshot.ts";
+import { prepareDiscordRecovery } from "./discord_recovery.ts";
+function check(value: unknown): asserts value {
+  if (!value) throw Error("Unverified Discord recovery");
+}
+
+for (const variant of ["shared", "split", "missing", "trigger", "digest"]) {
+  Deno.test(
+    "隔離コピーで確定した指示の結果だけを反映し入力と監査を保持 " + variant,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const dir = Deno.makeTempDirSync({ dir: ".test" });
+      const queue = dir + "/queue",
+        delivery = variant === "shared" ? queue : dir + "/delivery";
+      try {
+        const q = new Queue(queue), d = new DatabaseSync(delivery);
+        try {
+          const inbox = new DiscordInbox(d);
+          check(inbox.delivery.threads.import(data.legacy, data.candidate).ok);
+          for (const messageId of ["101", "102"]) {
+            const n = {
+              messageId,
+              accountId: "11",
+              guildId: "22",
+              channelId: "77",
+              generation: 3,
+            };
+            check(inbox.claim(n));
+            const receipt = inbox.startCommand(n);
+            check(receipt);
+            if (variant === "missing" && messageId === "102") continue;
+            const allow = messageId === "101";
+            check(
+              control(
+                q,
+                "supervised",
+                { id: "discord/55", grants: allow ? ["emergency"] : [] },
+                { action: "emergency" },
+                messageId,
+                undefined,
+                undefined,
+                receipt,
+              ) === allow,
+            );
+          }
+          if (variant === "trigger") {
+            d.exec(`CREATE TABLE side_effect(counter INTEGER);
+        CREATE TRIGGER extra AFTER UPDATE ON discord_incoming BEGIN INSERT INTO side_effect VALUES(1);END;`);
+          }
+        } finally {
+          d.close();
+          q.close();
+        }
+        const before = snapshotDigest(queue),
+          original = snapshotDigest(delivery);
+        const count = () => Array.from(Deno.readDirSync(dir)).length;
+        const inputs = count();
+        const result = await prepareDiscordRecovery({
+          path: queue,
+          digest: before,
+        }, {
+          path: delivery,
+          digest: variant === "digest" ? "sha256:" + "0".repeat(64) : original,
+        }, dir);
+        check(
+          before === snapshotDigest(queue) &&
+            original === snapshotDigest(delivery),
+        );
+        if (variant !== "shared" && variant !== "split") {
+          check(result === null && count() === inputs);
+          return;
+        }
+        check(
+          result && !result.releaseAllowed &&
+            result.combined === (variant === "shared") &&
+            result.accepted === 1 && result.denied === 1 && result.held === 0,
+        );
+        const path = dir + "/" + result.file;
+        check(snapshotDigest(path) === result.digest);
+        const candidate = new DatabaseSync(path, { readOnly: true });
+        try {
+          const rows = candidate.prepare(
+            "SELECT outcome FROM discord_incoming ORDER BY message",
+          ).all();
+          check(rows[0].outcome === "accepted" && rows[1].outcome === "denied");
+          if (result.combined) {
+            check(
+              candidate.prepare("SELECT count(*) AS n FROM audit").get()?.n ===
+                2,
+            );
+            check(
+              candidate.prepare("SELECT mode FROM settings").get()?.mode ===
+                "emergency",
+            );
+          }
+        } finally {
+          candidate.close();
+        }
+        check(
+          await prepareDiscordRecovery(
+            {
+              path: result.combined ? path : queue,
+              digest: result.combined ? result.digest : before,
+            },
+            { path, digest: result.digest },
+            dir,
+          ) === null,
+        );
+        check(count() === inputs + 1);
+      } finally {
+        for (const entry of Deno.readDirSync(dir)) {
+          if (entry.isFile) Deno.removeSync(dir + "/" + entry.name);
+        }
+        Deno.removeSync(dir);
+      }
+    },
+  );
+}

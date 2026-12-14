@@ -1,0 +1,111 @@
+import { DatabaseSync } from "node:sqlite";
+import { type Copy, snapshotDigest, verified } from "./snapshot.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
+import {
+  readDecision,
+  recoverCommandDecisions,
+} from "./discord_command_receipts.ts";
+
+function clone(source: string, output: Deno.FsFile) {
+  using input = Deno.openSync(source, { read: true });
+  const buffer = new Uint8Array(65536);
+  for (let n = input.readSync(buffer); n !== null; n = input.readSync(buffer)) {
+    let offset = 0;
+    while (offset < n) {
+      const written = output.writeSync(buffer.subarray(offset, n));
+      if (!written) throw Error("Incomplete snapshot");
+      offset += written;
+    }
+  }
+  output.syncSync();
+}
+
+// Build a new operator-review copy only. Neither the detached input pair nor
+// any running queue is initialized, migrated or opened for writes.
+export async function prepareDiscordRecovery(
+  queue: Copy,
+  delivery: Copy,
+  directory: string,
+) {
+  let partial: string | undefined;
+  try {
+    const state = await inspectDiscord(queue, delivery);
+    const inbox = state?.inbox;
+    if (
+      !inbox || !inbox.applying || inbox.applying !== inbox.commands.recoverable
+    ) return null;
+    const file = "candidate-" + crypto.randomUUID() + ".sqlite";
+    const path = directory + "/" + file;
+    {
+      using output = Deno.openSync(path, {
+        createNew: true,
+        write: true,
+        mode: 0o600,
+      });
+      partial = path;
+      clone(delivery.path, output);
+    }
+    if (snapshotDigest(path) !== delivery.digest) return null;
+    const q = new DatabaseSync(queue.path, { readOnly: true });
+    let counts;
+    try {
+      if (!verified(q)) return null;
+      const db = new DatabaseSync(path);
+      try {
+        counts = recoverCommandDecisions(
+          db,
+          (receipt) => readDecision(q, receipt),
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      q.close();
+    }
+    if (counts.held || counts.accepted + counts.denied !== inbox.applying) {
+      return null;
+    }
+    const candidate = { path, digest: snapshotDigest(path) };
+    const combined = queue.digest === delivery.digest;
+    const result = await inspectDiscord(
+      combined ? candidate : queue,
+      candidate,
+    );
+    if (
+      !result?.inbox || result.inbox.applying !== 0 ||
+      result.inbox.commands.verified !== inbox.commands.verified ||
+      snapshotDigest(queue.path) !== queue.digest ||
+      snapshotDigest(delivery.path) !== delivery.digest
+    ) return null;
+    partial = undefined;
+    return {
+      file,
+      digest: candidate.digest,
+      combined,
+      ...counts,
+      releaseAllowed: false as const,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (partial) {
+      try {
+        Deno.removeSync(partial);
+      } catch { /* A failed run never certifies a file. */ }
+    }
+  }
+}
+if (import.meta.main) {
+  const [path, digest, delivery, hash, directory] = Deno.args;
+  const report = Deno.args.length === 5
+    ? await prepareDiscordRecovery({ path, digest }, {
+      path: delivery,
+      digest: hash,
+    }, directory)
+    : null;
+  if (report) console.log(JSON.stringify(report));
+  else {
+    console.error("No verified recovery candidate. Keep delivery stopped.");
+    Deno.exitCode = 1;
+  }
+}

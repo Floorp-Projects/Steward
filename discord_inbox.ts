@@ -1,4 +1,7 @@
-import { commandReceipt, storedReceipt } from "./discord_command_receipts.ts";
+import {
+  commandReceipt,
+  recoverCommandDecisions,
+} from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   DiscordDeliveryStore,
@@ -136,26 +139,10 @@ export class DiscordInbox {
   // Offline recovery only. The receiver must have exited. Never infer the
   // absence of a command from a missing receipt or the current queue state.
   recoverDecisions(q: Queue) {
-    const counts = { accepted: 0, denied: 0, held: 0 };
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const rows = this.db.prepare(`SELECT i.*,a.attempt FROM discord_incoming i
-        LEFT JOIN discord_attempts a USING(message) WHERE outcome='applying'`)
-        .all();
-      for (const row of rows) {
-        const saved = storedReceipt(row);
-        const result = saved && q.discordDecision(saved.receipt);
-        if (!saved || !result || !this.finish(saved.notice, result)) {
-          counts.held++;
-          continue;
-        }
-        counts[result]++;
-      }
-      this.db.exec("COMMIT");
-      return counts;
-    } finally {
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
-    }
+    return recoverCommandDecisions(
+      this.db,
+      (receipt) => q.discordDecision(receipt),
+    );
   }
   finish(
     n: Envelope,
