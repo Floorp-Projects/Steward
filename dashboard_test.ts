@@ -1,3 +1,4 @@
+import { exerciseHistory } from "./dashboard_scale.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
@@ -278,4 +279,24 @@ Deno.test("監査理由を既存DBで移行し、同じ操作の再送・停止�
     q.close();
     Deno.removeSync(file);
   }
+});
+Deno.test("全期間の集計はページ境界に依存せず、履歴は直前の25件を順番通り保持", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    for (let i = 0; i < 55; i++) q.rank(1, i % 2, "synthetic", "human");
+    const history = snapshot(q, admin).history;
+    eq(history.length, 56);
+    for (const n of [0, 1, 24, 25, 26, 49, 50, 51, 55]) {
+      const page = snapshot(q, admin, undefined, {
+        historyBefore: history[n].id,
+      });
+      const ids = history.slice(0, n).slice(-25).map((h) => h.id);
+      eq(page.history.map((h) => h.id).join(), ids.join());
+      eq(page.historyNext, n > 25 ? ids[0] : null);
+    }
+  } finally {
+    q.close();
+  }
+  exerciseHistory(100000);
 });

@@ -299,12 +299,26 @@ function readSnapshot(
     ],
   }));
   const visible = new Set(jobs.map((j) => j.issue));
-  const events = q.dashboardEvents();
   const limit = 25;
-  const filtered = page?.historyBefore
-    ? events.filter((e) => e.id < page.historyBefore!)
-    : events;
-  const rows = page ? filtered.slice(-limit) : filtered;
+  // Feed lifetime metrics every visible event. Keep only the requested page
+  // in a circular buffer, including when the cursor points far into the past.
+  const buffer: { id: number; issue: number; ts: string; event: string }[] = [];
+  let seen = 0;
+  function* scan() {
+    for (const row of q.dashboardEvents()) {
+      if (!page?.historyBefore || row.id < page.historyBefore) {
+        buffer[page ? seen % limit : seen] = row;
+        seen++;
+      }
+      yield row;
+    }
+  }
+  const metrics = queueMetrics(jobs, scan());
+  const more = !!page && seen > limit;
+  const offset = seen % limit;
+  const rows = more
+    ? buffer.slice(offset).concat(buffer.slice(0, offset))
+    : buffer;
   const decisions = page && user.grants.includes("decision")
     ? q.outcomes.subjects(
       rows.filter((r) =>
@@ -348,12 +362,12 @@ function readSnapshot(
     investigations: tracking
       ? approvalCounts(q, user.id, tracking, "confluence")
       : undefined,
-    metrics: queueMetrics(jobs, events),
+    metrics,
     outcomes: report(q, page?.period),
     pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
     history,
-    historyNext: rows.length < filtered.length ? rows[0].id : null,
+    historyNext: more ? rows[0].id : null,
     auditNext: auditPage.length < auditRows.length
       ? Number(auditPage[0].id)
       : null,

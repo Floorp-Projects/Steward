@@ -39,7 +39,7 @@ export function metrics(q: Queue, now = new Date()) {
 
 export function queueMetrics(
   jobs: readonly Pick<Job, "issue" | "backlog" | "stage">[],
-  events: readonly Record<string, unknown>[],
+  events: Iterable<Record<string, unknown>>,
   now = new Date(),
 ) {
   const until = Math.floor(now.getTime() / 1000);

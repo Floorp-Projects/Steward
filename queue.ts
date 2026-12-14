@@ -1253,13 +1253,13 @@ export class Queue {
        FROM history h JOIN jobs j ON j.issue=h.issue
        LEFT JOIN github_intake i ON i.issue=j.issue
        WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1 ORDER BY h.id`,
-    ).all() as unknown as {
+    ).iterate() as Iterable<{
       id: number;
       issue: number;
       ts: string;
       event: string;
       detail: string | null;
-    }[];
+    }>;
   }
   occupied() {
     return !!this.db.prepare("SELECT 1 FROM jobs WHERE stage='working'").get();
