@@ -335,6 +335,30 @@ Deno.test("正式判定の目録から共有原本を一度だけ取り込み、
     eq(result?.originFiles, 1);
     eq(result?.files, 1);
     eq(result?.releaseAllowed, false);
+    for (
+      const sql of [
+        "UPDATE github_artifact_origins SET workflow=99",
+        "DELETE FROM github_artifact_origins",
+        "DROP TABLE github_artifact_origins",
+      ]
+    ) {
+      Deno.copyFileSync(path, copy);
+      const db = new DatabaseSync(copy);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+      eq(
+        inspectArchivedArtifacts(
+          { path: copy, digest: snapshotDigest(copy) },
+          issue,
+          event,
+          directory,
+        ),
+        null,
+      );
+    }
   } finally {
     q.close();
     removeIfPresent(path);

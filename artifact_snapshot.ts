@@ -1,3 +1,4 @@
+import { artifactOrigins } from "./artifact_origins.ts";
 import { DatabaseSync } from "node:sqlite";
 import { type Plan, type Report, verifiedArtifacts } from "./actions.ts";
 import { visible } from "./outcome_evidence.ts";
@@ -69,10 +70,10 @@ export function inspectArchivedArtifacts(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_artifact_origins'",
         ).get()
       ) {
-        const rows = db.prepare(
-          `SELECT * FROM github_artifact_origins WHERE artifact IN
-          (SELECT value FROM json_each(?))`,
-        ).all(JSON.stringify([...files.keys()]));
+        const { rows, digest } = artifactOrigins(db, files.keys());
+        if (
+          result.originDigest !== undefined && result.originDigest !== digest
+        ) return null;
         let scope: string | undefined;
         for (const row of rows) {
           const id = Number(row.artifact);
@@ -93,7 +94,7 @@ export function inspectArchivedArtifacts(
           origins.set(id, Number(row.bytes));
         }
         if (origins.size && origins.size !== files.size) return null;
-      }
+      } else if (result.originDigest !== undefined) return null;
       for (const [id, digest] of files) {
         if (
           origins.has(id) &&

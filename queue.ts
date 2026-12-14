@@ -1,3 +1,4 @@
+import { resultOriginDigest } from "./artifact_origins.ts";
 import { managedPublication } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
 import {
@@ -2562,9 +2563,12 @@ export class Queue {
       const waitReason = r.mode !== "enforce"
         ? r.mode
         : r.holdReason ?? "verification incomplete";
+      const originDigest = resultOriginDigest(this.db, r.evidence);
+      const detail = (stage: Stage) =>
+        JSON.stringify({ stage, ...r, originDigest });
       if (
         job.reason === waitReason &&
-        previous?.detail === JSON.stringify({ stage: "qa", ...r })
+        previous?.detail === detail("qa")
       ) {
         return "ignored";
       }
@@ -2614,7 +2618,7 @@ export class Queue {
             issue,
           );
       }
-      this.log(issue, "result", JSON.stringify({ stage, ...r }));
+      this.log(issue, "result", detail(stage));
       return stage;
     });
   }
