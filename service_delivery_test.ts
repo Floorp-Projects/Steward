@@ -44,7 +44,7 @@ function eq(actual: unknown, expected: unknown) {
     throw Error("Expected " + expected + " got " + actual);
   }
 }
-async function start(q: Queue) {
+async function signedDelivery() {
   const key = await crypto.subtle.generateKey(
     { name: "HMAC", hash: "SHA-256" },
     false,
@@ -55,17 +55,24 @@ async function start(q: Queue) {
   );
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
     .toHex();
-  const result = await receiver(q, key, 7)(
-    new Request("http://localhost/hooks/github", {
-      method: "POST",
-      body,
-      headers: {
-        "x-github-event": "issues",
-        "x-github-delivery": "synthetic-08",
-        "x-hub-signature-256": "sha256=" + sig,
-      },
-    }),
-  );
+  return (q: Queue, delivery = "synthetic-08") =>
+    receiver(q, key, 7)(
+      new Request("http://localhost/hooks/github", {
+        method: "POST",
+        body,
+        headers: {
+          "x-github-event": "issues",
+          "x-github-delivery": delivery,
+          "x-hub-signature-256": "sha256=" + sig,
+        },
+      }),
+    );
+}
+async function start(
+  q: Queue,
+  deliver?: Awaited<ReturnType<typeof signedDelivery>>,
+) {
+  const result = await (deliver ?? await signedDelivery())(q);
   eq(result.status, 202);
   eq(q.github.approvedVersion(issue), null);
   eq(
@@ -117,7 +124,7 @@ function config(
   };
 }
 
-Deno.test("受入08（合成）署名受付・着手照合から相互参照・既存スレッド・PRまで、各応答喪失時は再起動後も一度だけ", async () => {
+Deno.test("受入01・08（合成）再配達と署名受付・着手照合から相互参照・既存スレッド・PRまで、各応答喪失時は再起動後も一度だけ", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
   const cloud = new TrackingFixture(issue, "https://synthetic.atlassian.net"),
@@ -211,7 +218,23 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
   try {
     const { q, store } = db;
     eq(store.threads.import(data.legacy, data.candidate).ok, true);
-    const { worker, job } = await start(q);
+    const deliver = await signedDelivery();
+    const { worker, job } = await start(q, deliver);
+    const replay = async () => {
+      const snapshot = () =>
+        JSON.stringify([
+          db.q.list(),
+          db.q.github.get(issue),
+          db.q.outbox.pending(),
+          db.store.threads.get(issue),
+        ]);
+      const before = snapshot();
+      eq((await deliver(db.q)).status, 204);
+      eq((await deliver(db.q, "synthetic-01-retry")).status, 204);
+      eq(db.q.list().length, 1);
+      eq(snapshot(), before);
+      eq(db.store.threads.get(issue)?.thread, target.thread);
+    };
     eq(
       recordBaseline(q, job, {
         os: "Windows",
@@ -279,6 +302,7 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     eq(writes, 0);
     eq(store.threads.switchOwner(issue, "legacy", 0), true);
     restart();
+    await replay();
     cloud.lose = false;
     discord.loseReply = true;
     approved = null;
@@ -323,6 +347,7 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     eq((await counts(true)).waiting, 0);
     eq((await counts(true)).mismatch, 0);
     restart();
+    await replay();
     discord.loseReply = false;
     await pass();
     eq(cloud.pageIds.length, 1);
@@ -388,6 +413,14 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     await deliverServices(db.q, reconciliation, signal);
     eq(db.q.outbox.pending().length, 0);
     await pass();
+    const beforeWrites = cloud.writes.length;
+    restart();
+    await replay();
+    await pass();
+    eq(db.q.outbox.pending().length, 0);
+    eq(cloud.writes.length, beforeWrites);
+    eq(cloud.tasks.length, 1);
+    eq(cloud.pageIds.length, 1);
     eq(writes, 1);
     eq(discord.posts.length, 3);
     eq(
