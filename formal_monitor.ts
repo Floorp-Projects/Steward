@@ -145,8 +145,11 @@ export async function reviewFormalPage(
     if (stopped()) break;
     const issue = Number(row.issue);
     cursor = issue;
-    const job = q.get(issue),
-      pr = q.dashboardPublications(issue)[0]?.publication;
+    const { job, pr, revision } = q.readView(() => ({
+      job: q.get(issue),
+      pr: q.dashboardPublications(issue)[0]?.publication,
+      revision: q.revision(issue),
+    }));
     if (
       !job?.sha || job.attempt !== row.attempt || job.sha !== row.sha ||
       !["qa", "review"].includes(job.stage) || q.github.restricted(issue)
@@ -155,7 +158,16 @@ export async function reviewFormalPage(
       continue;
     }
     if (typeof pr !== "number" || !Number.isSafeInteger(pr) || pr < 1) {
-      counts.unavailable++;
+      if (
+        job.stage === "review" && job.expected && q.invalidateFormalReview(
+          issue,
+          job.expected,
+          revision,
+          modeRevision,
+          "formal evidence unavailable",
+        )
+      ) counts.invalidated++;
+      else counts.unavailable++;
       continue;
     }
     const result = await inspect(

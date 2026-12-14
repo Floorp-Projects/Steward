@@ -831,3 +831,33 @@ Deno.test("正式巡回は受領した PR に固定。判定撤回と欠測時�
     q.close();
   }
 });
+
+Deno.test("以前の合格だけでは専用 PR の受領欠落を補えず、レビュー依頼を撤回する", async () => {
+  const f = setup();
+  try {
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    eq(await f.assess(), "review");
+    const notices = () =>
+      f.q.outbox.pending().filter((o) =>
+        o.event === "result" && o.target === "discord"
+      ).length;
+    eq(notices(), 1);
+    const options = { inputs: f.source, timeoutMs: 500, limit: 1 };
+    const result = await reviewFormalPage(f.q, options, f.stop.signal);
+    eq(result.invalidated, 1);
+    eq(f.q.get(issue)?.stage, "qa");
+    eq(notices(), 0);
+    eq(result.next, issue);
+    const end = await reviewFormalPage(
+      f.q,
+      { ...options, after: result.next! },
+      f.stop.signal,
+    );
+    eq(end.next, null);
+    eq((await reviewFormalPage(f.q, options, f.stop.signal)).unavailable, 1);
+    eq(notices(), 0);
+  } finally {
+    f.q.close();
+  }
+});
