@@ -159,6 +159,8 @@ queue.observations.begin("jira", 60000, now - 80000);
 const discord = queue.observations.begin("discord", 60000, now - 120000);
 queue.observations.finish(discord, "unavailable", now - 110000);
 queue.observations.stop(discord, now - 100000);
+const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
+queue.observations.finish(incoming, "unconfirmed", now - 1000);
 const handle = dashboardServer({
   knowledge,
   contractScope,

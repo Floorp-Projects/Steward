@@ -46,6 +46,24 @@ export class DiscordDeliveryStore {
         SELECT 1 FROM discord_posts WHERE issue=OLD.issue AND dispatching=1)
       BEGIN SELECT RAISE(IGNORE); END;`);
   }
+  // Read-only, including during emergency mode. No command or reply is
+  // retried here. A send-only registry has no intake observations.
+  inboxState() {
+    if (
+      !this.db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_incoming'",
+      ).get()
+    ) return;
+    const row = this.db.prepare(`SELECT CASE
+       WHEN EXISTS(SELECT 1 FROM discord_incoming WHERE outcome IN ('checking','applying','unconfirmed') AND outcome='unconfirmed') THEN 2
+       WHEN EXISTS(SELECT 1 FROM discord_incoming WHERE outcome IN ('checking','applying','unconfirmed')) THEN 1 ELSE 0 END AS state`)
+      .get();
+    return row?.state === 2
+      ? "unconfirmed" as const
+      : row?.state === 1
+      ? "waiting" as const
+      : "idle" as const;
+  }
   // Inspect the durable registry even when replies are disabled or the
   // queue was restored from an earlier backup. Never flush on this path.
   waiting() {

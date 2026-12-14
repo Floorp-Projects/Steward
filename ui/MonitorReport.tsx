@@ -9,6 +9,7 @@ const labels: Record<MonitorKey, string> = {
   aging: "滞留の確認",
   github: "GitHub 配信",
   discord: "Discord 配信",
+  discordInbox: "Discord 受信台帳",
   jira: "Jira 配信",
   confluence: "Confluence 配信",
 };
@@ -17,6 +18,7 @@ const results: Record<MonitorResult, string> = {
   waiting: "確認待ちあり",
   processed: "処理あり",
   unavailable: "巡回エラー",
+  unconfirmed: "受信結果が未確認",
   suspended: "運転設定により休止",
 };
 const phases: Record<MonitorRow["phase"], string> = {
@@ -32,14 +34,21 @@ function stamp(ms: number) {
   const iso = new Date(ms).toISOString();
   return <time dateTime={iso}>{iso.slice(0, 19).replace("T", " ")}</time>;
 }
-function problem(row: MonitorRow) {
+function phaseProblem(row: MonitorRow) {
   return row.phase === "overdue" || row.phase === "unknown" ||
-    row.phase === "stopped" ||
-    ("result" in row && row.result === "unavailable");
+    row.phase === "stopped";
+}
+function resultProblem(row: MonitorRow) {
+  return "result" in row &&
+    (row.result === "unavailable" || row.result === "unconfirmed");
 }
 export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   if (!rows) return <p className="notice">巡回記録を取得できません。</p>;
-  const warnings = rows.filter(problem).length;
+  const warnings =
+    rows.filter((r) => phaseProblem(r) || resultProblem(r)).length;
+  const unresolved = rows.some((r) =>
+    r.key === "discordInbox" && "result" in r && r.result === "unconfirmed"
+  );
   const missing = rows.filter((r) => r.phase === "unobserved").length;
   const unfinished = rows.filter((r) => r.phase === "unfinished").length;
   return (
@@ -50,6 +59,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           要確認 {warnings} 件
         </span>{" "}
         <span className="monitor-counts">
+          {unresolved && (
+            <span className="attention">Discord 受信結果が未確認</span>
+          )}
           <span>終了未確認 {unfinished} 件</span>
           <span>記録なし {missing} 件</span>
         </span>
@@ -66,14 +78,27 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           <li key={r.key}>
             <div>
               <strong>{labels[r.key]}</strong>
-              <b className={problem(r) ? "attention" : ""}>{phases[r.phase]}</b>
+              <b className={phaseProblem(r) ? "attention" : ""}>
+                {phases[r.phase]}
+              </b>
             </div>
             {"started" in r && (
               <>
                 <div>
                   <span>最終結果</span>
-                  <span>{r.result ? results[r.result] : "未確定"}</span>
+                  <span className={resultProblem(r) ? "attention" : ""}>
+                    {r.result === "idle" && r.key === "discordInbox"
+                      ? "未確認の受信なし"
+                      : r.result
+                      ? results[r.result]
+                      : "未確定"}
+                  </span>
                 </div>
+                {r.key === "discordInbox" && r.result === "unconfirmed" && (
+                  <p className="attention">
+                    指示を再送せず、現在の運転状態と操作履歴を照合してください。
+                  </p>
+                )}
                 {r.lastAt !== null && (
                   <div>
                     <span>結果の記録</span>

@@ -38,6 +38,8 @@ export class DiscordInbox {
       CREATE TABLE IF NOT EXISTS discord_staged_cursor(
         id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL);
       INSERT OR IGNORE INTO discord_staged_cursor VALUES(1,0);
+      CREATE INDEX IF NOT EXISTS discord_unresolved ON discord_incoming(outcome)
+        WHERE outcome IN ('checking','applying','unconfirmed');
       CREATE INDEX IF NOT EXISTS discord_applying ON discord_incoming(issue)
         WHERE outcome='applying';
       CREATE TRIGGER IF NOT EXISTS discord_command_busy BEFORE UPDATE OF owner ON legacy

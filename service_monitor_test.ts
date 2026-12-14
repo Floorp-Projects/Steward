@@ -598,3 +598,61 @@ Deno.test("監視記録は他接続の書込終了を待たず、同じ接続の
     Deno.removeSync(path);
   }
 });
+Deno.test("緊急停止中も受信台帳の確認中と結果不明を区別し、再起動後に操作や通信を再生しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue();
+  let db = new DatabaseSync(path);
+  let inbox = new DiscordInbox(db);
+  let calls = 0;
+  const n = {
+    messageId: "891",
+    accountId: target.accountId,
+    guildId: target.guildId,
+    channelId: "77",
+    generation: 1,
+  };
+  const report = async () => {
+    await once(q, {
+      delivery: {
+        intervalMs: 200,
+        config: {
+          discord: {
+            store: inbox.delivery,
+            reviewed: () => null,
+            request: () => {
+              calls++;
+              throw Error("Unexpected transport");
+            },
+          },
+        },
+      },
+    });
+    const rows = q.observations.report()!;
+    eq(observed(rows.find((r) => r.key === "discord")!).result, "suspended");
+    return observed(rows.find((r) => r.key === "discordInbox")!).result;
+  };
+  try {
+    q.requestMode("emergency");
+    eq(await report(), "idle");
+    eq(inbox.claim(n), true);
+    eq(await report(), "waiting");
+    eq(inbox.finish(n, "unconfirmed"), true);
+    eq(inbox.claim({ ...n, messageId: "892" }), true);
+    db.close();
+    db = new DatabaseSync(path);
+    inbox = new DiscordInbox(db);
+    eq(await report(), "unconfirmed");
+    eq(inbox.outcome(n), "unconfirmed");
+    inbox.withdraw(n);
+    eq(await report(), "waiting");
+    inbox.withdraw({ ...n, messageId: "892" });
+    eq(await report(), "idle");
+    eq(calls, 0);
+    eq(q.mode(), "emergency");
+  } finally {
+    q.close();
+    db.close();
+    Deno.removeSync(path);
+  }
+});

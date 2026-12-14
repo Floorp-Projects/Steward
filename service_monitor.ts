@@ -179,8 +179,25 @@ export async function monitorServices(
       let reporting = false;
       const key = service === "delivery" ? target! : service;
       const watch = q.observations.watch(key, intervalMs);
+      const inboxStore = target === "discord"
+        ? delivery?.config.discord?.store
+        : undefined;
+      const intake = inboxStore
+        ? q.observations.watch("discordInbox", intervalMs)
+        : undefined;
       try {
         while (!signal.aborted) {
+          if (inboxStore && intake) {
+            let result:
+              | "unavailable"
+              | ReturnType<typeof inboxStore.inboxState>;
+            try {
+              result = inboxStore.inboxState();
+            } catch {
+              result = "unavailable";
+            }
+            if (result) intake.start()(result);
+          }
           const finish = watch.start();
           let suspended = false;
           let state: Status["state"] = "waiting";
@@ -216,6 +233,7 @@ export async function monitorServices(
           });
         }
       } finally {
+        intake?.stop();
         watch.stop();
       }
     }),

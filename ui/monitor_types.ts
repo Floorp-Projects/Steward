@@ -7,6 +7,7 @@ export const monitorKeys = [
   "aging",
   "github",
   "discord",
+  "discordInbox",
   "jira",
   "confluence",
 ] as const;
@@ -15,6 +16,7 @@ export const monitorResults = [
   "waiting",
   "processed",
   "unavailable",
+  "unconfirmed",
   "suspended",
 ] as const;
 export type MonitorResult = typeof monitorResults[number];

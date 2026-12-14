@@ -72,16 +72,19 @@ def exercise(browser, base, width):
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
-        expect(toggle).to_contain_text("要確認 2 件")
+        expect(toggle).to_contain_text("要確認 3 件")
         expect(toggle).to_contain_text("終了未確認 1 件")
         expect(toggle).to_contain_text("記録なし 6 件")
+        expect(toggle.get_by_text("Discord 受信結果が未確認")).to_be_visible()
+        assert toggle.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(10)
+        expect(monitors.get_by_role("listitem")).to_have_count(11)
         for service, phase, result in (
             ("作業監視", "次回待ち", "今回の処理なし"),
             ("既存案件の取込", "次回予定超過", "処理あり"),
             ("Discord 配信", "監視終了", "巡回エラー"),
+            ("Discord 受信台帳", "次回待ち", "受信結果が未確認"),
             ("Jira 配信", "終了未確認", "確認待ちあり"),
         ):
             item = monitors.get_by_role("listitem").filter(has_text=service)
@@ -89,6 +92,7 @@ def exercise(browser, base, width):
             expect(item).to_contain_text(result)
             expect(item.locator("time")).to_have_count(2)
         expect(monitors.get_by_role("listitem").filter(has_text="正式 QA")).to_contain_text("記録なし")
+        expect(monitors.get_by_text(re.compile("指示を再送せず"))).to_be_visible()
         assert monitors.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         toggle.press("Space")
         expect(monitors.locator("ul")).not_to_be_visible()
