@@ -18,6 +18,9 @@ queue.resolve(900001, queue.revision(900001), {
   tracker: 900002,
 }, "ja");
 queue.reopen(900001, "synthetic", "recheck");
+if (!queue.deferIssueRead(queue.claimCandidate()!, 404, Date.now() + 3600000)) {
+  throw Error("Expected recheck");
+}
 const worker = new Worker(queue, new MockGVisor());
 let nonce = "";
 const handle = workspaceDashboard({

@@ -673,22 +673,32 @@ export class Queue {
     const rows = this.db.prepare(
       `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,
+         CASE WHEN retry.retry_at>? THEN retry.retry_at END AS retryAt,
+         (j.stage='queued' AND EXISTS(SELECT 1 FROM operations o
+           WHERE o.issue=j.issue AND o.target='github' AND o.event='reopened'
+           AND o.receipt IS NULL AND o.withdrawn=0)) AS reopening,
          (j.stage='working' AND stop.issue IS NOT NULL) AS stopping,
          coalesce(j.manual,j.priority) AS priority,j.attempt,j.failures,j.hold,j.backlog,
          json_group_array(s.role ORDER BY s.rowid) FILTER (WHERE s.role IS NOT NULL) AS roles
        FROM jobs j LEFT JOIN github_intake i ON i.issue=j.issue
          LEFT JOIN revisions r ON r.issue=j.issue
+         LEFT JOIN github_rechecks retry ON retry.issue=j.issue AND j.stage='queued'
+            AND retry.github_revision=coalesce(i.revision,0)
          LEFT JOIN stops stop ON stop.issue=j.issue AND stop.attempt=j.attempt
          LEFT JOIN sessions s ON s.issue=j.issue AND s.attempt=j.attempt
        WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1
          GROUP BY j.seq ORDER BY
            CASE j.stage WHEN 'working' THEN 0 WHEN 'queued' THEN 1 WHEN 'closed' THEN 3 ELSE 2 END,
+           reopening,retryAt IS NOT NULL,coalesce(retry.yielded,0),
+           CASE WHEN retry.yielded=1 THEN retry.retry_at END,
            CASE WHEN j.stage='queued' AND j.manual IS NULL THEN j.backlog ELSE 0 END,
            CASE WHEN j.stage='queued' THEN coalesce(j.manual,j.priority) END, j.seq`,
-    ).all();
+    ).all(Date.now());
     return rows.map((row) => ({
       issue: Number(row.issue),
       revision: Number(row.revision),
+      retryAt: row.retryAt === null ? null : Number(row.retryAt),
+      reopening: Boolean(row.reopening),
       stage: row.stage as Stage,
       stopping: Boolean(row.stopping),
       priority: Number(row.priority),

@@ -529,3 +529,9 @@ time {
   flex: none;
   accent-color: #087569;
 }
+.retry-at {
+  display: block;
+  white-space: normal;
+  font-size: 12px;
+  max-width: 14ch;
+}

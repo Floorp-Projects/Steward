@@ -15,10 +15,17 @@ def exercise(browser, base, width):
         viewport={"width": width, "height": 900},
         service_workers="block",
     )
-    context.route(
-        "**/*",
-        lambda r: r.continue_() if r.request.url.startswith(base + "/") else r.abort(),
-    )
+    faults = []
+
+    def dispatch(route):
+        req = route.request
+        if not req.url.startswith(base + "/"):
+            return route.abort()
+        if req.url == base + "/api" and req.method == "POST" and faults:
+            return faults.pop(0)(route)
+        return route.continue_()
+
+    context.route("**/*", dispatch)
     page = context.new_page()
     errors, commands = [], []
     page.on("pageerror", lambda _: errors.append("page error"))
@@ -34,6 +41,8 @@ def exercise(browser, base, width):
         login.click()
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
         expect(page.get_by_text("閲覧できる調査記録の掲載状況")).to_be_visible()
+        expect(page.get_by_text("再照合待ち", exact=True)).to_be_visible()
+        expect(page.get_by_text(re.compile("UTC 以降"))).to_be_visible()
         page.get_by_role("button", name="月別集計を開く").click()
         expect(page.get_by_text("対象なし", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="翌月")).to_be_disabled()
@@ -53,14 +62,14 @@ def exercise(browser, base, width):
         expect(page.get_by_role("button", name=re.compile("緊急停止"))).to_be_disabled()
         pause = page.get_by_role("button", name=re.compile("一時停止"))
         # Reject only the attempted command. A read must re-evaluate current grants.
-        page.route("**/api", lambda r: r.fulfill(status=403), times=1)
+        faults.append(lambda r: r.fulfill(status=403))
         pause.click()
         expect(page.get_by_text(re.compile("操作が拒否されました"))).to_be_visible()
         expect(page.get_by_role("button", name="ログアウト")).to_be_visible()
         assert len(commands) == 1
         # First interruption never reaches the server. The emergency path is
         # exercised separately. No earlier ID may starve the next receipt.
-        page.route("**/api", lambda r: r.abort(), times=1)
+        faults.append(lambda r: r.abort())
         pause.click()
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
         refresh.click()
@@ -70,7 +79,7 @@ def exercise(browser, base, width):
             assert route.fetch().status == 200
             route.abort()
 
-        page.route("**/api", drop_after_commit, times=1)
+        faults.append(drop_after_commit)
         pause.click()
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
         page.reload()
@@ -94,7 +103,7 @@ def exercise(browser, base, width):
         expect(login).to_be_visible()
         page.reload()
         expect(login).to_be_visible()
-        assert not errors
+        assert not errors and not faults
     finally:
         context.close()
 

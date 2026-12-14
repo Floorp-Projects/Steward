@@ -414,6 +414,10 @@ for (const status of [404, 410]) {
         const w = new Worker(q, host);
         eq(q.rank(1, 0, "priority", "human"), true);
         eq(q.claimCandidate()?.issue, 2);
+        const jobs = q.dashboardJobs();
+        eq(jobs[0].issue, 2);
+        eq(jobs[0].retryAt, null);
+        eq(jobs[1].retryAt, "retryAt" in retry ? retry.retryAt : undefined);
         eq(
           (await startVerified(q, w, { ...options, request: reply(item(1)) }))
             .state,
@@ -438,6 +442,7 @@ for (const status of [404, 410]) {
         );
         eq(q.claimCandidate(), null);
         eq(expire(path, 1), status);
+        eq(q.dashboardJobs().find((j) => j.issue === 1)?.retryAt, null);
         eq(w.start(), null);
         const changed = await startVerified(q, w, {
           ...options,

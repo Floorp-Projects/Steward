@@ -89,6 +89,8 @@ type State = summary.Summary & {
     roles: string[];
     links: { kind: keyof typeof referenceNames; href: string }[];
     stopping: boolean;
+    retryAt: number | null;
+    reopening: boolean;
   }[];
   historyNext: number | null;
   auditNext: number | null;
@@ -358,7 +360,9 @@ function App() {
               </p>
             )}
             {!grants.some((g) =>
-              ["pause", "resume", "emergency", "priority"].includes(g)
+              ["pause", "resume", "emergency", "priority", "decision"].includes(
+                g,
+              )
             ) && <p className="notice">閲覧専用です。</p>}
             <section>
               <div className="metrics">
@@ -421,9 +425,21 @@ function App() {
                               : "orange"}
                           >
                             {name(
-                              j.stopping ? "stopping" : j.hold ?? j.stage,
+                              j.stopping
+                                ? "stopping"
+                                : j.reopening
+                                ? "再開の受領待ち"
+                                : j.retryAt
+                                ? "再照合待ち"
+                                : j.hold ?? j.stage,
                             )}
                           </Badge>
+                          {!!j.retryAt && (
+                            <time className="retry-at">
+                              {new Date(j.retryAt).toISOString().slice(5, 19)
+                                .replace("T", " ")} UTC 以降
+                            </time>
+                          )}
                         </td>
                         <td data-label="セッション">
                           {j.roles.map(name).join(" · ") || "—"}
