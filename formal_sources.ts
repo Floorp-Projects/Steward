@@ -1,3 +1,4 @@
+import { type ActorDirectory, actorIndex } from "./formal_actors.ts";
 import {
   type Archive,
   type Plan,
@@ -84,6 +85,8 @@ export interface SchedulingInputs {
   ): Promise<{ complete: boolean; executions: Execution[] }>;
 }
 export interface FormalInputs extends SchedulingInputs {
+  // Omit only for sources already using one canonical actor namespace.
+  actors?(issue: number, signal: AbortSignal): Promise<ActorDirectory | null>;
   verification(
     issue: number,
     signal: AbortSignal,
@@ -630,8 +633,27 @@ export function formalSources(
   signal: AbortSignal,
   target?: FormalTarget,
 ): FormalSources {
+  const actors = source.actors?.bind(source);
+  let actorDeadline = Infinity;
   async function collect() {
     const input = requireQA(await readPlan(q, issue, source, signal, target));
+    const directory = actors
+      ? await actorIndex(
+        issue,
+        await readBounded(source, signal, (s) => actors(issue, s)),
+      )
+      : undefined;
+    if (directory) {
+      const { change } = input;
+      change.implementers = change.implementers.map((handle) =>
+        directory.resolve("implementer", handle)
+      );
+      change.actorDirectoryDigest = directory.digest;
+      actorDeadline = Math.min(
+        actorDeadline,
+        performance.now() + directory.expires - Date.now(),
+      );
+    } else ensure(input.change.actorDirectoryDigest === undefined);
     const entries = await artifacts(input, source, signal);
     const qa: FormalFacts["qa"] = {
       repo: REPO,
@@ -641,7 +663,7 @@ export function formalSources(
       conclusion: input.conclusion,
       artifacts: entries,
     };
-    return { ...input, qa };
+    return { ...input, qa, directory };
   }
   let pending: ReturnType<typeof collect> | undefined;
   let snapshot: Awaited<ReturnType<typeof collect>> | undefined;
@@ -657,12 +679,14 @@ export function formalSources(
   }
   return {
     signal,
-    expiresAt: target?.expiresAt,
+    get expiresAt() {
+      return Math.min(target?.expiresAt ?? Infinity, actorDeadline);
+    },
     change: async (id) => structuredClone((await read(id)).change),
     latestQA: async (id) => structuredClone((await read(id)).qa),
     requiredChecks: async (id) => structuredClone((await read(id)).checks),
     async verification(id) {
-      const [{ d }, v] = await Promise.all([
+      const [{ d, directory }, v] = await Promise.all([
         read(id),
         readBounded(source, signal, (s) => source.verification(id, s)).then(
           (value) => structuredClone(value),
@@ -673,13 +697,20 @@ export function formalSources(
         !d.criteria.every((c, i) => c.caseIndex === v.criteria[i].caseIndex) ||
         d.regression.caseIndex !== v.regression.caseIndex
       ) return null;
+      if (directory) v.actor = directory.resolve("verification", v.actor);
       return v;
     },
-    review(id) {
+    async review(id) {
       ensure(id === issue);
-      return readBounded(source, signal, (s) => source.review(id, s)).then(
-        (value) => structuredClone(value),
-      );
+      const decision = readBounded(source, signal, (s) => source.review(id, s))
+        .then(
+          (value) => structuredClone(value),
+        );
+      if (!actors) return decision;
+      const [{ directory }, v] = await Promise.all([read(id), decision]);
+      ensure(directory);
+      if (v) v.actor = directory.resolve("review", v.actor);
+      return v;
     },
     async archive(id) {
       const current = snapshot;

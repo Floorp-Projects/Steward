@@ -45,7 +45,7 @@ const digest =
   "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const artifact = { id: 9, digest, version: "fixture-1", build: "11" };
 
-function setup(q = new Queue()) {
+function setup(q = new Queue(), actors?: FormalInputs["actors"]) {
   q.receive(opened(issue));
   const job = q.claim()!;
   eq(
@@ -128,6 +128,7 @@ function setup(q = new Queue()) {
   };
   const reads = { runs: 0, originals: 0, index: 0 };
   const source: FormalInputs = {
+    actors,
     caseFile: (ref) =>
       Promise.resolve({ ...ref, bytes: new TextEncoder().encode("abc") }),
     pullState: () =>
@@ -1392,5 +1393,114 @@ Deno.test("回帰試験が指定した原本とケースの原本が別なら、
     eq(q.outbox.pending("discord").some((o) => o.event === "result"), false);
   } finally {
     q.close();
+  }
+});
+
+Deno.test("正式QAは別サービスの役割別IDを本人に照合し、別名での自己承認や照合不能を保留", async () => {
+  for (
+    const fault of [
+      "ok",
+      "review",
+      "verification",
+      "missing",
+      "duplicate",
+      "expired",
+      "wrong",
+      "unavailable",
+      "changed",
+    ]
+  ) {
+    const directory: import("./formal_actors.ts").ActorDirectory = {
+      issue,
+      revision: "r1",
+      expiresAt: Date.now() + 60000,
+      bindings: [
+        { role: "implementer", handle: "author", actor: "builder-1" },
+        { role: "verification", handle: "verifier", actor: "human-2" },
+        { role: "review", handle: "reviewer", actor: "human-2" },
+      ],
+    };
+    if (fault === "review" || fault === "verification") {
+      directory.bindings.find((b) => b.role === fault)!.actor = "builder-1";
+    }
+    const f = setup(new Queue(), () => Promise.resolve(directory));
+    try {
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      if (fault === "missing") directory.bindings.pop();
+      if (fault === "duplicate") {
+        directory.bindings.push({ ...directory.bindings[2], actor: "other" });
+      }
+      if (fault === "expired") directory.expiresAt = Date.now() - 1;
+      if (fault === "wrong") directory.issue++;
+      if (fault === "unavailable") directory.bindings = [];
+      if (fault === "changed") directory.bindings[2].actor = "human-3";
+      if (fault !== "ok") {
+        eq(await f.assess(), "qa");
+        eq(f.q.reviewProof(issue), undefined);
+        continue;
+      }
+      directory.bindings.reverse();
+      eq(await f.assess(), "review");
+      const proof = f.q.reviewProof(issue)!.provenance;
+      eq(proof.verifier, "human-2");
+      eq(proof.reviewer, "human-2");
+      eq(JSON.stringify(proof).includes('"author"'), false);
+      eq(await sameFormalReview(f.q, issue, f.sources), true);
+      directory.revision = "r2";
+      eq(await sameFormalReview(f.q, issue, f.sources), false);
+    } finally {
+      f.q.close();
+    }
+  }
+});
+
+Deno.test("正式QAは原本取得中の名寄せ変更と再起動後の台帳撤去で旧承認を再利用しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const directory: import("./formal_actors.ts").ActorDirectory = {
+    issue,
+    revision: "approved",
+    expiresAt: Date.now() + 60000,
+    bindings: [
+      { role: "implementer", handle: "author", actor: "author" },
+      { role: "verification", handle: "verifier", actor: "verifier" },
+      { role: "review", handle: "reviewer", actor: "reviewer" },
+    ],
+  };
+  try {
+    const f = setup(q, () => Promise.resolve(directory));
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    const original = f.source.original;
+    f.source.original = (...args) => {
+      directory.bindings[2].actor = "author";
+      return original(...args);
+    };
+    const before = q.revision(issue);
+    eq(await f.assess(), "ignored");
+    eq(q.revision(issue), before);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.reviewProof(issue), undefined);
+    f.source.original = original;
+    directory.bindings[2].actor = "reviewer";
+    eq(await f.assess(), "review");
+    q.close();
+    q = new Queue(path);
+    const same = (source: FormalInputs) =>
+      sameFormalReview(
+        q,
+        issue,
+        formalSources(q, issue, source, f.stop.signal),
+      );
+    eq(await same(f.source), true);
+    eq(await same({ ...f.source, actors: undefined }), false);
+    eq(await same({ ...f.source, actors: () => Promise.resolve(null) }), false);
+    directory.bindings[2].actor = "author";
+    eq(await same(f.source), false);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
   }
 });

@@ -14,6 +14,7 @@ type Change = {
   base: string;
   diffDigest: string;
   implementers: string[];
+  actorDirectoryDigest?: string;
 };
 type Execution = {
   repo: string;
