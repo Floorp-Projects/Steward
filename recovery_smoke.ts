@@ -1,3 +1,4 @@
+import { earlyLost, exerciseEarly } from "./testing/early_recovery.ts";
 import {
   exerciseReassessment,
   exerciseSweep,
@@ -56,6 +57,7 @@ async function child(step: string, id: string) {
   if (step === "command") {
     return await exerciseCommand(local + "-command", remote + "-command", true);
   }
+  if (step === "early") return await exerciseEarly(local + "-early", true);
   if (step === "proposal") {
     return await exerciseReassessment(local + "-proposal", true);
   }
@@ -219,6 +221,8 @@ async function exercise() {
     await run("command", commandLost);
     await recoverCommandCopy(local + "-command", remote + "-command");
     await exerciseCommand(local + "-command", remote + "-command", false);
+    await run("early", earlyLost);
+    await exerciseEarly(local + "-early", false);
     await run("proposal", proposalLost);
     await exerciseReassessment(local + "-proposal", false);
     await run("sweep", pageLost);
@@ -359,6 +363,7 @@ async function exercise() {
     removeExercise(local + "-command");
     removeExercise(remote + "-command");
     removeExercise(local + "-proposal-reviews");
+    removeExercise(local + "-early");
     removeExercise(local + "-proposal");
     removeExercise(local + "-sweep");
     removeExercise(local + "-live");
@@ -368,7 +373,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: reassessment and backlog replay after cursor loss, manager crash after creation and during measurement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: early signed comment before closure, reassessment and backlog replay after cursor loss, manager crash after creation and during measurement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

@@ -26,14 +26,17 @@ export function eq(actual: unknown, expected: unknown) {
     throw Error("Expected " + expected + " got " + actual);
   }
 }
-export async function signedDelivery() {
+export async function signedDelivery(
+  event: "issues" | "issue_comment" = "issues",
+  payload: object = { ...opened(issue), issue: state },
+) {
   const key = await crypto.subtle.generateKey(
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
   );
   const body = new TextEncoder().encode(
-    JSON.stringify({ ...opened(issue), installation: { id: 7 }, issue: state }),
+    JSON.stringify({ ...payload, installation: { id: 7 } }),
   );
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
     .toHex();
@@ -43,7 +46,7 @@ export async function signedDelivery() {
         method: "POST",
         body,
         headers: {
-          "x-github-event": "issues",
+          "x-github-event": event,
           "x-github-delivery": delivery,
           "x-hub-signature-256": "sha256=" + sig,
         },
