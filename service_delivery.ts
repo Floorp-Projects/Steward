@@ -1,3 +1,8 @@
+import {
+  replyCurrent,
+  type ReplyPolicy,
+  verifyReply,
+} from "./discord_intake.ts";
 import { approvedPriority } from "./tracking_priority.ts";
 import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
 import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
@@ -44,9 +49,13 @@ type GitHub =
     >;
   };
 type Discord =
-  & Omit<Parameters<typeof discordDelivery>[1], "canPublish" | "verifyReview">
+  & Omit<
+    Parameters<typeof discordDelivery>[1],
+    "canPublish" | "verifyReview" | "verifyReply"
+  >
   & {
     store: DiscordDeliveryStore;
+    replies?: ReplyPolicy;
   };
 export type Services = {
   formal?: FormalInputs;
@@ -122,6 +131,19 @@ export async function deliverServices(
         ) return false;
       }
       const t = discord?.reviewed(op.id);
+      if (op.event === "reply") {
+        const policy = discord?.replies;
+        if (
+          !policy || !t || policy.inbox.delivery !== discord.store ||
+          !policy.inputs.respond
+        ) return false;
+        if (!replyCurrent(q, op, t, policy)) {
+          if (t.issue === op.issue && discord.store.matches(t, true)) {
+            q.outbox.withdrawReply(op);
+          }
+          return false;
+        }
+      }
       return !!(discord && t && op.issue === t.issue &&
         discord.store.matches(t, true));
     }
@@ -191,6 +213,10 @@ export async function deliverServices(
           ? discordDelivery(discord.store, {
             ...discord,
             canPublish,
+            verifyReply: (op, t) =>
+              discord.replies
+                ? verifyReply(q, op, t, discord.replies, signal)
+                : Promise.resolve(false),
             verifyReview: (op) =>
               formal
                 ? confirmReviewNotice(q, op.issue, op.payload, formal, signal)

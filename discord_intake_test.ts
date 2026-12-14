@@ -1,3 +1,5 @@
+import { deliverServices } from "./service_delivery.ts";
+import { DiscordFixture } from "./testing/services.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened, sample } from "./demo.ts";
 import {
@@ -439,3 +441,103 @@ Deno.test("照合や実行の途中で停止しても未確認の指示を再起
     Deno.removeSync(path);
   }
 });
+
+for (
+  const variant of [
+    "status",
+    "clarify",
+    "attachments",
+    "edited",
+    "removed",
+    "revoked",
+    "changed",
+    "rollback",
+  ]
+) {
+  Deno.test(
+    "既存スレッドに元の投稿を参照して一度だけ返信 " + variant,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const file = Deno.makeTempFileSync({ dir: ".test" });
+      let s = setup(file);
+      const remote = new DiscordFixture();
+      const deliver = () =>
+        deliverServices(
+          s.q,
+          {
+            discord: {
+              store: s.inbox.delivery,
+              reviewed: () => target,
+              request: (r) => remote.request(r),
+              replies: { inbox: s.inbox, inputs: s.options },
+            },
+          },
+          new AbortController().signal,
+          "discord",
+        );
+      try {
+        await deliver();
+        const before = remote.posts.length;
+        s.options.respond = true;
+        const n = { messageId: "999" };
+        const text = variant === "clarify"
+          ? "private-clarification"
+          : variant === "attachments"
+          ? "private-caption"
+          : "/status";
+        if (variant === "attachments") {
+          s.fake.message.attachments = [{ id: "411" }, { id: "412" }];
+        }
+        const result = await s.send(text, n);
+        check(result.kind === "status" || result.kind === "clarify");
+        const pending = () =>
+          s.q.outbox.pending("discord").filter((o) => o.event === "reply");
+        check(
+          pending().length === 1 && !pending()[0].payload.includes("private"),
+        );
+        check((await s.send(text, n)).kind === "duplicate");
+        if (variant === "edited") {
+          remote.duringChannel = () => {
+            s.fake.message.edited_timestamp = "2026-01-01T00:00:00Z";
+          };
+        }
+        if (variant === "removed") await s.send("", { ...n, event: "delete" });
+        if (variant === "revoked") s.directory.users.clear();
+        if (variant === "changed") s.q.rank(issue, 1, "changed", "human");
+        if (variant === "rollback") {
+          check(s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+        }
+        remote.loseReply = true;
+        await deliver();
+        if (
+          ["edited", "removed", "revoked", "changed", "rollback"].includes(
+            variant,
+          )
+        ) {
+          check(remote.posts.length === before);
+          return;
+        }
+        check(remote.posts.length === before + 1 && pending()[0].uncertain);
+        const posted = remote.posts.at(-1)!;
+        check(
+          posted.message_reference?.message_id === "999" &&
+            posted.content.includes(result.text),
+        );
+        check(!JSON.stringify(posted).includes("private"));
+        s.close();
+        s = setup(file);
+        check(s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+        const row = remote.rows.at(-1)!;
+        row.message_reference = { message_id: "998" };
+        await deliver();
+        check(pending()[0].uncertain);
+        row.message_reference = { message_id: "999" };
+        await deliver();
+        check(!pending().length && remote.posts.length === before + 1);
+      } finally {
+        s.close();
+        Deno.removeSync(file);
+      }
+    },
+  );
+}

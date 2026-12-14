@@ -155,6 +155,7 @@ export class DiscordFixture {
     content: string;
     nonce: string;
     enforce_nonce: boolean;
+    message_reference?: { message_id: string; fail_if_not_exists: boolean };
     allowed_mentions: unknown;
   }[] = [];
   rows: {
@@ -162,6 +163,7 @@ export class DiscordFixture {
     content: string;
     channel_id: string;
     type: number;
+    message_reference?: { message_id: string };
     author: { id: string; bot: boolean };
   }[] = [];
   bot = { id: target.accountId, bot: true };
@@ -187,7 +189,8 @@ export class DiscordFixture {
       this.duringPost();
       const row = {
         id: String(100 + this.rows.length),
-        type: 0,
+        type: body.message_reference ? 19 : 0,
+        message_reference: body.message_reference,
         content: body.content,
         channel_id: "44",
         author: this.bot,

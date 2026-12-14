@@ -66,7 +66,7 @@ export class DiscordInbox {
       VALUES(?,?,?,?,?,'withdrawn')
       ON CONFLICT(message) DO UPDATE SET outcome='withdrawn',attachments=NULL
       WHERE account=excluded.account AND guild=excluded.guild AND channel=excluded.channel
-        AND outcome IN ('checking','clarify','unconfirmed')
+        AND outcome IN ('checking','clarify','status','unconfirmed')
     `,
     ).run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation);
   }

@@ -31,6 +31,24 @@ const stageNames: Record<Stage, string> = {
   review: "レビュー待ち",
   closed: "完了",
 };
+export const prompts = {
+  operation:
+    "どの操作ですか？ 状況確認は「状況を教えて」、優先度の変更は「優先度 #番号 0〜4」と指定してください。",
+  refresh: "最新の状況を確認してから、その状況に対して操作を指定してください。",
+  attachments:
+    "添付を含む依頼です。どの内容を調査するか教えてください。操作は実行していません。",
+} as const;
+export function statusText(q: Queue, threads: LegacyStore, issue: number) {
+  const job = q.get(issue), thread = threads.get(issue);
+  if (!job || job.hold === "security" || q.github.get(issue) || !thread) return;
+  const requests = thread.requests.filter((r) => r.state === "pending").length;
+  const replies = thread.replies.filter((r) => r.state === "pending").length;
+  const stage = job.stage === "working" && q.stopPlan(job)
+    ? "終了確認中"
+    : stageNames[job.stage];
+  return stage + "。添付 " + thread.reports.length + " 件、未処理の依頼 " +
+    requests + " 件、未処理の返信 " + replies + " 件。";
+}
 const denied = { kind: "denied" } as const;
 const accepted = { kind: "accepted" } as const;
 
@@ -80,8 +98,7 @@ export function discordThread(
     if (c.revision === undefined && user.grants.includes(action)) {
       return {
         kind: "clarify",
-        text:
-          "最新の状況を確認してから、その状況に対して操作を指定してください。",
+        text: prompts.refresh,
       } as const;
     }
     const request = {
@@ -97,8 +114,7 @@ export function discordThread(
     if (!user.grants.length) return denied;
     return {
       kind: "clarify",
-      text:
-        "どの操作ですか？ 状況確認は「状況を教えて」、優先度の変更は「優先度 #番号 0〜4」と指定してください。",
+      text: prompts.operation,
     } as const;
   }
   if ("issue" in command && command.issue !== c.issue) return denied;
@@ -113,15 +129,9 @@ export function discordThread(
     )
   ) return denied;
   if (command.action !== "view") return accepted;
-  const requests = thread.requests.filter((r) => r.state === "pending").length;
-  const replies = thread.replies.filter((r) => r.state === "pending").length;
   return {
     kind: "status",
     revision: q.revision(c.issue),
-    text: `${
-      job.stage === "working" && q.stopPlan(job)
-        ? "終了確認中"
-        : stageNames[job.stage]
-    }。添付 ${thread.reports.length} 件、未処理の依頼 ${requests} 件、未処理の返信 ${replies} 件。`,
+    text: statusText(q, threads, c.issue)!,
   } as const;
 }

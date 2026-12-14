@@ -12,6 +12,10 @@ import type {
 } from "./discord_delivery_store.ts";
 
 type Options = {
+  verifyReply?: (
+    op: Readonly<Operation>,
+    target: DiscordTarget,
+  ) => Promise<boolean>;
   verifyReview?: (op: Readonly<Operation>) => Promise<boolean>;
   request: (request: Request) => Promise<Response>;
   reviewed: (operationId: number) => DiscordTarget | null;
@@ -35,6 +39,14 @@ function notice(op: Operation) {
   const { job } = JSON.parse(op.payload);
   check(job?.issue === op.issue && job.hold !== "security");
   switch (op.event) {
+    case "reply": {
+      const { reply } = JSON.parse(op.payload);
+      check(
+        id(reply?.messageId) && typeof reply.answer === "string" &&
+          reply.answer.length > 0 && reply.answer.length < 500,
+      );
+      return reply.answer as string;
+    }
     case "opened":
     case "backlog":
       return job.stage === "queued" ? "着手待ちです。" : null;
@@ -104,7 +116,7 @@ function notice(op: Operation) {
   }
 }
 
-type Message = Intent & { content: string; nonce: string };
+type Message = Intent & { content: string; nonce: string; replyTo?: string };
 function route(t: DiscordTarget | null) {
   return t && JSON.stringify([
     t.issue,
@@ -151,6 +163,9 @@ async function prepare(
   return {
     key,
     serial: op.id,
+    replyTo: op.event === "reply"
+      ? JSON.parse(op.payload).reply.messageId
+      : undefined,
     target: t,
     fingerprint,
     nonce,
@@ -215,8 +230,15 @@ function matches(data: unknown, intent: Message): data is { id: string } {
     webhook_id?: unknown;
     nonce?: unknown;
     type?: number;
+    message_reference?: { message_id?: string; channel_id?: string };
   };
-  return id(m?.id) && m.type === 0 && m.channel_id === intent.target.threadId &&
+  return id(m?.id) &&
+    (intent.replyTo
+      ? (m.type === 19 && m.message_reference?.message_id === intent.replyTo &&
+        (m.message_reference.channel_id === undefined ||
+          m.message_reference.channel_id === intent.target.threadId))
+      : m.type === 0) &&
+    m.channel_id === intent.target.threadId &&
     m.author?.id === intent.target.accountId && m.author.bot === true &&
     m.webhook_id == null && m.content === intent.content &&
     (m.nonce == null || m.nonce === intent.nonce);
@@ -226,7 +248,8 @@ function matches(data: unknown, intent: Message): data is { id: string } {
 // unarchive a thread, replay old replies, or transfer ownership here.
 export function discordDelivery(
   store: DiscordDeliveryStore,
-  { request, reviewed, canPublish, candidate, verifyReview }: Options,
+  { request, reviewed, canPublish, candidate, verifyReview, verifyReply }:
+    Options,
   other?: AsyncAdapter,
 ): AsyncAdapter {
   async function confirm(intent: Message, hint?: string) {
@@ -298,6 +321,9 @@ export function discordDelivery(
         path = "/channels/" + t.threadId;
         const channel = await json(request, path);
         if (recheck) await recheck();
+        if (op.event === "reply") {
+          check(current() && await verifyReply?.({ ...op }, { ...t }) === true);
+        }
         if (op.event === "result") {
           check(current() && await verifyReview?.({ ...op }) === true);
         }
@@ -330,6 +356,9 @@ export function discordDelivery(
       try {
         const result = await json(request, path + "/messages", {
           content: message.content,
+          message_reference: message.replyTo
+            ? { message_id: message.replyTo, fail_if_not_exists: true }
+            : undefined,
           nonce: message.nonce,
           enforce_nonce: true,
           allowed_mentions: { parse: [], replied_user: false },
