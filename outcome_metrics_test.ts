@@ -397,3 +397,31 @@ Deno.test("後から機密に再分類した案件は、確認中から初回返
     f.close();
   }
 });
+
+Deno.test("締め後に判定した再開は月末の未分類を維持し、訂正履歴と最新判断を別に照合", () => {
+  const f = setup();
+  try {
+    f.open(1);
+    const event = f.add(1, 10, "reopened");
+    eq(f.classify(1, event, 1, "other", 90, undefined, 80), false);
+    eq(f.classify(1, event, 1, "other", 75, undefined, 110, "first"), true);
+    eq(f.classify(1, event, 2, "recurrence", 120, 1, 130, "second"), true);
+    f.restart();
+    const month = f.measure();
+    eq(month.reopenReasons.unclassified, 1);
+    eq(month.followUp.reopenReasons.recurrence, 1);
+    eq(month.followUp.reopenReasons.other, 0);
+    const history = f.q.outcomes.history(operator, 1, event);
+    eq(history.length, 2);
+    eq(history[0].actor, "first");
+    eq(history[0].recordedAt, date(110).toISOString());
+    eq(history[1].actor, "second");
+    eq(history[1].previous, 1);
+    eq(
+      f.q.outcomes.history({ ...operator, grants: ["view"] }, 1, event).length,
+      0,
+    );
+  } finally {
+    f.close();
+  }
+});

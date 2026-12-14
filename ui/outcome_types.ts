@@ -1,5 +1,6 @@
 // This is also the server-side projection contract. It contains no case references.
 export type OutcomeReport = {
+  followUp: Pick<OutcomeReport, "reopenReasons" | "regression">;
   start: string;
   until: string;
   current: string;

@@ -1,4 +1,5 @@
 import { Button } from "@chakra-ui/react";
+import { useState } from "react";
 import { duration } from "./summary.ts";
 import type { OutcomeReport } from "./outcome_types.ts";
 
@@ -28,7 +29,11 @@ function Month(
     d.setUTCMonth(d.getUTCMonth() + step);
     change(d.toISOString().slice(0, 7));
   }
-  const { firstResponse: r, reopenReasons: reopen, regression: g } = report;
+  const [latest, showLatest] = useState(false);
+  const r = report.firstResponse;
+  const { reopenReasons: reopen, regression: g } = latest
+    ? report.followUp
+    : report;
   return (
     <>
       <div className="period">
@@ -65,8 +70,17 @@ function Month(
         表示中の月に受け付けた案件、再開した回数、修正をマージした案件をそれぞれ集計します。{active ===
             report.current
           ? "今月は最終更新時点までです。"
-          : "翌月以降の返信や判定は含みません。"}
+          : "初回応答には翌月以降の返信を含みません。"}
       </p>
+      {active !== report.current && (
+        <label className="follow-up">
+          <input
+            type="checkbox"
+            checked={latest}
+            onChange={(e) => showLatest(e.target.checked)}
+          />再開理由と回帰に翌月以降の判定・訂正を含める
+        </label>
+      )}
       <div className="flow">
         <div>
           <h3>GitHub での初回応答</h3>
@@ -157,7 +171,9 @@ export function Outcomes(
           月別集計を取得できません。更新して再確認してください。
         </p>
       )}
-      {data && <Month report={data} busy={busy} change={change} />}
+      {data && (
+        <Month key={data.start} report={data} busy={busy} change={change} />
+      )}
     </section>
   );
 }
