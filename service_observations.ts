@@ -41,7 +41,8 @@ export function tryObservation<T>(db: DatabaseSync, fn: () => T) {
 // The most recent start owns the row. A late result or shutdown in another
 // process cannot finalize it. No actor, case, exception or provider payload.
 export class ServiceObservations {
-  constructor(private db: DatabaseSync) {
+  constructor(private db: DatabaseSync, initialize = true) {
+    if (!initialize) return;
     db.exec(`CREATE TABLE IF NOT EXISTS service_observations(
       service TEXT PRIMARY KEY,cycle TEXT NOT NULL,interval_ms INTEGER NOT NULL,
       started INTEGER NOT NULL,finished INTEGER,stopped INTEGER,
@@ -57,7 +58,8 @@ export class ServiceObservations {
         );
         if (cycle) last = cycle;
         return (result: Result) => {
-          if (cycle) tryObservation(this.db, () => this.finish(cycle, result));
+          return !!cycle &&
+            tryObservation(this.db, () => this.finish(cycle, result)) === true;
         };
       },
       stop: () => {

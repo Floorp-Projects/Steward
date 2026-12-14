@@ -170,10 +170,10 @@ export async function monitorVerified(
     }
   }
 }
-async function repeat(
+export async function repeat(
   intervalMs: number,
   signal: AbortSignal,
-  wait: typeof delay,
+  wait: typeof delay = delay,
   run: () => Promise<void>,
 ) {
   if (
