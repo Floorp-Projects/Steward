@@ -119,6 +119,7 @@ export async function runRoleFlow(
   claim: Job,
   driver: RoleDriver,
 ): Promise<FlowState> {
+  const startedAt = performance.now();
   const job = { ...claim }, generation = key(job);
   const { issue, attempt } = job;
   const { cwd, handoff, reuse } = driver;
@@ -184,10 +185,15 @@ export async function runRoleFlow(
   const cancelled = Promise.withResolvers<null>();
   const abort = () => cancelled.resolve(null);
   if (signal.aborted) return hold("role flow cancelled", "interrupted");
-  const budget = Math.min(timeoutMs, worker.remainingMs(generation));
-  if (!budget) return hold("role deadline exceeded", "interrupted");
-  const expiresAt = performance.now() + budget;
-  const timer = setTimeout(() => deadline.abort(), budget);
+  // The first manager observation and ledger lookup consume the same
+  // elapsed-time budget as the rest of this assignment.
+  const now = performance.now();
+  const expiresAt = Math.min(
+    startedAt + timeoutMs,
+    now + worker.remainingMs(generation),
+  );
+  if (now >= expiresAt) return hold("role flow timed out", "interrupted");
+  const timer = setTimeout(() => deadline.abort(), Math.ceil(expiresAt - now));
   signal.addEventListener("abort", abort, { once: true });
   try {
     for (const role of sequence) {

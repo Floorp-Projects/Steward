@@ -1148,3 +1148,29 @@ for (const phase of ["before-open", "before-prompt", "before-qa"]) {
     },
   );
 }
+
+Deno.test("初回の所有確認に費やした時間も役割全体の期限に含め、期限後は会話を開かない", async () => {
+  const { q, worker, host, job, driver, openedRoles } = setup();
+  const inventory = host.inventory.bind(host);
+  let delayed = false;
+  host.inventory = () => {
+    if (!delayed) {
+      delayed = true;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+    return inventory();
+  };
+  driver.timeoutMs = 60;
+  try {
+    const result = await runRoleFlow(q, worker, job, driver);
+    eq(delayed, true);
+    eq(openedRoles.length, 0);
+    eq(result, "blocked");
+    eq(q.get(7)?.reason, "role flow timed out");
+    eq(q.get(7)?.hold, "interrupted");
+    eq(host.active, undefined);
+    eq(q.roles.observations(job).length, 0);
+  } finally {
+    q.close();
+  }
+});
