@@ -106,6 +106,15 @@ const change = {
   after: "sha256:" + "b".repeat(64),
   expires: Date.now() + 3600000,
 };
+queue.receive(opened(11));
+const qaJob = queue.claim();
+if (qaJob?.issue !== 11) throw Error("Expected QA fixture");
+queue.release(qaJob, "qa-fixture", { stage: "qa", sha: "a".repeat(40) });
+if (
+  !queue.formalWaits.begin(11, queue.modeRevision(), queue.revision(11))(
+    "schedule",
+  )
+) throw Error("Expected QA wait");
 queue.receive(opened(900001));
 queue.resolve(900001, queue.revision(900001), {
   kind: "duplicate",

@@ -672,3 +672,12 @@ time {
   outline: 2px solid #2453a4;
   outline-offset: 3px;
 }
+
+.qa-wait {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 24em;
+  font-size: 13px;
+  line-height: 1.55;
+}

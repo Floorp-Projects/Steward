@@ -1,3 +1,4 @@
+import { type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { MonitorRow } from "./monitor_types.ts";
 import { type Denial, denialReasons } from "./audit.ts";
 import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
@@ -151,6 +152,7 @@ type State = summary.Summary & {
   grants: string[];
   jobs: (DecisionJob & {
     stage: string;
+    qaWait?: QAWait;
     priority: number;
     failures: number;
     roles: string[];
@@ -245,6 +247,21 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
     </section>
   );
 }
+function SessionSummary(
+  { job, stale }: { job: State["jobs"][number]; stale: boolean },
+) {
+  const wait = !stale && job.stage === "qa" && job.qaWait &&
+      Object.hasOwn(qaWaitLabels, job.qaWait)
+    ? qaWaitLabels[job.qaWait]
+    : null;
+  return (
+    <>
+      {job.roles.map(name).join(" · ") || (wait ? null : "—")}
+      {wait && <span className="qa-wait">{wait}</span>}
+    </>
+  );
+}
+
 function countOther(jobs: State["jobs"]) {
   return jobs.filter((j) => j.stage === "blocked" && j.hold !== "spec");
 }
@@ -463,7 +480,7 @@ function App() {
                       {[
                         "課題番号",
                         "ステータス",
-                        "セッション・関連記録",
+                        "セッション・待機理由・関連記録",
                         "試行回数",
                         "失敗 / 上限",
                         "優先度",
@@ -514,8 +531,8 @@ function App() {
                             </time>
                           )}
                         </td>
-                        <td data-label="セッション">
-                          {j.roles.map(name).join(" · ") || "—"}
+                        <td data-label="セッション・待機理由">
+                          <SessionSummary job={j} stale={!!error} />
                           {!error && grants.includes("decision") &&
                             j.proposed !== undefined && (
                             <Suspense fallback="提案を読み込み中…">
