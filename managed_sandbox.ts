@@ -75,6 +75,7 @@ function timely(request: Request, now: number) {
 export function managementHandler(
   manager: WorkspaceManager,
   now = Date.now,
+  sampleCurrent: () => boolean = () => true,
 ): Exchange {
   return (frame, deadline) => {
     try {
@@ -108,7 +109,11 @@ export function managementHandler(
           receipt = manager.retire(gen);
           break;
         case "sample": {
-          const result = manager.sample(gen, m.nonce);
+          const result = manager.sample(
+            gen,
+            m.nonce,
+            () => sampleCurrent() && timely(m, now()),
+          );
           receipt = result ? { state: "sample", ...result } : unknown;
           break;
         }
@@ -175,7 +180,8 @@ export class ManagedSandbox implements Sandbox {
         const { generation, reason } = r.denial;
         if (
           validGeneration(generation) &&
-          ["network", "resource", "clock", "legacy", "profile"].includes(reason)
+          ["network", "resource", "clock", "legacy", "profile", "measurement"]
+            .includes(reason)
         ) return { ...unknown, denial: { generation, reason } };
         return unknown;
       }

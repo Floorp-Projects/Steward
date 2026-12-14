@@ -86,7 +86,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
     ).all();
     if (active.length > 1) return null;
     const lookup = m.prepare(
-      "SELECT phase,outcome,observed,contradiction,elapsed,restriction,profile_mismatch FROM manager_slots WHERE generation=?",
+      "SELECT phase,outcome,observed,contradiction,elapsed,restriction,profile_mismatch,measurement_pending FROM manager_slots WHERE generation=?",
     );
     const claims = q.prepare(
       "SELECT generation,outcome FROM managed_claims ORDER BY generation",
@@ -109,7 +109,9 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       if (
         !slot || slot.contradiction !== 0 ||
         (slot.profile_mismatch !== 0 && slot.profile_mismatch !== 1) ||
-        (slot.profile_mismatch === 1 && slot.observed !== 1) ||
+        (slot.measurement_pending !== 0 && slot.measurement_pending !== 1) ||
+        ((slot.profile_mismatch === 1 || slot.measurement_pending === 1) &&
+          slot.observed !== 1) ||
         typeof slot.elapsed !== "number" || !Number.isFinite(slot.elapsed) ||
         slot.elapsed < 0 ||
         (slot.restriction !== null &&
@@ -135,7 +137,10 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       if (claim.outcome === null) {
         if (active[0]?.generation !== gen) return null;
         if (slot.phase === "retired") unapplied++;
-        else if (slot.restriction !== null || slot.profile_mismatch === 1) {
+        else if (
+          slot.restriction !== null || slot.profile_mismatch === 1 ||
+          slot.measurement_pending === 1
+        ) {
           restricted++;
         }
         pending++;

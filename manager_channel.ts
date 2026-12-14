@@ -104,7 +104,9 @@ export function channelExchange(
 // The next supervisor pass must use inventory/cleanup and the manager ledger.
 export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
   attach(db, manager.binding);
-  const handle = managementHandler(manager);
+  const pending = db.prepare(
+    "SELECT 1 FROM channel_frame WHERE slot=1 AND id=? AND phase='claimed' AND deadline=? AND deadline>?",
+  );
   const next = db.prepare(
     "SELECT id FROM channel_frame WHERE slot=1 AND phase='waiting' AND deadline>?",
   );
@@ -129,6 +131,13 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
       if (
         Date.now() < Number(item.deadline) && Number(item.deadline) <= expires
       ) {
+        // The channel may time out before the management frame. The
+        // original claimant must still be waiting when a sample completes.
+        const handle = managementHandler(
+          manager,
+          Date.now,
+          () => !!pending.get(row.id, item.deadline, Date.now()),
+        );
         reply = handle(request, expires);
       }
     } catch {

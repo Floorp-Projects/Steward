@@ -526,27 +526,8 @@ Deno.test("管理経由の世代別計測で CPU、メモリ、ディスク、�
         });
       eq(tick(), "working");
       throws(() => control.sample("1/2"));
-      runtime.measure = (generation) => ({
-        generation,
-        nonce: "late",
-        network: false,
-        usage,
-      });
-      throws(() => control.sample("1/1"));
-      runtime.measure = (_, nonce) => ({
-        generation: "2/1",
-        nonce,
-        network: false,
-        usage,
-      });
-      throws(() => control.sample("1/1"));
-      runtime.measure = (generation, nonce) => ({
-        generation,
-        nonce,
-        network: false,
-        usage: { ...usage, cpu: -1 },
-      });
-      throws(() => control.sample("1/1"));
+      // Malformed and mismatched readings now each retire their own
+      // generation. The restart cases below exercise those failures.
       runtime.measure = (generation, nonce) => ({
         generation,
         nonce,
@@ -1183,5 +1164,92 @@ Deno.test("構成履歴のない旧台帳は初回だけ移行し、従来の超
     } finally {
       db.close();
     }
+  }
+});
+for (
+  const fault of [
+    "missing",
+    "exception",
+    "late",
+    "nonce",
+    "generation",
+    "malformed",
+    "inventory",
+    "before",
+  ]
+) {
+  for (const lostReply of [true, false]) {
+    Deno.test(
+      "未確定の計測を管理側が再起動後に正常値で上書きしない " + fault +
+        " 応答消失=" + lostReply,
+      () => {
+        const { db, runtime, client, binding, clock, time, server } = setup();
+        try {
+          const control = client();
+          eq(control.start("1/1", defaults).state, "started");
+          const good = runtime.measure, list = runtime.list;
+          runtime.measure = (generation, nonce) => {
+            if (fault === "exception") throw Error("synthetic failure");
+            if (fault === "missing") return unknown;
+            if (fault === "late") clock.now += 5001;
+            if (fault === "inventory") runtime.list = () => unknown;
+            return {
+              generation: fault === "generation" ? "2/1" : generation,
+              nonce: fault === "nonce" ? "old" : nonce,
+              network: false,
+              usage: fault === "malformed" ? { ...usage, cpu: -1 } : usage,
+            };
+          };
+          const lost = client((frame, expires) => {
+            server(frame, expires);
+            return undefined;
+          });
+          if (fault === "before") runtime.list = () => unknown;
+          throws(() => (lostReply ? lost : control).sample("1/1"));
+          runtime.measure = good;
+          runtime.list = list;
+          const other = client(
+            managementHandler(new WorkspaceManager(db, runtime, binding), time),
+          );
+          eq(other.inventory().state, "unknown");
+          throws(() => other.sample("1/1"));
+          eq(control.permits(usage), false);
+          eq(other.retire("1/1").state, "retired");
+          eq(other.start("2/1", defaults).state, "started");
+          eq(other.sample("2/1").generation, "2/1");
+        } finally {
+          db.close();
+        }
+      },
+    );
+  }
+}
+Deno.test("管理通信の計測中に要求が破棄された場合は古い正常値で実行を再許可しない", () => {
+  const { db, binding, runtime, client } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const manager = new WorkspaceManager(db, runtime, binding);
+    const poll = channelReceiver(channel, manager);
+    const control = client();
+    eq(control.start("1/1", defaults).state, "started");
+    const capture = new ManagedSandbox(binding, (frame) => {
+      channel.prepare(
+        "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+      ).run("sample", Date.now() + 3000, frame);
+      return;
+    });
+    const measure = runtime.measure;
+    runtime.measure = (g, n) => {
+      channel.exec("DELETE FROM channel_frame WHERE id='sample'");
+      return measure(g, n);
+    };
+    throws(() => capture.sample("1/1"));
+    eq(poll(), true);
+    eq(control.inventory().state, "unknown");
+    eq(control.retire("1/1").state, "retired");
+  } finally {
+    channel.close();
+    db.close();
   }
 });

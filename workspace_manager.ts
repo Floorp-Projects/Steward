@@ -117,6 +117,7 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
           phase IN ('creating','live','fenced','retiring','retired')),
         elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0),
         restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy')),
+        measurement_pending INTEGER NOT NULL DEFAULT 0 CHECK(measurement_pending IN (0,1)),
         profile_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(profile_mismatch IN (0,1)),
         observed INTEGER NOT NULL DEFAULT 0,
         revoked INTEGER NOT NULL DEFAULT 0,
@@ -153,25 +154,40 @@ export class WorkspaceManager {
     ) {
       throw Error("Unexpected manager identity");
     }
-    // Old active generations have no trusted time baseline. Permit cleanup
-    // only. A restart never resets the high-water mark for current schemas.
+    // Recheck after taking the lock: another manager may have just migrated.
     const columns = () =>
-      db.prepare("PRAGMA table_info(manager_slots)").all().map((c) => c.name);
-    if (
-      !columns().includes("elapsed") || !columns().includes("profile_mismatch")
-    ) {
+      new Set(
+        db.prepare("PRAGMA table_info(manager_slots)").all().map((c) =>
+          String(c.name)
+        ),
+      );
+    const missing = (names: Set<string>) =>
+      !names.has("elapsed") || !names.has("profile_mismatch") ||
+      !names.has("measurement_pending");
+    if (missing(columns())) {
       db.exec("BEGIN IMMEDIATE");
       try {
-        if (!columns().includes("elapsed")) {
-          db.exec(`
-          ALTER TABLE manager_slots ADD COLUMN elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0);
-          ALTER TABLE manager_slots ADD COLUMN restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy'));
-          UPDATE manager_slots SET restriction='legacy' WHERE phase!='retired';`);
-        }
-        if (!columns().includes("profile_mismatch")) {
+        const previous = columns();
+        if (!previous.has("elapsed")) {
           db.exec(
-            `ALTER TABLE manager_slots ADD COLUMN profile_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(profile_mismatch IN (0,1));
-          UPDATE manager_slots SET restriction='legacy' WHERE phase!='retired' AND restriction IS NULL;`,
+            `ALTER TABLE manager_slots ADD COLUMN elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0);
+          ALTER TABLE manager_slots ADD COLUMN restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy'));`,
+          );
+        }
+        if (!previous.has("profile_mismatch")) {
+          db.exec(
+            "ALTER TABLE manager_slots ADD COLUMN profile_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(profile_mismatch IN (0,1))",
+          );
+        }
+        if (!previous.has("measurement_pending")) {
+          db.exec(
+            "ALTER TABLE manager_slots ADD COLUMN measurement_pending INTEGER NOT NULL DEFAULT 0 CHECK(measurement_pending IN (0,1))",
+          );
+        }
+        // Missing history permits only cleanup. Preserve earlier denial reasons.
+        if (missing(previous)) {
+          db.exec(
+            "UPDATE manager_slots SET restriction='legacy' WHERE phase!='retired' AND restriction IS NULL",
           );
         }
         db.exec("COMMIT");
@@ -179,7 +195,7 @@ export class WorkspaceManager {
         if (db.isTransaction) db.exec("ROLLBACK");
       }
     }
-    if (!columns().includes("restriction")) {
+    if (!columns().has("restriction")) {
       throw Error("Missing resource history");
     }
   }
@@ -269,11 +285,15 @@ export class WorkspaceManager {
       ).get()
     ) return unknown;
     const reason = row.restriction ??
-      (row.profile_mismatch === 0 ? null : "profile");
+      (row.profile_mismatch !== 0
+        ? "profile"
+        : row.measurement_pending !== 0
+        ? "measurement"
+        : null);
     if (reason !== null) {
       if (
         reason !== "network" && reason !== "resource" && reason !== "clock" &&
-        reason !== "legacy" && reason !== "profile"
+        reason !== "legacy" && reason !== "profile" && reason !== "measurement"
       ) return unknown;
       return {
         ...unknown,
@@ -385,14 +405,29 @@ export class WorkspaceManager {
       resourcesDeleted: true,
     };
   }
-  sample(generation: string, nonce: string): Measurement | null {
+  sample(
+    generation: string,
+    nonce: string,
+    current: () => boolean = () => true,
+  ): Measurement | null {
+    if (!validGeneration(generation)) return null;
+    // A crash or an invalid response cannot leave the previous successful
+    // reading in force. Reserve before measuring without holding a write lock.
     if (
-      !validGeneration(generation) || this.row(generation)?.phase !== "live"
+      !current() ||
+      !this.db.prepare(`UPDATE manager_slots SET measurement_pending=1
+      WHERE generation=? AND phase='live' AND measurement_pending=0 AND revoked=0
+      AND restriction IS NULL AND profile_mismatch=0
+      AND NOT EXISTS(SELECT 1 FROM manager_slots WHERE contradiction=1)`).run(
+        generation,
+      ).changes
     ) return null;
-    const actual = this.inventory();
-    if (actual.state !== "active" || actual.generation !== generation) {
-      return null;
-    }
+    if (!current()) return null;
+    const actual = this.inspect();
+    if (
+      actual.state !== "active" || actual.generation !== generation ||
+      !current()
+    ) return null;
     const result = this.runtime.measure(generation, nonce);
     if (
       !result || !("nonce" in result) || result.nonce !== nonce ||
@@ -406,23 +441,28 @@ export class WorkspaceManager {
       : within(result.usage, this.binding.profile.limits, false)
       ? null
       : "resource";
-    const recorded = this.db.prepare(`UPDATE manager_slots SET
+    if (!violation) {
+      if (!current()) return null;
+      const after = this.inspect();
+      if (
+        after.state !== "active" || after.generation !== generation ||
+        !current()
+      ) return null;
+    }
+    const recorded = this.db.prepare(
+      `UPDATE manager_slots SET measurement_pending=0,
       restriction=CASE WHEN elapsed>? THEN 'clock' ELSE ? END,
       elapsed=MAX(elapsed,?)
-      WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL AND profile_mismatch=0
-      RETURNING restriction`).get(
+      WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL AND profile_mismatch=0 AND measurement_pending=1
+      AND NOT EXISTS(SELECT 1 FROM manager_slots WHERE contradiction=1)
+      RETURNING restriction`,
+    ).get(
       result.usage.seconds,
       violation,
       result.usage.seconds,
       generation,
     );
     if (!recorded || recorded.restriction === "clock") return null;
-    if (!violation) {
-      const current = this.inventory();
-      if (current.state !== "active" || current.generation !== generation) {
-        return null;
-      }
-    }
     return { generation, usage: result.usage, network: result.network };
   }
 }

@@ -144,6 +144,18 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
       check(
         restricted?.workspaces?.restricted === 1 && !restricted.releaseAllowed,
       );
+      old.exec(
+        "UPDATE manager_slots SET profile_mismatch=0,measurement_pending=1",
+      );
+      const incomplete = inspectSnapshot(
+        live.path,
+        live.digest,
+        copy(drift.path, "-pending"),
+      );
+      check(
+        incomplete?.workspaces?.restricted === 1 &&
+          incomplete.workspaces.pending === 1 && !incomplete.releaseAllowed,
+      );
       old.exec("ALTER TABLE manager_slots DROP COLUMN profile_mismatch");
       check(
         !inspectSnapshot(live.path, live.digest, copy(drift.path, "-legacy")),

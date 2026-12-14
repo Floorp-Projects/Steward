@@ -21,7 +21,13 @@ export type Inventory =
   | (Unknown & {
     denial?: {
       generation: string;
-      reason: "network" | "resource" | "clock" | "legacy" | "profile";
+      reason:
+        | "network"
+        | "resource"
+        | "clock"
+        | "legacy"
+        | "profile"
+        | "measurement";
     };
   });
 export type StartReceipt = { state: "started"; generation: string } | Unknown;
