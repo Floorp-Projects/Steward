@@ -27,6 +27,13 @@ import {
 } from "./public_reply.ts";
 import { DatabaseSync } from "node:sqlite";
 
+export type ClosedTarget = NonNullable<ReturnType<Queue["closedTarget"]>>;
+export function sameClosedTarget(a: ClosedTarget, b: ClosedTarget) {
+  return a.issue === b.issue && a.revision === b.revision &&
+    a.modeRevision === b.modeRevision &&
+    a.intake === b.intake && a.updatedAt === b.updatedAt &&
+    a.ownedEvent === b.ownedEvent;
+}
 type SessionPointer = { session: string; ref: string; attempt: number };
 type SessionWrite =
   | {
@@ -822,6 +829,42 @@ export class Queue {
       );
       return true;
     });
+  }
+  closedTarget(issue: number) {
+    if (this.mode() !== "running") return;
+    const row = this.db.prepare(
+      `SELECT j.hold,g.updatedAt,g.revision FROM jobs j
+       JOIN github_intake g USING(issue) WHERE issue=? AND j.stage='closed'
+       AND g.tracked=1 AND g.pending=0 AND g.assigned=0 AND g.state='closed'`,
+    ).get(issue);
+    if (!row || !timestamp(row.updatedAt)) return;
+    const owned = this.github.stateWrites.ownedClose(issue);
+    if (row.hold === "human-closed") {
+      if (owned || this.proposed(issue)) return;
+    } else if (row.hold !== null || !owned) return;
+    return {
+      issue,
+      revision: this.revision(issue),
+      modeRevision: this.modeRevision(),
+      intake: Number(row.revision),
+      updatedAt: row.updatedAt,
+      ownedEvent: owned?.event ?? null,
+    };
+  }
+  applyReassessment(target: ClosedTarget, record: number, reason: string) {
+    if (
+      !Number.isSafeInteger(record) || record < 1 ||
+      !["recurrence", "additional-info", "misclassification", "regression"]
+        .includes(reason)
+    ) return false;
+    return this.continueJob(
+      target.issue,
+      "reassessment/" + record,
+      reason,
+      "closed",
+      undefined,
+      { target },
+    );
   }
   reopen(issue: number, id: string, reason: string) {
     return this.resume(issue, id, reason, "closed");
@@ -1872,7 +1915,10 @@ export class Queue {
     expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
       modeRevision?: number;
     },
-    evidence?: { revision: number } | { question: number; proof?: AnswerProof },
+    evidence?: { target: ClosedTarget } | { revision: number } | {
+      question: number;
+      proof?: AnswerProof;
+    },
   ) {
     changeId = changeId.trim();
     if (!changeId || !reason.trim()) throw Error("Change required");
@@ -1885,7 +1931,20 @@ export class Queue {
           : this.github.restricted(issue) &&
             !(from === "closed" && this.github.stateWrites.ownedClose(issue)))
       ) return false;
-      if ((expected || evidence) && this.mode() === "emergency") return false;
+      if (
+        (expected || evidence || from === "closed") &&
+        this.mode() === "emergency"
+      ) return false;
+      if (
+        from === "closed" && j.hold === "human-closed" && this.proposed(issue)
+      ) return false;
+      const reviewed = evidence && "target" in evidence;
+      if (reviewed) {
+        const now = this.closedTarget(issue);
+        if (!now || !sameClosedTarget(now, evidence.target)) {
+          return false;
+        }
+      }
       if (
         expected?.modeRevision !== undefined &&
         (this.mode() !== "running" ||
@@ -1939,7 +1998,7 @@ export class Queue {
           "reopen-proposed",
           JSON.stringify({ changeId, reason }),
         );
-        return false;
+        return reviewed === true;
       }
       if (evidence && "question" in evidence && evidence.proof) {
         this.github.answers.complete(evidence.proof);

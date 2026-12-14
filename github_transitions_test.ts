@@ -1,3 +1,7 @@
+import {
+  reassessClosed,
+  type ReassessmentSource,
+} from "./github_reassessment.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordDeliveryStore } from "./discord_delivery_store.ts";
 import { DiscordFixture, target } from "./testing/services.ts";
@@ -487,5 +491,178 @@ scenario(
     await s.pass();
     eq(s.writes.length, 1);
     eq(s.q.github.get(1)?.revision, 3);
+  },
+);
+
+function sourceFor(s: ReturnType<typeof setup>, actor = bot) {
+  const target = s.q.closedTarget(1);
+  if (!target) throw Error("missing review target");
+  const review = {
+    ...target,
+    repo: REPO,
+    record: 17,
+    actor: actor.id,
+    event: 31,
+    reason: "recurrence" as const,
+  };
+  const source: ReassessmentSource = {
+    botId: bot.id,
+    reviewed: () => review,
+    request: (req) => {
+      eq(req.url, api + "/issues/1");
+      eq(req.method, "GET");
+      return Promise.resolve(
+        Response.json({
+          number: 1,
+          repository_url: api,
+          state: s.state,
+          updated_at: s.at,
+          assignees: s.assigned ? [{}] : [],
+          closed_by: actor,
+        }),
+      );
+    },
+    latest: () => Promise.resolve({ ...review, action: "closed" }),
+  };
+  return { source, review };
+}
+scenario(
+  "受領確認済みの Close を再評価し再起動後も再開受領まで着手しない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 31), true);
+    const { source } = sourceFor(s);
+    s.restart();
+    eq(await reassessClosed(s.q, 1, 17, source), "queued");
+    s.restart();
+    eq(await reassessClosed(s.q, 1, 17, source), "held");
+    eq(s.pending().length, 1);
+    eq(s.q.claimCandidate(), null);
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 32), true);
+    eq(s.q.claimCandidate()?.issue, 1);
+  },
+);
+scenario("人間が閉じた場合は異なる根拠が続いても提案は一度だけ", async (s) => {
+  await s.approve();
+  await s.pass();
+  await echo(s, 9);
+  eq(
+    s.q.github.confirm(1, s.q.github.get(1)!.revision, "normal", {
+      issue: 1,
+      state: "closed",
+      assigned: false,
+      updatedAt: s.at,
+      author: "User",
+    }),
+    "closed",
+  );
+  const { source } = sourceFor(s, { type: "User", id: 9 });
+  eq(await reassessClosed(s.q, 1, 17, source), "proposed");
+  s.restart();
+  eq(s.q.reopen(1, "other", "new evidence"), false);
+  eq(await reassessClosed(s.q, 1, 17, source), "held");
+  eq(s.q.history().filter((h) => h.event === "reopen-proposed").length, 1);
+  eq(s.q.get(1)?.hold, "human-closed");
+  eq(s.pending().length, 0);
+});
+scenario(
+  "同秒の別イベント、失効、担当変更、中断、停止と再開の競合を保留する",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 31), true);
+    const { source, review } = sourceFor(s);
+    const attempt = (overrides: Partial<ReassessmentSource>) =>
+      reassessClosed(s.q, 1, 17, { ...source, ...overrides });
+    eq(
+      await attempt({
+        latest: () =>
+          Promise.resolve({ ...review, action: "closed", event: 32 }),
+      }),
+      "held",
+    );
+    eq(
+      await attempt({ request: () => Promise.reject(Error("offline")) }),
+      "held",
+    );
+    eq(
+      await attempt({
+        reviewed: () => ({ ...review, intake: review.intake - 1 }),
+      }),
+      "held",
+    );
+    s.assigned = true;
+    eq(await attempt({}), "held");
+    s.assigned = false;
+    let active = true;
+    eq(
+      await attempt({
+        reviewed: () => active ? review : null,
+        latest: (i, signal) => {
+          active = false;
+          return source.latest(i, signal);
+        },
+      }),
+      "held",
+    );
+    const stop = new AbortController();
+    eq(
+      await reassessClosed(s.q, 1, 17, {
+        ...source,
+        latest: (i, signal) => {
+          stop.abort();
+          return source.latest(i, signal);
+        },
+      }, stop.signal),
+      "held",
+    );
+    eq(
+      await attempt({
+        latest: (i, signal) => {
+          s.q.setMode("emergency");
+          eq(s.q.reopen(1, "test", "evidence"), false);
+          s.q.setMode("running");
+          return source.latest(i, signal);
+        },
+      }),
+      "held",
+    );
+    eq(s.pending().length, 0);
+    eq(s.q.get(1)?.stage, "closed");
+  },
+);
+
+scenario(
+  "再評価中の応答が戻らなくても停止を GET に伝え後続の照合をしない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 31), true);
+    const { source } = sourceFor(s);
+    const stop = new AbortController();
+    let cancelled = false, reads = 0;
+    const result = await reassessClosed(s.q, 1, 17, {
+      ...source,
+      request: (req) => {
+        stop.abort();
+        cancelled = req.signal.aborted;
+        return new Promise<Response>(() => {});
+      },
+      latest: (i, signal) => {
+        reads++;
+        return source.latest(i, signal);
+      },
+    }, stop.signal);
+    eq(result, "held");
+    eq(cancelled, true);
+    eq(reads, 0);
+    eq(s.pending().length, 0);
   },
 );
