@@ -1,3 +1,4 @@
+import { currentRendering } from "./discord_guidance.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { LegacyStore } from "./legacy_store.ts";
 
@@ -120,9 +121,10 @@ export class DiscordDeliveryStore {
         serial,
       );
       if (!claimed.changes) return false;
-      this.db.prepare("INSERT INTO discord_post_sources VALUES(?,?,1)").run(
+      this.db.prepare("INSERT INTO discord_post_sources VALUES(?,?,?)").run(
         key,
         t.generation,
+        currentRendering,
       );
       this.db.exec("COMMIT");
       return true;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { deliverServices } from "./service_delivery.ts";
 import { DiscordFixture, messages, target } from "./testing/services.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -35,6 +36,72 @@ Deno.test("空の SQLite から模擬サービスを介さずに継承と配信�
     db.close();
   }
 });
+Deno.test("旧版の中断通知は当時の表示で照合し、改訂した文面で再投稿しない", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = new DiscordDeliveryStore(db), remote = new DiscordFixture();
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    const op = {
+      ...operation,
+      payload: JSON.stringify({
+        job: {
+          issue,
+          stage: "blocked",
+          hold: "interrupted",
+          reason: "timeout",
+        },
+      }),
+    };
+    const hash = (data: unknown[]) =>
+      createHash("sha256").update(JSON.stringify(data)).digest("hex");
+    const route = JSON.stringify([
+      issue,
+      target.account,
+      target.channel,
+      target.thread,
+      1,
+      "11",
+      "22",
+      "33",
+      "44",
+    ]);
+    const old = "緊急停止しました。";
+    const fingerprint = hash([key, op.event, op.payload, old, route]);
+    const nonce = hash([key, 1]).slice(0, 24);
+    db.prepare("INSERT INTO discord_routes VALUES(?,?,?,?,?)").run(
+      issue,
+      "11",
+      "22",
+      "33",
+      "44",
+    );
+    db.prepare("INSERT INTO discord_posts VALUES(?,?,?,?,0,NULL)").run(
+      key,
+      issue,
+      1,
+      fingerprint,
+    );
+    remote.rows.push({
+      id: "100",
+      type: 0,
+      channel_id: "44",
+      author: remote.bot,
+      content: "Floorp Steward (Bot) #" + issue + " · " + old + "\n`" + nonce +
+        "`",
+    });
+    const adapter = discordDelivery(store, {
+      request: (r) => remote.request(r),
+      reviewed: () => target,
+      canPublish: () => false,
+    });
+    eq((await adapter.lookup(key, op)).kind, "confirmed");
+    eq(remote.posts.length, 0);
+  } finally {
+    db.close();
+  }
+});
+
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
@@ -117,6 +184,38 @@ function scenario(name: string, run: (ctx: Context) => void | Promise<void>) {
     }
   });
 }
+
+scenario(
+  "中断と緊急停止を区別し、契約枠の保留には確認事項を付ける",
+  async (s) => {
+    for (
+      const [index, reason] of [
+        "role preparation timed out",
+        "emergency",
+        "quota",
+      ].entries()
+    ) {
+      const op = {
+        ...operation,
+        id: index + 1,
+        payload: JSON.stringify({
+          job: {
+            issue,
+            stage: "blocked",
+            reason,
+            hold: reason === "quota" ? "quota" : "interrupted",
+          },
+        }),
+      };
+      await s.adapter.apply("Floorp/discord/" + issue + "/" + op.id, op);
+      const text = s.remote.posts[index].content;
+      eq(text.includes("緊急停止"), reason === "emergency");
+      eq(text.includes("契約枠"), reason === "quota");
+      eq(text.includes("role preparation"), false);
+      eq(text.includes("中断"), index === 0);
+    }
+  },
+);
 
 scenario(
   "既存スレッドは状態とレビュー依頼の定型文だけを一度投稿、継承内容は維持",

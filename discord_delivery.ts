@@ -1,3 +1,4 @@
+import { currentRendering, guidance } from "./discord_guidance.ts";
 import {
   type AsyncAdapter,
   BeforeDispatch,
@@ -35,7 +36,7 @@ function check(value: unknown): asserts value {
 
 // This is a public projection of Queue.log events, not an input text template.
 // In particular, a failed QA emits both failure and result. Notify only once.
-function notice(op: Operation) {
+function notice(op: Operation, rendering: number) {
   const { job } = JSON.parse(op.payload);
   check(job?.issue === op.issue && job.hold !== "security");
   switch (op.event) {
@@ -83,6 +84,9 @@ function notice(op: Operation) {
       check(job.stage === "blocked");
       if (job.hold === "github-check") return null;
       if (job.hold === "spec") return "仕様の判断をお願いします。";
+      if (
+        rendering === 2 && (job.hold === "interrupted" || job.hold === "quota")
+      ) return guidance(job);
       if (job.hold === "interrupted") return "緊急停止しました。";
       return "作業を保留しました。";
     case "closed":
@@ -138,12 +142,13 @@ async function prepare(
   key: string,
   op: Operation,
   source: Options["reviewed"],
+  rendering: number = currentRendering,
 ): Promise<Message | { suppressed: true; fingerprint: string }> {
   check(
     op.target === "discord" && positive(op.issue) && positive(op.id) &&
       key === "Floorp/discord/" + op.issue + "/" + op.id,
   );
-  const text = notice(op);
+  const text = notice(op, rendering);
   if (!text) {
     return {
       suppressed: true,
@@ -278,11 +283,12 @@ export function discordDelivery(
       const prior = store.get(key);
       check(prior);
       const saved = store.original(key);
-      check(!saved || saved.rendering === 1);
+      check(!saved || saved.rendering === 1 || saved.rendering === 2);
       const intent = await prepare(
         key,
         op,
         saved ? () => saved.target : reviewed,
+        saved?.rendering ?? 1,
       );
       check(prior?.fingerprint === intent.fingerprint);
       if (typeof prior.receipt === "string") {
