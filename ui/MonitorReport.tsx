@@ -10,6 +10,7 @@ const labels: Record<MonitorKey, string> = {
   github: "GitHub 配信",
   discord: "Discord 配信",
   discordInbox: "Discord 受信台帳",
+  discordThreads: "Discord スレッド作成",
   jira: "Jira 配信",
   confluence: "Confluence 配信",
 };
@@ -49,6 +50,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   const unresolved = rows.some((r) =>
     r.key === "discordInbox" && "result" in r && r.result === "unconfirmed"
   );
+  const pendingThread = rows.some((r) =>
+    r.key === "discordThreads" && "result" in r && r.result === "unconfirmed"
+  );
   const missing = rows.filter((r) => r.phase === "unobserved").length;
   const unfinished = rows.filter((r) => r.phase === "unfinished").length;
   return (
@@ -61,6 +65,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
         <span className="monitor-counts">
           {unresolved && (
             <span className="attention">Discord 受信結果が未確認</span>
+          )}
+          {pendingThread && (
+            <span className="attention">スレッド作成結果が未確認</span>
           )}
           <span>終了未確認 {unfinished} 件</span>
           <span>記録なし {missing} 件</span>
@@ -87,7 +94,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 <div>
                   <span>最終結果</span>
                   <span className={resultProblem(r) ? "attention" : ""}>
-                    {r.result === "idle" && r.key === "discordInbox"
+                    {r.key === "discordThreads" && r.result === "unconfirmed"
+                      ? "作成結果が未確認"
+                      : r.result === "idle" && r.key === "discordInbox"
                       ? "未確認の受信なし"
                       : r.result
                       ? results[r.result]
@@ -97,6 +106,11 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 {r.key === "discordInbox" && r.result === "unconfirmed" && (
                   <p className="attention">
                     指示を再送せず、現在の運転状態と操作履歴を照合してください。
+                  </p>
+                )}
+                {r.key === "discordThreads" && r.result === "unconfirmed" && (
+                  <p className="attention">
+                    新たに作成せず、旧担当と作成記録を照合してください。
                   </p>
                 )}
                 {r.lastAt !== null && (

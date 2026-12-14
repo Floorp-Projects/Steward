@@ -466,6 +466,7 @@ Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号で
         "formal",
         "openings",
         "answers",
+        "discordThreads",
       ] as const
     ) {
       const original = q.progress.read(service)!;

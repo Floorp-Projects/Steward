@@ -1,3 +1,4 @@
+import { monitorServices } from "./service_monitor.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
 import { snapshotDigest } from "./snapshot.ts";
 import type { Creation, ThreadAuthority } from "./discord_creation.ts";
@@ -685,6 +686,89 @@ Deno.test("新規スレッドの予約は競合する2接続で共有し、旧�
     q.close();
     a.close();
     b.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("受入01 常駐監視で新規案件を受け付け、作成中断と再起動後の再通知でも Jira・調査ページ・新規スレッド各1件", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const deliver = await signedDelivery();
+  const cloud = new TrackingFixture(issue, "https://synthetic.atlassian.net"),
+    remote = new DiscordFixture();
+  let created: Creation | undefined, writes = 0;
+  const authority: ThreadAuthority = {
+    guarantee: "exclusive-conditional-create",
+    timeoutMs: 1500,
+    approved: () => ({ ...target, version: updatedAt }),
+    inspect: (p) =>
+      Promise.resolve(
+        created
+          ? { ...created, state: "created", threadId: target.threadId }
+          : { ...p, state: "available" },
+      ),
+    createOnce: (p) => {
+      writes++;
+      created = p;
+      throw Error("Lost receipt");
+    },
+  };
+  async function cycle(first: boolean) {
+    const q = new Queue(path),
+      db = new DatabaseSync(path),
+      store = new DiscordDeliveryStore(db),
+      ledger = new TrackingLedger(path);
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 5000);
+    try {
+      if (first) await start(q, deliver);
+      else eq((await deliver(q, "retry-01")).status, 204);
+      const services = config(q, ledger, store, cloud, remote, new Map());
+      services.discord!.reviewed = () => store.creations.target(issue);
+      let done = false;
+      await monitorServices(
+        q,
+        {
+          discordThreads: { config: authority, intervalMs: 10 },
+          delivery: { intervalMs: 10, config: services },
+        },
+        stop.signal,
+        ({ service, state }) => {
+          if (
+            first
+              ? service === "discordThreads" && state === "unconfirmed"
+              : cloud.tasks.length > 0 && cloud.pageIds.length > 0 &&
+                remote.posts.length >= 2 && !q.outbox.pending("discord").length
+          ) {
+            done = true;
+            stop.abort();
+          }
+        },
+      );
+      eq(done, true);
+      eq(q.list().length, 1);
+      eq(writes, 1);
+      if (first) {
+        eq(q.progress.read("discordThreads")?.position, issue);
+        eq(remote.calls.length, 0);
+      } else {
+        await deliverServices(q, services, signal);
+        eq(cloud.tasks.length, 1);
+        eq(cloud.pageIds.length, 1);
+        eq(remote.posts.length, 2);
+        eq(store.creations.target(issue)?.threadId, target.threadId);
+        eq(store.threads.get(issue)?.owner, "steward");
+      }
+    } finally {
+      clearTimeout(timer);
+      ledger.close();
+      db.close();
+      q.close();
+    }
+  }
+  try {
+    await cycle(true);
+    await cycle(false);
+  } finally {
     Deno.removeSync(path);
   }
 });

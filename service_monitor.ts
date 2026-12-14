@@ -1,3 +1,4 @@
+import type { ThreadAuthority } from "./discord_creation.ts";
 import type { SweepResult } from "./service_observations.ts";
 import type { Sweep } from "./service_progress.ts";
 import { validateAging } from "./aging_alerts.ts";
@@ -16,6 +17,7 @@ type ServicesByName = {
   answers: Omit<Parameters<typeof reviewAnswer>[2], "signal">;
   formal: Omit<Parameters<typeof reviewFormalPage>[1], "after">;
   delivery: Services;
+  discordThreads: ThreadAuthority;
 };
 type Name = keyof ServicesByName;
 type Schedule = {
@@ -141,6 +143,32 @@ export async function monitorServices(
           ? "waiting"
           : r.review + r.invalidated + r.merged + r.requeued
           ? "processed"
+          : "idle",
+      };
+    });
+  }
+  const creation = schedule.discordThreads;
+  if (creation) {
+    const store = delivery?.config.discord?.store;
+    const authority = creation.config;
+    if (
+      !store || authority.guarantee !== "exclusive-conditional-create" ||
+      !Number.isSafeInteger(authority.timeoutMs) || authority.timeoutMs < 1 ||
+      authority.timeoutMs > 2147483647
+    ) throw Error("Invalid Discord creation configuration");
+    sweep("discordThreads", creation.intervalMs, async (after) => {
+      const issue = q.outbox.nextDiscordOpening(after);
+      const result = issue === null || store.threads.get(issue)
+        ? null
+        : await store.creations.provision(q, issue, authority, signal);
+      return {
+        next: issue,
+        state: store.creations.pending()
+          ? "unconfirmed"
+          : result === "ready"
+          ? "processed"
+          : result
+          ? "waiting"
           : "idle",
       };
     });

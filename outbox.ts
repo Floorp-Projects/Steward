@@ -291,6 +291,16 @@ export class Outbox {
   }
   // Do not create a new thread against a delivery registry that has lost
   // the destination of an earlier publication or attempted write.
+  nextDiscordOpening(after: number) {
+    const row = this.db.prepare(
+      `SELECT o.issue FROM operations o JOIN jobs j USING(issue) JOIN github_intake g USING(issue)
+      WHERE o.target='discord' AND o.event='opened' AND o.withdrawn=0 AND o.tries=0 AND o.receipt IS NULL
+      AND g.tracked=1 AND g.pending=0 AND g.assigned=0 AND g.state='open'
+      AND j.hold IS NOT 'security' AND j.stage!='closed' AND o.issue>?
+      ORDER BY o.issue LIMIT 1`,
+    ).get(after);
+    return row ? Number(row.issue) : null;
+  }
   pristineDiscordOpening(issue: number) {
     return !!this.db.prepare(
       `SELECT 1 FROM operations WHERE target='discord' AND issue=?

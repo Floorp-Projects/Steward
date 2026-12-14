@@ -8,6 +8,7 @@ export const monitorKeys = [
   "github",
   "discord",
   "discordInbox",
+  "discordThreads",
   "jira",
   "confluence",
 ] as const;

@@ -1,6 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 
-const initial = { backlog: 1, aging: 0, answers: 0, openings: 0, formal: 0 };
+const initial = {
+  backlog: 1,
+  aging: 0,
+  answers: 0,
+  discordThreads: 0,
+  openings: 0,
+  formal: 0,
+};
 export type Sweep = keyof typeof initial;
 type Position = Readonly<
   { service: Sweep; position: number; revision: number; mode: number }
