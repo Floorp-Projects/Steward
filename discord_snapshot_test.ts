@@ -239,7 +239,9 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     Deno.copyFileSync(delivery, oldInbox);
     const legacyDb = new DatabaseSync(oldInbox);
     try {
-      legacyDb.exec("ALTER TABLE discord_incoming DROP COLUMN reply_binding");
+      legacyDb.exec(
+        "DROP INDEX discord_active_reply; ALTER TABLE discord_incoming DROP COLUMN reply_binding",
+      );
     } finally {
       legacyDb.close();
     }

@@ -64,6 +64,9 @@ export class DiscordInbox {
       ) {
         db.exec("ALTER TABLE discord_incoming ADD COLUMN reply_binding TEXT");
       }
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS discord_active_reply ON discord_incoming(message) WHERE outcome IN ('status','clarify') AND reply_binding IS NOT 'none'",
+      );
       db.exec("COMMIT");
     } finally {
       if (db.isTransaction) db.exec("ROLLBACK");

@@ -180,13 +180,16 @@ export class Outbox {
     this.db.prepare(
       "INSERT OR IGNORE INTO operations(issue,target,event,payload) VALUES(?,'discord','reply',?)",
     ).run(issue, payload);
-    const row = this.db.prepare(
-      `SELECT issue,payload FROM operations WHERE target='discord' AND event='reply'
-      AND json_extract(payload,'$.reply.messageId')=?`,
-    ).get(message);
+    const row = this.reservedReply(message);
     if (!row || row.issue !== issue || row.payload !== payload) {
       throw Error("Conflicting reply reservation");
     }
+  }
+  reservedReply(message: string) {
+    return this.db.prepare(
+      `SELECT issue,payload FROM operations WHERE target='discord' AND event='reply'
+      AND json_extract(payload,'$.reply.messageId')=?`,
+    ).get(message);
   }
   withdrawReply(op: Readonly<Operation>) {
     this.db.prepare(

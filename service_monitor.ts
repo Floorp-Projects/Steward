@@ -305,7 +305,7 @@ export async function monitorServices(
               | "unavailable"
               | ReturnType<typeof inboxStore.inboxState>;
             try {
-              result = inboxStore.inboxState();
+              result = inboxStore.inboxState(q.outbox);
             } catch {
               result = "unavailable";
             }

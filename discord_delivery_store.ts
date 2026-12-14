@@ -1,4 +1,5 @@
-import { replyMatches } from "./discord_reply_evidence.ts";
+import { ReplyAudit, replyMatches } from "./discord_reply_evidence.ts";
+import type { Outbox } from "./outbox.ts";
 import { ThreadRegistry } from "./discord_creation.ts";
 import { currentRendering } from "./discord_guidance.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -53,7 +54,8 @@ export class DiscordDeliveryStore {
   }
   // Read-only, including during emergency mode. No command or reply is
   // retried here. A send-only registry has no intake observations.
-  inboxState() {
+  private replies = new ReplyAudit();
+  inboxState(outbox: Outbox) {
     if (
       !this.db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_incoming'",
@@ -63,9 +65,10 @@ export class DiscordDeliveryStore {
        WHEN EXISTS(SELECT 1 FROM discord_incoming WHERE outcome IN ('checking','applying','unconfirmed') AND outcome='unconfirmed') THEN 2
        WHEN EXISTS(SELECT 1 FROM discord_incoming WHERE outcome IN ('checking','applying','unconfirmed')) THEN 1 ELSE 0 END AS state`)
       .get();
-    return row?.state === 2
+    const audit = this.replies.page(this.db, outbox);
+    return row?.state === 2 || audit === "unconfirmed"
       ? "unconfirmed" as const
-      : row?.state === 1
+      : row?.state === 1 || audit === "waiting"
       ? "waiting" as const
       : "idle" as const;
   }

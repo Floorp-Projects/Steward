@@ -651,11 +651,90 @@ Deno.test("緊急停止中も受信台帳の確認中と結果不明を区別し
     eq(await report(), "waiting");
     inbox.withdraw({ ...n, messageId: "892" });
     eq(await report(), "idle");
+    eq(
+      inbox.delivery.threads.import(fixture.legacy, fixture.candidate).ok,
+      true,
+    );
+    eq(inbox.delivery.threads.switchOwner(target.issue, "legacy", 0), true);
+    const status = { ...n, messageId: "893", channelId: target.threadId };
+    eq(inbox.claim(status, target.issue) && inbox.begin(status), true);
+    const payload = JSON.stringify({
+      job: { issue: target.issue },
+      reply: { ...status, kind: "status" },
+    });
+    eq(
+      inbox.finish(status, "status", [], { issue: target.issue, payload }),
+      true,
+    );
+    eq(await report(), "waiting");
+    eq(inbox.hasStagedReplies(status.messageId), true);
+    db.exec("DELETE FROM discord_reply_queue");
+    eq(await report(), "unconfirmed");
+    eq(q.outbox.pending("discord").length, 0);
+    q.outbox.reserveReply(target.issue, status.messageId, payload);
+    eq(await report(), "idle");
+    db.exec(
+      "UPDATE discord_incoming SET reply_binding=NULL WHERE message='893'",
+    );
+    eq(await report(), "unconfirmed");
     eq(calls, 0);
     eq(q.mode(), "emergency");
   } finally {
     q.close();
     db.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("返信照合は後続ページの不一致を保持し、全件の再確認後だけ解除する", () => {
+  const q = new Queue(), db = new DatabaseSync(":memory:");
+  try {
+    const inbox = new DiscordInbox(db);
+    eq(
+      inbox.delivery.threads.import(fixture.legacy, fixture.candidate).ok,
+      true,
+    );
+    eq(inbox.delivery.threads.switchOwner(target.issue, "legacy", 0), true);
+    const stage = (id: number) => {
+      const n = {
+        messageId: String(id),
+        generation: 1,
+        accountId: target.accountId,
+        guildId: target.guildId,
+        channelId: target.threadId,
+      };
+      const payload = JSON.stringify({
+        job: { issue: target.issue },
+        reply: { ...n, kind: "status" },
+      });
+      eq(
+        inbox.claim(n, target.issue) && inbox.begin(n) &&
+          inbox.finish(n, "status", [], { issue: target.issue, payload }),
+        true,
+      );
+      if (id !== 1034) {
+        q.outbox.reserveReply(target.issue, n.messageId, payload);
+      }
+      return payload;
+    };
+    let missing = "";
+    for (let id = 1000; id < 1065; id++) {
+      const p = stage(id);
+      if (id === 1034) missing = p;
+    }
+    db.exec("DELETE FROM discord_reply_queue");
+    const state = () => inbox.delivery.inboxState(q.outbox);
+    eq(state(), "waiting");
+    stage(1065);
+    db.exec("DELETE FROM discord_reply_queue");
+    eq(state(), "unconfirmed");
+    q.outbox.reserveReply(target.issue, "1034", missing);
+    eq(state(), "unconfirmed");
+    eq(state(), "unconfirmed");
+    eq(state(), "unconfirmed");
+    eq(state(), "idle");
+    eq(q.outbox.pending("discord").length, 66);
+  } finally {
+    db.close();
+    q.close();
   }
 });

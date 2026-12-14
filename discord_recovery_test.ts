@@ -46,7 +46,9 @@ for (
               inbox.claim(n, issue) && inbox.begin(n) &&
                 inbox.finish(n, "status"),
             );
-            d.exec("ALTER TABLE discord_incoming DROP COLUMN reply_binding");
+            d.exec(
+              "DROP INDEX discord_active_reply; ALTER TABLE discord_incoming DROP COLUMN reply_binding",
+            );
           }
           for (const messageId of ["101", "102"]) {
             const n = {
