@@ -1,4 +1,4 @@
-import type { Queue } from "./queue.ts";
+import type { Job, Queue } from "./queue.ts";
 
 // SQLite CURRENT_TIMESTAMP is UTC without a zone suffix.
 function seconds(value: unknown) {
@@ -34,11 +34,19 @@ export function receivedSeconds(ts: unknown, detail: unknown) {
 // Current queue, lifetime counters. "now" is the observation time, not an
 // instruction to reconstruct historical queue membership.
 export function metrics(q: Queue, now = new Date()) {
+  return queueMetrics(q.visibleJobs(), q.history(), now);
+}
+
+export function queueMetrics(
+  jobs: readonly Pick<Job, "issue" | "backlog" | "stage">[],
+  events: readonly Record<string, unknown>[],
+  now = new Date(),
+) {
   const until = Math.floor(now.getTime() / 1000);
   if (!Number.isFinite(until)) throw Error("Invalid observation time");
   const newIssues = bucket(), backlog = bucket();
   const cases = new Map(
-    q.visibleJobs().map((j) => [
+    jobs.map((j) => [
       j.issue,
       {
         group: j.backlog ? backlog : newIssues,
@@ -54,7 +62,7 @@ export function metrics(q: Queue, now = new Date()) {
   );
   let postQaClaims = 0, resumed = 0, reopened = 0;
   let count = 0, elapsed = 0, occupied = 0;
-  for (const { issue, event, ts, detail } of q.history()) {
+  for (const { issue, event, ts, detail } of events) {
     const row = cases.get(Number(issue));
     if (!row) continue;
     if (event === "resumed") resumed++;

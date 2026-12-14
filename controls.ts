@@ -1,5 +1,5 @@
 import type { Job, Queue } from "./queue.ts";
-import { metrics } from "./metrics.ts";
+import { queueMetrics } from "./metrics.ts";
 import type { Limits, Worker } from "./worker.ts";
 type Action =
   | "pause"
@@ -106,29 +106,10 @@ export function snapshot(q: Queue, user: Principal, sample?: Sample) {
   return q.readView(() => readSnapshot(q, user, sample));
 }
 function readSnapshot(q: Queue, user: Principal, sample?: Sample) {
-  const sessions = q.sessions();
-  const jobs = q.visibleJobs().map((j) => ({
-    issue: j.issue,
-    revision: q.revision(j.issue),
-    stage: j.stage,
-    stopping: j.stage === "working" && !!q.stopPlan(j),
-    priority: j.manual ?? j.priority,
-    attempt: j.attempt,
-    failures: j.failures,
-    hold: j.hold,
-    backlog: j.backlog,
-    roles: sessions.filter((s) =>
-      s.issue === j.issue && s.attempt === j.attempt
-    ).map((s) => String(s.role)),
-  }));
+  const jobs = q.dashboardJobs();
   const visible = new Set(jobs.map((j) => j.issue));
-  const history = q.history().filter((h) => visible.has(Number(h.issue))).map((
-    h,
-  ) => ({
-    issue: Number(h.issue),
-    ts: String(h.ts),
-    event: String(h.event),
-  }));
+  const events = q.dashboardEvents();
+  const history = events.map(({ issue, ts, event }) => ({ issue, ts, event }));
   const delivery = q.outbox.deliverySummary();
   return {
     mode: q.mode(),
@@ -136,7 +117,7 @@ function readSnapshot(q: Queue, user: Principal, sample?: Sample) {
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
-    metrics: metrics(q),
+    metrics: queueMetrics(jobs, events),
     pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
     history,

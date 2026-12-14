@@ -96,6 +96,7 @@ export class Queue {
       id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL,
       ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE INDEX IF NOT EXISTS history_revision ON history(issue,id DESC);
     CREATE TABLE IF NOT EXISTS signals(issue INTEGER, token TEXT, PRIMARY KEY(issue,token));
     CREATE TABLE IF NOT EXISTS inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,issue INTEGER NOT NULL);
@@ -119,6 +120,7 @@ export class Queue {
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,PRIMARY KEY(issue,attempt));
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
+    CREATE INDEX IF NOT EXISTS current_roles ON sessions(issue,attempt,role);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
     `);
     this.tx(() => {
@@ -586,6 +588,57 @@ export class Queue {
       WHERE jobs.hold IS NOT 'security' AND github_intake.pending IS NOT 1 ORDER BY jobs.seq`,
     )
       .all() as unknown as Job[];
+  }
+  dashboardJobs() {
+    // Batch revisions and roles. Only return roles for the current attempt,
+    // preserving their original registration order without loading session IDs.
+    const rows = this.db.prepare(
+      `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue)
+       SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,
+         (j.stage='working' AND stop.issue IS NOT NULL) AS stopping,
+         coalesce(j.manual,j.priority) AS priority,j.attempt,j.failures,j.hold,j.backlog,
+         json_group_array(s.role ORDER BY s.rowid) FILTER (WHERE s.role IS NOT NULL) AS roles
+       FROM jobs j LEFT JOIN github_intake i ON i.issue=j.issue
+         LEFT JOIN revisions r ON r.issue=j.issue
+         LEFT JOIN stops stop ON stop.issue=j.issue AND stop.attempt=j.attempt
+         LEFT JOIN sessions s ON s.issue=j.issue AND s.attempt=j.attempt
+       WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1
+       GROUP BY j.seq ORDER BY j.seq`,
+    ).all();
+    return rows.map((row) => ({
+      issue: Number(row.issue),
+      revision: Number(row.revision),
+      stage: row.stage as Stage,
+      stopping: Boolean(row.stopping),
+      priority: Number(row.priority),
+      attempt: Number(row.attempt),
+      failures: Number(row.failures),
+      hold: row.hold as string | null,
+      backlog: Number(row.backlog),
+      roles: JSON.parse(String(row.roles)) as string[],
+    }));
+  }
+  dashboardEvents() {
+    // Only these two detail fields participate in the metrics. Keep raw case
+    // records, evidence and private notes out of the dashboard read path.
+    return this.db.prepare(
+      `SELECT h.id,h.issue,h.ts,h.event,
+         CASE WHEN h.event IN ('opened','backlog') THEN
+           CASE WHEN h.detail='' THEN ''
+             WHEN json_valid(h.detail) THEN json_object('received',json_extract(h.detail,'$.received')) END
+         WHEN h.event='result' AND json_valid(h.detail) THEN
+           CASE WHEN json_extract(h.detail,'$.stage')='review' THEN '{"stage":"review"}' END
+         END AS detail
+       FROM history h JOIN jobs j ON j.issue=h.issue
+       LEFT JOIN github_intake i ON i.issue=j.issue
+       WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1 ORDER BY h.id`,
+    ).all() as unknown as {
+      id: number;
+      issue: number;
+      ts: string;
+      event: string;
+      detail: string | null;
+    }[];
   }
   occupied() {
     return !!this.db.prepare("SELECT 1 FROM jobs WHERE stage='working'").get();
