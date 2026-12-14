@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { TransitionStore } from "./github_transition_store.ts";
 import { type AnswerCandidate, GitHubAnswers } from "./github_answer_store.ts";
 import type { Job } from "./queue.ts";
 import type { IssueState } from "./github_reader.ts";
@@ -22,6 +23,7 @@ export const pendingActions = [
 ] as const;
 type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
   delivery: string;
+  senderBot?: number;
   action: typeof actions[number];
 };
 export type Pending = {
@@ -48,6 +50,7 @@ export function timestamp(v: unknown): v is string {
 // The revision is local to this issue. Delivery IDs are only deduplication keys.
 // No network or user callbacks run under the SQLite write lock.
 export class GitHubIntake {
+  readonly stateWrites: TransitionStore;
   readonly answers: GitHubAnswers;
   constructor(
     private db: DatabaseSync,
@@ -55,6 +58,7 @@ export class GitHubIntake {
     private job: (issue: number) => Job | undefined,
     private log: (issue: number, event: string, detail: string) => void,
   ) {
+    this.stateWrites = new TransitionStore(db, tx);
     db.exec(`CREATE TABLE IF NOT EXISTS github_intake(
       issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
       updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);
@@ -291,6 +295,13 @@ export class GitHubIntake {
           Number(tracked),
         );
       if (!tracked) return true;
+      if (
+        !retain && old?.pending === 0 && current && !assigned &&
+        (action === "closed" || action === "reopened") && n.senderBot &&
+        Number.isSafeInteger(n.senderBot) && n.senderBot > 0
+      ) {
+        this.stateWrites.observe(issue, revision, n.senderBot);
+      }
       if (!current) {
         this.db.prepare(`INSERT INTO inbox(issue,assigned) VALUES(?,?)
          ON CONFLICT(issue) DO UPDATE SET assigned=excluded.assigned`)

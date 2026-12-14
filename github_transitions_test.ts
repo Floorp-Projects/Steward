@@ -1,3 +1,5 @@
+import { receiver } from "./github.ts";
+import { confirmOwnTransition } from "./github_transitions.ts";
 import { Queue, REPO } from "./queue.ts";
 import { deliverServices } from "./service_delivery.ts";
 import {
@@ -279,5 +281,113 @@ scenario("終了済みの人間の操作は、再調査の提案に限定", asyn
   await s.pass();
   eq(s.writes.length, 0);
   eq(s.q.get(1)?.hold, "human-closed");
+  eq(s.q.history().at(-1)?.event, "reopen-proposed");
+});
+async function echo(s: ReturnType<typeof setup>, botId = bot.id) {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  const action = s.state === "open" ? "reopened" : "closed";
+  const body = new TextEncoder().encode(JSON.stringify({
+    installation: { id: 17 },
+    sender: { type: "Bot", id: botId },
+    repository: { full_name: REPO },
+    issue: { number: 1, state: s.state, updated_at: s.at, assignees: [] },
+    action,
+  }));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
+    .toHex();
+  const result = await receiver(s.q, key, 17)(
+    new Request("http://localhost/hooks/github", {
+      method: "POST",
+      body,
+      headers: {
+        "x-github-event": "issues",
+        "x-github-delivery": "echo-" + action,
+        "x-hub-signature-256": "sha256=" + sig,
+      },
+    }),
+  );
+  eq(result.status, 202);
+}
+function certify(s: ReturnType<typeof setup>, event: number) {
+  return confirmOwnTransition(s.q, 1, {
+    botId: bot.id,
+    request: () =>
+      Promise.resolve(
+        Response.json({
+          number: 1,
+          repository_url: api,
+          state: s.state,
+          updated_at: s.at,
+          assignees: [],
+          closed_by: bot,
+        }),
+      ),
+    latest: () =>
+      Promise.resolve({
+        repo: REPO,
+        issue: 1,
+        botId: bot.id,
+        action: s.state === "closed" ? "closed" : "reopened",
+        event,
+        updatedAt: s.at,
+      }),
+  });
+}
+scenario(
+  "署名付きの自 Bot の開閉通知を最新の受領と照合し、再起動後に再発を引き継ぐ",
+  async (s) => {
+    await s.approve();
+    s.lose = true;
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 31), false);
+    s.approvals.clear();
+    s.restart();
+    await s.pass();
+    eq(s.pending().length, 0);
+    eq(s.writes.length, 1);
+    eq(await certify(s, 21), false);
+    eq(s.q.reopen(1, "opened-again", "changed"), false);
+    eq(await certify(s, 31), true);
+    eq(await certify(s, 31), false);
+    s.restart();
+    eq(s.q.reopen(1, "opened-again", "changed"), true);
+    eq(s.q.resolve(1, s.q.revision(1), evidence, "ja"), false);
+    eq(s.q.claimCandidate(), null);
+    s.at = "2026-12-01T10:00:02Z";
+    await s.approve();
+    s.lose = false;
+    await s.pass();
+    eq(s.writes.length, 2);
+    eq(s.writes[1].updatedAt, s.at);
+    eq(s.pending().length, 0);
+    eq(s.q.claimCandidate(), null);
+    await echo(s);
+    eq(await certify(s, 31), false);
+    eq(await certify(s, 32), true);
+    eq(s.q.claimCandidate()?.issue, 1);
+    eq(s.q.github.approvedVersion(1), s.at);
+  },
+);
+scenario("別 Bot による変更を自分の完了として引き取らない", async (s) => {
+  await s.approve();
+  await s.pass();
+  await echo(s, 9);
+  eq(await certify(s, 31), false);
+  eq(
+    s.q.github.confirm(1, s.q.github.get(1)!.revision, "normal", {
+      issue: 1,
+      state: "closed",
+      assigned: false,
+      updatedAt: s.at,
+      author: "User",
+    }),
+    "closed",
+  );
+  eq(s.q.reopen(1, "regression", "details"), false);
   eq(s.q.history().at(-1)?.event, "reopen-proposed");
 });

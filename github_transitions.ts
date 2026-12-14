@@ -20,7 +20,7 @@ type Target = {
   evidence: Resolution | { kind: "merged" } | { kind: "recurrence" };
 };
 export type StateApproval = Target & { approvedDigest: string };
-type Intent = Readonly<{
+export type TransitionIntent = Readonly<{
   key: string;
   repo: typeof REPO;
   issue: number;
@@ -49,6 +49,53 @@ export interface IssueWriter {
     signal: AbortSignal,
   ): Promise<"submitted" | "definitely-not-sent">;
   inspect(key: string, signal: AbortSignal): Promise<Evidence | null>;
+}
+type Intent = TransitionIntent;
+
+// Correlate a signed notification with the latest independently observed
+// timeline event. If that cannot be proven, retain the ordinary intake hold.
+export async function confirmOwnTransition(q: Queue, issue: number, input: {
+  botId: number;
+  request: GitHubTransport;
+  latest: (issue: number, signal: AbortSignal) => Promise<
+    {
+      repo: string;
+      issue: number;
+      botId: number;
+      event: number;
+      action: "closed" | "reopened";
+      updatedAt: string;
+    } | null
+  >;
+}) {
+  const revision = q.modeRevision();
+  const pending = q.github.stateWrites.pending(issue);
+  if (!pending || q.mode() === "emergency" || pending.botId !== input.botId) {
+    return false;
+  }
+  try {
+    const raw = await githubJson(input.request, "/issues/" + issue) as {
+      closed_by?: { id: number; type: string };
+    };
+    const snapshot = issueState(issue, raw);
+    const closed = pending.action === "closed";
+    if (
+      snapshot.assigned || snapshot.state !== (closed ? "closed" : "open") ||
+      snapshot.updatedAt !== pending.updatedAt ||
+      (closed &&
+        (raw.closed_by?.type !== "Bot" || raw.closed_by.id !== pending.botId))
+    ) return false;
+    const event = await bounded((signal) => input.latest(issue, signal));
+    if (
+      event?.repo !== REPO || event.issue !== issue ||
+      event.botId !== pending.botId ||
+      event.action !== pending.action || event.event !== pending.event ||
+      event.updatedAt !== pending.updatedAt
+    ) return false;
+    return q.github.stateWrites.accept(pending, revision);
+  } catch {
+    return false;
+  }
 }
 export interface TransitionPolicy {
   reviewed: (id: number) => StateApproval | null;
@@ -145,21 +192,25 @@ export function transitionReady(
   ) return false;
   const intent = render(op, doc);
   const current = q.github.approvedVersion(op.issue);
-  if (!current) return false;
   if (intent.to === "closed") {
     return job.stage === "closed" && current === doc.issueUpdatedAt;
   }
-  if (job.stage !== "queued" || q.github.restricted(op.issue)) return false;
+  const owned = q.github.stateWrites.ownedClose(op.issue);
+  if (job.stage !== "queued" || (!owned && !current)) return false;
   const prior = JSON.parse(op.payload).priorClose;
   const receipt = q.outbox.priorClose(op.issue, prior);
   if (typeof receipt !== "string") return false;
   const r = JSON.parse(receipt);
   return r?.kind === "closed" && r.repo === REPO && r.issue === op.issue &&
     r.botId === botId && r.id === prior &&
-    r.event === doc.predecessor && r.updatedAt === doc.issueUpdatedAt &&
-    r.updatedAt >= current;
+    r.event === doc.predecessor && timestamp(r.updatedAt) &&
+    r.updatedAt <= doc.issueUpdatedAt &&
+    (owned
+      ? owned.event === r.event && owned.updatedAt === r.updatedAt
+      : !!current && r.updatedAt >= current);
 }
 export function githubTransitions(
+  q: Queue,
   policy: TransitionPolicy,
   request: GitHubTransport,
   botId: number,
@@ -233,9 +284,14 @@ export function githubTransitions(
   return {
     async lookup(key, op) {
       try {
+        const stored = q.github.stateWrites.saved(op);
+        check(
+          stored && stored.key === key && stored.botId === botId &&
+            stored.issue === op.issue,
+        );
         return {
           kind: "confirmed",
-          receipt: await confirm(await intent(key, op), op.id),
+          receipt: await confirm(stored, op.id),
         };
       } catch {
         return { kind: "unknown" };
@@ -264,6 +320,7 @@ export function githubTransitions(
         );
         const result = await bounded((signal) => {
           guard();
+          check(q.github.stateWrites.save(op, d));
           submitted = true;
           return writer.change(d, signal);
         });

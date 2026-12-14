@@ -456,6 +456,10 @@ export class Queue {
       const job = this.get(issue);
       if (
         !job || job.hold || !["queued", "reporter"].includes(job.stage) ||
+        this.db.prepare(
+          `SELECT 1 FROM operations WHERE issue=? AND target='github'
+          AND event='reopened' AND receipt IS NULL AND withdrawn=0`,
+        ).get(issue) ||
         job.sha || this.mode() !== "running" || !revision ||
         revision !== this.revision(issue)
       ) return false;
@@ -1351,7 +1355,8 @@ export class Queue {
         j?.stage !== from || j.hold === "security" ||
         (j.hold === "human-closed"
           ? this.github.get(issue)
-          : this.github.restricted(issue))
+          : this.github.restricted(issue) &&
+            !(from === "closed" && this.github.stateWrites.ownedClose(issue)))
       ) return false;
       if ((expected || evidence) && this.mode() === "emergency") return false;
       if (evidence && "revision" in evidence) {

@@ -110,11 +110,12 @@ export async function deliverServices(
       return Object.hasOwn(tracking.stages, stage);
     }
     const j = q.get(op.issue), current = version(op);
-    if (!j || j.hold || !current) return false;
+    if (!j || j.hold) return false;
     if (op.event === "closed" || op.event === "reopened") {
       return !!github?.transitions &&
         transitionReady(q, op, github.botId, github.transitions);
     }
+    if (!current) return false;
     if (op.event === "reporter") {
       return github?.questions === true && j.stage === "reporter" &&
         j.attempt === JSON.parse(op.payload)?.job?.attempt;
@@ -130,6 +131,7 @@ export async function deliverServices(
       ready,
       featurePages: true,
       githubIssue: github?.transitions && githubTransitions(
+        q,
         github.transitions,
         github.request,
         github.botId,

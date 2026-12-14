@@ -165,6 +165,9 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
       }
       const changed = q.github.observe({
         issue: i.number,
+        senderBot: e.sender?.type === "Bot" && positive(e.sender.id)
+          ? e.sender.id
+          : undefined,
         delivery: id,
         action: e.action,
         updatedAt: i.updated_at,
