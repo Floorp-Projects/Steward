@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { type Copy, snapshotDigest, verified } from "./snapshot.ts";
-import { inspectDiscord } from "./discord_snapshot.ts";
+import { reviewDiscord } from "./discord_snapshot.ts";
 import {
   readDecision,
   recoverCommandDecisions,
@@ -27,11 +27,13 @@ export async function prepareDiscordRecovery(
   delivery: Copy,
   directory: string,
   source?: Copy,
+  expected?: string,
 ) {
   let partial: string | undefined;
   try {
-    const state = await inspectDiscord(queue, delivery, source);
-    const inbox = state?.inbox;
+    const state = await reviewDiscord(queue, delivery, source, expected);
+    if (!state) return null;
+    const inbox = state.summary.inbox;
     if (
       !inbox || inbox.legacyReplies || !inbox.applying ||
       inbox.applying !== inbox.commands.recoverable
@@ -69,11 +71,13 @@ export async function prepareDiscordRecovery(
     }
     const candidate = { path, digest: snapshotDigest(path) };
     const combined = queue.digest === delivery.digest;
-    const result = await inspectDiscord(
+    const after = await reviewDiscord(
       combined ? candidate : queue,
       candidate,
       source,
     );
+    if (!after || after.actual !== state.expectedCandidate) return null;
+    const result = after.summary;
     if (
       !result?.inbox || result.inbox.applying !== 0 ||
       result.inbox.commands.verified !== inbox.commands.verified ||
@@ -87,6 +91,8 @@ export async function prepareDiscordRecovery(
       combined,
       ...counts,
       verifiedLegacyThreads: result.verifiedLegacyThreads,
+      inputCheckpointVerified: state.summary.checkpointVerified,
+      candidateCheckpoint: result.checkpoint,
       releaseAllowed: false as const,
     };
   } catch {
@@ -108,8 +114,9 @@ if (import.meta.main) {
     directory,
     inventoryPath,
     inventoryHash,
+    checkpoint,
   ] = Deno.args;
-  const report = [5, 7].includes(Deno.args.length)
+  const report = [5, 7, 8].includes(Deno.args.length)
     ? await prepareDiscordRecovery(
       { path, digest },
       {
@@ -117,9 +124,10 @@ if (import.meta.main) {
         digest: hash,
       },
       directory,
-      Deno.args.length === 7
+      Deno.args.length >= 7
         ? { path: inventoryPath, digest: inventoryHash }
         : undefined,
+      checkpoint,
     )
     : null;
   if (report) console.log(JSON.stringify(report));

@@ -145,7 +145,7 @@ async function recoverCommandCopy(queue: string, inbox: string) {
         env: { DENO_NO_UPDATE_CHECK: "1" },
         stdin: "null",
       }).output();
-    const prepare = () =>
+    const prepare = (...checkpoint: string[]) =>
       run([
         "--allow-write=" + dir,
         "discord_recovery.ts",
@@ -156,6 +156,7 @@ async function recoverCommandCopy(queue: string, inbox: string) {
         dir,
         source,
         snapshotDigest(source),
+        ...checkpoint,
       ]);
     Deno.writeTextFileSync(
       source,
@@ -172,13 +173,37 @@ async function recoverCommandCopy(queue: string, inbox: string) {
     );
     Deno.writeTextFileSync(source, JSON.stringify(synthetic.legacy));
     const anchor = snapshotDigest(source);
-    const result = await prepare();
+    const initial = await run([
+      "discord_snapshot.ts",
+      queue,
+      digest,
+      inbox,
+      original,
+      source,
+      anchor,
+    ]);
+    check(initial.success, "Checkpoint unavailable");
+    const point = JSON.parse(new TextDecoder().decode(initial.stdout));
+    check(
+      /^sha256:[0-9a-f]{64}$/.test(point.checkpoint) &&
+        point.checkpointVerified === false,
+      "Invalid checkpoint",
+    );
+    const stale = await prepare("sha256:" + "a".repeat(64));
+    check(
+      stale.code === 1 && !stale.stdout.length &&
+        !Array.from(Deno.readDirSync(dir)).length,
+      "Unexpected stale recovery",
+    );
+    const result = await prepare(point.checkpoint);
     check(result.success, "Recovery command failed");
     const report = JSON.parse(new TextDecoder().decode(result.stdout));
     check(
       typeof report.file === "string" &&
         /^candidate-[a-f0-9-]{36}\.sqlite$/.test(report.file) &&
         report.verifiedLegacyThreads === 2 && report.accepted === 1 &&
+        report.inputCheckpointVerified === true &&
+        report.candidateCheckpoint !== point.checkpoint &&
         report.denied === 0 &&
         report.releaseAllowed === false,
       "Invalid recovery report",
@@ -192,6 +217,7 @@ async function recoverCommandCopy(queue: string, inbox: string) {
       copy.digest,
       source,
       anchor,
+      report.candidateCheckpoint,
     ]);
     const output = new TextDecoder().decode(inspected.stdout);
     check(
@@ -201,6 +227,7 @@ async function recoverCommandCopy(queue: string, inbox: string) {
     const state = JSON.parse(output);
     check(
       state.verifiedLegacyThreads === 2 && state.releaseAllowed === false &&
+        state.checkpointVerified === true &&
         snapshotDigest(source) === anchor,
       "Missing legacy coverage",
     );

@@ -4,6 +4,7 @@ import { Queue } from "./queue.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { control } from "./controls.ts";
 import { snapshotDigest } from "./snapshot.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
 import { prepareDiscordRecovery } from "./discord_recovery.ts";
 function check(value: unknown): asserts value {
   if (!value) throw Error("Unverified Discord recovery");
@@ -94,6 +95,23 @@ for (
           ),
         );
         const inputs = count();
+        const source = { path: manifest, digest: snapshotDigest(manifest) };
+        const queueCopy = { path: queue, digest: before },
+          deliveryCopy = { path: delivery, digest: original };
+        const state = await inspectDiscord(queueCopy, deliveryCopy, source);
+        if (variant === "shared" || variant === "split") {
+          check(state?.checkpoint);
+          check(
+            await prepareDiscordRecovery(
+              queueCopy,
+              deliveryCopy,
+              dir,
+              source,
+              "sha256:" + "f".repeat(64),
+            ) === null,
+          );
+          check(count() === inputs);
+        }
         const result = await prepareDiscordRecovery(
           {
             path: queue,
@@ -106,7 +124,8 @@ for (
               : original,
           },
           dir,
-          { path: manifest, digest: snapshotDigest(manifest) },
+          source,
+          state?.checkpoint ?? undefined,
         );
         check(
           before === snapshotDigest(queue) &&
@@ -118,11 +137,30 @@ for (
         }
         check(
           result && result.verifiedLegacyThreads === 2 &&
+            result.inputCheckpointVerified && result.candidateCheckpoint &&
+            result.candidateCheckpoint !== state?.checkpoint &&
             !result.releaseAllowed &&
             result.combined === (variant === "shared") &&
             result.accepted === 1 && result.denied === 1 && result.held === 0,
         );
         const path = dir + "/" + result.file;
+        const recovered = { path, digest: result.digest };
+        check(
+          (await inspectDiscord(
+            result.combined ? recovered : queueCopy,
+            recovered,
+            source,
+            result.candidateCheckpoint,
+          ))?.checkpointVerified,
+        );
+        check(
+          await inspectDiscord(
+            result.combined ? recovered : queueCopy,
+            recovered,
+            source,
+            state!.checkpoint!,
+          ) === null,
+        );
         check(snapshotDigest(path) === result.digest);
         const candidate = new DatabaseSync(path, { readOnly: true });
         try {
