@@ -1,0 +1,84 @@
+import { control, discord, parse } from "./controls.ts";
+import type { LegacyStore } from "./legacy_store.ts";
+import type { Queue, Stage } from "./queue.ts";
+import type { Worker } from "./worker.ts";
+
+// The simulated adapter supplies verified metadata separately from message text.
+export type DiscordMessage = {
+  source: "live" | "history";
+  id: string;
+  roles: string[];
+  text: string;
+  context?: {
+    account: string;
+    issue: number;
+    channel: string;
+    thread: string;
+    generation: number;
+  };
+};
+type Directory = Parameters<typeof discord>[2];
+const stageNames: Record<Stage, string> = {
+  queued: "着手待ち",
+  working: "作業中",
+  qa: "QA 待ち",
+  blocked: "保留",
+  reporter: "回答待ち",
+  review: "レビュー待ち",
+  closed: "完了",
+};
+const denied = { kind: "denied" } as const;
+const accepted = { kind: "accepted" } as const;
+
+// Only the trusted caller can deliver a live command. Nothing here posts a reply.
+export function discordThread(
+  q: Queue,
+  worker: Worker,
+  threads: LegacyStore,
+  directory: { users: Directory; groups: Directory },
+  message: DiscordMessage,
+) {
+  if (message.source !== "live") return denied;
+  const user = discord(
+    message.id,
+    message.roles,
+    directory.users,
+    directory.groups,
+  );
+  if (!user) return denied;
+  const text = message.text.trim();
+  const command = parse(text === "この件の状況は？" ? "/status" : text);
+  // Emergency handling must also work when the thread registry is unavailable.
+  if (command?.action === "emergency") {
+    return control(q, worker, user, command) ? accepted : denied;
+  }
+  const c = message.context;
+  if (!c || !Number.isSafeInteger(c.issue) || c.issue <= 0) return denied;
+  const thread = threads.get(c.issue);
+  if (
+    !thread || thread.account !== c.account || thread.channel !== c.channel ||
+    thread.thread !== c.thread || thread.owner !== "steward" ||
+    thread.generation !== c.generation
+  ) return denied;
+  const job = q.get(c.issue);
+  if (!job || job.hold === "security") return denied;
+  if (!command) {
+    if (!user.grants.length) return denied;
+    return {
+      kind: "clarify",
+      text:
+        "どの操作ですか？ 状況確認は「状況を教えて」、優先度の変更は「優先度 #番号 0〜4」と指定してください。",
+    } as const;
+  }
+  if ("issue" in command && command.issue !== c.issue) return denied;
+  if (!control(q, worker, user, command)) return denied;
+  if (command.action !== "view") return accepted;
+  const requests = thread.requests.filter((r) => r.state === "pending").length;
+  const replies = thread.replies.filter((r) => r.state === "pending").length;
+  return {
+    kind: "status",
+    text: `${
+      stageNames[job.stage]
+    }。添付 ${thread.reports.length} 件、未処理の依頼 ${requests} 件、未処理の返信 ${replies} 件。`,
+  } as const;
+}
