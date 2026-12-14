@@ -1,3 +1,4 @@
+import { startEvidence } from "./workspace_evidence.ts";
 import {
   lastProposal,
   readyFollowups,
@@ -1821,15 +1822,6 @@ export class Queue {
       phase === "active" ? null : "exited",
     );
   }
-  private workspaceStarted(job: Job) {
-    // Older databases may only have ACP or investigation records.
-    const { issue, attempt } = job;
-    return !!this.db.prepare(
-      `SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?
-       UNION ALL SELECT 1 FROM sessions WHERE issue=? AND attempt=?
-       UNION ALL SELECT 1 FROM case_records WHERE issue=? AND attempt=? LIMIT 1`,
-    ).get(issue, attempt, issue, attempt, issue, attempt);
-  }
   // The slot stays occupied until the caller has confirmed workspace cleanup.
   release(
     job: Job,
@@ -1861,7 +1853,8 @@ export class Queue {
       // the release transaction so another observer's evidence cannot race it.
       if (
         outcome === "never-started" &&
-        (next.stage !== "blocked" || this.workspaceStarted(job))
+        (next.stage !== "blocked" ||
+          startEvidence(this.db)(job.issue, job.attempt))
       ) return false;
       if (
         this.mode() === "emergency" &&

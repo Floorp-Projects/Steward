@@ -1,3 +1,4 @@
+import { startEvidence } from "./workspace_evidence.ts";
 import { validProfile } from "./workspace_manager.ts";
 import { inspectEarlyFollowups } from "./github_followups.ts";
 import { inspectProgress } from "./service_progress.ts";
@@ -96,9 +97,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
     const claims = q.prepare(
       "SELECT generation,outcome FROM managed_claims ORDER BY generation",
     );
-    const seen = q.prepare(
-      "SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?",
-    );
+    const seen = startEvidence(q);
     const job = q.prepare("SELECT attempt FROM jobs WHERE issue=?");
     let retired = 0, pending = 0, unapplied = 0, retiring = 0, restricted = 0;
     for (const claim of claims.iterate()) {
@@ -117,7 +116,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
         (slot.revoked !== 0 && slot.revoked !== 1) ||
         (slot.phase === "fenced" && slot.revoked !== 1) ||
         (slot.observed === 0 &&
-          (slot.phase === "live" || seen.get(issue, attempt))) ||
+          (slot.phase === "live" || seen(issue, attempt))) ||
         (slot.profile_mismatch !== 0 && slot.profile_mismatch !== 1) ||
         (slot.measurement_pending !== 0 && slot.measurement_pending !== 1) ||
         ((slot.profile_mismatch === 1 || slot.measurement_pending === 1) &&
