@@ -1,3 +1,4 @@
+import { snapshot } from "./controls.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
 import { site, TrackingFixture } from "./testing/services.ts";
@@ -195,6 +196,17 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     await run();
     const first = writes[0];
     check(first && q.jira.waiting() === 1);
+    const counts = (permission = true, scope = approval.scope) =>
+      snapshot(q, { id: "reader", grants: ["view"] }, undefined, undefined, {
+        scope,
+        ledger,
+        origin: site.origin,
+        canView: () => permission,
+      }).jiraWorkflow!;
+    check(
+      counts().uncertain === 1 && counts(false).uncertain === 0 &&
+        counts(true, "other").uncertain === 0,
+    );
     q.claim();
     const op = q.outbox.pending("jira")[0];
     await run();
@@ -220,9 +232,11 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     q.requestMode("paused");
     await run();
     check(q.jira.waiting() === 0 && writes.length === 1);
+    check(counts().rejected === 1 && counts(false).rejected === 0);
     q.requestMode("running");
     await run();
     check(writes.at(-1)?.stage === "working" && q.jira.waiting() === 1);
+    check(counts().uncertain === 1 && counts().rejected === 0);
     await run();
     check(q.jira.waiting() === 1);
     state.result = {
@@ -236,6 +250,7 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     state.result = { ...state.result, event: "event-2" };
     await run();
     check(q.jira.waiting() === 0 && writes.slice().length === 2);
+    check(counts().uncertain === 0 && counts().rejected === 0);
   } finally {
     q.close();
     ledger.close();

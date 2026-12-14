@@ -12,6 +12,15 @@ export class JiraWorkflowStore {
      CREATE UNIQUE INDEX IF NOT EXISTS jira_unsure ON jira_workflow_writes(issue) WHERE receipt IS NULL;
      CREATE INDEX IF NOT EXISTS jira_progress ON operations(issue,id) WHERE target='jira' AND event!='tracking-link';`);
   }
+  unresolved(scope: string) {
+    return this.db.prepare(
+      `SELECT issue, receipt IS NULL AS uncertain FROM jira_workflow_writes w
+      WHERE scope=? AND (receipt IS NULL OR json_extract(receipt,'$.kind')='fenced-absent')
+      AND NOT EXISTS (SELECT 1 FROM jira_workflow_writes newer
+        WHERE newer.issue=w.issue AND newer.operation>w.operation)
+    `,
+    ).all(scope);
+  }
   waiting() {
     return Number(
       this.db.prepare(

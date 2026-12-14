@@ -41,6 +41,7 @@ export function inspectSnapshot(path: string, expected: string) {
       const row = db.prepare(`SELECT
         (SELECT COUNT(*) FROM jobs WHERE stage='working') AS working,
         (SELECT COUNT(*) FROM github_branch_writes WHERE confirmed=0) AS branches,
+        (SELECT COUNT(*) FROM jira_workflow_writes WHERE receipt IS NULL) AS transitions,
         COUNT(*) AS outstanding,
         COUNT(CASE WHEN tries>0 AND error IS NOT 'not sent' THEN 1 END) AS uncertain
         FROM operations WHERE receipt IS NULL AND
@@ -50,6 +51,7 @@ export function inspectSnapshot(path: string, expected: string) {
         releaseAllowed: false as const,
         working: Number(row.working),
         branchChecks: Number(row.branches),
+        jiraTransitions: Number(row.transitions),
         outstanding: Number(row.outstanding),
         uncertain: Number(row.uncertain),
       };

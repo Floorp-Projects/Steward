@@ -41,6 +41,7 @@ Deno.test("隔離コピーは送信後に古くなっても読み取り専用で
         state.uncertain === pending.filter((p) => p.uncertain).length,
     );
     check(state.releaseAllowed === false && state.branchChecks === 0);
+    check(state.jiraTransitions === 0);
     check(
       snapshotDigest(copy) === digest && receiver.effects().length === count,
     );

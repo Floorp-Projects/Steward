@@ -92,6 +92,7 @@ type State = summary.Summary & {
   demo: boolean;
   investigations?: ApprovalCounts | null;
   priorities?: ApprovalCounts | null;
+  jiraWorkflow?: { uncertain: number; rejected: number };
   occupied: boolean;
   modeRevision: number;
   limit: number;
@@ -642,6 +643,20 @@ function App() {
                     <p>再試行には、未反映の記録を指定した再承認が必要です。</p>
                   </div>
                 )}
+                {data.jiraWorkflow &&
+                  (data.jiraWorkflow.uncertain > 0 ||
+                    data.jiraWorkflow.rejected > 0) &&
+                  (
+                    <div className="investigations" role="status">
+                      <h3>閲覧できる Jira のステータス変更</h3>
+                      <p>
+                        照合待ち {data.jiraWorkflow.uncertain} 件 ／ 未反映確定
+                        {" "}
+                        {data.jiraWorkflow.rejected} 件
+                      </p>
+                      <p>進捗コメントの送信とは別に集計しています。</p>
+                    </div>
+                  )}
                 <ApprovalStatus
                   title="閲覧できる調査記録の掲載状況"
                   counts={data.investigations}

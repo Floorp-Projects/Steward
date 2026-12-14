@@ -223,6 +223,19 @@ function report(
     return null;
   }
 }
+function workflowCounts(
+  q: Queue,
+  tracking: DashboardTracking,
+  visible: Set<number>,
+) {
+  const counts = { uncertain: 0, rejected: 0 };
+  for (const row of q.jira.unresolved(tracking.scope)) {
+    if (!visible.has(Number(row.issue))) continue;
+    if (row.uncertain) counts.uncertain++;
+    else counts.rejected++;
+  }
+  return counts;
+}
 function approvalCounts(
   q: Queue,
   actor: string,
@@ -307,6 +320,17 @@ function readSnapshot(
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
     ...q.github.branches.dashboardCounts(),
+    jiraWorkflow: tracking
+      ? workflowCounts(
+        q,
+        tracking,
+        new Set(
+          jobs.filter((j) => j.links.some((l) => l.kind === "jira")).map((j) =>
+            j.issue
+          ),
+        ),
+      )
+      : undefined,
     priorities: tracking
       ? approvalCounts(q, user.id, tracking, "jira")
       : undefined,
