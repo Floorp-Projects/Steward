@@ -20,6 +20,14 @@ export interface ReassessmentSource {
       ClosedTarget & {
         repo: string;
         record: number;
+        reason: "security";
+        comment: number;
+      }
+    >
+    | Readonly<
+      ClosedTarget & {
+        repo: string;
+        record: number;
         event: number;
         followup?: FollowupProof;
         actor: number;
@@ -133,6 +141,17 @@ export async function reassessClosed(
     const original = source.reviewed(record);
     if (!original) return "held";
     const review = { ...original };
+    if (
+      review.repo !== REPO || review.record !== record ||
+      !sameClosedTarget(review, target)
+    ) return "held";
+    // No public reads or write authority are needed for private isolation.
+    if (review.reason === "security") {
+      return positive(review.comment) && !stop?.aborted &&
+          q.github.quarantineFollowup(target, review.comment)
+        ? "isolated"
+        : "held";
+    }
     const proof = review.followup === undefined
       ? undefined
       : { ...review.followup };
@@ -141,8 +160,6 @@ export async function reassessClosed(
     }
     const human = target.ownedEvent === null;
     if (
-      review.repo !== REPO || review.record !== record ||
-      !sameClosedTarget(review, target) ||
       !positive(review.actor) || !positive(review.event) ||
       (human
         ? review.actor === botId
@@ -187,7 +204,8 @@ export async function reassessClosed(
       latest.actor !== review.actor || latest.action !== "closed" ||
       latest.event !== review.event ||
       source.botId !== botId ||
-      !confirmed || !sameClosedTarget(confirmed, target) ||
+      !confirmed || confirmed.reason === "security" ||
+      !sameClosedTarget(confirmed, target) ||
       confirmed.record !== record || confirmed.repo !== REPO ||
       confirmed.actor !== review.actor || confirmed.event !== review.event ||
       confirmed.reason !== review.reason ||

@@ -992,3 +992,78 @@ disk(
     }
   },
 );
+for (const interrupt of [false, true]) {
+  disk(
+    "終了案件の機密追記は外部再取得を待たず非公開へ引き継ぐ 監査中断=" +
+      interrupt,
+    async (q, path) => {
+      const { post } = await closedFixture(q);
+      eq(await post("private-followup"), 202);
+      const target = q.closedTarget(1)!;
+      const review = {
+        ...target,
+        record: 13,
+        repo: REPO,
+        reason: "security" as const,
+        comment: 51,
+      };
+      let reads = 0;
+      const unavailable = () => {
+        reads++;
+        return Promise.reject(Error("offline"));
+      };
+      const source = {
+        botId: 88,
+        request: unavailable,
+        latest: unavailable,
+        reviewed: () => review,
+      };
+      eq(
+        await reassessClosed(q, 1, 13, {
+          ...source,
+          reviewed: () => ({
+            ...review,
+            comment: 58,
+          }),
+        }),
+        "held",
+      );
+      eq(q.github.referrals.pending().length, 0);
+      const db = new DatabaseSync(path);
+      try {
+        if (interrupt) {
+          db.exec(
+            "CREATE TRIGGER interrupt_review BEFORE INSERT ON audit WHEN NEW.action='classify' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+          );
+        }
+        eq(
+          await reassessClosed(q, 1, 13, source),
+          interrupt ? "held" : "isolated",
+        );
+        if (interrupt) db.exec("DROP TRIGGER interrupt_review");
+      } finally {
+        db.close();
+      }
+      eq(reads, 0);
+      const peer = new Queue(path);
+      try {
+        eq(peer.get(1)?.hold, "security");
+        eq(peer.github.followups.list().length, 0);
+        eq(peer.dashboardJobs(true).length, 0);
+        eq(peer.outbox.pending().length, 0);
+        eq(peer.github.referrals.pending().length, 1);
+        const ref = peer.github.referrals.pending()[0];
+        if (interrupt) {
+          const pending = peer.github.get(1)!;
+          eq(peer.github.confirm(1, pending.revision, "normal"), "stale");
+          eq(peer.github.confirm(1, pending.revision, "security"), "security");
+        }
+        eq(await reassessClosed(peer, 1, 13, source), "held");
+        eq(peer.github.referrals.pending().length, 1);
+        eq(peer.github.referrals.pending()[0].reference, ref.reference);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+}

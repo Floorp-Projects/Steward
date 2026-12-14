@@ -6,7 +6,7 @@ import { type OpeningProof, OpeningStore } from "./github_opening_store.ts";
 import { BranchStore } from "./github_branch_store.ts";
 import { PublicationStore } from "./github_publication_store.ts";
 import { type AnswerCandidate, GitHubAnswers } from "./github_answer_store.ts";
-import type { Job } from "./queue.ts";
+import type { ClosedTarget, Job } from "./queue.ts";
 import type { IssueState } from "./github_reader.ts";
 
 export const actions = [
@@ -215,9 +215,29 @@ export class GitHubIntake {
   // Stop publications before handing a suspect reply to the existing intake
   // quarantine. A crash between these commits leaves the issue hidden.
   quarantineAnswer(candidate: AnswerCandidate) {
-    const { issue } = candidate;
+    return this.quarantineComment(
+      candidate.issue,
+      () => this.answers.matches(candidate),
+    );
+  }
+  quarantineFollowup(target: ClosedTarget, comment: number) {
+    const { issue } = target;
+    return this.quarantineComment(issue, () => {
+      const candidate = this.followups.get(comment);
+      return candidate?.issue === issue && candidate.intake === target.intake &&
+        this.followups.revision(issue, target.intake) ===
+          target.followupRevision &&
+        !!this.db.prepare(`SELECT 1 FROM mode_revision WHERE id=1 AND revision=?
+          AND (SELECT max(id) FROM history WHERE issue=?)=?`).get(
+          target.modeRevision,
+          issue,
+          target.revision,
+        );
+    });
+  }
+  private quarantineComment(issue: number, matches: () => boolean) {
     const revision = this.tx(() => {
-      if (!this.answers.matches(candidate)) return;
+      if (!matches()) return;
       this.db.prepare(`UPDATE jobs SET stage='blocked',hold='security',
         reason='security',expected=NULL WHERE issue=?`).run(issue);
       this.db.prepare(
