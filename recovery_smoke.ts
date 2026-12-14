@@ -95,6 +95,57 @@ function removeExercise(path: string) {
     if (!(e instanceof Deno.errors.NotFound)) throw e;
   }
 }
+// Use the public recovery command with write access limited to the new
+// output directory, then independently recheck the resulting pair.
+async function recoverCommandCopy(queue: string, inbox: string) {
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  try {
+    const digest = snapshotDigest(queue), original = snapshotDigest(inbox);
+    const result = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "--cached-only",
+        "--deny-net",
+        "--no-prompt",
+        "--allow-read=./.test",
+        "--allow-write=" + dir,
+        "discord_recovery.ts",
+        queue,
+        digest,
+        inbox,
+        original,
+        dir,
+      ],
+      clearEnv: true,
+      env: { DENO_NO_UPDATE_CHECK: "1" },
+      stdin: "null",
+    }).output();
+    check(result.success, "Recovery command failed");
+    const report = JSON.parse(new TextDecoder().decode(result.stdout));
+    check(
+      typeof report.file === "string" &&
+        /^candidate-[a-f0-9-]{36}\.sqlite$/.test(report.file) &&
+        report.accepted === 1 && report.denied === 0 &&
+        report.releaseAllowed === false,
+      "Invalid recovery report",
+    );
+    const copy = { path: dir + "/" + report.file, digest: report.digest };
+    const state = await inspectDiscord({ path: queue, digest }, copy);
+    check(
+      state?.inbox?.commands.verified === 1 && state.inbox.applying === 0 &&
+        state.steward === 1 && snapshotDigest(inbox) === original,
+      "Invalid recovered copy",
+    );
+  } finally {
+    for (const entry of Deno.readDirSync(dir)) {
+      if (
+        entry.isFile && /^candidate-[a-f0-9-]{36}\.sqlite$/.test(entry.name)
+      ) Deno.removeSync(dir + "/" + entry.name);
+    }
+    Deno.removeSync(dir);
+  }
+}
+
 async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   const id = crypto.randomUUID();
@@ -123,6 +174,7 @@ async function exercise() {
   };
   try {
     await run("command", commandLost);
+    await recoverCommandCopy(local + "-command", remote + "-command");
     await exerciseCommand(local + "-command", remote + "-command", false);
     await run("sweep", pageLost);
     await exerciseSweep(local + "-sweep", false);
