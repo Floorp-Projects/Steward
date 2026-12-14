@@ -137,9 +137,21 @@ function requireActive(q: Queue, job: Job) {
 }
 
 export class Worker {
-  private owner?: { issue: number; generation: string; end: AbortController };
+  private owner?: {
+    issue: number;
+    generation: string;
+    end: AbortController;
+    expiresAt: number;
+  };
   private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  remainingMs(generation: string) {
+    const owner = this.owner;
+    if (!owner || owner.generation !== generation || owner.end.signal.aborted) {
+      return 0;
+    }
+    return Math.max(0, Math.floor(owner.expiresAt - performance.now()));
+  }
   private recordStart(generation: string) {
     if (
       typeof generation === "string" && generation !== this.observed &&
@@ -212,9 +224,16 @@ export class Worker {
     const j = this.q.claim(expected);
     if (!j) return null;
     const id = key(j);
-    const receipt = observe(() =>
-      this.host.start(id, { ...this.host.limits ?? defaults })
-    );
+    // One monotonic budget includes host startup, preparation and every role.
+    // The manager also enforces its own physical limit if this process stalls.
+    const began = performance.now();
+    let expiresAt = began;
+    const receipt = observe(() => {
+      const limits = { ...this.host.limits ?? defaults };
+      expiresAt = began + Math.min(limits.seconds, defaults.seconds) * 1000;
+      if (!(expiresAt > began)) throw Error("Invalid workspace deadline");
+      return this.host.start(id, limits);
+    });
     const acknowledged = receipt.state === "started" &&
       receipt.generation === id;
     if (acknowledged) this.recordStart(id);
@@ -229,11 +248,12 @@ export class Worker {
       !this.q.stopPlan(j)
     ) {
       if (this.q.mode() === "emergency") this.prepareInterrupt(j);
-      else if (!failure) {
+      else if (!failure && performance.now() < expiresAt) {
         this.owner?.end.abort();
         this.owner = {
           issue: j.issue,
           generation: id,
+          expiresAt,
           end: new AbortController(),
         };
         return j;
@@ -241,7 +261,7 @@ export class Worker {
         // Do not open ACP or try another generation on a lost start reply.
         this.q.prepareStop(j, j.checkpoint ?? id, {
           stage: "blocked",
-          reason: failure,
+          reason: failure ?? "workspace deadline exceeded",
         });
       }
     }

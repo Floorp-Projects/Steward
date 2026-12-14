@@ -166,7 +166,10 @@ export async function runRoleFlow(
   const cancelled = Promise.withResolvers<null>();
   const abort = () => cancelled.resolve(null);
   if (signal.aborted) return hold("role flow cancelled", "interrupted");
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  const budget = Math.min(timeoutMs, worker.remainingMs(generation));
+  if (!budget) return hold("role deadline exceeded", "interrupted");
+  const expiresAt = performance.now() + budget;
+  const timer = setTimeout(() => deadline.abort(), budget);
   signal.addEventListener("abort", abort, { once: true });
   try {
     for (const role of sequence) {
@@ -185,6 +188,9 @@ export async function runRoleFlow(
         decisionId: decision?.id ?? null,
       });
       const guard = () => {
+        if (performance.now() >= expiresAt || !worker.remainingMs(generation)) {
+          deadline.abort();
+        }
         signal.throwIfAborted();
         let available = false;
         try {

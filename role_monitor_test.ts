@@ -165,3 +165,34 @@ for (const scenario of ["timeout", "failed", "unconfirmed"]) {
     },
   );
 }
+
+Deno.test("監視間隔より短い管理側の上限も準備中から適用し、後着した設定で起動しない", async () => {
+  const { q, host, supervisor, options, stop, driver, opened } = setup();
+  Object.assign(host, {
+    limits: { cpu: 1, memoryMiB: 128, diskMiB: 128, seconds: 0.08 },
+  });
+  let cancelled = false, observed = "";
+  options.prepare = (_, signal) =>
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => {
+        cancelled = true;
+        resolve(driver);
+      }, { once: true });
+    });
+  try {
+    await monitorRoles(supervisor, options, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      observed = [
+        cancelled,
+        q.get(1)?.stage,
+        q.get(1)?.hold,
+        !!host.active,
+        opened(),
+      ].join(",");
+      stop.abort();
+    });
+    eq(observed, "true,blocked,interrupted,false,0");
+  } finally {
+    q.close();
+  }
+});

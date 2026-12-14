@@ -44,7 +44,6 @@ export async function monitorRoles(
       signal,
       timeout.signal,
     ]);
-    const started = performance.now();
     const current = () => !owner.aborted && q.roles.active(job);
     function hold(reason: string, type?: "interrupted" | "quota") {
       if (current()) {
@@ -58,9 +57,11 @@ export async function monitorRoles(
     const stopped = Promise.withResolvers<null>();
     const cancel = () => stopped.resolve(null);
     lifetime.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(() => timeout.abort(), preparationMs);
+    const budget = Math.min(preparationMs, worker.remainingMs(generation));
+    const timer = setTimeout(() => timeout.abort(), budget);
     try {
       if (!current()) return;
+      if (!budget) return hold("role preparation timed out", "interrupted");
       lifetime.throwIfAborted();
       if (!quota()) return hold("contract quota exhausted", "quota");
       const config = await Promise.race([
@@ -72,8 +73,7 @@ export async function monitorRoles(
       if (!config || !current() || !worker.owns(generation)) {
         return hold("role preparation unconfirmed");
       }
-      const remaining = defaults.seconds * 1000 -
-        Math.ceil(performance.now() - started);
+      const remaining = worker.remainingMs(generation);
       if (remaining <= 0) {
         return hold("role preparation timed out", "interrupted");
       }
