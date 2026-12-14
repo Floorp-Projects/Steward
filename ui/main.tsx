@@ -75,8 +75,17 @@ type State = summary.Summary & {
     roles: string[];
     stopping: boolean;
   }[];
-  history: { ts: string; issue: number; event: string }[];
+  historyNext: number | null;
+  auditNext: number | null;
+  commandResult?: {
+    id: string;
+    action: string;
+    allowed: boolean;
+    reason: string;
+  } | null;
+  history: { id: number; ts: string; issue: number; event: string }[];
   audit: {
+    id: number;
     ts: string;
     action: string;
     change?: { issue: number; from: number; to: number };
@@ -142,9 +151,48 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
     </section>
   );
 }
+function countOther(jobs: State["jobs"]) {
+  return jobs.filter((j) => j.stage === "blocked" && j.hold !== "spec");
+}
 function App() {
-  const { data, error, busy, updated, result, load } = useDashboard<State>();
+  const {
+    data,
+    error,
+    busy,
+    updated,
+    result,
+    load,
+    page,
+    browse,
+    pending,
+    resolved,
+  } = useDashboard<State>();
   const [all, expand] = useState(false);
+  const [showAudit, expandAudit] = useState(false);
+  const navigation = (kind: "history" | "audit", next: number | null) => (
+    <div className="pager">
+      {page[kind] && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!!busy}
+          onClick={() => browse(kind)}
+        >
+          最新に戻る
+        </Button>
+      )}
+      {next && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!!busy}
+          onClick={() => browse(kind, next)}
+        >
+          さらに前の履歴
+        </Button>
+      )}
+    </div>
+  );
   const refresh = (
     <Button
       size="sm"
@@ -172,6 +220,9 @@ function App() {
   const locked = !!error || (!!busy && busy !== "refresh");
   const stopping = data.occupied && data.mode === "emergency";
   const { jobs, mode, history, audit, grants } = data;
+  const decisions =
+    jobs.filter((j) => j.stage === "blocked" && j.hold === "spec").length;
+  const other = countOther(jobs);
   const toggle = mode === "running" ? "pause" : "resume";
   const count = (...states: string[]) =>
     jobs.filter((j) => states.includes(j.stage)).length;
@@ -217,6 +268,22 @@ function App() {
             {busy && busy !== "refresh" ? "操作を確認中…" : result}
           </p>
         )}
+        {!error && pending.length > 0 && !busy && (
+          <p className="notice" role="alert">
+            操作結果を照合中です。再送せず、更新して確認してください。照合 ID
+            {" "}
+            {pending[0]}
+          </p>
+        )}
+        {!error && resolved && (
+          <p className="notice" role="status">
+            操作履歴と照合しました。{name(resolved.action)}は{resolved.allowed
+              ? "実行済みです。"
+              : resolved.reason === "forbidden"
+              ? "権限不足で拒否されました。"
+              : "状態の変更により拒否されました。"}
+          </p>
+        )}
         {error ? null : (
           <>
             {mode !== "running" && (
@@ -236,7 +303,7 @@ function App() {
                 {Object.entries({
                   "着手待ち": count("queued"),
                   "作業枠": Number(data.occupied) + " / 1",
-                  "回答・判断待ち": count("reporter", "blocked"),
+                  "回答・判断待ち": count("reporter") + decisions,
                   "QA・レビュー待ち": count("qa", "review"),
                 }).map(([k, v]) => (
                   <div key={k}>
@@ -245,6 +312,13 @@ function App() {
                   </div>
                 ))}
               </div>
+              {other.length > 0 && (
+                <p className="held">
+                  その他の保留 {other.length}{" "}
+                  件{other.some((j) => j.hold === "interrupted") &&
+                    "中断した案件は再開条件の確認が必要です。"}
+                </p>
+              )}
               <div className="scroll">
                 <table className="jobs" aria-label="案件一覧">
                   <thead>
@@ -346,18 +420,26 @@ function App() {
                   <Button
                     variant="plain"
                     colorPalette="teal"
-                    onClick={() => expand(!all)}
+                    onClick={() => {
+                      if (all && page.history) void browse("history");
+                      expand(!all);
+                    }}
                   >
-                    {all ? "折りたたむ" : "すべて見る →"}
+                    {all
+                      ? "折りたたむ"
+                      : data.historyNext
+                      ? "履歴を開く →"
+                      : "すべて見る →"}
                   </Button>
                 </h2>
-                {history.slice(all ? 0 : -5).reverse().map((h, i) => (
-                  <div className="row" key={i}>
+                {history.slice(all ? 0 : -5).reverse().map((h) => (
+                  <div className="row" key={h.id}>
                     <time>{h.ts} UTC</time>
                     <b>#{h.issue}</b>
                     {name(h.event)}
                   </div>
                 ))}
+                {all && navigation("history", data.historyNext)}
               </section>
               <section className="services">
                 <h2>
@@ -402,9 +484,22 @@ function App() {
             </div>
             {audit.length > 0 && (
               <section>
-                <h2>操作履歴</h2>
-                {audit.slice(-5).reverse().map((a, i) => (
-                  <div className="row" key={i}>
+                <h2>
+                  操作履歴{(audit.length > 5 || page.audit) && (
+                    <Button
+                      variant="plain"
+                      colorPalette="teal"
+                      onClick={() => {
+                        if (showAudit && page.audit) void browse("audit");
+                        expandAudit(!showAudit);
+                      }}
+                    >
+                      {showAudit ? "折りたたむ" : "操作履歴を開く →"}
+                    </Button>
+                  )}
+                </h2>
+                {audit.slice(showAudit ? 0 : -5).reverse().map((a) => (
+                  <div className="row" key={a.id}>
                     <time>{a.ts} UTC</time>
                     <span>
                       {name(a.action)} {a.change &&
@@ -415,6 +510,7 @@ function App() {
                     <b>{a.allowed ? "実行" : "拒否"}</b>
                   </div>
                 ))}
+                {showAudit && navigation("audit", data.auditNext)}
               </section>
             )}
           </>

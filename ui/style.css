@@ -282,3 +282,9 @@ time {
   .jobs td:nth-child(2) span{white-space:normal;}
   .metrics {font-size:13px;}
 }
+.pager {display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:10px;}
+.held {font-size:14px;line-height:1.7;padding:8px 12px;background:#f3f5f9;margin-bottom:12px;}
+.notice {overflow-wrap:anywhere;}
+@media (max-width:470px) {
+  .update time {flex-basis:100%;order:3;text-align:right;}
+}
