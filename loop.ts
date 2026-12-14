@@ -62,6 +62,15 @@ export async function monitorVerified(
     !Number.isSafeInteger(observationMs) || observationMs <= 0 ||
     observationMs > 0x7fffffff
   ) throw new RangeError("Invalid observation deadline");
+  // Reporting is best effort. A slow or failing sink must never own the
+  // worker's stop path. Do not copy provider exceptions to the log.
+  let warned = false;
+  const report = (state: Outcome) => {
+    void Promise.resolve().then(() => record(state)).catch(() => {
+      if (!warned) console.warn("Supervisor reporting unavailable");
+      warned = true;
+    });
+  };
   await repeat(intervalMs, signal, wait, async () => {
     const cancel = new AbortController();
     const combined = AbortSignal.any([signal, cancel.signal]);
@@ -72,15 +81,16 @@ export async function monitorVerified(
     try {
       const recovery = supervisor.recoverPending();
       if (recovery) {
-        record(recovery);
+        report(recovery);
         return;
       }
       let observation: Tick;
+      let unavailable = false;
       try {
         observation = await Promise.race([stopped.promise, observe(combined)]);
       } catch {
         if (signal.aborted) return;
-        record("observation-unavailable");
+        unavailable = true;
         observation = { quotaAvailable: false };
       }
       if (signal.aborted) return;
@@ -90,9 +100,10 @@ export async function monitorVerified(
         quotaAvailable,
         signal,
       });
-      if (!signal.aborted) record(state);
+      if (unavailable) report("observation-unavailable");
+      if (!signal.aborted) report(state);
     } catch {
-      if (!signal.aborted) record("supervision-failed");
+      if (!signal.aborted) report("supervision-failed");
     } finally {
       clearTimeout(timeout);
       combined.removeEventListener("abort", abort);

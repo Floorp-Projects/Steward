@@ -1,5 +1,5 @@
 import { opened } from "./demo.ts";
-import { monitor } from "./loop.ts";
+import { monitor, monitorVerified } from "./loop.ts";
 import { Queue } from "./queue.ts";
 import { Supervisor } from "./supervisor.ts";
 import { MockGVisor } from "./worker.ts";
@@ -75,3 +75,54 @@ Deno.test("不正な間隔で観測を開始しない", async () => {
     q.close();
   }
 });
+
+for (const mode of ["throw", "reject", "pending"]) {
+  Deno.test(
+    "観測と記録の両方を失っても作業を終了し、監視を継続 " + mode,
+    async () => {
+      const q = new Queue(),
+        host = new MockGVisor(),
+        s = new Supervisor(q, host);
+      const stop = new AbortController();
+      try {
+        q.receive(opened(1));
+        s.worker.start();
+        let waits = 0, observations = 0;
+        const reports: string[] = [];
+        await monitorVerified(s, {
+          intervalMs: 20,
+          observationMs: 50,
+          signal: stop.signal,
+          observe: () => {
+            observations++;
+            return Promise.reject(Error("unavailable"));
+          },
+          request: () => {
+            throw Error("unexpected request");
+          },
+          quotaAvailable: () => false,
+          record: (state) => {
+            reports.push(state + "/" + q.get(1)?.stage);
+            if (mode === "throw") throw Error("log unavailable");
+            if (mode === "reject") {
+              return Promise.reject(Error("log unavailable"));
+            }
+            return new Promise<void>(() => {});
+          },
+        }, async () => {
+          if (++waits === 2) stop.abort();
+          await Promise.resolve();
+        });
+        eq(observations, 2);
+        eq(host.active, undefined);
+        eq(q.get(1)?.hold, "quota");
+        eq(
+          reports.join(),
+          "observation-unavailable/blocked,stopped/blocked,observation-unavailable/blocked,quota/blocked",
+        );
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
