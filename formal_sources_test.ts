@@ -295,6 +295,232 @@ Deno.test("履歴の不完全・未承認定義・対応の曖昧さ・実行元
   }
 });
 
+Deno.test("QAの履歴だけが古い・不明な間も同じ定義の最新CIは取り込み、結果の認定はしない", async () => {
+  for (const unknown of [false, true]) {
+    const { q, qa, ci, source, sync, assess, decide } = setup();
+    try {
+      eq(await sync(), "scheduled");
+      await decide();
+      eq(await assess(), "review");
+      const original = source.runs;
+      if (unknown) {
+        source.runs = (...args) =>
+          args[0].check === null
+            ? Promise.reject(Error("missing history"))
+            : original(...args);
+      } else qa.attempt--;
+      ci.test.runId++;
+      eq(await sync(), "unavailable");
+      eq(q.get(issue)?.stage, "qa");
+      eq(q.get(issue)?.expected, "22/2");
+      eq(q.plan(issue, "22/2").checkRuns.test.runId, 50);
+      eq(q.reviewProof(issue), undefined);
+      eq(await assess(), "qa");
+      source.runs = original;
+      qa.attempt = 2;
+      eq(await sync(), "current");
+      await decide();
+      eq(await assess(), "review");
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("同一試行の取消・失敗や運用定義の変更で旧レビューと未送信の案内を撤回", async () => {
+  for (const problem of ["policy", "ci", "qa"]) {
+    const { q, source, sync, assess, definition, decide } = setup();
+    try {
+      eq(await sync(), "scheduled");
+      await decide();
+      eq(await assess(), "review");
+      const notice = () =>
+        q.outbox.pending().filter((op) =>
+          op.event === "result" && op.target === "discord"
+        );
+      eq(notice().length, 1);
+      const runs = source.runs;
+      if (problem === "policy") definition.revision = "policy-2";
+      else {source.runs = async (...args) => {
+          const result = await runs(...args);
+          if (args[0].check === (problem === "ci" ? "test" : null)) {
+            result.executions[0].status = problem === "ci"
+              ? "failed"
+              : "pending";
+          }
+          return result;
+        };}
+      await sync();
+      eq(q.reviewProof(issue), undefined);
+      eq(q.get(issue)?.stage, "qa");
+      eq(notice().length, 0);
+      eq((await assess()) === "review", false);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("取得元が中断を無視しても期限で保留し、回復後は新しい読取で再判定する", async () => {
+  const { q, sync, source, decide, assess, sources } = setup();
+  try {
+    source.timeoutMs = 50;
+    const change = source.change;
+    let aborted = 0;
+    source.change = (_issue, signal) => {
+      signal.addEventListener("abort", () => aborted++, { once: true });
+      return new Promise(() => {});
+    };
+    eq(await sync(), "unavailable");
+    eq(q.get(issue)?.expected, null);
+    source.change = change;
+    eq(await sync(), "scheduled");
+    await decide();
+    const original = source.original;
+    source.original = (_run, _id, signal) => {
+      signal.addEventListener("abort", () => aborted++, { once: true });
+      return new Promise(() => {});
+    };
+    eq(await assess(), "qa");
+    source.original = original;
+    eq(await assess(), "review");
+    const review = source.review;
+    source.review = (_issue, signal) => {
+      signal.addEventListener("abort", () => aborted++, { once: true });
+      return new Promise(() => {});
+    };
+    eq(await sameFormalReview(q, issue, sources), false);
+    source.review = review;
+    eq(await sameFormalReview(q, issue, sources), true);
+    eq(aborted, 3);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("取得中断の後に返った原本や最終レビューは判定・履歴・通知に反映しない", async () => {
+  for (const when of ["original", "confirmation"]) {
+    const { q, source, sync, decide, assess, stop } = setup();
+    try {
+      eq(await sync(), "scheduled");
+      await decide();
+      if (when === "original") {
+        source.original = (_run, _id, signal) => {
+          stop.abort();
+          eq(signal.aborted, true);
+          return new Promise(() => {});
+        };
+      } else {
+        const review = source.review;
+        let calls = 0;
+        source.review = (...args) => {
+          if (++calls === 2) stop.abort();
+          return review(...args);
+        };
+      }
+      const before = q.revision(issue), pending = q.outbox.pending().length;
+      eq(await assess(), "ignored");
+      eq(q.revision(issue), before);
+      eq(q.outbox.pending().length, pending);
+      eq(q.get(issue)?.stage, "qa");
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("マージ前の正式レビュー再照合で取得障害や停止と再開が入っても同じ承認として扱わない", async () => {
+  for (const failure of ["error", "mode", "abort"]) {
+    const { q, source, sources, sync, decide, assess, stop } = setup();
+    try {
+      eq(await sync(), "scheduled");
+      await decide();
+      eq(await assess(), "review");
+      const review = source.review;
+      source.review = (...args) => {
+        if (failure === "error") return Promise.reject(Error("synthetic"));
+        if (failure === "abort") stop.abort();
+        if (failure === "mode") {
+          q.requestMode("emergency");
+          q.requestMode("running");
+        }
+        return review(...args);
+      };
+      eq(await sameFormalReview(q, issue, sources), false);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("必須CIの一方が古くても、他方の新しい試行を失わず旧レビューを撤回する", async () => {
+  const { q, sync, decide, assess, ci } = setup();
+  try {
+    eq(await sync(), "scheduled");
+    await decide();
+    eq(await assess(), "review");
+    ci.build.attempt++;
+    ci.test.runId--;
+    eq(await sync(), "unavailable");
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.plan(issue, "22/2").checkRuns.build.attempt, 4);
+    eq(q.plan(issue, "22/2").checkRuns.test.runId, 49);
+    ci.build.attempt--;
+    ci.test.runId++;
+    eq(await sync(), "unavailable");
+    eq(await assess(), "qa");
+    ci.build.attempt++;
+    eq(await sync(), "current");
+    await decide();
+    eq(await assess(), "review");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("必須CIの一部欠落が初回・連続でも、復旧後に古い QA と異なる定義で上書きしない", async () => {
+  for (const bootstrap of [true, false]) {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    try {
+      const { sync, qa, ci, source, definition, stop } = setup(q);
+      if (!bootstrap) eq(await sync(), "scheduled");
+      const runs = source.runs;
+      source.runs = (...args) =>
+        args[0].check === "test"
+          ? Promise.reject(Error("no history"))
+          : runs(...args);
+      for (const attempt of [3, 4]) {
+        qa.attempt = attempt;
+        ci.build.attempt++;
+        eq(await sync(), "unavailable");
+        eq(q.get(issue)?.expected, null);
+        eq(q.plan(issue, "22/" + attempt), undefined);
+      }
+      q.close();
+      q = new Queue(path);
+      source.runs = runs;
+      const resume = () => syncFormalPlan(q, issue, source, stop.signal);
+      qa.attempt = 3;
+      eq(await resume(), "ignored");
+      qa.attempt = 4;
+      ci.build.attempt--;
+      eq(await resume(), "ignored");
+      ci.build.attempt++;
+      definition.revision = "other";
+      eq(await resume(), "ignored");
+      eq(q.get(issue)?.expected, null);
+      definition.revision = "policy-1";
+      eq(await resume(), "scheduled");
+      eq(q.get(issue)?.expected, "22/4");
+    } finally {
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});
+
 Deno.test("結果読取は予定を動かさず、再実行の最新試行だけを独立した同期で採用", async () => {
   const { q, source, sync, assess, decide, ci, qa } = setup();
   try {

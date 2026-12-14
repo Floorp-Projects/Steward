@@ -5,6 +5,8 @@ type Run = { runId: number; attempt: number };
 type Identity = Run & { sha: string };
 export type Plan = Identity & {
   enabled: boolean;
+  // Formal inputs pin the approved policy even while CI is still incomplete.
+  definitionDigest?: string;
   version: string;
   build: string;
   required: string[];

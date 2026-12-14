@@ -1461,6 +1461,7 @@ export class Queue {
     const contract = (p: Plan) =>
       JSON.stringify([
         p.enabled,
+        p.definitionDigest,
         p.version,
         p.build,
         p.required.toSorted(),
@@ -1505,7 +1506,9 @@ export class Queue {
       if (!plan || order(old, plan) >= 0) return "ignored";
       remember(old);
     }
-    if (!plan || !newest.size) return "ready";
+    // Legacy plans can omit check pins. Formal schedules must remember the
+    // first partial observation even when no check has yet returned a pin.
+    if (!plan || (!newest.size && !plan.definitionDigest)) return "ready";
     const incomplete = plan.required.some((name) => {
       const pin = plan.checkRuns?.[name], prior = newest.get(name);
       return !valid(pin) || (prior && order(pin, prior) < 0);
@@ -1570,6 +1573,34 @@ export class Queue {
         run,
         "expect",
         JSON.stringify({ sha, run }),
+      );
+      return true;
+    });
+  }
+  // A required check or approved policy can change without a new run ID.
+  // Keep the immutable pins for comparison, but retract the review notice.
+  invalidateFormalReview(
+    issue: number,
+    run: string,
+    revision: number,
+    modeRevision: number,
+    reason: "QA policy changed" | "formal checks no longer passing",
+  ) {
+    return this.tx(() => {
+      const proof = this.reviewProof(issue);
+      if (
+        proof?.run !== run || this.revision(issue) !== revision ||
+        this.modeRevision() !== modeRevision || this.mode() === "emergency" ||
+        this.github.restricted(issue)
+      ) return false;
+      this.reviseQA(
+        issue,
+        false,
+        proof.sha,
+        run,
+        "expect",
+        JSON.stringify({ sha: proof.sha, run, reason }),
+        reason,
       );
       return true;
     });

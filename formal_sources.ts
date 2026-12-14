@@ -41,7 +41,12 @@ export type Execution = ExecutionRef & {
 };
 export type Metadata = Pick<Artifact, "id" | "digest" | "version" | "build">;
 export interface SchedulingInputs {
-  change: FormalSources["change"];
+  // Per-read deadline, including transports that do not honour cancellation.
+  timeoutMs?: number;
+  change(
+    issue: number,
+    signal: AbortSignal,
+  ): ReturnType<FormalSources["change"]>;
   definition(issue: number, signal: AbortSignal): Promise<Definition | null>;
   // The authority supplies the complete lineage for this selector, including
   // pending and unsuccessful attempts. An incomplete page cannot establish latest.
@@ -51,8 +56,14 @@ export interface SchedulingInputs {
   ): Promise<{ complete: boolean; executions: Execution[] }>;
 }
 export interface FormalInputs extends SchedulingInputs {
-  verification: FormalSources["verification"];
-  review: FormalSources["review"];
+  verification(
+    issue: number,
+    signal: AbortSignal,
+  ): ReturnType<FormalSources["verification"]>;
+  review(
+    issue: number,
+    signal: AbortSignal,
+  ): ReturnType<FormalSources["review"]>;
   results(
     run: Readonly<ExecutionRef>,
     signal: AbortSignal,
@@ -74,6 +85,33 @@ export interface FormalInputs extends SchedulingInputs {
 
 function ensure(value: unknown): asserts value {
   if (!value) throw Error("Unconfirmed formal QA input");
+}
+async function readBounded<T>(
+  source: SchedulingInputs,
+  signal: AbortSignal,
+  load: (signal: AbortSignal) => Promise<T>,
+) {
+  signal.throwIfAborted();
+  const timeout = source.timeoutMs ?? 30000;
+  ensure(positive(timeout) && timeout <= 2147483647);
+  const deadline = new AbortController();
+  const combined = AbortSignal.any([signal, deadline.signal]);
+  const stopped = Promise.withResolvers<never>();
+  const interrupt = () => stopped.reject(Error("Formal QA read interrupted"));
+  combined.addEventListener("abort", interrupt, { once: true });
+  const timer = setTimeout(() => deadline.abort(), timeout);
+  try {
+    const pending = Promise.resolve().then(() => {
+      combined.throwIfAborted();
+      return load(combined);
+    });
+    const value = await Promise.race([pending, stopped.promise]);
+    combined.throwIfAborted();
+    return value;
+  } finally {
+    clearTimeout(timer);
+    combined.removeEventListener("abort", interrupt);
+  }
 }
 function positive(value: number) {
   return Number.isSafeInteger(value) && value > 0;
@@ -190,8 +228,9 @@ async function latest(
   selector: Selector,
   signal: AbortSignal,
 ) {
-  signal.throwIfAborted();
-  const history = structuredClone(await source.runs(selector, signal));
+  const history = structuredClone(
+    await readBounded(source, signal, (s) => source.runs(selector, s)),
+  );
   ensure(history.complete === true && Array.isArray(history.executions));
   let winner: Execution | undefined;
   const seen = new Set<string>();
@@ -220,13 +259,17 @@ async function readPlan(
   signal.throwIfAborted();
   ensure(eligible(q, issue));
   const [change, definition] = await Promise.all([
-    source.change(issue),
-    source.definition(issue, signal),
-  ]).then((v) => structuredClone(v));
+    readBounded(source, signal, (s) => source.change(issue, s)).then((v) =>
+      structuredClone(v)
+    ),
+    readBounded(source, signal, (s) => source.definition(issue, s)).then((v) =>
+      structuredClone(v)
+    ),
+  ]);
   const input = policy(q, issue, change, definition);
   const { d, cases, excluded } = input;
   const [qa, required] = await Promise.all([
-    latest(source, input.qa, signal),
+    latest(source, input.qa, signal).catch(() => null),
     Promise.all(
       input.checks.map((s) => latest(source, s, signal).catch(() => null)),
     ),
@@ -247,7 +290,6 @@ async function readPlan(
   const plan = {
     enabled: true,
     sha: d.sha,
-    ...pin(qa),
     version: d.version,
     build: d.build,
     cases,
@@ -261,8 +303,8 @@ async function readPlan(
     plan,
     checks,
     complete: checks.length === input.checks.length,
-    run: Object.freeze({ ...input.qa, ...pin(qa) }),
-    conclusion: qa.status,
+    selector: input.qa,
+    qa,
     d,
   };
 }
@@ -276,52 +318,84 @@ export async function syncFormalPlan(
 ) {
   const revision = q.revision(issue), mode = q.modeRevision();
   try {
-    const { plan, complete } = await readPlan(q, issue, source, signal);
+    const { plan, complete, checks, qa } = await readPlan(
+      q,
+      issue,
+      source,
+      signal,
+    );
     if (
       signal.aborted || q.modeRevision() !== mode ||
       q.revision(issue) !== revision
     ) return "ignored";
-    const run = plan.runId + "/" + plan.attempt;
     const expected = q.get(issue)?.expected;
     const prior = expected
-      ? q.plan(issue, expected) as typeof plan | undefined
+      ? q.plan(issue, expected) as Plan | undefined
       : undefined;
-    if (expected !== run) {
-      if (!complete) {
-        // A confirmed newer QA run invalidates a previous review even when CI
-        // is unavailable. Queue.expect stores a wait only when it already has
-        // a pinned schedule. Never create an incomplete first plan.
-        if (
-          prior?.sha === plan.sha && order(plan, prior) > 0 &&
-          prior.required.some((name) => {
-            const p = prior.checkRuns?.[name];
-            return p && positive(p.runId) && positive(p.attempt);
-          })
-        ) schedule(q, issue, plan);
-        return "unavailable";
-      }
-      return schedule(q, issue, plan) ? "scheduled" : "ignored";
+    if (qa && (!prior || order(qa, prior) > 0)) {
+      // Record even an incomplete first or subsequent observation. The
+      // queue holds it separately until all pins are available together.
+      const scheduled = schedule(q, issue, { ...plan, ...pin(qa) });
+      return !complete ? "unavailable" : scheduled ? "scheduled" : "ignored";
     }
-    ensure(prior && prior.definitionDigest === plan.definitionDigest);
-    const changes = plan.required.filter((name) => {
-      if (!Object.hasOwn(plan.checkRuns, name)) return false;
-      const cmp = order(plan.checkRuns[name], prior.checkRuns[name]);
-      ensure(cmp >= 0);
+    // An unavailable or delayed QA history cannot erase a separately
+    // confirmed CI rerun. Only compare pins under the same approved policy.
+    ensure(expected && prior && prior.sha === plan.sha && prior.checkRuns);
+    const sameQA = qa && order(qa, prior) === 0;
+    if (prior.definitionDigest !== plan.definitionDigest) {
+      if (sameQA) {
+        q.invalidateFormalReview(
+          issue,
+          expected,
+          revision,
+          mode,
+          "QA policy changed",
+        );
+      }
+      return "unavailable";
+    }
+    let stale = !sameQA;
+    let withdrawn = sameQA && qa.status !== "passed";
+    const changes = checks.filter((check) => {
+      const previous = prior.checkRuns?.[check.name];
+      ensure(previous);
+      const cmp = order(check, previous);
+      if (cmp < 0) stale = true;
+      if (cmp === 0 && check.status !== "passed") withdrawn = true;
       return cmp > 0;
     });
-    for (const name of changes) {
-      if (!rescheduleCheck(q, issue, plan, name, plan.checkRuns[name])) {
+    for (const check of changes) {
+      if (!rescheduleCheck(q, issue, prior, check.name, pin(check))) {
         return "ignored";
       }
     }
-    if (!complete) return "unavailable";
+    if (!changes.length && withdrawn) {
+      q.invalidateFormalReview(
+        issue,
+        expected,
+        revision,
+        mode,
+        "formal checks no longer passing",
+      );
+    }
+    if (!complete || stale) return "unavailable";
     return changes.length ? "scheduled" : "current";
   } catch {
     return signal.aborted ? "ignored" : "unavailable";
   }
 }
 
-type Snapshot = Awaited<ReturnType<typeof readPlan>>;
+function requireQA(input: Awaited<ReturnType<typeof readPlan>>) {
+  const { qa, selector, ...snapshot } = input;
+  ensure(qa && snapshot.complete);
+  return {
+    ...snapshot,
+    plan: { ...snapshot.plan, ...pin(qa) },
+    run: Object.freeze({ ...selector, ...pin(qa) }),
+    conclusion: qa.status,
+  };
+}
+type Snapshot = ReturnType<typeof requireQA>;
 function metadata(a: Metadata, b: Metadata) {
   return a.id === b.id && a.digest === b.digest &&
     a.version === b.version && a.build === b.build;
@@ -334,9 +408,13 @@ async function artifacts(
 ) {
   const { run, plan } = input;
   const [report, index] = await Promise.all([
-    source.results(run, signal),
-    source.index(run, signal),
-  ]).then((v) => structuredClone(v));
+    readBounded(source, signal, (s) => source.results(run, s)).then((v) =>
+      structuredClone(v)
+    ),
+    readBounded(source, signal, (s) => source.index(run, s)).then((v) =>
+      structuredClone(v)
+    ),
+  ]);
   signal.throwIfAborted();
   if (!report || !index) return [];
   ensure(
@@ -400,8 +478,7 @@ export function formalSources(
   signal: AbortSignal,
 ): FormalSources {
   async function collect() {
-    const input = await readPlan(q, issue, source, signal);
-    ensure(input.complete);
+    const input = requireQA(await readPlan(q, issue, source, signal));
     const entries = await artifacts(input, source, signal);
     const qa: FormalFacts["qa"] = {
       repo: REPO,
@@ -426,22 +503,29 @@ export function formalSources(
     return pending;
   }
   return {
+    signal,
     change: async (id) => structuredClone((await read(id)).change),
     latestQA: async (id) => structuredClone((await read(id)).qa),
     requiredChecks: async (id) => structuredClone((await read(id)).checks),
     async verification(id) {
-      const [{ d }, v] = await Promise.all([read(id), source.verification(id)]);
+      const [{ d }, v] = await Promise.all([
+        read(id),
+        readBounded(source, signal, (s) => source.verification(id, s)).then(
+          (value) => structuredClone(value),
+        ),
+      ]);
       if (
         !v || v.criteria.length !== d.criteria.length ||
         !d.criteria.every((c, i) => c.caseIndex === v.criteria[i].caseIndex) ||
         d.regression.caseIndex !== v.regression.caseIndex
       ) return null;
-      return structuredClone(v);
+      return v;
     },
     review(id) {
       ensure(id === issue);
-      signal.throwIfAborted();
-      return source.review(id);
+      return readBounded(source, signal, (s) => source.review(id, s)).then(
+        (value) => structuredClone(value),
+      );
     },
     async archive(id) {
       const current = snapshot;
@@ -453,7 +537,11 @@ export function formalSources(
           job.expected === current.run.runId + "/" + current.run.attempt;
       };
       if (!selected()) return null;
-      const original = await source.original(current.run, id, signal);
+      const original = await readBounded(
+        source,
+        signal,
+        (s) => source.original(current.run, id, s),
+      );
       if (
         signal.aborted || snapshot !== current || !selected() || !original ||
         !sameRun(original, current.run) || !metadata(entry, original) ||

@@ -44,6 +44,7 @@ export type Review = Decision & {
 // Read the latest records, including a dismissal or failure, never the latest
 // successful ones. No free text, account names or archive bytes in provenance.
 export interface FormalSources {
+  readonly signal?: AbortSignal;
   change(issue: number): Promise<Change>;
   latestQA(issue: number): Promise<Execution>;
   requiredChecks(issue: number): Promise<Check[]>;
@@ -208,12 +209,12 @@ export async function assessFormalQA(
   const revision = q.revision(issue);
   const modeRevision = q.modeRevision();
   function changed() {
-    return q.revision(issue) !== revision ||
+    return sources.signal?.aborted || q.revision(issue) !== revision ||
       q.modeRevision() !== modeRevision || q.mode() === "emergency";
   }
   const job = q.get(issue);
   if (
-    job?.stage !== "qa" || !job.expected || !job.sha || q.mode() === "emergency"
+    job?.stage !== "qa" || !job.expected || !job.sha || changed()
   ) {
     return "ignored";
   }
@@ -293,15 +294,24 @@ export async function sameFormalReview(
   issue: number,
   sources: FormalSources,
 ) {
-  const proof = q.reviewProof(issue);
-  if (!proof) return false;
-  const p = q.plan(issue, proof.run) as Plan | undefined;
-  if (!p || !pinned(p)) return false;
-  const latest = await collect(sources, issue);
-  if (!current(issue, p, latest.facts)) return false;
-  const context = await formalContext(q, issue, latest.facts);
-  if (!context) return false;
-  const decision = decisions(latest, context);
-  return decision.reviewed && decision.verified &&
-    canonical(decision.provenance) === canonical(proof.provenance);
+  const revision = q.revision(issue), mode = q.modeRevision();
+  const changed = () =>
+    sources.signal?.aborted || q.mode() === "emergency" ||
+    q.modeRevision() !== mode || q.revision(issue) !== revision ||
+    q.github.restricted(issue) || q.get(issue)?.stage !== "review";
+  try {
+    const proof = q.reviewProof(issue);
+    if (!proof || changed()) return false;
+    const p = q.plan(issue, proof.run) as Plan | undefined;
+    if (!p || !pinned(p)) return false;
+    const latest = await collect(sources, issue);
+    if (changed() || !current(issue, p, latest.facts)) return false;
+    const context = await formalContext(q, issue, latest.facts);
+    if (!context || changed()) return false;
+    const decision = decisions(latest, context);
+    return decision.reviewed && decision.verified &&
+      canonical(decision.provenance) === canonical(proof.provenance);
+  } catch {
+    return false;
+  }
 }
