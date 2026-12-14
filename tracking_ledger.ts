@@ -15,6 +15,9 @@ export type Intent = {
   serial: number;
   scope: string;
   fingerprint: string;
+  // null means a confirmed case needs its peer. Older rows without this
+  // information must be reconciled manually before adding any links.
+  peerId?: string | null;
   prior?: RemoteVersion;
   expectedBodyHash: string;
 };
@@ -61,6 +64,13 @@ export class TrackingLedger {
     return this.parse(
       this.db.prepare(
         "SELECT intent,result FROM tracking_steps WHERE service=? AND issue=? ORDER BY serial DESC LIMIT 1",
+      ).get(service, issue),
+    );
+  }
+  confirmed(service: Service, issue: number) {
+    return this.parse(
+      this.db.prepare(
+        "SELECT intent,result FROM tracking_steps WHERE service=? AND issue=? AND result IS NOT NULL ORDER BY serial DESC LIMIT 1",
       ).get(service, issue),
     );
   }

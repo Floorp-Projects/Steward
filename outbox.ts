@@ -72,6 +72,18 @@ export class Outbox {
       ).run(issue, t, event, payload);
     }
   }
+  reserveTrackingLink(
+    issue: number,
+    target: "jira" | "confluence",
+    payload: string,
+  ) {
+    // One operation per direction over the lifetime of this case, even if
+    // both receipts arrive concurrently or a worker dies after reservation.
+    this.db.prepare(`INSERT INTO operations(issue,target,event,payload)
+      SELECT issue,?,'tracking-link',? FROM jobs WHERE issue=? AND hold IS NOT 'security'
+      AND NOT EXISTS(SELECT 1 FROM operations WHERE issue=jobs.issue AND target=? AND event='tracking-link')`)
+      .run(target, payload, issue, target);
+  }
   withdrawGitHub(issue: number) {
     this.db.prepare(
       "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='github' AND receipt IS NULL",

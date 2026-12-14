@@ -34,11 +34,25 @@ const title = (issue: number) => REPO + " #" + issue;
 const label = (issue: number) => "floorp-steward-" + issue;
 const jira = "/rest/api/3/issue";
 const wiki = "/wiki/api/v2/pages";
-const document = (text: string) => ({
+const document = (text: string, peer: string) => ({
   type: "doc",
   version: 1,
-  content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  content: [{
+    type: "paragraph",
+    content: [
+      { type: "text", text },
+      ...(peer
+        ? [{
+          type: "text",
+          text: " · " + peer,
+          marks: [{ type: "link", attrs: { href: peer } }],
+        }]
+        : []),
+    ],
+  }],
 });
+const expectedText = (text: string, peer: string) =>
+  peer ? JSON.stringify([text, peer]) : text;
 
 function adfText(value: unknown): string {
   const doc = value as ReturnType<typeof document>;
@@ -46,10 +60,19 @@ function adfText(value: unknown): string {
   const node = paragraph?.content?.[0];
   ensure(
     doc?.type === "doc" && doc.version === 1 && doc.content.length === 1 &&
-      paragraph?.type === "paragraph" && paragraph.content.length === 1 &&
+      paragraph?.type === "paragraph" &&
+      [1, 2].includes(paragraph.content.length) &&
       node?.type === "text" && typeof node.text === "string",
   );
-  return node.text;
+  if (paragraph.content.length === 1) return node.text;
+  const link = paragraph.content[1];
+  ensure(link?.type === "text" && link.marks?.length === 1);
+  const mark = link.marks[0];
+  ensure(
+    mark.type === "link" && typeof mark.attrs?.href === "string" &&
+      link.text === " · " + mark.attrs.href,
+  );
+  return expectedText(node.text, mark.attrs.href);
 }
 
 export class CloudTracking {
@@ -187,6 +210,7 @@ export class CloudTracking {
     issue: number,
     message: string,
     prior?: RemoteVersion,
+    peer = "",
   ): Promise<Write> {
     if (!prior) ensure(!await this.find(service, issue));
     if (service === "jira") {
@@ -200,21 +224,21 @@ export class CloudTracking {
         return {
           method: "POST",
           path: jira + "/" + prior.id + "/comment",
-          body: { body: document(message) },
-          expected: message,
+          body: { body: document(message, peer) },
+          expected: expectedText(message, peer),
         };
       }
       return {
         method: "POST",
         path: jira,
-        expected: message,
+        expected: expectedText(message, peer),
         body: {
           fields: {
             project: { id: this.site.projectId },
             issuetype: { id: this.site.issueTypeId },
             summary: title(issue),
             labels: [label(issue)],
-            description: document(message),
+            description: document(message, peer),
           },
         },
       };
@@ -228,9 +252,11 @@ export class CloudTracking {
       );
       prefix = page.content;
     }
+    // Peer URLs are constructed from the validated origin and ledger IDs.
+    const link = peer ? ' · <a href="' + peer + '">' + peer + "</a>" : "";
     const expected = prefix + "<p>" + message.replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
-      "</p>";
+      link + "</p>";
     const body = {
       title: title(issue),
       status: "current",

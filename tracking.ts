@@ -3,6 +3,7 @@ import {
   type Lookup,
   NotSent,
   type Operation,
+  type Outbox,
 } from "./outbox.ts";
 import { REPO, type Stage } from "./queue.ts";
 import {
@@ -22,6 +23,7 @@ export type TrackingOptions = {
   site: CloudSite;
   stages: Readonly<Partial<Record<Stage, string>>>;
   send: Transport;
+  outbox: Pick<Outbox, "reserveTrackingLink">;
   // Recheck the live queue immediately before dispatch. On initial creation
   // also verify that the migration inventory permits a new object.
   canWrite: (op: Operation, creating: boolean) => boolean;
@@ -31,7 +33,7 @@ export type TrackingOptions = {
 // separately. Site, stage names and authenticated HTTP transport are injected.
 export function trackingAdapter(
   ledger: TrackingLedger,
-  { site, stages, send, canWrite }: TrackingOptions,
+  { site, stages, send, canWrite, outbox }: TrackingOptions,
 ): AsyncAdapter {
   const location = structuredClone(site);
   const names = structuredClone(stages);
@@ -54,6 +56,19 @@ export function trackingAdapter(
         Number.isSafeInteger(op.id) && op.id > 0 &&
         key === "Floorp/" + service + "/" + op.issue + "/" + op.id,
     );
+    const scope = await scopeHash;
+    if (op.event === "tracking-link") {
+      const link = JSON.parse(op.payload);
+      ensure(link?.issue === op.issue && link.scope === scope);
+      return {
+        scope,
+        service: service as Service,
+        link,
+        fingerprint: await hash(
+          JSON.stringify([scope, key, op.event, op.payload]),
+        ),
+      };
+    }
     const { job } = JSON.parse(op.payload);
     ensure(
       job?.issue === op.issue && job.hold !== "security" &&
@@ -65,7 +80,6 @@ export function trackingAdapter(
       typeof stage === "string" && stage.trim() && stage.length <= 100 &&
         !/[\r\n]/.test(stage),
     );
-    const scope = await scopeHash;
     const fingerprint = await hash(
       JSON.stringify([scope, key, op.event, op.payload, stage]),
     );
@@ -78,9 +92,41 @@ export function trackingAdapter(
     };
   }
 
+  // Never post during lookup. Reserve each missing direction independently,
+  // including after a crash between the ledger commit and outbox acknowledgement.
+  function linkMissing({ issue, scope }: Intent) {
+    const jira = ledger.confirmed("jira", issue);
+    const page = ledger.confirmed("confluence", issue);
+    if (
+      !jira?.result || !page?.result || jira.intent.scope !== scope ||
+      page.intent.scope !== scope
+    ) return;
+    for (
+      const [source, peer] of [[jira, page.result], [
+        page,
+        jira.result,
+      ]] as const
+    ) {
+      if (source.intent.peerId === null) {
+        outbox.reserveTrackingLink(
+          issue,
+          source.intent.service,
+          JSON.stringify({
+            issue,
+            scope,
+            id: source.result!.id,
+            peerId: peer.id,
+          }),
+        );
+      }
+    }
+  }
+
   async function receipt(intent: Intent, hint?: string) {
-    const result = await cloud.confirm(intent, hint);
-    ensure(ledger.confirm(intent, result));
+    const saved = ledger.get(intent.key)?.result;
+    const result = saved ?? await cloud.confirm(intent, hint);
+    if (!saved) ensure(ledger.confirm(intent, result));
+    linkMissing(intent);
     return result.receipt;
   }
 
@@ -91,7 +137,7 @@ export function trackingAdapter(
       if (step?.intent.fingerprint !== fingerprint) return { kind: "unknown" };
       return {
         kind: "confirmed",
-        receipt: step.result?.receipt ?? await receipt(step.intent),
+        receipt: await receipt(step.intent),
       };
     } catch {
       return { kind: "unknown" };
@@ -109,10 +155,11 @@ export function trackingAdapter(
       }
       let write, intent: Intent;
       try {
-        const { scope, fingerprint, stage, attempt, service } = await describe(
-          key,
-          op,
-        );
+        const { scope, fingerprint, stage, attempt, service, link } =
+          await describe(
+            key,
+            op,
+          );
         const last = ledger.head(service, op.issue);
         if (last) {
           ensure(
@@ -123,26 +170,31 @@ export function trackingAdapter(
           ensure(op.event === "opened" || op.event === "backlog");
         }
         const prior = last?.result;
-        const other = ledger.head(
+        const other = ledger.confirmed(
           service === "jira" ? "confluence" : "jira",
           op.issue,
         );
         const linked = other?.intent.scope === scope ? other.result : undefined;
-        const peer = !linked
+        if (link) {
+          ensure(
+            last?.intent.peerId === null && prior && linked &&
+              link.id === prior.id && link.peerId === linked.id,
+          );
+        }
+        const peer = !linked || (prior && !link)
           ? ""
           : location.origin + (service === "jira"
             ? "/wiki/pages/viewpage.action?pageId=" + linked.id
             : "/browse/" + linked.key);
         // Publish only the configured stage, stable identifiers and references.
         // The raw operation, notes and review text stay inside Steward.
-        const message = [
+        const message = link ? key : [
           stage,
           String(attempt),
           "https://github.com/" + REPO + "/issues/" + op.issue,
-          peer,
           key,
         ].filter(Boolean).join(" · ");
-        write = await cloud.prepare(service, op.issue, message, prior);
+        write = await cloud.prepare(service, op.issue, message, prior, peer);
         intent = {
           key,
           scope,
@@ -150,6 +202,7 @@ export function trackingAdapter(
           issue: op.issue,
           serial: op.id,
           prior,
+          peerId: peer ? linked!.id : last ? last.intent.peerId : null,
           fingerprint,
           expectedBodyHash: await hash(write.expected),
         };
