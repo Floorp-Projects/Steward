@@ -454,3 +454,65 @@ Deno.test("新規スレッドの照合は同秒の編集でも再承認が必要
     db.close();
   }
 });
+Deno.test("スレッド作成予約より古い受付のコピー、宛先や試行の不一致は復旧を保留する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const queue = Deno.makeTempFileSync({ dir: ".test" });
+  const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
+  const inspect = () => inspectDiscord(copy(queue), copy(path));
+  const update = (path: string, sql: string) => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    const q = new Queue(queue), db = new DatabaseSync(path);
+    try {
+      await start(q);
+      const store = new DiscordDeliveryStore(db);
+      let created = false;
+      const authority: ThreadAuthority = {
+        guarantee: "exclusive-conditional-create",
+        timeoutMs: 1000,
+        approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
+        inspect: (p) =>
+          Promise.resolve(
+            created
+              ? { ...p, state: "created", threadId: target.threadId }
+              : { ...p, state: "available" },
+          ),
+        createOnce: () => {
+          created = true;
+          return Promise.resolve();
+        },
+      };
+      eq(await store.creations.provision(q, issue, authority, signal), "ready");
+    } finally {
+      q.close();
+      db.close();
+    }
+    eq((await inspect())?.creations.confirmed, 1);
+    update(queue, "UPDATE github_intake SET revision=0");
+    eq(await inspect(), null);
+    update(
+      queue,
+      "UPDATE github_intake SET revision=1,updatedAt='2026-12-10T11:59:59Z'",
+    );
+    eq(await inspect(), null);
+    update(queue, "UPDATE github_intake SET updatedAt='2026-12-10T12:00:00Z'");
+    eq((await inspect())?.creations.confirmed, 1);
+    update(path, "UPDATE discord_routes SET thread='88'");
+    eq(await inspect(), null);
+    update(
+      path,
+      "UPDATE discord_routes SET thread='44'; UPDATE discord_creations SET attempt='stale'",
+    );
+    eq(await inspect(), null);
+  } finally {
+    Deno.removeSync(path);
+    Deno.removeSync(queue);
+  }
+});

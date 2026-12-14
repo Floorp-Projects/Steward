@@ -1,3 +1,4 @@
+import { timestamp } from "./github_intake.ts";
 import { decodeCreation, matchesCreation } from "./discord_creation.ts";
 import { readDecision, storedReceipt } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -115,7 +116,8 @@ function creationSummary(q: DatabaseSync, d: DatabaseSync) {
     ).get()
   ) return count;
   const opened = q.prepare(
-    "SELECT 1 FROM operations WHERE target='discord' AND issue=? AND event='opened'",
+    `SELECT g.revision,g.updatedAt FROM operations o JOIN github_intake g USING(issue)
+       WHERE o.target='discord' AND o.issue=? AND o.event='opened' AND g.tracked=1`,
   );
   const attempted = q.prepare(
     "SELECT 1 FROM operations WHERE target='discord' AND issue=? AND (tries<>0 OR generation<>0 OR receipt IS NOT NULL)",
@@ -128,7 +130,14 @@ function creationSummary(q: DatabaseSync, d: DatabaseSync) {
   const accounts = new Set<string>(), bots = new Set<string>();
   for (const row of d.prepare("SELECT * FROM discord_creations").iterate()) {
     const p = decodeCreation(row);
-    if (!p || !opened.get(p.issue)) throw Error("Missing Discord opening");
+    const intake = p && opened.get(p.issue);
+    if (
+      !p || !intake || typeof intake.revision !== "number" ||
+      !Number.isSafeInteger(intake.revision) ||
+      intake.revision < p.intakeRevision || !timestamp(intake.updatedAt) ||
+      intake.updatedAt < p.version ||
+      (intake.revision === p.intakeRevision && intake.updatedAt !== p.version)
+    ) throw Error("Missing or stale Discord opening");
     accounts.add(p.account);
     bots.add(p.accountId);
     if (row.thread === null) {
