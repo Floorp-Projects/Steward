@@ -4,7 +4,12 @@ import { inspectDiscord } from "./discord_snapshot.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
 import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
-import { exerciseReply, replyLost } from "./testing/reply_recovery.ts";
+import {
+  commandLost,
+  exerciseCommand,
+  exerciseReply,
+  replyLost,
+} from "./testing/reply_recovery.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { MockServices } from "./outbox.ts";
@@ -25,6 +30,9 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "command") {
+    return await exerciseCommand(local + "-command", remote + "-command", true);
+  }
   if (step === "sweep") return await exerciseSweep(local + "-sweep", true);
   if (step === "reply") {
     return await exerciseReply(local + "-discord", remote + "-discord", true);
@@ -114,6 +122,8 @@ async function exercise() {
     );
   };
   try {
+    await run("command", commandLost);
+    await exerciseCommand(local + "-command", remote + "-command", false);
     await run("sweep", pageLost);
     await exerciseSweep(local + "-sweep", false);
     const live = new Queue(local + "-live"), host = new MockGVisor();
@@ -245,6 +255,8 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-command");
+    removeExercise(remote + "-command");
     removeExercise(local + "-sweep");
     removeExercise(local + "-live");
     removeExercise(local + "-discord");
@@ -253,7 +265,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, Discord reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

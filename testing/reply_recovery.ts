@@ -17,6 +17,100 @@ function check(v: unknown): asserts v {
 const { issue } = target;
 const requestId = "999";
 export const replyLost = 75;
+export const commandLost = 79;
+const notice = {
+  source: "live",
+  event: "create",
+  accountId: target.accountId,
+  guildId: target.guildId,
+  channelId: target.threadId,
+  generation: 1,
+  messageId: requestId,
+  actorId: "55",
+} as const;
+function syntheticInputs(
+  remote: DiscordFixture,
+  child: boolean,
+  grant: "view" | "emergency",
+): DiscordInputs {
+  return {
+    respond: true,
+    timeoutMs: 3000,
+    target: () => target,
+    directory: () => ({
+      users: new Map([["55", [grant]]]),
+      groups: new Map([["66", [grant]]]),
+    }),
+    request: (req) => {
+      check(child && req.method === "GET");
+      const user = { id: "55", bot: false };
+      if (req.url === messages + "/" + requestId) {
+        return Promise.resolve(
+          Response.json({
+            id: requestId,
+            channel_id: target.threadId,
+            author: user,
+            type: 0,
+            edited_timestamp: null,
+            content: "/" + (grant === "view" ? "status" : "emergency"),
+            attachments: [],
+          }),
+        );
+      }
+      if (req.url.endsWith("/guilds/22/members/55")) {
+        return Promise.resolve(Response.json({ user, roles: ["66"] }));
+      }
+      return remote.request(req);
+    },
+  };
+}
+
+export async function exerciseCommand(
+  local: string,
+  delivery: string,
+  child: boolean,
+) {
+  const q = new Queue(local), db = new DatabaseSync(delivery);
+  try {
+    const inbox = new DiscordInbox(db),
+      threads = inbox.delivery.threads,
+      remote = new DiscordFixture();
+    const request = () =>
+      receiveDiscord(
+        q,
+        new Worker(q, new MockGVisor()),
+        inbox,
+        syntheticInputs(remote, child, "emergency"),
+        notice,
+        new AbortController().signal,
+      );
+    if (child) {
+      check(threads.import(fixture.legacy, fixture.candidate).ok);
+      check(threads.switchOwner(issue, "legacy", 0));
+      check(q.receive(opened(issue)));
+      inbox.finish = (_n, result) => {
+        check(result === "accepted" && q.mode() === "emergency");
+        Deno.exit(commandLost);
+      };
+      await request();
+      throw Error("Expected interruption after command");
+    }
+    check(q.mode() === "emergency" && inbox.outcome(notice) === "unconfirmed");
+    check(!threads.switchOwner(issue, "steward", 1));
+    const audits = q.audits().length, revision = q.modeRevision();
+    check(inbox.recoverDecisions(q).accepted === 1);
+    check(inbox.outcome(notice) === "accepted");
+    check((await request()).kind === "duplicate");
+    check(
+      q.modeRevision() === revision && q.audits().length === audits &&
+        !remote.calls.length,
+    );
+    check(threads.switchOwner(issue, "steward", 1));
+  } finally {
+    db.close();
+    q.close();
+  }
+}
 
 // The synthetic provider records the full response in a separate file before
 // terminating the sender. No catch, finalizer or release runs in the child.
@@ -32,36 +126,7 @@ export async function exerciseReply(
     store = inbox.delivery,
     remote = new DiscordFixture();
   const signal = new AbortController().signal;
-  const inputs: DiscordInputs = {
-    respond: true,
-    timeoutMs: 3000,
-    target: () => target,
-    directory: () => ({
-      users: new Map([["55", ["view"]]]),
-      groups: new Map([["66", ["view"]]]),
-    }),
-    request: (req) => {
-      check(child && req.method === "GET");
-      const user = { id: "55", bot: false };
-      if (req.url === messages + "/" + requestId) {
-        return Promise.resolve(
-          Response.json({
-            id: requestId,
-            channel_id: target.threadId,
-            author: user,
-            type: 0,
-            edited_timestamp: null,
-            content: "/status",
-            attachments: [],
-          }),
-        );
-      }
-      if (req.url.endsWith("/guilds/22/members/55")) {
-        return Promise.resolve(Response.json({ user, roles: ["66"] }));
-      }
-      return remote.request(req);
-    },
-  };
+  const inputs = syntheticInputs(remote, child, "view");
   const deliver = () =>
     deliverServices(
       q,
@@ -104,16 +169,7 @@ export async function exerciseReply(
         new Worker(q, new MockGVisor()),
         inbox,
         inputs,
-        {
-          source: "live",
-          event: "create",
-          accountId: target.accountId,
-          guildId: target.guildId,
-          channelId: target.threadId,
-          generation: 1,
-          messageId: requestId,
-          actorId: "55",
-        },
+        notice,
         signal,
       );
       check(result.kind === "status");
