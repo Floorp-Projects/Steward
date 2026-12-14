@@ -331,7 +331,7 @@ export class Worker {
     task: Parameters<typeof runACP>[5],
     signal: AbortSignal,
     quotaAvailable: boolean,
-    beforePrompt?: () => void,
+    checkGrant?: () => void,
   ) {
     signal.throwIfAborted();
     if (!this.checkQuota(job, quotaAvailable)) return null;
@@ -346,7 +346,16 @@ export class Worker {
     try {
       // Retirement evidence, not the transport's stop reply, owns the slot.
       const result = await Promise.race([
-        runACP(this.q, job, role, open(), cwd, task, combined, beforePrompt),
+        runACP(
+          this.q,
+          job,
+          role,
+          open(),
+          cwd,
+          task,
+          combined,
+          checkGrant ? { checkGrant } : undefined,
+        ),
         stopped.promise,
       ]);
       combined.throwIfAborted();

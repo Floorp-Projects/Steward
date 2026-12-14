@@ -83,8 +83,14 @@ export async function runACP(
     evidence: string;
   },
   signal: AbortSignal,
-  beforePrompt?: () => void,
+  guard?: (() => void) | { checkGrant: () => void },
 ) {
+  // The original hook is a one-shot action after session persistence.
+  // Only a repeatable grant check may run during the handshake.
+  const checkGrant = typeof guard === "function"
+    ? undefined
+    : guard?.checkGrant;
+  const beforePrompt = typeof guard === "function" ? guard : checkGrant;
   const writer = transport.input.getWriter(),
     stream = messages(transport.output);
   const encode = new TextEncoder();
@@ -154,11 +160,15 @@ export async function runACP(
   }
   signal.addEventListener("abort", cancel, { once: true });
   try {
+    // Opening the transport and each handshake may outlast the grant.
+    // Check before reading the pointer and again before committing a reply.
+    checkGrant?.();
     const init = await request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
     });
     if (init?.protocolVersion !== 1) throw Error("Unsupported ACP protocol");
+    checkGrant?.();
     const prior = q.sessionPointer(job.issue, role);
     const ref = String(
       prior?.ref ?? job.checkpoint ?? job.issue + "/" + job.attempt,
@@ -174,6 +184,7 @@ export async function runACP(
         ...base,
         sessionId: prior.session,
       });
+      checkGrant?.();
       if (loaded) session = String(prior.session);
     }
     const kind = session ? "load" : "new";
@@ -182,6 +193,7 @@ export async function runACP(
       if (typeof created?.sessionId !== "string" || !created.sessionId.trim()) {
         throw Error("Missing session ID");
       }
+      checkGrant?.();
       session = created.sessionId;
     }
     q.saveSession(job, role, session, ref, task.singleUse, { kind, prior });

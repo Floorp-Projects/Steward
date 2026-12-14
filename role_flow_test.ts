@@ -130,6 +130,7 @@ for (const phase of ["opening", "review"]) {
         eq(q.get(7)?.hold, "quota");
         eq(q.get(7)?.checkpoint, "saved");
         eq(prompts.length, phase === "opening" ? 0 : 5);
+        if (phase === "opening") eq(q.sessions().length, 0);
         eq(q.caseRecord(job, "proposal"), undefined);
         eq(q.outbox.pending().some((o) => o.target === "github"), false);
       } finally {

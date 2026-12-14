@@ -393,3 +393,60 @@ for (const phase of ["session/load", "session/new", "session/prompt"]) {
     },
   );
 }
+
+for (
+  const phase of [
+    "initialize-new",
+    "initialize-load",
+    "session/new",
+    "session/load",
+  ]
+) {
+  Deno.test(
+    "利用許可が失効した応答で担当の会話を開いたり保存しない " + phase,
+    async () => {
+      const q = new Queue();
+      try {
+        q.receive(opened(3));
+        const job = q.claim()!;
+        const prior = phase.endsWith("load");
+        if (prior) q.saveSession(job, "review", "prior", "ref");
+        let allowed = true;
+        const methods: string[] = [];
+        const { transport } = fake(prior, false, (method) => {
+          methods.push(method);
+          if (method === phase.split("-")[0]) allowed = false;
+        });
+        const saved = q.saveSession.bind(q);
+        let writes = 0;
+        q.saveSession = (...args) => {
+          writes++;
+          return saved(...args);
+        };
+        const result = await runACP(
+          q,
+          job,
+          "review",
+          transport,
+          "/work",
+          task,
+          new AbortController().signal,
+          {
+            checkGrant: () => {
+              if (!allowed) throw Error("Expired");
+            },
+          },
+        ).then(() => true, () => false);
+        eq(result, false);
+        eq(
+          methods.join(","),
+          phase.startsWith("initialize") ? "initialize" : "initialize," + phase,
+        );
+        eq(writes, 0);
+        eq(q.sessionPointer(3, "review")?.session, prior ? "prior" : undefined);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
