@@ -312,6 +312,7 @@ export function discordDelivery(
         throw Error("Discord reconciliation required");
       }
       let message: Message, path: string;
+      let progress: number | undefined;
       try {
         const intent = await prepare(key, op, reviewed);
         // Internal transitions do not generate public posts. Keep their local
@@ -332,6 +333,11 @@ export function discordDelivery(
         const channel = await json(request, path);
         if (recheck) await recheck();
         if (op.event === "reply") {
+          // Capture before revalidating the answer. A second connection may
+          // complete an inherited item even when the Issue revision is stable.
+          if (JSON.parse(op.payload).reply.kind === "status") {
+            progress = store.inheritedProgress(op.issue);
+          }
           check(current() && await verifyReply?.({ ...op }, { ...t }) === true);
         }
         if (op.event === "result") {
@@ -359,8 +365,12 @@ export function discordDelivery(
       }
       // The ownership check and claim share the same SQLite write lock.
       // No await or callback intervenes between committing the claim and dispatch.
-      if (!store.begin(message)) {
+      if (!store.begin(message, progress)) {
         if (store.get(key)) throw Error("Discord reconciliation required");
+        if (
+          progress !== undefined &&
+          store.inheritedProgress(op.issue) !== progress
+        ) throw new BeforeDispatch("Inherited status changed");
         throw new NotSent("Discord route unavailable");
       }
       try {

@@ -1511,3 +1511,83 @@ Deno.test("権限のない再調査や引き継ぎは案件版がなくても拒
     }
     check(s.q.get(issue)?.stage === "queued");
   }));
+
+for (const ref of ["reply-2", "request-1"]) {
+  Deno.test(
+    "Discord 送信予約の直前に別接続で完了した継承分を未処理として投稿しない " +
+      ref,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let s = setup(path);
+      const peer = new DatabaseSync(path);
+      const remote = new DiscordFixture();
+      const deliver = () =>
+        deliverServices(
+          s.q,
+          {
+            discord: {
+              store: s.inbox.delivery,
+              reviewed: () => target,
+              request: (r) => remote.request(r),
+              replies: { inbox: s.inbox, inputs: s.options },
+            },
+          },
+          new AbortController().signal,
+          "discord",
+        );
+      try {
+        await deliver();
+        const before = remote.posts.length;
+        s.options.respond = true;
+        check(
+          (await s.send("/status", { messageId: "991" })).kind === "status",
+        );
+        const other = new DiscordInbox(peer);
+        const store = s.inbox.delivery;
+        const begin = store.begin.bind(store);
+        let completed = false;
+        store.begin = (...args) => {
+          completed = other.delivery.threads.complete(issue, "steward", 1, ref);
+          return begin(...args);
+        };
+        await deliver();
+        check(completed);
+        check(
+          s.q.outbox.pending("discord").find((op) => op.event === "reply")
+            ?.tries === 0,
+        );
+        check(remote.posts.length === before);
+        check(
+          peer.prepare("SELECT 1 FROM discord_posts WHERE receipt IS NULL")
+            .get() === undefined,
+        );
+        s.close();
+        s = setup(path);
+        s.options.respond = true;
+        await deliver();
+        check(remote.posts.length === before);
+        check(
+          !s.q.outbox.pending("discord").some((op) => op.event === "reply"),
+        );
+        const next = await s.send("/status", { messageId: "992" });
+        check(
+          next.kind === "status" &&
+            next.text.includes(
+              ref === "reply-2" ? "未処理の返信 1 件" : "未処理の依頼 0 件",
+            ),
+        );
+        await deliver();
+        await deliver();
+        check(
+          remote.posts.length === before + 1 &&
+            remote.posts.at(-1)?.message_reference?.message_id === "992",
+        );
+      } finally {
+        peer.close();
+        s.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

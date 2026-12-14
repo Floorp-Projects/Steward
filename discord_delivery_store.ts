@@ -134,10 +134,25 @@ export class DiscordDeliveryStore {
     }
     return receipt;
   }
-  begin({ key, serial, target: t, fingerprint }: Intent) {
+  inheritedProgress(issue: number) {
+    const n = this.db.prepare("SELECT completed FROM handoffs WHERE issue=?")
+      .get(issue)?.completed;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) {
+      throw Error("Unknown Discord progress");
+    }
+    return n;
+  }
+  begin(
+    { key, serial, target: t, fingerprint }: Intent,
+    expectedProgress?: number,
+  ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (!this.matches(t, true)) return false;
+      if (
+        !this.matches(t, true) ||
+        (expectedProgress !== undefined &&
+          this.inheritedProgress(t.issue) !== expectedProgress)
+      ) return false;
       this.db.prepare(
         `INSERT OR IGNORE INTO discord_routes VALUES(?,?,?,?,?)`,
       ).run(t.issue, t.accountId, t.guildId, t.channelId, t.threadId);
