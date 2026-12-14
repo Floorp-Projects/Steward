@@ -1,3 +1,8 @@
+import { DatabaseSync } from "node:sqlite";
+import { initializeManager, WorkspaceManager } from "./workspace_manager.ts";
+import { profile } from "./testing/manager_process.ts";
+import { ManagedSandbox, managementHandler } from "./managed_sandbox.ts";
+import { Worker } from "./worker.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { MockServices } from "./outbox.ts";
@@ -60,6 +65,125 @@ Deno.test("隔離コピーは送信後に古くなっても読み取り専用で
   } finally {
     q.close();
     receiver.close();
+    for (const entry of Deno.readDirSync(dir)) {
+      if (entry.isFile) Deno.removeSync(dir + "/" + entry.name);
+    }
+    Deno.removeSync(dir);
+  }
+});
+Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・世代の過不足・終了結果の相違を検出し運転は許可しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const qp = dir + "/q", mp = dir + "/m";
+  const q = new Queue(qp), db = new DatabaseSync(mp);
+  const binding = initializeManager(db, profile);
+  let current = "";
+  const runtime = new WorkspaceManager(db, {
+    list: () => ({
+      complete: true,
+      workspaces: current
+        ? [{ generation: current, profile, accessRevoked: false }]
+        : [],
+    }),
+    create(generation) {
+      current = generation;
+      return { state: "started", generation };
+    },
+    measure: (generation, nonce) => ({
+      generation,
+      nonce,
+      usage: { cpu: 1, memoryMiB: 1, diskMiB: 1, seconds: 1 },
+      network: false,
+    }),
+    revokeLostOwner: () => ({ state: "unknown" }),
+    retire(generation) {
+      current = "";
+      return {
+        state: "retired",
+        generation,
+        outcome: "exited",
+        resourcesDeleted: true,
+        startFenced: true,
+        limitsReleased: true,
+        homeDeleted: true,
+        workspaceDeleted: true,
+      };
+    },
+  }, binding);
+  const w = new Worker(
+    q,
+    new ManagedSandbox(binding, managementHandler(runtime)),
+  );
+  function copy(path: string, label: string) {
+    const target = path + label;
+    snapshotDigest(path);
+    Deno.copyFileSync(path, target);
+    return { path: target, digest: snapshotDigest(target) };
+  }
+  try {
+    q.receive(opened(87651));
+    q.receive(opened(87652));
+    const empty = copy(mp, "0");
+    const a = w.start()!;
+    const live = copy(qp, "1"), before = copy(mp, "1");
+    check(!inspectSnapshot(live.path, live.digest, empty));
+    const state = inspectSnapshot(live.path, live.digest, before);
+    check(
+      state?.workspaces?.pending === 1 && !state.releaseAllowed &&
+        state.workspaces.unapplied === 0,
+    );
+    check(w.stop(a, "checkpoint", { stage: "blocked", reason: "fixture" }));
+    const released = copy(qp, "2"), after = copy(mp, "2");
+    check(
+      inspectSnapshot(live.path, live.digest, after)?.workspaces?.unapplied ===
+        1,
+    );
+    check(!inspectSnapshot(released.path, released.digest, before));
+    const done = inspectSnapshot(released.path, released.digest, after);
+    check(
+      done?.workspaces?.retired === 1 && done.workspaces.pending === 0 &&
+        !done.releaseAllowed,
+    );
+    check(
+      !JSON.stringify(done).includes(binding.lineage) &&
+        !JSON.stringify(done).includes("87651"),
+    );
+    check(
+      snapshotDigest(released.path) === released.digest &&
+        snapshotDigest(after.path) === after.digest,
+    );
+    check(
+      !inspectSnapshot(released.path, released.digest, {
+        ...after,
+        digest: before.digest,
+      }),
+    );
+    check(w.start()?.issue === 87652);
+    check(!inspectSnapshot(released.path, released.digest, copy(mp, "3")));
+    const alter = new DatabaseSync(after.path);
+    try {
+      alter.exec("UPDATE manager_slots SET observed=0,outcome='never-started'");
+      check(
+        !inspectSnapshot(released.path, released.digest, copy(after.path, "a")),
+      );
+      alter.exec(
+        "UPDATE manager_slots SET observed=1,outcome='exited',contradiction=1",
+      );
+      check(
+        !inspectSnapshot(released.path, released.digest, copy(after.path, "b")),
+      );
+      alter.exec(
+        "UPDATE manager_slots SET contradiction=0;UPDATE manager_identity SET lineage='other'",
+      );
+      check(
+        !inspectSnapshot(released.path, released.digest, copy(after.path, "c")),
+      );
+    } finally {
+      alter.close();
+    }
+  } finally {
+    q.close();
+    db.close();
     for (const entry of Deno.readDirSync(dir)) {
       if (entry.isFile) Deno.removeSync(dir + "/" + entry.name);
     }

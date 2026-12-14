@@ -22,9 +22,101 @@ export function snapshotDigest(path: string) {
   return "sha256:" + hash.digest("hex");
 }
 
+type Copy = { path: string; digest: string };
+function verified(db: DatabaseSync) {
+  db.exec("PRAGMA query_only=ON; BEGIN");
+  return db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check ===
+      "ok" && !db.prepare("PRAGMA foreign_key_check").get();
+}
+// Compare every managed generation in both directions without attaching
+// either database to a running Queue. Matching records cannot prove that
+// storage and runtime still agree, or that the two copies are recent.
+function managerSummary(q: DatabaseSync, copy: Copy) {
+  if (
+    !/^sha256:[a-f0-9]{64}$/.test(copy.digest) ||
+    snapshotDigest(copy.path) !== copy.digest
+  ) return null;
+  const m = new DatabaseSync(copy.path, { readOnly: true });
+  try {
+    if (!verified(m)) return null;
+    const lineage = q.prepare(
+      "SELECT lineage FROM workspace_manager_binding WHERE id=1",
+    ).get()?.lineage;
+    if (
+      typeof lineage !== "string" || !/^[a-f0-9-]{36}$/.test(lineage) ||
+      m.prepare("SELECT lineage FROM manager_identity WHERE id=1").get()
+          ?.lineage !== lineage
+    ) return null;
+    const active = q.prepare(
+      "SELECT issue||'/'||attempt AS generation FROM jobs WHERE stage='working'",
+    ).all();
+    if (active.length > 1) return null;
+    const lookup = m.prepare(
+      "SELECT phase,outcome,observed,contradiction FROM manager_slots WHERE generation=?",
+    );
+    const claims = q.prepare(
+      "SELECT generation,outcome FROM managed_claims ORDER BY generation",
+    );
+    const seen = q.prepare(
+      "SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?",
+    );
+    const job = q.prepare("SELECT attempt FROM jobs WHERE issue=?");
+    let retired = 0, pending = 0, unapplied = 0;
+    for (const claim of claims.iterate()) {
+      const gen = claim.generation;
+      if (typeof gen !== "string" || !/^\d+\/\d+$/.test(gen)) return null;
+      const [issue, attempt] = gen.split("/").map(Number);
+      if (
+        !Number.isSafeInteger(issue) || !Number.isSafeInteger(attempt) ||
+        issue <= 0 || attempt <= 0 || gen !== issue + "/" + attempt ||
+        !(Number(job.get(issue)?.attempt) >= attempt)
+      ) return null;
+      const slot = lookup.get(gen);
+      if (
+        !slot || slot.contradiction !== 0 ||
+        !["creating", "live", "fenced", "retiring", "retired"].includes(
+          String(slot.phase),
+        )
+      ) return null;
+      if (slot.phase === "retired") {
+        if (slot.outcome === "never-started" && seen.get(issue, attempt)) {
+          return null;
+        }
+        if (
+          (slot.outcome !== "exited" && slot.outcome !== "never-started") ||
+          slot.observed !== Number(slot.outcome === "exited")
+        ) return null;
+      } else if (slot.outcome !== null) return null;
+      if (claim.outcome === null) {
+        if (active[0]?.generation !== gen) return null;
+        if (slot.phase === "retired") unapplied++;
+        pending++;
+      } else {
+        if (slot.phase !== "retired" || slot.outcome !== claim.outcome) {
+          return null;
+        }
+        retired++;
+      }
+    }
+    if (
+      pending !== active.length ||
+      m.prepare("SELECT count(*) AS n FROM manager_slots").get()?.n !==
+        retired + pending ||
+      snapshotDigest(copy.path) !== copy.digest
+    ) return null;
+    return { retired, pending, unapplied };
+  } finally {
+    m.close();
+  }
+}
+
 // Never start Queue, run schema migrations, consume a command, expose case
 // contents or infer non-delivery from a point-in-time backup.
-export function inspectSnapshot(path: string, expected: string) {
+export function inspectSnapshot(
+  path: string,
+  expected: string,
+  manager?: Copy,
+) {
   try {
     if (
       !/^sha256:[a-f0-9]{64}$/.test(expected) ||
@@ -32,12 +124,9 @@ export function inspectSnapshot(path: string, expected: string) {
     ) return null;
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      db.exec("PRAGMA query_only=ON; BEGIN");
-      if (
-        db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !==
-          "ok" ||
-        db.prepare("PRAGMA foreign_key_check").get()
-      ) return null;
+      if (!verified(db)) return null;
+      const workspaces = manager ? managerSummary(db, manager) : undefined;
+      if (workspaces === null) return null;
       const row = db.prepare(`SELECT
         (SELECT COUNT(*) FROM jobs WHERE stage='working') AS working,
         (SELECT COUNT(*) FROM github_branch_writes WHERE confirmed=0) AS branches,
@@ -49,6 +138,7 @@ export function inspectSnapshot(path: string, expected: string) {
       if (snapshotDigest(path) !== expected) return null;
       return {
         releaseAllowed: false as const,
+        ...(workspaces ? { workspaces } : {}),
         working: Number(row.working),
         branchChecks: Number(row.branches),
         jiraTransitions: Number(row.transitions),
@@ -64,8 +154,12 @@ export function inspectSnapshot(path: string, expected: string) {
 }
 
 if (import.meta.main) {
-  const [path, digest] = Deno.args;
-  const result = Deno.args.length === 2 ? inspectSnapshot(path, digest) : null;
+  const [path, digest, manager, managerHash] = Deno.args;
+  const result = Deno.args.length === 2
+    ? inspectSnapshot(path, digest)
+    : Deno.args.length === 4
+    ? inspectSnapshot(path, digest, { path: manager, digest: managerHash })
+    : null;
   if (result) console.log(JSON.stringify(result));
   else {
     console.error("Snapshot unverified. Keep delivery and workers stopped.");
