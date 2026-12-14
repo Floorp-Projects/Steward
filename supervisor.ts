@@ -32,6 +32,17 @@ export class Supervisor {
     if (this.q.mode() === "emergency" || this.q.stopPlan(current)) {
       return this.worker.recover(key(current)) ? "stopped" : "stopping";
     }
+    // A suspended observation must not extend this process's own lease.
+    // Passive supervisors have no local deadline for another owner's job.
+    const generation = key(current);
+    if (this.worker.deadlineExceeded(generation)) {
+      return this.worker.stop(current, current.checkpoint ?? generation, {
+          stage: "blocked",
+          reason: "workspace deadline exceeded",
+        })
+        ? "stopped"
+        : "stopping";
+    }
   }
 
   recoverPending() {

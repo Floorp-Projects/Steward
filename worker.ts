@@ -151,6 +151,11 @@ export class Worker {
   };
   private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  deadlineExceeded(generation: string) {
+    const owner = this.owner;
+    return !!owner && owner.generation === generation &&
+      !owner.end.signal.aborted && performance.now() >= owner.expiresAt;
+  }
   remainingMs(generation: string) {
     const owner = this.owner;
     if (!owner || owner.generation !== generation || owner.end.signal.aborted) {

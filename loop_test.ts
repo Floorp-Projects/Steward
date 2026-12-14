@@ -2,7 +2,7 @@ import { opened } from "./demo.ts";
 import { monitor, monitorVerified } from "./loop.ts";
 import { Queue } from "./queue.ts";
 import { Supervisor } from "./supervisor.ts";
-import { MockGVisor } from "./worker.ts";
+import { defaults, MockGVisor } from "./worker.ts";
 
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
@@ -282,3 +282,52 @@ for (const phase of ["observe", "wait", "preflight", "cleanup"]) {
     },
   );
 }
+
+Deno.test("監視元が無応答でも所有者の実時間上限で停止し、削除の受領まで次の案件に進まない", async () => {
+  const q = new Queue(),
+    host = Object.assign(new MockGVisor(), {
+      limits: { ...defaults, seconds: 0.15 },
+    }),
+    s = new Supervisor(q, host),
+    peer = new Supervisor(q, host);
+  const stop = new AbortController(), states: string[] = [];
+  const timer = setTimeout(() => stop.abort(), 1800);
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    eq(s.worker.start()?.issue, 1);
+    const lifetime = s.worker.lifetime("1/1");
+    host.confirm = false;
+    let cancelled = false;
+    eq(peer.recoverPending(), undefined);
+    await monitorVerified(s, {
+      signal: stop.signal,
+      intervalMs: 8000,
+      observationMs: 8000,
+      quotaAvailable: () => true,
+      observe: (signal) =>
+        new Promise<never>(() =>
+          signal.addEventListener("abort", () => cancelled = true, {
+            once: true,
+          })
+        ),
+      request: () => Promise.reject(Error("unexpected")),
+      record(state) {
+        states.push(state);
+        if (state === "stopping" && q.occupied() && lifetime.aborted) {
+          host.confirm = true;
+        }
+        if (state === "stopped") stop.abort();
+      },
+    });
+    eq(states.join(), "stopping,stopped");
+    eq(cancelled, true);
+    eq(q.occupied(), false);
+    eq(q.get(1)?.reason, "workspace deadline exceeded");
+    eq(q.get(2)?.attempt, 0);
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+    q.close();
+  }
+});
