@@ -179,14 +179,21 @@ Bot、サーバー、照合済みチャンネルごとの担当世代を接続�
 切断・担当交代時は `close` で未完了の確認を中止し、古い接続は再利用しない。
 再開通知や順序の逆転で接続を無効にする。番号の欠落だけでは通知の漏れを検出できない。
 
-[WebSocket の監視](discord_socket.ts) を使う場合、接続側が HELLO を受けて
-Identify を送った後、READY の到着前に開いたままの新規接続を一度だけ
+[WebSocket の監視](discord_socket.ts) を使う場合、開いた直後の新規接続を HELLO
+の前に
+`attachDiscordSocket(socket, gateway, { identify, readyTimeoutMs, observe })`
+に渡す。初回の HELLO と間隔を検証した後にだけ、信頼済みの接続側が用意した
+`identify` を一度呼ぶ。同期送信できたときだけ true を返す。認証成功の判定は
+READY の Bot 照合まで待つ。 待ち時間には HELLO までの時間を含む。
+
+すでに接続側が HELLO を受けて Identify を送った場合は、READY
+の到着前に開いたままの新規接続を一度だけ
 `attachDiscordSocket(socket, gateway, { heartbeatMs, readyTimeoutMs, observe })`
 に渡す。非圧縮 JSON 専用で、接続側から別途 dispatch しない。heartbeatMs は HELLO
 の間隔、readyTimeoutMs は接続側で決めた待ち時間で、どちらもミリ秒。 observe
 には結果の種類だけが届く。応答期限、異常な ACK、再接続要求、
 担当世代終了で接続を閉じる。同期処理で監視が遅れた場合も指示や返信の確定前に再確認する。
-接続開始、認証、切断中の欠落の照合と接続の再確立は未実装。
+接続開始、認証、切断中の履歴取得と接続の再確立は未実装。
 
 通常の同時確認は暫定 8 件、緊急停止窓口は別枠で 2 件。上限時の新着指示は
 未確認として扱い、再生しない。編集と削除は確認枠を使わずに取り下げる。
@@ -298,6 +305,29 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_
   これが残る場合は自動で確認用コピーを作成しない。受信記録、当時の返信設定、
   キュー、実際の投稿を個別に照合する。現在の設定や復元したキューだけから照合値を補わない。
   受信と予約の両方が失われた場合は、独立した履歴が必要。
+
+### 切断区間の受信漏れを確認する
+
+受信台帳を含む隔離コピーと、独立に保管した一つの区間の一覧を使用する。
+キュー、配信台帳、一覧の各ファイルの直後には、別保管の取得時ハッシュを渡す。
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./copies discord_gap.ts \
+  ./copies/queue "$QUEUE_HASH" ./copies/delivery "$DELIVERY_HASH" ./copies/interval.json "$INTERVAL_HASH"
+```
+
+一覧は `["11","22","44",1,"9","100",["10","12","99"]]` の形式。 順に
+Bot、サーバー、受信チャンネル、担当世代、下限（含まない）、上限（含む）、
+受信対象の投稿 ID の昇順配列。世代以外の識別値は十進文字列。最大 4 MiB、10
+万件。 対象外の Bot 投稿や本文を含めない。世代とチャンネルごとに分割する。
+
+- 終了値 1 は照合不能。台帳に対象の組み合わせがない空区間も含む。
+- 2 は要確認。台帳にない投稿 absent、台帳のみにある localOnly、宛先・世代の違う
+  conflicts、確認中・結果不明・取下げの unresolved を個別に確認する。
+- 0 は指定した範囲での一致。matched は拒否を含む記録の一致件数。
+  編集や削除、一覧自体の漏れ、切断時刻と ID 境界の対応は証明できない。
+
+結果は件数だけで、履歴の指示は実行しない。再接続、再送、担当交代の許可には使わない。
 
 ### 切り戻し時点を照合する
 
