@@ -56,7 +56,7 @@ type Context = {
   adapter: ReturnType<typeof discordDelivery>;
   restart: () => void;
 };
-function scenario(name: string, run: (ctx: Context) => Promise<void>) {
+function scenario(name: string, run: (ctx: Context) => void | Promise<void>) {
   Deno.test(name, async () => {
     Deno.mkdirSync(".test", { recursive: true });
     const local = Deno.makeTempFileSync({ dir: ".test" });
@@ -435,7 +435,7 @@ scenario(
 
 scenario(
   "機密・終了・未確認は滞留を通知せず、配信前の完了で撤回する",
-  async (s) => {
+  (s) => {
     const q = s.q;
     q.receive(opened(issue));
     q.receive(opened(issue + 1), false, "hidden", "security");
