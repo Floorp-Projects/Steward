@@ -57,6 +57,34 @@ function streamKey(op: Operation, featurePages: boolean) {
 const outstanding = `receipt IS NULL AND
  (withdrawn=0 OR (tries>0 AND error IS NOT 'not sent'))`;
 
+function reviewKey(payload: string) {
+  try {
+    const { job, detail } = JSON.parse(payload);
+    if (
+      job.stage !== "review" || !Number.isSafeInteger(job.attempt) ||
+      job.attempt < 1
+    ) return;
+    const result = JSON.parse(detail), p = result.evidence?.provenance;
+    if (
+      result.stage !== "review" || result.mode !== "enforce" ||
+      result.sha !== job.sha ||
+      result.run !== job.expected ||
+      !/^sha256:[a-f0-9]{64}$/.test(p?.context) ||
+      !p.review || !p.verification || !p.pr
+    ) return;
+    return JSON.stringify([
+      job.attempt,
+      job.sha,
+      job.expected,
+      p.pr,
+      p.context,
+      p.verification,
+      p.review,
+    ]);
+  } catch {
+    return;
+  }
+}
 export class Outbox {
   constructor(private db: DatabaseSync) {
     // Serialize the column check and migration across simultaneous restarts.
@@ -98,6 +126,9 @@ export class Outbox {
           UPDATE operations SET withdrawn=1 WHERE issue=NEW.issue
             AND target='discord' AND event=NEW.event AND payload=NEW.payload AND receipt IS NULL;
         END;`);
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS discord_results ON operations(issue,id) WHERE target='discord' AND event='result'",
+      );
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -106,6 +137,16 @@ export class Outbox {
   }
   reserve(issue: number, event: string, targets: Target[], payload: string) {
     for (const t of targets) {
+      if (t === "discord" && event === "result") {
+        const key = reviewKey(payload);
+        if (
+          key && this.db.prepare(`SELECT payload FROM operations WHERE issue=?
+          AND target='discord' AND event='result' AND receipt IS NOT NULL`).all(
+            issue,
+          )
+            .some((row) => reviewKey(String(row.payload)) === key)
+        ) continue;
+      }
       this.db.prepare(
         "INSERT INTO operations(issue,target,event,payload) VALUES(?,?,?,?)",
       ).run(issue, t, event, payload);
@@ -245,10 +286,35 @@ export class Outbox {
   }
   private received(op: Operation, receipt: string) {
     if (!receipt.trim()) return false;
-    return !!this.db.prepare(
-      `UPDATE operations SET receipt=?,error=NULL
+    const key = op.target === "discord" && op.event === "result" &&
+      reviewKey(op.payload);
+    if (key) this.db.exec("SAVEPOINT confirm_review");
+    try {
+      const saved = !!this.db.prepare(
+        `UPDATE operations SET receipt=?,error=NULL
        WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
-    ).run(receipt, op.id, op.tries, op.generation).changes;
+      ).run(receipt, op.id, op.tries, op.generation).changes;
+      if (saved && key) {
+        const later = this.db.prepare(
+          `SELECT id,payload FROM operations WHERE issue=? AND id>?
+        AND target='discord' AND event='result' AND withdrawn=0 AND receipt IS NULL
+        AND (tries=0 OR error='not sent')`,
+        ).all(op.issue, op.id);
+        for (const row of later) {
+          if (reviewKey(String(row.payload)) === key) {
+            this.db.prepare("UPDATE operations SET withdrawn=1 WHERE id=?").run(
+              row.id,
+            );
+          }
+        }
+      }
+      return saved;
+    } catch (error) {
+      if (key) this.db.exec("ROLLBACK TO confirm_review");
+      throw error;
+    } finally {
+      if (key) this.db.exec("RELEASE confirm_review");
+    }
   }
   private rejected(op: Operation) {
     this.db.prepare(
