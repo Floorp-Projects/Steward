@@ -1,39 +1,5 @@
-import {
-  check,
-  frame,
-  initial,
-  ready,
-  room,
-  setup,
-} from "./testing/discord_session.ts";
-import { discordConnections } from "./discord_connection.ts";
-
-class Peer extends EventTarget {
-  readyState = 0;
-  sent: string[] = [];
-  open() {
-    this.readyState = 1;
-    this.dispatchEvent(new Event("open"));
-  }
-  send(data: string) {
-    this.sent.push(data);
-  }
-  receive(data: unknown) {
-    this.dispatchEvent(
-      new MessageEvent("message", { data: JSON.stringify(data) }),
-    );
-  }
-  greet() {
-    this.open();
-    this.receive({ op: 10, d: { heartbeat_interval: 5000 } });
-    this.receive(ready);
-  }
-  close() {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    this.dispatchEvent(new Event("close"));
-  }
-}
+import { check, frame, initial, room } from "./testing/discord_session.ts";
+import { fixture } from "./testing/discord_connection.ts";
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 async function run(test: (env: ReturnType<typeof fixture>) => Promise<void>) {
   const env = fixture();
@@ -43,35 +9,6 @@ async function run(test: (env: ReturnType<typeof fixture>) => Promise<void>) {
     env.owner.abort();
     env.s.close();
   }
-}
-function fixture(timeoutMs = 3000) {
-  const s = setup(),
-    owner = new AbortController(),
-    peers: Peer[] = [],
-    outcomes: string[] = [];
-  const connections = discordConnections(s.q, s.worker, s.inbox, s.options, {
-    accountId: initial.accountId,
-    guildId: initial.guildId,
-    signal: owner.signal,
-    generations: new Map([[initial.channelId, initial.generation], [
-      room.channelId,
-      room.generation,
-    ]]),
-    open: () => {
-      const p = new Peer();
-      peers.push(p);
-      return p;
-    },
-    identify: (socket) => {
-      socket.send("fixture");
-      return true;
-    },
-    timeoutMs,
-    observe: (kind) => {
-      outcomes.push(kind);
-    },
-  });
-  return { s, owner, peers, outcomes, connections };
 }
 Deno.test("再接続後は旧承認で指示を通さず、確認中の投稿は承認後も再生しない", () =>
   run(async ({ s, connections, peers, outcomes }) => {
@@ -163,5 +100,57 @@ Deno.test("開通前に停止した接続は期限切れになり、新規接続
   } finally {
     owner.abort();
     s.close();
+  }
+});
+Deno.test("同じ受信DBで二つ目の接続を開かず、接続失敗・担当終了の後だけ引き継ぐ", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const path = dir + "/inbox.sqlite";
+  const instances: ReturnType<typeof fixture>[] = [];
+  const create = (fail = false) => {
+    const env = fixture(3000, path, fail);
+    instances.push(env);
+    return env;
+  };
+  try {
+    const a = create(), b = create(), failed = create(true);
+    check(!failed.connections.connect());
+    const first = a.connections.connect();
+    check(first && !b.connections.connect() && !b.peers.length);
+    a.peers[0].greet();
+    await flush();
+    check(first.release() && !b.connections.connect() && !b.peers.length);
+    check(b.s.q.requestMode("paused"));
+    a.owner.abort();
+    const next = b.connections.connect();
+    check(next);
+    b.peers[0].greet();
+    b.peers[0].receive(frame(2));
+    await flush();
+    check(b.s.inbox.outcome(initial) === "unconfirmed" && b.s.fake.calls === 0);
+    check(next.release());
+  } finally {
+    for (const env of instances) {
+      env.owner.abort();
+      env.s.close();
+    }
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+Deno.test("受信専用の排他ファイルを開けない場合は接続前に止まり、復旧後に再試行できる", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const path = dir + "/inbox.sqlite";
+  const env = fixture(3000, path);
+  try {
+    const guard = path + ".receiver.sqlite";
+    Deno.mkdirSync(guard);
+    check(!env.connections.connect() && !env.peers.length);
+    Deno.removeSync(guard);
+    check(env.connections.connect());
+  } finally {
+    env.owner.abort();
+    env.s.close();
+    Deno.removeSync(dir, { recursive: true });
   }
 });

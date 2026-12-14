@@ -36,7 +36,6 @@ export function discordConnections(
   let busy = false;
   function connect() {
     if (busy || signal.aborted || !unchanged()) return null;
-    busy = true;
     let ready = false, released = false, done = false;
     const gateway = discordGateway(q, worker, inbox, inputs, {
       accountId,
@@ -44,16 +43,23 @@ export function discordConnections(
       signal,
       generations,
     }, () => released);
+    const relinquish = inbox.reserveReceiver();
+    if (!relinquish) {
+      gateway.close();
+      return null;
+    }
+    busy = true;
     let socket: Socket;
     const deadline = performance.now() + timeoutMs;
-    function finish() {
+    const finish = () => {
       if (done) return;
       done = true;
+      relinquish();
       busy = false;
       try {
         observe("disconnected");
       } catch { /* Already closed. */ }
-    }
+    };
     try {
       socket = open();
     } catch {

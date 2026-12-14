@@ -1,3 +1,4 @@
+import { reserveReceiver } from "./discord_receiver.ts";
 import { replyBinding } from "./discord_reply_evidence.ts";
 import {
   commandReceipt,
@@ -71,6 +72,9 @@ export class DiscordInbox {
     } finally {
       if (db.isTransaction) db.exec("ROLLBACK");
     }
+  }
+  reserveReceiver() {
+    return reserveReceiver(this.db);
   }
   matches(t: DiscordTarget) {
     return this.delivery.matches(t, true);
