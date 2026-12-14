@@ -58,6 +58,7 @@ Deno.test("未送信の変更や確認できない PR 番号を表示せず、�
       { head: "unexpected" },
       { sha: "d".repeat(40) },
       { digest: "invalid" },
+      { draftBinding: "sha256:" + "e".repeat(64) },
       undefined,
     ]
   ) {

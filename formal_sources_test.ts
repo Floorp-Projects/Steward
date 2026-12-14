@@ -1,3 +1,4 @@
+import { snapshot } from "./controls.ts";
 import { githubCaseFiles } from "./github_case_file.ts";
 import { receiver } from "./github.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -924,7 +925,12 @@ for (const during of ["assessment", "review"]) {
       } else {
         eq((await run()).review, 1);
         const proof = q.reviewProof(issue)!;
+        const links = () =>
+          snapshot(q, { id: "google/fixture", grants: ["view"] }).jobs[0].links
+            .map((l) => l.kind).join(",");
+        eq(links(), "pull,commit,qa");
         change();
+        eq(links(), "");
         eq(
           q.finish(issue, sha, "en", {
             pr: target.pr,
