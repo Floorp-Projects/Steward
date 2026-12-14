@@ -1,4 +1,10 @@
 import { Outbox, type Target } from "./outbox.ts";
+import {
+  type Locale,
+  mergedNotice,
+  type Resolution,
+  resolutionNotice,
+} from "./public_reply.ts";
 import { DatabaseSync } from "node:sqlite";
 
 export const REPO = "Floorp-Projects/Floorp";
@@ -209,14 +215,55 @@ export class Queue {
   audits() {
     return this.db.prepare("SELECT * FROM audit ORDER BY id").all();
   }
-  finish(issue: number, mergedSha: string) {
+  revision(issue: number) {
+    return Number(
+      this.db.prepare("SELECT max(id) AS revision FROM history WHERE issue=?")
+        .get(issue)?.revision ?? 0,
+    );
+  }
+  // Only trusted evidence tied to the reviewed state can close without a new PR.
+  resolve(
+    issue: number,
+    revision: number,
+    evidence: Resolution,
+    locale: Locale,
+  ) {
+    const message = resolutionNotice(issue, evidence, locale);
+    if (!message) return false;
+    return this.tx(() => {
+      const job = this.get(issue);
+      if (
+        !job || job.hold || !["queued", "reporter"].includes(job.stage) ||
+        job.sha || this.mode() !== "running" || !revision ||
+        revision !== this.revision(issue)
+      ) return false;
+      this.outbox.withdrawGitHub(issue);
+      this.db.prepare(
+        "UPDATE jobs SET stage='closed',reason=?,expected=NULL WHERE issue=?",
+      )
+        .run(evidence.kind, issue);
+      this.log(
+        issue,
+        "closed",
+        JSON.stringify({ kind: evidence.kind, revision, message }),
+      );
+      return true;
+    });
+  }
+  finish(issue: number, mergedSha: string, locale: Locale = "en") {
+    const message = mergedNotice(locale);
+    if (!message) return false;
     return this.tx(() => {
       if (
         !this.db.prepare(
           "UPDATE jobs SET stage='closed',reason='merged and verified' WHERE issue=? AND stage='review' AND sha=?",
         ).run(issue, mergedSha).changes
       ) return false;
-      this.log(issue, "closed", mergedSha);
+      this.log(
+        issue,
+        "closed",
+        JSON.stringify({ kind: "merged", sha: mergedSha, message }),
+      );
       return true;
     });
   }

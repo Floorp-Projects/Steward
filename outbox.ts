@@ -228,15 +228,19 @@ export class MockServices implements Adapter {
       op.target === "github" &&
       !["qa", "reporter", "closed", "reopened"].includes(op.event)
     ) throw Error("Unsupported operation");
-    const question = op.target === "github" && op.event === "reporter"
-      ? questionText(JSON.parse(op.payload).job.reason)
+    const payload = op.target === "github" ? JSON.parse(op.payload) : null;
+    // Historical Close operations used a raw SHA. Keep their exact receipt body.
+    const message = payload && op.event === "reporter"
+      ? questionText(payload.job.reason)
+      : payload && op.event === "closed" && payload.detail.startsWith("{")
+      ? JSON.parse(payload.detail).message
       : null;
-    const body = question
+    const body = message
       ? JSON.stringify({
         bot: "Steward",
-        action: "question",
+        action: op.event === "closed" ? "close" : "question",
         issue: op.issue,
-        message: question,
+        message,
       })
       : op.target === "github"
       ? JSON.stringify({
@@ -251,7 +255,7 @@ export class MockServices implements Adapter {
         event: op.event,
         issue: op.issue,
         branch: "steward/" + op.issue,
-        sha: JSON.parse(op.payload).job.sha,
+        sha: payload.job.sha,
       })
       : op.payload;
     return { ref, body, owned: !legacy || legacy.owner === "steward" };
