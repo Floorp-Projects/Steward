@@ -349,7 +349,8 @@ Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付け
     const result = inspectSnapshot(path, digest);
     check(
       result?.earlyFollowups?.awaitingClosure === 1 &&
-        result.earlyFollowups.unmatched === 1,
+        result.earlyFollowups.unmatched === 1 &&
+        result.earlyFollowups.unconfirmedIssues === 1,
     );
     check(
       snapshotDigest(path) === digest &&
@@ -365,6 +366,22 @@ Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付け
       }
       return inspectSnapshot(path, snapshotDigest(path));
     };
+    const added = change(`
+      INSERT INTO github_followups SELECT 999,issue,intake,reporter,created,updated,seen,version,eligible,deleted
+        FROM github_followups WHERE issue=1;
+      INSERT INTO github_early_followups SELECT 999,issue,prior,closed_at
+        FROM github_early_followups WHERE issue=1;`);
+    check(
+      added?.earlyFollowups?.awaitingClosure === 2 &&
+        added.earlyFollowups.unconfirmedIssues === 1,
+    );
+    const deleted = change(
+      "UPDATE github_followups SET deleted=1, eligible=0 WHERE issue=1",
+    );
+    check(
+      deleted?.earlyFollowups?.awaitingClosure === 0 &&
+        deleted.earlyFollowups.unconfirmedIssues === 1,
+    );
     check(
       change(
         "UPDATE github_early_followups SET closed_at='2026-00-99T00:00:00Z' WHERE issue=1",

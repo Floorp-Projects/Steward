@@ -205,7 +205,17 @@ export function inspectEarlyFollowups(db: DatabaseSync) {
    WHERE f.intake<0 OR (f.intake=0)<>(e.comment IS NOT NULL) LIMIT 1`,
     ).get()
   ) invalid();
-  const counts = { awaitingClosure: 0, unmatched: 0 };
+  // Count issues separately from reviewable comments. Deleting the last
+  // comment cannot establish that its Issue has since reopened.
+  const counts = {
+    awaitingClosure: 0,
+    unmatched: 0,
+    unconfirmedIssues: Number(
+      db.prepare(
+        `SELECT count(DISTINCT issue) AS n FROM (${unconfirmedClosures})`,
+      ).get()!.n,
+    ),
+  };
   for (
     const row of db.prepare(
       `SELECT e.prior,e.closed_at,f.created,f.eligible,f.deleted,g.revision,g.state
