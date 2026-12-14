@@ -5,7 +5,7 @@ function ages(q: Queue, now: Date) {
   const at = Math.floor(now.getTime() / 1000);
   if (!Number.isFinite(at)) throw Error("Invalid observation time");
   const open = new Set(
-    q.list().filter((j) => j.hold !== "security" && j.stage !== "closed").map(
+    q.visibleJobs().filter((j) => j.stage !== "closed").map(
       (j) => j.issue,
     ),
   );

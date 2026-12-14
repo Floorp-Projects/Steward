@@ -1,4 +1,5 @@
 import { Outbox, type Target } from "./outbox.ts";
+import { GitHubIntake } from "./github_intake.ts";
 import {
   type Locale,
   mergedNotice,
@@ -69,6 +70,7 @@ export function parseIssue(payload: unknown) {
 export class Queue {
   private db: DatabaseSync;
   readonly outbox: Outbox;
+  readonly github: GitHubIntake;
   constructor(path = ":memory:", readonly limit = 3) {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw Error("Invalid failure limit");
@@ -123,6 +125,12 @@ export class Queue {
       }
     });
     this.outbox = new Outbox(this.db);
+    this.github = new GitHubIntake(
+      this.db,
+      (fn) => this.tx(fn),
+      (issue) => this.get(issue),
+      (issue, event, detail) => this.log(issue, event, detail),
+    );
   }
   close() {
     this.db.close();
@@ -356,6 +364,7 @@ export class Queue {
   // Only trusted, ordered observations of a human action. Never echo the change to GitHub.
   observeHumanState(issue: number, state: "open" | "closed", revision: number) {
     return this.tx(() => {
+      if (this.github.restricted(issue)) return false;
       const j = this.get(issue);
       if (!j || j.hold === "security" || j.hold === "assigned") return false;
       if (
@@ -434,6 +443,13 @@ export class Queue {
     return this.db.prepare("SELECT * FROM jobs ORDER BY seq")
       .all() as unknown as Job[];
   }
+  visibleJobs() {
+    return this.db.prepare(
+      `SELECT jobs.* FROM jobs LEFT JOIN github_intake USING(issue)
+      WHERE jobs.hold IS NOT 'security' AND github_intake.pending IS NOT 1 ORDER BY jobs.seq`,
+    )
+      .all() as unknown as Job[];
+  }
   history() {
     return this.db.prepare("SELECT * FROM history ORDER BY id").all();
   }
@@ -452,7 +468,7 @@ export class Queue {
         !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
           delivery,
           issue,
-        ).changes || this.get(issue)
+        ).changes || this.get(issue) || this.github.restricted(issue)
       ) return false;
       return !!this.db.prepare(
         "INSERT OR IGNORE INTO inbox(issue,assigned) VALUES(?,?)",
@@ -469,6 +485,7 @@ export class Queue {
       throw Error("Invalid classification");
     }
     return this.tx(() => {
+      if (this.github.get(issue)) return false;
       const row = this.db.prepare(
         "DELETE FROM inbox WHERE issue=? RETURNING assigned,received",
       ).get(issue);
@@ -502,7 +519,10 @@ export class Queue {
             n,
           ).changes)
       ) return false;
-      if (this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(n)) {
+      if (
+        this.github.restricted(n) ||
+        this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(n)
+      ) {
         return false;
       }
       const ok = this.db.prepare(
@@ -530,7 +550,7 @@ export class Queue {
     return this.tx(() => {
       const j = this.get(issue);
       if (
-        !j || j.hold === "security" ||
+        !j || j.hold === "security" || this.github.get(issue) ||
         (source === "agent" && j.manual !== null) ||
         (expectedRevision !== undefined &&
           (this.revision(issue) !== expectedRevision || j.stage !== "queued" ||
@@ -636,9 +656,13 @@ export class Queue {
   claim() {
     return this.tx(() => {
       if (this.mode() !== "running") return null;
-      const row = this.db.prepare(`SELECT issue FROM jobs WHERE stage='queued'
+      const row = this.db.prepare(
+        `SELECT issue FROM jobs WHERE stage='queued' AND hold IS NULL
+      AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=jobs.issue
+        AND (pending=1 OR assigned=1 OR state='closed'))
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE stage='working')
-      ORDER BY CASE WHEN manual IS NULL THEN backlog ELSE 0 END,coalesce(manual,priority),seq LIMIT 1`)
+      ORDER BY CASE WHEN manual IS NULL THEN backlog ELSE 0 END,coalesce(manual,priority),seq LIMIT 1`,
+      )
         .get();
       if (!row) return null;
       const n = Number(row.issue);
@@ -666,7 +690,7 @@ export class Queue {
     ) return false;
     return this.tx(() => {
       const j = this.get(issue);
-      if (!j || j.hold === "security") return false;
+      if (!j || j.hold === "security" || this.github.get(issue)) return false;
       const { lastInsertRowid } = this.db.prepare(
         "INSERT INTO knowledge(issue,feature,status,source,actor,summary) VALUES(?,?,?,?,?,?)",
       ).run(issue, feature, status, source, actor, summary);
@@ -696,7 +720,8 @@ export class Queue {
   }
   knowledge(feature: string) {
     return this.db.prepare(
-      "SELECT * FROM knowledge WHERE feature=? ORDER BY id",
+      `SELECT knowledge.* FROM knowledge JOIN jobs USING(issue) LEFT JOIN github_intake USING(issue)
+       WHERE feature=? AND jobs.hold IS NOT 'security' AND github_intake.pending IS NOT 1 ORDER BY knowledge.id`,
     ).all(feature);
   }
   prepareStop(job: Job, ref: string, next: Parameters<Queue["release"]>[2]) {
@@ -737,7 +762,7 @@ export class Queue {
     next: { stage: "qa"; sha: string } | {
       stage: "blocked" | "reporter" | "failed";
       reason: string;
-      hold?: "spec" | "quota" | "interrupted" | "handoff";
+      hold?: "spec" | "quota" | "interrupted" | "handoff" | "github-check";
     },
   ) {
     if (
@@ -756,6 +781,16 @@ export class Queue {
         job.attempt,
       );
       const current = this.get(job.issue);
+      if (current?.hold === "security") {
+        if (current.stage !== "working" || current.attempt !== job.attempt) {
+          throw Error("Stale claim");
+        }
+        this.db.prepare("UPDATE jobs SET stage='blocked' WHERE issue=?").run(
+          job.issue,
+        );
+        this.recordHistory(job.issue, "blocked", "security");
+        return;
+      }
       if (current?.hold === "human-closed") {
         if (current.stage !== "working" || current.attempt !== job.attempt) {
           throw Error("Stale claim");
@@ -765,6 +800,13 @@ export class Queue {
       }
       if (current?.hold === "handoff") {
         next = { stage: "blocked", hold: "handoff", reason: "human handoff" };
+      }
+      if (this.github.get(job.issue) && next.stage !== "blocked") {
+        next = {
+          stage: "blocked",
+          hold: "github-check",
+          reason: "GitHub update",
+        };
       }
       const changed = this.db.prepare(
         `UPDATE jobs SET stage=?,expected=NULL,checkpoint=?,sha=coalesce(?,sha),reason=?,hold=?
@@ -831,7 +873,12 @@ export class Queue {
     if (!changeId || !reason.trim()) throw Error("Change required");
     return this.tx(() => {
       const j = this.get(issue);
-      if (j?.stage !== from || j.hold === "security") return false;
+      if (
+        j?.stage !== from || j.hold === "security" ||
+        (j.hold === "human-closed"
+          ? this.github.get(issue)
+          : this.github.restricted(issue))
+      ) return false;
       if ((expected || evidence) && this.mode() === "emergency") return false;
       if (evidence && "revision" in evidence) {
         if (

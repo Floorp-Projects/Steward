@@ -112,6 +112,7 @@ export class Outbox {
          SUM(CASE WHEN tries>=3 AND error='not sent' THEN 1 ELSE 0 END) AS exhausted
        FROM operations JOIN jobs USING(issue)
        WHERE ${outstanding} AND jobs.hold IS NOT 'security'
+       AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=jobs.issue AND pending=1)
        GROUP BY target ORDER BY target`,
     ).all().map((row) => ({
       target: String(row.target),
@@ -154,6 +155,7 @@ export class Outbox {
     const claimed = this.db.prepare(
       `UPDATE operations SET tries=tries+1,error='delivery uncertain'
        WHERE id=? AND tries=? AND generation=? AND tries<3 AND receipt IS NULL AND withdrawn=0
+       AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=operations.issue AND pending=1)
        AND (tries=0 OR error='not sent')
        AND (SELECT mode FROM settings)!='emergency'`,
     ).run(op.id, op.tries, op.generation).changes;

@@ -1,0 +1,270 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { Job } from "./queue.ts";
+import type { IssueState } from "./github_reader.ts";
+
+export const actions = [
+  "opened",
+  "edited",
+  "assigned",
+  "unassigned",
+  "closed",
+  "reopened",
+  "deleted",
+  "transferred",
+] as const;
+type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
+  delivery: string;
+  action: typeof actions[number];
+};
+export type Pending = {
+  issue: number;
+  revision: number;
+  action: Notice["action"] | "legacy";
+  updatedAt: string | null;
+};
+type Result =
+  | "queued"
+  | "assigned"
+  | "closed"
+  | "held"
+  | "security"
+  | "stale"
+  | "stopping";
+
+export function timestamp(v: unknown): v is string {
+  return typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(v) &&
+    Number.isFinite(Date.parse(v)) &&
+    new Date(v).toISOString() === v.replace("Z", ".000Z");
+}
+
+// The revision is local to this issue. Delivery IDs are only deduplication keys.
+// No network or user callbacks run under the SQLite write lock.
+export class GitHubIntake {
+  constructor(
+    private db: DatabaseSync,
+    private tx: <T>(fn: () => T) => T,
+    private job: (issue: number) => Job | undefined,
+    private log: (issue: number, event: string, detail: string) => void,
+  ) {
+    db.exec(`CREATE TABLE IF NOT EXISTS github_intake(
+      issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
+      updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS github_waiting ON github_intake(issue) WHERE pending=1 AND tracked=1;
+      INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
+        SELECT issue,1,'legacy',1,1 FROM inbox;`);
+  }
+  list(limit = 100, after = 0) {
+    if (
+      !Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) ||
+      limit < 1 || limit > 100
+    ) throw Error("Invalid page");
+    return this.db.prepare(
+      `SELECT issue,revision,action,updatedAt FROM github_intake
+      WHERE pending=1 AND tracked=1 AND issue>? ORDER BY issue LIMIT ?`,
+    ).all(after, limit) as unknown as Pending[];
+  }
+  get(issue: number) {
+    return this.db.prepare(
+      `SELECT issue,revision,action,updatedAt FROM github_intake
+      WHERE issue=? AND pending=1 AND tracked=1`,
+    ).get(issue) as Pending | undefined;
+  }
+  restricted(issue: number) {
+    return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
+      AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);
+  }
+  observe(n: Notice) {
+    const { issue, delivery, action, updatedAt, state, assigned } = n;
+    if (
+      !Number.isSafeInteger(issue) || issue <= 0 || !actions.includes(action) ||
+      !timestamp(updatedAt) || !delivery.trim() || delivery.length > 128 ||
+      typeof assigned !== "boolean" || !["open", "closed"].includes(state)
+    ) return false;
+    return this.tx(() => {
+      const current = this.job(issue);
+      if (current?.hold === "security") return false;
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
+          delivery,
+          issue,
+        ).changes
+      ) return false;
+      const old = this.db.prepare("SELECT * FROM github_intake WHERE issue=?")
+        .get(issue);
+      const waiting = this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(
+        issue,
+      );
+      if (action === "opened" && (current || waiting || old?.tracked)) {
+        return false;
+      }
+      const tracked =
+        !!(current || waiting || old?.tracked || action === "opened");
+      // A pre-open notification must survive a delayed delivery of issues.opened.
+      const retain = old?.updatedAt && (String(old.updatedAt) > updatedAt ||
+        (action === "opened" && old.updatedAt === updatedAt));
+      const revision = Number(old?.revision ?? 0) + 1;
+      this.db.prepare(`INSERT OR REPLACE INTO github_intake
+        (issue,revision,action,updatedAt,state,assigned,tracked,pending) VALUES(?,?,?,?,?,?,?,1)`)
+        .run(
+          issue,
+          revision,
+          retain ? old.action : action,
+          retain ? old.updatedAt : updatedAt,
+          retain ? old.state : state,
+          retain ? old.assigned : Number(assigned),
+          Number(tracked),
+        );
+      if (!tracked) return true;
+      if (!current) {
+        this.db.prepare(`INSERT INTO inbox(issue,assigned) VALUES(?,?)
+         ON CONFLICT(issue) DO UPDATE SET assigned=excluded.assigned`)
+          .run(issue, retain ? old.assigned : Number(assigned));
+        return true;
+      }
+      // Suspend live work immediately. Only the owning worker can confirm deletion.
+      if (current.stage === "working") {
+        const stop = this.db.prepare(
+          "SELECT plan FROM stops WHERE issue=? AND attempt=?",
+        ).get(issue, current.attempt);
+        const plan = stop && JSON.parse(String(stop.plan));
+        if (plan?.next.stage !== "blocked") {
+          const ref = plan?.ref ?? current.checkpoint ??
+            issue + "/" + current.attempt;
+          const next = {
+            stage: "blocked",
+            hold: "github-check",
+            reason: "GitHub update",
+          };
+          this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
+            issue,
+            current.attempt,
+            JSON.stringify({ ref, next }),
+          );
+          this.db.prepare("UPDATE jobs SET hold='github-check' WHERE issue=?")
+            .run(issue);
+        }
+      } else if (current.stage !== "closed" && current.stage !== "blocked") {
+        this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
+          reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
+      }
+      return true;
+    });
+  }
+
+  // Called by a trusted local operator. Quarantine does not require a public API read.
+  confirm(
+    issue: number,
+    revision: number,
+    decision: "normal" | "security",
+    snapshot?: IssueState,
+  ): Result {
+    return this.tx<Result>(() => {
+      const row = this.db.prepare(
+        "SELECT * FROM github_intake WHERE issue=? AND tracked=1 AND pending=1",
+      ).get(issue);
+      if (!row || row.revision !== revision) return "stale";
+      const current = this.job(issue);
+      const confidential = decision === "security";
+      if (current?.stage === "working" && !confidential) return "stopping";
+      if (!confidential) {
+        if (
+          decision !== "normal" || !snapshot || snapshot.issue !== issue ||
+          !timestamp(snapshot.updatedAt) ||
+          typeof snapshot.assigned !== "boolean" ||
+          !["open", "closed"].includes(snapshot.state) ||
+          this.db.prepare("SELECT mode FROM settings").get()?.mode ===
+            "emergency" ||
+          !["User", "Bot", "other"].includes(snapshot.author) ||
+          (row.updatedAt && (snapshot.updatedAt < String(row.updatedAt) ||
+            (snapshot.updatedAt === row.updatedAt &&
+              (snapshot.state !== row.state ||
+                Number(snapshot.assigned) !== row.assigned)))) ||
+          ["deleted", "transferred"].includes(String(row.action))
+        ) return "stale";
+      }
+      const first = this.db.prepare(
+        "DELETE FROM inbox WHERE issue=? RETURNING received",
+      ).get(issue);
+      if (!current && !first) throw Error("Intake missing");
+      const closed = snapshot?.state === "closed";
+      let result: Result = confidential
+        ? "security"
+        : closed
+        ? "closed"
+        : snapshot?.assigned
+        ? "assigned"
+        : "queued";
+      // Do not remove an independent spec, quota, handoff or human hold.
+      if (
+        current && !confidential && !closed && (
+          (current.stage === "closed" && row.action !== "reopened") ||
+          (current.stage === "blocked" && current.hold !== "github-check" &&
+            current.hold !== "assigned")
+        )
+      ) result = "held";
+      if (current?.stage === "working" && confidential) {
+        // Redact immediately but keep the occupied slot until the host confirms cleanup.
+        this.db.prepare(
+          "UPDATE jobs SET hold='security',reason='security',expected=NULL WHERE issue=?",
+        ).run(issue);
+      } else if (result !== "held") {
+        const stage = result === "queued"
+          ? "queued"
+          : result === "closed"
+          ? "closed"
+          : "blocked";
+        const hold = result === "queued"
+          ? null
+          : result === "closed"
+          ? "human-closed"
+          : result;
+        this.db.prepare(
+          `INSERT INTO jobs(issue,stage,backlog,hold,reason) VALUES(?,?,0,?,?)
+          ON CONFLICT(issue) DO UPDATE SET stage=excluded.stage,hold=excluded.hold,
+          reason=excluded.reason,expected=NULL`,
+        ).run(issue, stage, hold, hold);
+      }
+      this.db.prepare(
+        `UPDATE github_intake SET pending=0,updatedAt=coalesce(?,updatedAt),
+        state=coalesce(?,state),assigned=coalesce(?,assigned) WHERE issue=?`,
+      )
+        .run(
+          snapshot?.updatedAt ?? null,
+          snapshot?.state ?? null,
+          snapshot ? Number(snapshot.assigned) : null,
+          issue,
+        );
+      // Suppress obsolete publications. Keep uncertain attempts available for receipt lookup.
+      if (confidential || current) {
+        this.db.prepare(
+          `UPDATE operations SET withdrawn=1 WHERE issue=? AND receipt IS NULL
+          AND (?=1 OR target IN ('github','discord'))`,
+        ).run(issue, Number(confidential));
+      }
+      const event = first
+        ? "opened"
+        : result === "closed"
+        ? "human-closed"
+        : result === "queued" && current?.stage === "closed"
+        ? "human-reopened"
+        : result === "queued"
+        ? "resumed"
+        : "intake-reviewed";
+      this.log(
+        issue,
+        event,
+        JSON.stringify({ received: first?.received, revision, result }),
+      );
+      this.db.prepare(
+        "INSERT INTO audit(actor,action,before,after,allowed) VALUES(?,?,?,?,1)",
+      )
+        .run(
+          "local/intake",
+          "classify",
+          JSON.stringify({ issue, revision }),
+          result,
+        );
+      return result;
+    });
+  }
+}

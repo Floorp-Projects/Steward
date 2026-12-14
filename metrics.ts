@@ -38,7 +38,7 @@ export function metrics(q: Queue, now = new Date()) {
   if (!Number.isFinite(until)) throw Error("Invalid observation time");
   const newIssues = bucket(), backlog = bucket();
   const cases = new Map(
-    q.list().filter((j) => j.hold !== "security").map((j) => [
+    q.visibleJobs().map((j) => [
       j.issue,
       {
         group: j.backlog ? backlog : newIssues,

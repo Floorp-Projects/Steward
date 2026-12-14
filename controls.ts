@@ -104,7 +104,7 @@ function measure(
 export function snapshot(q: Queue, user: Principal, sample?: Sample) {
   if (!user.grants.includes("view")) throw Error("Forbidden");
   const sessions = q.sessions();
-  const jobs = q.list().filter((j) => j.hold !== "security").map((j) => ({
+  const jobs = q.visibleJobs().map((j) => ({
     issue: j.issue,
     stage: j.stage,
     stopping: j.stage === "working" && !!q.stopPlan(j),

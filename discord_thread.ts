@@ -68,7 +68,7 @@ export function discordThread(
     thread.generation !== c.generation
   ) return denied;
   const job = q.get(c.issue);
-  if (!job || job.hold === "security") return denied;
+  if (!job || job.hold === "security" || q.github.get(c.issue)) return denied;
   const action = text === "この件を再調査して"
     ? "reinvestigate"
     : text === "人間に引き継いで"
