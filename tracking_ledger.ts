@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 
 export type Service = "jira" | "confluence";
 export type RemoteVersion = {
@@ -15,6 +16,8 @@ export type Intent = {
   serial: number;
   scope: string;
   fingerprint: string;
+  // Older receipts lack a binding verifiable without the original stage labels.
+  reservation?: string;
   // null means a confirmed case needs its peer. Older rows without this
   // information must be reconciled manually before adding any links.
   peerId?: string | null;
@@ -48,7 +51,22 @@ export function investigationReceipt(intent: Intent, result: RemoteVersion) {
 
 type Step = { intent: Intent; result?: RemoteVersion };
 
-function sameVersion(a: RemoteVersion, b: RemoteVersion) {
+export function reservationDigest(
+  intent: Intent,
+  event: string,
+  payload: string,
+) {
+  return createHash("sha256").update(
+    JSON.stringify([
+      "reservation-v1",
+      { ...intent, reservation: undefined },
+      event,
+      payload,
+    ]),
+  ).digest("hex");
+}
+
+export function sameVersion(a: RemoteVersion, b: RemoteVersion) {
   return a.id === b.id && a.key === b.key && a.version === b.version &&
     a.bodyHash === b.bodyHash && a.receipt === b.receipt;
 }

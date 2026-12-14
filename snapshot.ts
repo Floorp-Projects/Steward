@@ -31,7 +31,10 @@ export function verified(db: DatabaseSync) {
 export async function inspectPair<T>(
   queue: Copy,
   delivery: Copy,
-  compare: (queue: DatabaseSync, peer: DatabaseSync) => Promise<T | null>,
+  compare: (
+    queue: DatabaseSync,
+    peer: DatabaseSync,
+  ) => T | null | Promise<T | null>,
 ) {
   const matches = () =>
     [queue, delivery].every((c) =>

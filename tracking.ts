@@ -32,6 +32,7 @@ export {
 import {
   type Intent,
   investigationReceipt,
+  reservationDigest,
   type Service,
   TrackingLedger,
 } from "./tracking_ledger.ts";
@@ -264,7 +265,12 @@ export function trackingAdapter(
     try {
       const { fingerprint } = await describe(key, op);
       const step = ledger.get(key);
-      if (step?.intent.fingerprint !== fingerprint) return { kind: "unknown" };
+      if (
+        step?.intent.fingerprint !== fingerprint ||
+        (step.intent.reservation !== undefined &&
+          step.intent.reservation !==
+            reservationDigest(step.intent, op.event, op.payload))
+      ) return { kind: "unknown" };
       return {
         kind: "confirmed",
         receipt: await receipt(step.intent),
@@ -355,6 +361,7 @@ export function trackingAdapter(
           priorityDigest: priority?.digest,
           investigation,
         };
+        intent.reservation = reservationDigest(intent, op.event, op.payload);
         if (recheck) await recheck();
         if (investigation) {
           ensure(

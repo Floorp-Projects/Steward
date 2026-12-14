@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import { snapshotDigest } from "./snapshot.ts";
+import { inspectTracking } from "./tracking_snapshot.ts";
 import { type Plan, schedule } from "./actions.ts";
 import { recordBaseline, recordProposal } from "./case_record.ts";
 import { opened } from "./demo.ts";
@@ -372,6 +374,11 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
     const writes = mock.writes.length;
     q.close();
     ledger.close();
+    const file = { path, digest: snapshotDigest(path) };
+    const summary = await inspectTracking(file, file);
+    check(
+      summary && summary.confirmed >= entries.length && !summary.releaseAllowed,
+    );
     q = new Queue(path);
     ledger = new TrackingLedger(path);
     const read = { ...mock.options(q), canRead: (n: number) => n === issue };
