@@ -335,7 +335,10 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     eq(JSON.stringify(pull).includes("internal"), false);
     eq(JSON.stringify(pull).includes("/wiki/spaces/DEMO/pages/25"), true);
     restart();
-    await pass();
+    approved = null;
+    const reconciliation = services();
+    delete reconciliation.github!.drafts;
+    await deliverServices(db.q, reconciliation, signal);
     eq(db.q.outbox.pending().length, 0);
     await pass();
     eq(writes, 1);

@@ -1,4 +1,8 @@
 import { readIssue } from "./github_reader.ts";
+import type {
+  PublicationStore,
+  PublishedDraft,
+} from "./github_publication_store.ts";
 import { timestamp } from "./github_intake.ts";
 import {
   type AsyncAdapter,
@@ -11,6 +15,8 @@ import { bounded, githubJson as json } from "./github_http.ts";
 
 const web = "https://github.com/" + REPO;
 const owner = REPO.split("/")[0];
+const publicationTitle = (issue: number) =>
+  "Floorp Steward · Proposed fix for #" + issue;
 
 export type PublicationTarget = {
   repo: typeof REPO;
@@ -27,8 +33,8 @@ export type PublicationTarget = {
     page: number;
   };
 };
-// The reviewer signs off on the rendered preview. The trusted store must
-// retain this exact approval for reconciliation after withdrawal or restart.
+// The reviewer signs off on the rendered preview. The dispatch ledger
+// retains its fingerprint even if the reviewer subsequently withdraws it.
 export type Publication = PublicationTarget & { approvedDigest: string };
 
 // A trusted provider must compare every field at the point of mutation,
@@ -60,6 +66,7 @@ export type AtomicDraftUpdates = {
 };
 type Options = {
   botId: number;
+  publications: Pick<PublicationStore, "save" | "saved">;
   request: (request: Request) => Promise<Response>;
   reviewed: (operationId: number) => Publication | null;
   // Check the live queue, ownership and withdrawal immediately before dispatch.
@@ -138,7 +145,7 @@ function content(
         ")",
     );
   }
-  const title = "Floorp Steward · Proposed fix for #" + issue;
+  const title = publicationTitle(issue);
   const body = [
     "Floorp Steward (Bot) · " + links.join(" · "),
     "## Reproduction",
@@ -200,7 +207,8 @@ async function approvedDraft(
   return { draft, approvedDigest };
 }
 
-function pull(data: unknown, draft: Draft, botId: number, number?: number) {
+type Expected = Pick<Draft, "head" | "sha" | "base" | "title">;
+function pull(data: unknown, draft: Expected, botId: number, number?: number) {
   record(data);
   record(data.user);
   record(data.head);
@@ -220,7 +228,11 @@ function pull(data: unknown, draft: Draft, botId: number, number?: number) {
   return { number: data.number, body: data.body };
 }
 
-async function find(request: Options["request"], draft: Draft, botId: number) {
+async function find(
+  request: Options["request"],
+  draft: Expected,
+  botId: number,
+) {
   // Search all states and base branches. A closed PR or ambiguity needs a human.
   const query = new URLSearchParams({
     state: "all",
@@ -242,11 +254,30 @@ async function digest(body: string) {
   );
   return new Uint8Array(hash).toHex();
 }
+function receiptFor(
+  { issue, id, base, head, sha }: Pick<
+    Draft,
+    "issue" | "id" | "base" | "head" | "sha"
+  >,
+  number: number,
+  digest: string,
+) {
+  return JSON.stringify({
+    repo: REPO,
+    issue,
+    id,
+    number,
+    base,
+    head,
+    sha,
+    digest,
+  });
+}
 async function match(
   draft: Draft,
   found: Awaited<ReturnType<typeof find>>,
 ) {
-  const { previousReceipt, issue, id, base, head, sha, body } = draft;
+  const { previousReceipt, issue, id, base, head, body } = draft;
   if (previousReceipt !== null) {
     const prior: unknown = JSON.parse(previousReceipt);
     record(prior);
@@ -270,16 +301,7 @@ async function match(
     requireMatch(found.body === body);
   }
   if (!found) return null;
-  return JSON.stringify({
-    repo: REPO,
-    issue,
-    id,
-    number: found.number,
-    base,
-    head,
-    sha,
-    digest: await digest(body),
-  });
+  return receiptFor(draft, found.number, await digest(body));
 }
 
 // Route only public QA proposals here. No fallback transport, key or launcher.
@@ -287,19 +309,49 @@ export function githubPullRequests(
   options: Options,
   other?: AsyncAdapter,
 ): AsyncAdapter {
-  const { botId, request, reviewed, canPublish, updates } = options;
+  const { botId, request, reviewed, canPublish, updates, publications } =
+    options;
   requireMatch(positive(botId) && typeof request === "function");
   const proposal = (op: Operation) =>
     op.target === "github" && op.event === "qa";
+  // Read-only recovery. A later approval cannot attest to the body that
+  // crossed the boundary. An empty or ambiguous list never enables a retry.
+  async function confirm(
+    key: string,
+    op: Readonly<Operation>,
+    stored: PublishedDraft,
+  ) {
+    const { issue, id, head, sha, digest: expected, number } = stored;
+    requireMatch(
+      stored.repo === REPO && stored.botId === botId &&
+        stored.key === key &&
+        key === "Floorp/github/" + op.issue + "/" + op.id &&
+        issue === op.issue && id === op.id && positive(issue) && positive(id) &&
+        head === "steward/" + issue && /^[0-9a-f]{40}$/.test(sha) &&
+        JSON.parse(op.payload)?.job?.sha === sha &&
+        stored.title === publicationTitle(issue) &&
+        /^sha256:[0-9a-f]{64}$/.test(stored.approvedDigest) &&
+        /^[0-9a-f]{64}$/.test(expected) &&
+        (number === null || positive(number)),
+    );
+    const found = await find(request, stored, botId);
+    requireMatch(
+      found && (number === null || found.number === number) &&
+        found.body.endsWith("<!-- " + key + " -->") &&
+        await digest(found.body) === expected,
+    );
+    return receiptFor(stored, found.number, expected);
+  }
   return {
     async lookup(key, op): Promise<Lookup> {
       if (!proposal(op)) {
         return other ? await other.lookup(key, op) : { kind: "unknown" };
       }
       try {
-        const { draft } = await approvedDraft(key, op, reviewed(op.id));
-        const receipt = await match(draft, await find(request, draft, botId));
-        if (receipt) return { kind: "confirmed", receipt };
+        const stored = publications.saved(op);
+        if (stored) {
+          return { kind: "confirmed", receipt: await confirm(key, op, stored) };
+        }
       } catch {
         /* A missing or ambiguous result does not prove non-delivery. */
       }
@@ -313,6 +365,11 @@ export function githubPullRequests(
       const op = Object.freeze({ ...input });
       let dispatched = false;
       try {
+        const stored = publications.saved(op);
+        if (stored) {
+          dispatched = true;
+          return await confirm(key, op, stored);
+        }
         const { draft, approvedDigest } = await approvedDraft(
           key,
           op,
@@ -324,9 +381,32 @@ export function githubPullRequests(
               reviewed(op.id)?.approvedDigest === approvedDigest,
           );
         };
-        const guarded = (req: Request) => {
+        const bodyDigest = await digest(draft.body);
+        const dispatch = (number: number | null) => {
           allow();
-          if (req.method !== "GET") dispatched = true;
+          const { issue, id, head, base, sha, title } = draft;
+          const intent = Object.freeze({
+            key,
+            botId,
+            repo: REPO,
+            issue,
+            id,
+            number,
+            head,
+            base,
+            sha,
+            title,
+            digest: bodyDigest,
+            approvedDigest,
+          });
+          // A racing dispatcher may already have crossed the boundary.
+          // Leave failed reservations uncertain rather than authorizing replay.
+          dispatched = true;
+          requireMatch(publications.save(op, intent));
+        };
+        const guarded = (req: Request) => {
+          if (req.method === "GET") allow();
+          else dispatch(null);
           return request(req);
         };
         const issue = await readIssue(
@@ -356,8 +436,7 @@ export function githubPullRequests(
               typeof updates.replaceIfUnchanged === "function",
           );
           const outcome = await bounded((signal) => {
-            allow();
-            dispatched = true;
+            dispatch(found.number);
             return updates.replaceIfUnchanged(
               Object.freeze(
                 {

@@ -166,8 +166,10 @@ export async function deliverServices(
       question: github?.questions
         ? githubQuestions({ ...github, version, canPublish })
         : undefined,
-      proposal: github?.drafts && githubPullRequests({
-        ...github.drafts,
+      proposal: github && githubPullRequests({
+        publications: q.github.publications,
+        reviewed: github.drafts?.reviewed ?? (() => null),
+        updates: github.drafts?.updates,
         request: github.request,
         botId: github.botId,
         canPublish,

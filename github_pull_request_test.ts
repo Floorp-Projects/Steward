@@ -4,6 +4,7 @@ import {
   submitProposal,
 } from "./case_record.ts";
 import { opened } from "./demo.ts";
+import type { PublishedDraft } from "./github_publication_store.ts";
 import {
   type AtomicDraftUpdates,
   githubPullRequests,
@@ -83,6 +84,25 @@ async function approve(
 const publication = await approve(op, target);
 
 class GitHubFixture {
+  private attempts = new Map<string, PublishedDraft>();
+  private identity(op: Readonly<Operation>) {
+    return JSON.stringify([
+      op.id,
+      op.generation,
+      op.tries,
+      op.issue,
+      op.payload,
+    ]);
+  }
+  publications: Parameters<typeof githubPullRequests>[0]["publications"] = {
+    save: (op, draft) => {
+      const id = this.identity(op);
+      if (this.attempts.has(id)) return false;
+      this.attempts.set(id, structuredClone(draft));
+      return true;
+    },
+    saved: (op) => this.attempts.get(this.identity(op)),
+  };
   calls: Request[] = [];
   writes: Record<string, unknown>[] = [];
   saved?: { title: string; body: string };
@@ -199,6 +219,7 @@ class GitHubFixture {
     },
   ) {
     return githubPullRequests({
+      publications: this.publications,
       request: (req) => this.request(req),
       botId: 8,
       reviewed: () => this.approved,
@@ -223,6 +244,7 @@ Deno.test("調査記録から専用ブランチの draft PR を予約し、応�
       entry.target === "github"
     )!;
     remote.approved = await approve(pending, target);
+    remote.publications = q.github.publications;
     remote.lost = true;
     await q.outbox.drainAsync(remote.adapter(other));
     eq(remote.writes.length, 1);
@@ -251,6 +273,23 @@ Deno.test("調査記録から専用ブランチの draft PR を予約し、応�
     eq(remote.writes[0].draft, true);
     q.close();
     q = new Queue(path);
+    remote.publications = q.github.publications;
+    remote.approved = null;
+    const saved = q.github.publications.saved(lost)!;
+    eq(saved.key, "Floorp/github/1/" + lost.id);
+    eq(saved.number, null);
+    eq(JSON.stringify(saved).includes("atlassian.net"), false);
+    eq(JSON.stringify(saved).includes(proposal.regression), false);
+    eq(q.github.publications.save(lost, saved), false);
+    for (
+      const changed of [
+        { tries: lost.tries + 1 },
+        { generation: lost.generation + 1 },
+        { issue: 2 },
+        { payload: "{}" },
+        { event: "closed" },
+      ]
+    ) eq(q.github.publications.saved({ ...lost, ...changed }), undefined);
     remote.hidden = true;
     await q.outbox.drainAsync(remote.adapter(other));
     eq(q.outbox.pending()[0].uncertain, true);
@@ -470,10 +509,56 @@ Deno.test("条件付き更新の受領消失後は承認本文を読取照合し
   eq(remote.writes.length, 2);
   remote.atomic = false;
   remote.active = false;
+  remote.approved = null;
   const lookup = await remote.adapter().lookup(id, next);
   eq(lookup.kind, "confirmed");
   eq(remote.replacements, 1);
   eq(remote.writes.length, 2);
+});
+
+Deno.test("送信直後に承認撤回。後の別承認や一覧の空欄では再送せず、元の送信内容だけを確認", async () => {
+  const remote = new GitHubFixture();
+  const send = remote.request.bind(remote);
+  remote.request = async (req) => {
+    const response = await send(req);
+    if (req.method === "POST") remote.approved = null;
+    return response;
+  };
+  const adapter = remote.adapter();
+  async function uncertain() {
+    const result = await Promise.resolve(adapter.apply(key, op)).catch((
+      e: unknown,
+    ) => e);
+    eq(result instanceof Error && !(result instanceof NotSent), true);
+  }
+  await uncertain();
+  const original = remote.saved!.body;
+  remote.hidden = true;
+  remote.approved = await approve(op, { ...target, publicLinks: undefined });
+  eq((await adapter.lookup(key, op)).kind, "unknown");
+  await uncertain();
+  remote.hidden = false;
+  remote.saved!.body = (await previewPublication(op, remote.approved)).body;
+  eq((await adapter.lookup(key, op)).kind, "unknown");
+  remote.approved = null;
+  remote.saved!.body = original;
+  eq((await adapter.lookup(key, op)).kind, "confirmed");
+  eq(remote.writes.length, 1);
+  eq(remote.calls.filter((r) => r.method !== "GET").length, 1);
+});
+
+Deno.test("照合記録が残らない場合は書き込まず、現在の承認だけで既送信扱いにしない", async () => {
+  const remote = new GitHubFixture();
+  remote.publications.save = () => false;
+  const adapter = remote.adapter();
+  const result = await Promise.resolve(adapter.apply(key, op)).catch((
+    e: unknown,
+  ) => e);
+  eq(result instanceof Error, true);
+  eq(remote.writes.length, 0);
+  remote.saved = await previewPublication(op, target);
+  eq((await adapter.lookup(key, op)).kind, "unknown");
+  eq(remote.writes.length, 0);
 });
 
 Deno.test("未承認・担当済み・不一致のブランチ・GET 中の停止では書き込まない", async () => {

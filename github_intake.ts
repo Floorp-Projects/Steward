@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { TransitionStore } from "./github_transition_store.ts";
+import { PublicationStore } from "./github_publication_store.ts";
 import { type AnswerCandidate, GitHubAnswers } from "./github_answer_store.ts";
 import type { Job } from "./queue.ts";
 import type { IssueState } from "./github_reader.ts";
@@ -70,6 +71,7 @@ function validatePage(limit: number, after: number) {
 // No network or user callbacks run under the SQLite write lock.
 export class GitHubIntake {
   readonly stateWrites: TransitionStore;
+  readonly publications: PublicationStore;
   readonly answers: GitHubAnswers;
   constructor(
     private db: DatabaseSync,
@@ -78,6 +80,7 @@ export class GitHubIntake {
     private log: (issue: number, event: string, detail: string) => void,
   ) {
     this.stateWrites = new TransitionStore(db, tx);
+    this.publications = new PublicationStore(db);
     db.exec(`CREATE TABLE IF NOT EXISTS github_intake(
       issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
       updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);
