@@ -862,21 +862,99 @@ Deno.test("以前の合格だけでは専用 PR の受領欠落を補えず、�
     f.q.close();
   }
 });
-function acknowledge(q: Queue) {
+function acknowledge(q: Queue, pinned = false) {
   q.outbox.drain({
     lookup: () => ({ kind: "unknown" }),
-    apply: (_, op) =>
-      op.target === "github" && op.event === "qa"
-        ? JSON.stringify({
-          repo: REPO,
-          issue,
-          id: op.id,
-          number: target.pr,
-          sha,
-          head: "steward/" + issue,
-          digest: "b".repeat(64),
-        })
-        : "ack",
+    apply: (key, op) => {
+      if (op.target !== "github" || op.event !== "qa") return "ack";
+      const receipt = {
+        repo: REPO,
+        issue,
+        id: op.id,
+        number: target.pr,
+        sha,
+        head: "steward/" + issue,
+        digest: "b".repeat(64),
+      };
+      if (!pinned) return JSON.stringify(receipt);
+      const draft = { ...receipt, base: "main" };
+      eq(
+        q.github.publications.save(op, {
+          ...draft,
+          key,
+          botId: 23,
+          title: "fixture",
+          approvedDigest: "c".repeat(64),
+        }),
+        true,
+      );
+      return JSON.stringify(draft);
+    },
+  });
+}
+
+for (const during of ["assessment", "review"]) {
+  Deno.test("正式QA判定と終了時に保存済みPRを再照合 " + during, async () => {
+    Deno.mkdirSync(".test", { recursive: true });
+    const file = Deno.makeTempFileSync({ dir: ".test" });
+    const f = setup(new Queue(file)), { q, source, stop } = f;
+    const peer = new DatabaseSync(file);
+    const run = () =>
+      reviewFormalPage(
+        q,
+        { limit: 1, inputs: source, timeoutMs: 1000 },
+        stop.signal,
+      );
+    const change = () =>
+      peer.exec(
+        "UPDATE operations SET receipt=json_set(receipt,'$.number',49) WHERE target='github' AND event='qa'",
+      );
+    try {
+      acknowledge(q, true);
+      eq(q.dashboardPublications(issue)[0]?.publication, target.pr);
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      if (during === "assessment") {
+        const result = q.result.bind(q);
+        q.result = (...args) => {
+          change();
+          return result(...args);
+        };
+        eq((await run()).review, 0);
+      } else {
+        eq((await run()).review, 1);
+        const proof = q.reviewProof(issue)!;
+        change();
+        eq(
+          q.finish(issue, sha, "en", {
+            pr: target.pr,
+            run: proof.run,
+            revision: q.revision(issue),
+            modeRevision: q.modeRevision(),
+            parents: [base, sha],
+            commit: "f".repeat(40),
+            authority: "fixture",
+            mergedAt: "2026-01-01T00:00:00Z",
+          }),
+          false,
+        );
+        eq(q.dashboardPublications(issue)[0]?.formal, null);
+        eq((await run()).invalidated, 1);
+      }
+      eq(q.get(issue)?.stage, "qa");
+      eq(q.dashboardPublications(issue)[0]?.publication, null);
+      eq(
+        q.outbox.pending().some((o) =>
+          o.target === "discord" && o.event === "result" &&
+          JSON.parse(o.payload).job.stage === "review"
+        ),
+        false,
+      );
+    } finally {
+      peer.close();
+      q.close();
+      Deno.removeSync(file);
+    }
   });
 }
 

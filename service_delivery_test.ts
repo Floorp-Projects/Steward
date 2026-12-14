@@ -381,10 +381,18 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     };
     try {
       eq(inspect()?.branchConfirmed, 1);
+      eq(db.q.dashboardPublications(issue)[0]?.publication, 42);
+      peer.exec(
+        "CREATE TEMP TABLE saved AS SELECT * FROM github_branch_history; DELETE FROM github_branch_history",
+      );
+      eq(db.q.dashboardPublications(issue)[0]?.publication, null);
+      peer.exec("INSERT INTO github_branch_history SELECT * FROM saved");
+      eq(db.q.dashboardPublications(issue)[0]?.publication, 42);
       peer.prepare(
         "UPDATE operations SET receipt=json_set(receipt,'$.number',43) WHERE id=?",
       ).run(op.id);
       eq(inspect(), null);
+      eq(db.q.dashboardPublications(issue)[0]?.publication, null);
     } finally {
       peer.close();
     }

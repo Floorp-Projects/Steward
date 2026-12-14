@@ -1,3 +1,4 @@
+import { managedPublication } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
 import {
   lastProposal,
@@ -819,6 +820,8 @@ export class Queue {
       }
       const proof = this.reviewProof(issue);
       // Only the legacy synthetic review path accepts a bare SHA.
+      const pr = managedPublication(this.db, issue, mergedSha);
+      if (pr !== undefined && (!pr || confirmation?.pr !== pr)) return false;
       if (this.suspendChoice(issue)) return false;
       if (
         confirmation
@@ -1159,7 +1162,11 @@ export class Queue {
         AND j.issue>? ORDER BY j.issue LIMIT ?`).all(after, limit);
   }
   dashboardPublications(issue?: number) {
-    return this.db.prepare(`
+    const read = () => this.publicationRows(issue);
+    return this.db.isTransaction ? read() : this.readView(read);
+  }
+  private publicationRows(issue?: number) {
+    const rows = this.db.prepare(`
       WITH visible AS (
         SELECT j.issue,j.sha,j.expected FROM jobs j
         LEFT JOIN github_intake i ON i.issue=j.issue
@@ -1206,6 +1213,18 @@ export class Queue {
       LEFT JOIN history h ON h.id=latest.id
       LEFT JOIN plans p ON p.issue=v.issue AND p.run=v.expected
     `).all(...(issue === undefined ? [] : [issue]), REPO);
+    for (const row of rows) {
+      const pr = managedPublication(
+        this.db,
+        Number(row.issue),
+        String(row.sha),
+      );
+      if (pr !== undefined && (!pr || pr !== row.publication)) {
+        row.publication = null;
+        row.formal = null;
+      }
+    }
+    return rows;
   }
   dashboardEvents() {
     // Only these two detail fields participate in the metrics. Keep raw case
@@ -2414,6 +2433,15 @@ export class Queue {
         r.evidenceVerified === true && r.regressionVerified === true &&
         r.reviewClear === true
       ) stage = "review";
+      if (stage !== "qa") {
+        const pr = managedPublication(this.db, issue, r.sha);
+        const evidence = r.evidence as
+          | { provenance?: { pr?: unknown } }
+          | undefined;
+        if (pr !== undefined && (!pr || evidence?.provenance?.pr !== pr)) {
+          return "ignored";
+        }
+      }
       if (stage === "queued") {
         this.outbox.withdrawWork(issue);
         stage = this.recordFailure(

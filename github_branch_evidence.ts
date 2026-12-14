@@ -196,26 +196,28 @@ export function publicationBound(
   operation: number,
   p: PublishedDraft,
 ) {
-  if (
-    !db.prepare(`SELECT 1 FROM github_branch_history WHERE operation=?
-  UNION ALL SELECT 1 FROM github_branch_writes WHERE operation=?
-  UNION ALL SELECT 1 FROM github_branch_rejections WHERE operation=? LIMIT 1`)
-      .get(operation, operation, operation)
-  ) return true;
+  if (!hasBranch(db, operation)) return true;
   const history = branchHistory(db, operation);
   return !!history.intent && history.confirmed &&
     matchesDraft(history.intent, p);
 }
 
+function hasBranch(db: DatabaseSync, operation: number) {
+  return !!db.prepare(`SELECT 1 FROM github_branch_history WHERE operation=?
+  UNION ALL SELECT 1 FROM github_branch_writes WHERE operation=?
+  UNION ALL SELECT 1 FROM github_branch_rejections WHERE operation=? LIMIT 1`)
+    .get(operation, operation, operation);
+}
+
 function inspectPublications(
   db: DatabaseSync,
   operation: number,
-  history: ReturnType<typeof branchHistory>,
+  history?: ReturnType<typeof branchHistory>,
 ) {
   const op = db.prepare(
-    "SELECT generation,tries,receipt FROM operations WHERE id=?",
+    "SELECT issue,generation,tries,receipt FROM operations WHERE id=? AND target='github' AND event='qa'",
   ).get(operation)!;
-  let matched = false;
+  let matched: PublishedDraft | null = null;
   for (
     const row of db.prepare(
       "SELECT * FROM github_publication_writes WHERE operation=?",
@@ -223,7 +225,13 @@ function inspectPublications(
   ) {
     const p: PublishedDraft = JSON.parse(String(row.intent));
     if (
-      !history.confirmed || !history.intent || !matchesDraft(history.intent, p)
+      p.id !== operation || p.issue !== op.issue || p.repo !== REPO ||
+      p.key !== "Floorp/github/" + p.issue + "/" + operation ||
+      p.head !== "steward/" + p.issue || typeof p.digest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(p.digest) ||
+      (history &&
+        (!history.confirmed || !history.intent ||
+          !matchesDraft(history.intent, p)))
     ) throw Error("Draft approval mismatch");
     if (
       row.generation !== op.generation || row.tries !== op.tries ||
@@ -238,9 +246,44 @@ function inspectPublications(
       !Number.isSafeInteger(receipt.number) || receipt.number < 1 ||
       receipt.number !== p.number
     ) throw Error("Draft receipt mismatch");
-    matched = true;
+    matched = p;
   }
   if (op.receipt !== null && !matched) throw Error("Missing draft reservation");
+  return matched;
+}
+
+// Undefined is reserved for legacy operations without either writer ledger.
+// A damaged or unacknowledged managed publication must never fall back to QA history.
+export function managedPublication(
+  db: DatabaseSync,
+  issue: number,
+  sha: string,
+) {
+  const op = db.prepare(
+    "SELECT id,payload,withdrawn FROM operations WHERE issue=? AND target='github' AND event='qa' ORDER BY id DESC LIMIT 1",
+  ).get(issue);
+  if (!op) return undefined;
+  const id = Number(op.id);
+  const branched = hasBranch(db, id);
+  if (
+    !branched &&
+    !db.prepare(
+      "SELECT 1 FROM github_publication_writes WHERE operation=? LIMIT 1",
+    ).get(id)
+  ) return undefined;
+  try {
+    if (op.withdrawn !== 0 || JSON.parse(String(op.payload)).job.sha !== sha) {
+      return null;
+    }
+    const draft = inspectPublications(
+      db,
+      id,
+      branched ? branchHistory(db, id) : undefined,
+    );
+    return draft?.sha === sha ? draft.number : null;
+  } catch {
+    return null;
+  }
 }
 
 export function inspectBranches(db: DatabaseSync) {

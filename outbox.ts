@@ -97,6 +97,8 @@ export class Outbox {
  withdrawn INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS confirmed_discord_reply ON operations(issue,receipt)
     WHERE target='discord' AND event='reply' AND receipt IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS github_qa_by_issue ON operations(issue,id)
+    WHERE target='github' AND event='qa';
  CREATE INDEX IF NOT EXISTS pending ON operations(target,issue,id) WHERE receipt IS NULL;`);
       const columns = db.prepare("PRAGMA table_info(operations)").all();
       if (!columns.some((c) => c.name === "generation")) {
