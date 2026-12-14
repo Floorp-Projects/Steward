@@ -96,6 +96,10 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS human_state(issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,mode TEXT NOT NULL);
     INSERT OR IGNORE INTO settings VALUES(1,'running');
+    CREATE TABLE IF NOT EXISTS mode_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
+    INSERT OR IGNORE INTO mode_revision VALUES(1,0);
+    CREATE TRIGGER IF NOT EXISTS advance_mode AFTER UPDATE OF mode ON settings
+    BEGIN UPDATE mode_revision SET revision=revision+1 WHERE id=1; END;
     CREATE TABLE IF NOT EXISTS failure_signals(issue INTEGER,condition TEXT,PRIMARY KEY(issue,condition));
     CREATE TABLE IF NOT EXISTS plans(issue INTEGER,run TEXT,plan TEXT,PRIMARY KEY(issue,run));
     CREATE TABLE IF NOT EXISTS case_records(
@@ -208,6 +212,12 @@ export class Queue {
   mode() {
     return String(this.db.prepare("SELECT mode FROM settings").get()!.mode);
   }
+  modeRevision() {
+    return Number(
+      this.db.prepare("SELECT revision FROM mode_revision WHERE id=1").get()!
+        .revision,
+    );
+  }
   setMode(mode: "running" | "paused" | "emergency") {
     this.db.prepare("UPDATE settings SET mode=?").run(mode);
   }
@@ -218,8 +228,16 @@ export class Queue {
       "INSERT OR IGNORE INTO discord_commands VALUES(?)",
     ).run(id).changes;
   }
-  requestMode(mode: "running" | "paused" | "emergency", messageId?: string) {
+  requestMode(
+    mode: "running" | "paused" | "emergency",
+    messageId?: string,
+    revision?: number,
+  ) {
     return this.tx(() => {
+      if (
+        revision !== undefined && mode !== "emergency" &&
+        revision !== this.modeRevision()
+      ) return false;
       if (!this.firstMessage(messageId)) return false;
       if (
         this.mode() === "emergency" && (mode === "paused" ||
@@ -450,6 +468,18 @@ export class Queue {
     )
       .all() as unknown as Job[];
   }
+  occupied() {
+    return !!this.db.prepare("SELECT 1 FROM jobs WHERE stage='working'").get();
+  }
+  // Use one SQLite snapshot for grants-filtered rows, history and command versions.
+  readView<T>(read: () => T) {
+    this.db.exec("BEGIN");
+    try {
+      return read();
+    } finally {
+      this.db.exec("ROLLBACK");
+    }
+  }
   history() {
     return this.db.prepare("SELECT * FROM history ORDER BY id").all();
   }
@@ -539,9 +569,10 @@ export class Queue {
     priority: number,
     reason: string,
     source: "human" | "agent",
-    { messageId, expectedRevision }: {
+    { messageId, expectedRevision, observedRevision }: {
       messageId?: string;
       expectedRevision?: number;
+      observedRevision?: number;
     } = {},
   ) {
     if (
@@ -552,6 +583,8 @@ export class Queue {
       const j = this.get(issue);
       if (
         !j || j.hold === "security" || this.github.get(issue) ||
+        (observedRevision !== undefined &&
+          this.revision(issue) !== observedRevision) ||
         (source === "agent" && j.manual !== null) ||
         (expectedRevision !== undefined &&
           (this.revision(issue) !== expectedRevision || j.stage !== "queued" ||

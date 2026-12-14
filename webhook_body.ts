@@ -6,6 +6,14 @@ export async function readWebhookBody(
   req: Request,
   timeoutMs = 10000,
 ): Promise<Uint8Array<ArrayBuffer> | 400 | 408 | 413 | 415> {
+  return await readBoundedBody(req, maxBytes, timeoutMs, json);
+}
+export async function readBoundedBody(
+  req: Request,
+  maxBytes: number,
+  timeoutMs: number,
+  contentType: RegExp,
+): Promise<Uint8Array<ArrayBuffer> | 400 | 408 | 413 | 415> {
   const { body, headers, signal } = req;
   if (!body || req.bodyUsed || body.locked) return 400;
   const reader = body.getReader();
@@ -23,7 +31,7 @@ export async function readWebhookBody(
     const encoding = headers.get("content-encoding");
     const type = headers.get("content-type");
     if (encoding !== null && encoding.toLowerCase() !== "identity") return 415;
-    if (type !== null && !json.test(type)) return 415;
+    if (type !== null && !contentType.test(type)) return 415;
     const length = headers.get("content-length");
     if (length !== null && !/^\d+$/.test(length)) return 400;
     const expected = length === null ? undefined : Number(length);

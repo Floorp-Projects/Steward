@@ -1,6 +1,7 @@
 import { Queue } from "./queue.ts";
 import { defaults, key, MockGVisor, Worker } from "./worker.ts";
-import { control, google, parse, snapshot } from "./controls.ts";
+import { google } from "./controls.ts";
+import { dashboardApi } from "./dashboard.ts";
 import { opened, sample } from "./demo.ts";
 
 export function demoServer() {
@@ -32,30 +33,23 @@ export function demoServer() {
     "local",
     new Map([["demo", ["view", "priority", "pause", "resume", "emergency"]]]),
   )!;
+  const api = dashboardApi({
+    origin: "http://127.0.0.1:8787",
+    queue: q,
+    worker,
+    demo: true,
+    identify: () => user,
+    sample: () => ({
+      generation: key(active),
+      usage: { cpu: 0.75, memoryMiB: 1080, diskMiB: 2140, seconds: 345 },
+      limits: defaults,
+    }),
+  });
   const handler = async (req: Request) => {
     const url = new URL(req.url);
     const fail = (status: number) => new Response(null, { status });
     if (url.host !== "127.0.0.1:8787") return fail(403);
-    if (url.pathname === "/api") {
-      if (req.method === "POST") {
-        if (
-          req.headers.get("origin") !== url.origin ||
-          req.headers.get("content-type") !== "text/plain"
-        ) return fail(403);
-        const command = parse(await req.text());
-        if (!command || !control(q, worker, user, command)) return fail(403);
-      } else if (req.method !== "GET") return fail(405);
-      return Response.json(
-        snapshot(q, user, {
-          generation: key(active),
-          usage: { cpu: 0.75, memoryMiB: 1080, diskMiB: 2140, seconds: 345 },
-          limits: defaults,
-        }),
-        {
-          headers: { "Cache-Control": "no-store" },
-        },
-      );
-    }
+    if (url.pathname === "/api") return await api(req);
     const path = url.pathname === "/" ? "/index.html" : url.pathname;
     if (path !== "/index.html" && !/^\/assets\/[\w-]+\.(css|js)$/.test(path)) {
       return fail(404);

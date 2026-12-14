@@ -10,7 +10,7 @@ type Action =
   | "reinvestigate"
   | "decision"
   | "view";
-type Principal = { id: string; grants: readonly Action[] };
+export type Principal = { id: string; grants: readonly Action[] };
 type Directory = ReadonlyMap<string, readonly Action[]>;
 // Accept only claims returned by the configured OIDC verifier.
 export function google(
@@ -79,7 +79,7 @@ export function parse(text: string): Command | null {
       return null;
   }
 }
-type Sample = { generation: string; usage: Limits; limits: Limits };
+export type Sample = { generation: string; usage: Limits; limits: Limits };
 function measure(
   active: { issue: number; attempt: number } | undefined,
   sample?: Sample,
@@ -103,9 +103,13 @@ function measure(
 }
 export function snapshot(q: Queue, user: Principal, sample?: Sample) {
   if (!user.grants.includes("view")) throw Error("Forbidden");
+  return q.readView(() => readSnapshot(q, user, sample));
+}
+function readSnapshot(q: Queue, user: Principal, sample?: Sample) {
   const sessions = q.sessions();
   const jobs = q.visibleJobs().map((j) => ({
     issue: j.issue,
+    revision: q.revision(j.issue),
     stage: j.stage,
     stopping: j.stage === "working" && !!q.stopPlan(j),
     priority: j.manual ?? j.priority,
@@ -117,9 +121,10 @@ export function snapshot(q: Queue, user: Principal, sample?: Sample) {
       s.issue === j.issue && s.attempt === j.attempt
     ).map((s) => String(s.role)),
   }));
-  const history = q.history().filter((h) =>
-    jobs.some((j) => j.issue === h.issue)
-  ).map((h) => ({
+  const visible = new Set(jobs.map((j) => j.issue));
+  const history = q.history().filter((h) => visible.has(Number(h.issue))).map((
+    h,
+  ) => ({
     issue: Number(h.issue),
     ts: String(h.ts),
     event: String(h.event),
@@ -127,6 +132,8 @@ export function snapshot(q: Queue, user: Principal, sample?: Sample) {
   const delivery = q.outbox.deliverySummary();
   return {
     mode: q.mode(),
+    modeRevision: q.modeRevision(),
+    occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
     metrics: metrics(q),
@@ -135,11 +142,34 @@ export function snapshot(q: Queue, user: Principal, sample?: Sample) {
     history,
     limit: q.limit,
     grants: user.grants,
-    audit: q.audits().map((a) => ({
-      action: String(a.action),
-      allowed: Boolean(a.allowed),
-      ts: String(a.ts),
-    })),
+    audit: q.audits().map((a) => {
+      const base = {
+        action: String(a.action),
+        allowed: Boolean(a.allowed),
+        ts: String(a.ts),
+      };
+      if (a.action !== "priority") return base;
+      // Keep private actors and raw audit details server-side. Only project
+      // numeric values for cases that are still visible in this snapshot.
+      try {
+        const before = JSON.parse(String(a.before)),
+          after = JSON.parse(String(a.after));
+        if (
+          before.issue === after.issue && visible.has(before.issue) &&
+          Number.isInteger(before.priority) && Number.isInteger(after.priority)
+        ) {
+          return {
+            ...base,
+            change: {
+              issue: before.issue as number,
+              from: before.priority as number,
+              to: after.priority as number,
+            },
+          };
+        }
+      } catch { /* An old audit entry may not contain a structured change. */ }
+      return base;
+    }),
   };
 }
 export function control(
@@ -148,6 +178,7 @@ export function control(
   user: Principal,
   c: Command,
   messageId?: string,
+  observedRevision?: number,
 ) {
   const state = () =>
     JSON.stringify(
@@ -168,10 +199,10 @@ export function control(
         ok = true;
         break;
       case "pause":
-        ok = q.requestMode("paused", messageId);
+        ok = q.requestMode("paused", messageId, observedRevision);
         break;
       case "resume":
-        ok = q.requestMode("running", messageId);
+        ok = q.requestMode("running", messageId, observedRevision);
         break;
       case "emergency":
         ok = q.requestMode("emergency", messageId);
@@ -179,7 +210,10 @@ export function control(
         break;
       case "priority":
         ok = q.get(c.issue)?.hold !== "security" &&
-          q.rank(c.issue, c.priority, user.id, "human", { messageId });
+          q.rank(c.issue, c.priority, user.id, "human", {
+            messageId,
+            observedRevision,
+          });
         break;
       case "decision":
         ok = q.resume(
