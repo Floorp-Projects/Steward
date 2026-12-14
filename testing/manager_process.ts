@@ -1,3 +1,4 @@
+import { Supervisor } from "../supervisor.ts";
 import { Queue } from "../queue.ts";
 import { opened } from "../demo.ts";
 import { StartUnconfirmed, Worker } from "../worker.ts";
@@ -36,7 +37,7 @@ function files(id: string) {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw Error("Invalid fixture");
   return [".test/channel-" + id, ".test/host-" + id];
 }
-const crash = 75;
+const crash = 75, interruptedSample = 76;
 export async function managerChild(id: string, phase: string, lineage: string) {
   const [channelPath, hostPath] = files(id);
   const db = new DatabaseSync(hostPath),
@@ -45,12 +46,18 @@ export async function managerChild(id: string, phase: string, lineage: string) {
   const timer = setTimeout(() => stop.abort(), 10000);
   const unknown = { state: "unknown" } as const;
   try {
+    let samples = 0;
+    const expected = phase === "recover"
+      ? 2
+      : phase === "cleanup"
+      ? 3
+      : undefined;
     const runtime: WorkspaceRuntime = {
       list: () => {
         if (
-          db.prepare(
-            "SELECT count(*) AS n FROM manager_slots WHERE phase='retired'",
-          ).get()?.n === 2
+          expected !== undefined && db.prepare(
+              "SELECT count(*) AS n FROM manager_slots WHERE phase='retired'",
+            ).get()?.n === expected
         ) stop.abort();
         return {
           complete: true,
@@ -92,12 +99,17 @@ export async function managerChild(id: string, phase: string, lineage: string) {
         };
       },
       revokeLostOwner: () => unknown,
-      measure: (generation, nonce) => ({
-        generation,
-        nonce,
-        usage: { cpu: 1, memoryMiB: 32, diskMiB: 32, seconds: 1 },
-        network: false,
-      }),
+      measure: (generation, nonce) => {
+        if (phase === "measurement" && ++samples === 2) {
+          Deno.exit(interruptedSample);
+        }
+        return {
+          generation,
+          nonce,
+          usage: { cpu: 1, memoryMiB: 32, diskMiB: 32, seconds: 1 },
+          network: false,
+        };
+      },
     };
     await serveChannel(
       transport,
@@ -105,9 +117,9 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       stop.signal,
     );
     check(
-      phase === "recover" &&
+      expected !== undefined &&
         db.prepare("SELECT count(*) AS n FROM synthetic WHERE active=0").get()
-            ?.n === 2,
+            ?.n === expected,
     );
   } finally {
     clearTimeout(timer);
@@ -134,7 +146,8 @@ export async function exerciseManager() {
       binding,
       channelExchange(transport, binding, 2000),
     );
-    for (const phase of ["crash", "recover"]) {
+    let owner: Supervisor | undefined;
+    for (const phase of ["crash", "recover", "measurement", "cleanup"]) {
       const child = new Deno.Command("deno", {
         args: [
           "run",
@@ -167,6 +180,42 @@ export async function exerciseManager() {
           );
           q.close();
           q = new Queue(queuePath);
+        } else if (phase === "measurement") {
+          q.receive(opened(3));
+          q.receive(opened(4));
+          owner = new Supervisor(q, client);
+          check(
+            owner.tick({ quotaAvailable: true }) === "started" &&
+              owner.worker.owns("3/1"),
+          );
+          let lost = false;
+          try {
+            client.sample("3/1");
+          } catch {
+            lost = true;
+          }
+          check(
+            lost && q.occupied() && q.claim() === null &&
+              q.get(4)?.attempt === 0,
+          );
+        } else if (phase === "cleanup") {
+          const result = client.inventory();
+          check(
+            result.state === "unknown" &&
+              result.denial?.reason === "measurement" &&
+              result.denial.generation === "3/1",
+          );
+          check(owner && q.claim() === null);
+          const lifetime = owner.worker.lifetime("3/1");
+          check(
+            !lifetime.aborted &&
+              owner.tick({ quotaAvailable: true }) === "stopped",
+          );
+          check(
+            lifetime.aborted && !q.occupied() &&
+              q.get(3)?.reason === "resource policy unconfirmed" &&
+              q.get(4)?.attempt === 0,
+          );
         } else {
           check(client.inventory().state === "unknown");
           check(client.start("2/1", defaults).state === "unknown");
@@ -188,13 +237,20 @@ export async function exerciseManager() {
         }
       } finally {
         const status = await child.status;
-        check(status.code === (phase === "crash" ? crash : 0));
+        check(
+          status.code ===
+            (phase === "crash"
+              ? crash
+              : phase === "measurement"
+              ? interruptedSample
+              : 0),
+        );
       }
     }
     check(
       db.prepare(
         "SELECT count(*) AS n FROM manager_slots WHERE phase='retired' AND outcome='exited'",
-      ).get()?.n === 2,
+      ).get()?.n === 3,
     );
   } finally {
     db.close();

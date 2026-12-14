@@ -356,7 +356,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation and during measurement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
