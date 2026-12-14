@@ -32,6 +32,10 @@ export function discordCheckpoint(
   d: DatabaseSync,
   inventoryDigest: string | undefined,
   decisions: ReadonlyMap<string, string>,
+  operations?: ReadonlyMap<
+    number,
+    { receipt: string; error: null } | { withdrawn: 1 }
+  >,
 ) {
   const hash = createHash("sha256");
   hash.update(
@@ -55,7 +59,10 @@ export function discordCheckpoint(
       if (!present) continue;
       // Only already verified decisions can change
       // in a recovery copy. Predict the resulting digest before any write.
-      if (table === "discord_incoming" && decisions.size) {
+      if (
+        !candidate && ((table === "discord_incoming" && decisions.size) ||
+          (table === "operations" && operations?.size))
+      ) {
         candidate = hash.copy();
       }
       const columns = table === "discord_reply_queue"
@@ -70,7 +77,17 @@ export function discordCheckpoint(
         const outcome = table === "discord_incoming"
           ? decisions.get(String(row.message))
           : undefined;
-        add(row, outcome ? { ...row, outcome } : undefined);
+        const change = table === "operations"
+          ? operations?.get(Number(row.id))
+          : undefined;
+        add(
+          row,
+          outcome
+            ? { ...row, outcome }
+            : change
+            ? { ...row, ...change }
+            : undefined,
+        );
       }
     }
   }

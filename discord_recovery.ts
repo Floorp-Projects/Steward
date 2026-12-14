@@ -6,7 +6,7 @@ import {
   recoverCommandDecisions,
 } from "./discord_command_receipts.ts";
 
-function clone(source: string, output: Deno.FsFile) {
+export function clone(source: string, output: Deno.FsFile) {
   using input = Deno.openSync(source, { read: true });
   const buffer = new Uint8Array(65536);
   for (let n = input.readSync(buffer); n !== null; n = input.readSync(buffer)) {

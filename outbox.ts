@@ -86,6 +86,24 @@ function reviewKey(payload: string) {
     return;
   }
 }
+// Offline receipt recovery and live delivery must retire the same unsent
+// repetitions. Never suppress a later attempt whose outcome is uncertain.
+export function repeatedReviews(
+  db: DatabaseSync,
+  issue: number,
+  id: number,
+  key: string,
+) {
+  const later = db.prepare(
+    `SELECT id,payload FROM operations WHERE issue=? AND id>?
+        AND target='discord' AND event='result' AND withdrawn=0 AND receipt IS NULL
+        AND (tries=0 OR error='not sent')`,
+  ).all(issue, id);
+  return later.filter((row) => reviewKey(String(row.payload)) === key).map(
+    (row) => Number(row.id),
+  );
+}
+export { reviewKey };
 export class Outbox {
   constructor(private db: DatabaseSync) {
     // Serialize the column check and migration across simultaneous restarts.
@@ -397,17 +415,10 @@ export class Outbox {
        WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
       ).run(receipt, op.id, op.tries, op.generation).changes;
       if (saved && key) {
-        const later = this.db.prepare(
-          `SELECT id,payload FROM operations WHERE issue=? AND id>?
-        AND target='discord' AND event='result' AND withdrawn=0 AND receipt IS NULL
-        AND (tries=0 OR error='not sent')`,
-        ).all(op.issue, op.id);
-        for (const row of later) {
-          if (reviewKey(String(row.payload)) === key) {
-            this.db.prepare("UPDATE operations SET withdrawn=1 WHERE id=?").run(
-              row.id,
-            );
-          }
+        for (const id of repeatedReviews(this.db, op.issue, op.id, key)) {
+          this.db.prepare("UPDATE operations SET withdrawn=1 WHERE id=?").run(
+            id,
+          );
         }
       }
       return saved;
