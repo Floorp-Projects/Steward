@@ -23,7 +23,15 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     ["sign", "verify"],
   );
   const body = new TextEncoder().encode(
-    JSON.stringify({ ...opened(issue), installation: { id: 7 } }),
+    JSON.stringify({
+      ...opened(issue),
+      installation: { id: 7 },
+      issue: {
+        ...opened(issue).issue,
+        updated_at: "2026-12-10T12:00:00Z",
+        assignees: [],
+      },
+    }),
   );
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
     .toHex();
@@ -85,7 +93,16 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq((await send(q)).status, 202);
     eq(supervisor.tick({ quotaAvailable: true }), "idle");
     eq(q.outbox.pending().length, 0);
-    eq(q.classify(issue, "normal"), true);
+    eq(
+      q.github.confirm(issue, 1, "normal", {
+        issue,
+        updatedAt: "2026-12-10T12:00:00Z",
+        state: "open",
+        author: "User",
+        assigned: false,
+      }),
+      "queued",
+    );
     eq(supervisor.tick({ quotaAvailable: true }), "started");
     eq(host.active?.id, issue + "/1");
     const job = q.get(issue)!;

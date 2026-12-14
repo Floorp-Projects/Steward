@@ -1,4 +1,5 @@
-import { parseIssue, Queue } from "./queue.ts";
+import { actions, timestamp } from "./github_intake.ts";
+import { parseIssue, Queue, REPO } from "./queue.ts";
 import { readWebhookBody } from "./webhook_body.ts";
 
 function signed(
@@ -65,23 +66,67 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     const reply = (status: number) => new Response(null, { status });
     const path = new URL(req.url).pathname;
     if (path === "/healthz" && req.method === "GET") return reply(204);
+    if (path === "/readyz" && req.method === "GET") {
+      try {
+        q.github.list(1);
+        return reply(204);
+      } catch {
+        return reply(503);
+      }
+    }
     if (path !== "/hooks/github") return reply(404);
     if (req.method !== "POST") return reply(405);
     const headers = req.headers, id = headers.get("x-github-delivery");
-    if (!id || id.length > 128 || !req.body) return reply(400);
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id) || !req.body) {
+      return reply(400);
+    }
     const raw = await readWebhookBody(req);
     if (typeof raw === "number") return reply(raw);
     if (!await signed(key, raw, headers)) return reply(401);
     if (headers.get("x-github-event") !== "issues") return reply(204);
-    let data;
+    let e;
     try {
-      data = decode(raw);
+      e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
     } catch {
       return reply(400);
     }
-    if (!data) return reply(204);
-    if (data.event.installation?.id !== installation) return reply(403);
-    return reply(q.intake(data.issue, id, data.assigned) ? 202 : 204);
+    if (!e || typeof e !== "object" || Array.isArray(e)) return reply(400);
+    if (e.installation?.id !== installation) return reply(403);
+    if (e.repository?.full_name !== REPO || !actions.includes(e.action)) {
+      return reply(204);
+    }
+    const i = e.issue;
+    if (!i || !Number.isSafeInteger(i.number) || i.number <= 0) {
+      return reply(400);
+    }
+    if (Object.hasOwn(i, "pull_request")) return reply(204);
+    if (
+      !timestamp(i.updated_at) || !["closed", "open"].includes(i.state) ||
+      (e.action === "closed" && i.state !== "closed") ||
+      (["reopened", "opened"].includes(e.action) && i.state !== "open") ||
+      !Array.isArray(i.assignees) ||
+      !i.assignees.every((a: unknown) =>
+        a && typeof a === "object" && !Array.isArray(a)
+      ) ||
+      (i.assignee != null &&
+        (typeof i.assignee !== "object" || Array.isArray(i.assignee)))
+    ) return reply(400);
+    const assigned = i.assignee != null || i.assignees.length > 0;
+    if (e.action === "assigned" && !assigned) return reply(400);
+    try {
+      const changed = q.github.observe({
+        issue: i.number,
+        delivery: id,
+        action: e.action,
+        updatedAt: i.updated_at,
+        state: i.state,
+        assigned,
+      });
+      return reply(changed ? 202 : 204);
+    } catch {
+      // Do not acknowledge a delivery whose transaction did not commit.
+      return reply(503);
+    }
   };
 }
 if (import.meta.main) {
@@ -94,9 +139,37 @@ if (import.meta.main) {
     false,
     ["verify"],
   );
+  const installation = Number(Deno.env.get("STEWARD_INSTALLATION_ID"));
+  if (!Number.isSafeInteger(installation) || installation <= 0) {
+    throw Error("Missing installation ID");
+  }
   const q = new Queue("steward.sqlite");
-  Deno.serve(
-    { hostname: "127.0.0.1", port: 8788 },
-    receiver(q, key, Number(Deno.env.get("STEWARD_INSTALLATION_ID"))),
-  );
+  try {
+    const server = Deno.serve(
+      {
+        hostname: "127.0.0.1",
+        port: 8788,
+        onError: () => new Response(null, { status: 503 }),
+      },
+      receiver(q, key, installation),
+    );
+    let draining = false;
+    const stop = () => {
+      if (draining) return;
+      draining = true;
+      void server.shutdown();
+    };
+    Deno.addSignalListener("SIGINT", stop);
+    if (Deno.build.os !== "windows") Deno.addSignalListener("SIGTERM", stop);
+    try {
+      await server.finished;
+    } finally {
+      Deno.removeSignalListener("SIGINT", stop);
+      if (Deno.build.os !== "windows") {
+        Deno.removeSignalListener("SIGTERM", stop);
+      }
+    }
+  } finally {
+    q.close();
+  }
 }

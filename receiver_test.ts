@@ -1,6 +1,6 @@
 import { receiver } from "./github.ts";
 import { opened } from "./demo.ts";
-import { Queue } from "./queue.ts";
+import { Queue, REPO } from "./queue.ts";
 function eq(a: unknown, b: unknown) {
   if (a !== b) throw Error("expected " + b + " got " + a);
 }
@@ -26,6 +26,7 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
       issue: {
         ...event.issue,
         body: "private",
+        updated_at: "2026-12-10T12:00:00Z",
         assignees: n === 3 ? [{}] : [],
       },
     });
@@ -59,11 +60,26 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
     eq(q.receive(opened(1), true), false);
     eq(q.claim(), null);
     eq(q.outbox.pending().length, 0);
-    eq(q.classify(1, "security"), true);
+    eq(q.github.confirm(1, 1, "security"), "security");
     eq(q.classify(1, "normal"), false);
     eq(q.outbox.pending().length, 0);
-    eq(q.classify(2, "normal"), true);
-    eq(q.classify(3, "normal"), true);
+    const current = {
+      issue: 2,
+      author: "User",
+      state: "open",
+      assigned: false,
+      updatedAt: "2026-12-10T12:00:00Z",
+    } as const;
+    eq(q.classify(2, "normal"), false);
+    eq(q.github.confirm(2, 1, "normal", current), "queued");
+    eq(
+      q.github.confirm(3, 1, "normal", {
+        ...current,
+        issue: 3,
+        assigned: true,
+      }),
+      "assigned",
+    );
     eq(q.get(3)?.hold, "assigned");
     eq(q.claim()?.issue, 2);
     eq(JSON.stringify(q.outbox.pending()).includes("private"), false);
@@ -71,4 +87,132 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
     q.close();
     Deno.removeSync(dir, { recursive: true });
   }
+});
+
+async function fixture(q: Queue) {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  const handler = receiver(q, key, 7);
+  const send = async (
+    id: string,
+    action: string,
+    patch: object = {},
+    meta: object = {},
+  ) => {
+    const issue = {
+      number: 123,
+      state: "open",
+      updated_at: "2026-12-10T12:00:00Z",
+      assignees: [],
+      body: "fixture-content",
+      ...patch,
+    };
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({
+        repository: { full_name: REPO },
+        installation: { id: 7 },
+        issue,
+        action,
+        ...meta,
+      }),
+    );
+    const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes))
+      .toHex();
+    return handler(
+      new Request("http://localhost/hooks/github", {
+        method: "POST",
+        headers: {
+          "x-github-event": "issues",
+          "x-github-delivery": id,
+          "content-type": "application/json",
+          "x-hub-signature-256": "sha256=" + sig,
+        },
+        body: bytes,
+      }),
+    );
+  };
+  return { send, handler };
+}
+
+Deno.test("署名付き状態変更・担当変更を保存し、対象外と不正形式を区別する", async () => {
+  const q = new Queue();
+  try {
+    const { send } = await fixture(q);
+    eq(
+      (await send("not-repo", "opened", {}, {
+        repository: { full_name: "elsewhere" },
+      })).status,
+      204,
+    );
+    eq((await send("pr", "opened", { pull_request: {} })).status, 204);
+    eq(
+      (await send("wrong", "assigned", { assignees: [{}] }, {
+        installation: { id: 10 },
+      })).status,
+      403,
+    );
+    eq(
+      (await send("bad-time", "opened", { updated_at: "invalid" })).status,
+      400,
+    );
+    eq((await send("bad-list", "opened", { assignees: null })).status, 400);
+    eq((await send("bad-state", "closed")).status, 400);
+    eq((await send("ignored", "labeled")).status, 204);
+    eq(q.github.list().length, 0);
+    for (
+      const [index, action] of [
+        "opened",
+        "assigned",
+        "unassigned",
+        "edited",
+        "closed",
+        "reopened",
+        "transferred",
+        "deleted",
+      ].entries()
+    ) {
+      const id = "demo-" + index;
+      const patch = {
+        state: action === "closed" ? "closed" : "open",
+        assignees: action === "assigned" ? [{}] : [],
+        updated_at: "2026-12-10T12:00:0" + index + "Z",
+      };
+      eq((await send(id, action, patch)).status, 202);
+      eq((await send(id, action, patch)).status, 204);
+      eq(q.github.get(123)?.revision, index + 1);
+      eq(q.github.get(123)?.action, action);
+    }
+    eq(
+      q.github.confirm(123, 8, "normal", {
+        issue: 123,
+        state: "open",
+        author: "User",
+        assigned: false,
+        updatedAt: "2026-12-10T12:00:08Z",
+      }),
+      "stale",
+    );
+    eq(q.get(123), undefined);
+    eq(q.outbox.pending().length, 0);
+    eq(JSON.stringify(q.github.list()).includes("fixture-content"), false);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("受信 DB が使えなければ受付成功を返さず、プロセス応答と受付準備を区別する", async () => {
+  const q = new Queue();
+  const { send, handler } = await fixture(q);
+  const get = async (path: string) =>
+    (await handler(new Request("http://localhost" + path))).status;
+  eq(await get("/readyz"), 204);
+  q.close();
+  eq(await get("/healthz"), 204);
+  eq(await get("/readyz"), 503);
+  const res = await send("db-down", "opened");
+  eq(res.status, 503);
+  eq((await res.text()).length, 0);
 });
