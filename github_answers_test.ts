@@ -1216,3 +1216,92 @@ disk(
     eq(q.outbox.pending("github").length, 0);
   },
 );
+disk(
+  "未着の終了と異なる終了を判断者だけに表示し、審査記録がなくても巡回で知らせる",
+  async (q, path) => {
+    const f = await fixture(q);
+    const issue = {
+      ...f.issue,
+      state: "closed",
+      closed_at: replied,
+      updated_at: edited,
+    };
+    const comment = { ...f.comment, created_at: edited, updated_at: edited };
+    const post = (id: string, patch: object = {}) =>
+      f.send(q, id, { issue, comment, ...patch });
+    const checkSweep = async (db: Queue) => {
+      const stop = new AbortController();
+      let state = "", reads = 0;
+      const unexpected = () => {
+        reads++;
+        return Promise.reject(Error("unexpected read"));
+      };
+      await monitorServices(
+        db,
+        {
+          reassessments: {
+            intervalMs: 10,
+            config: {
+              botId: 88,
+              next: () => Promise.resolve(null),
+              reviewed: () => null,
+              latest: unexpected,
+              request: unexpected,
+            },
+          },
+        },
+        stop.signal,
+        (r) => {
+          state = r.state;
+          stop.abort();
+        },
+      );
+      eq(reads, 0);
+      return state;
+    };
+    eq(await post("first"), 202);
+    eq(await checkSweep(q), "waiting");
+    eq(await post("other", { comment: { ...comment, id: 52 } }), 202);
+    const peer = new Queue(path);
+    try {
+      eq(peer.dashboardJobs()[0].earlyFollowups, undefined);
+      eq(peer.dashboardJobs(true)[0].earlyFollowups?.awaitingClosure, 2);
+      eq(peer.dashboardJobs(true)[0].earlyFollowups?.unmatched, 0);
+      eq(await post("delete", { action: "deleted" }), 202);
+      eq(peer.dashboardJobs(true)[0].earlyFollowups?.awaitingClosure, 1);
+      eq(
+        await f.send(q, "later", {
+          issue: { ...issue, closed_at: edited },
+          action: "closed",
+        }, "issues"),
+        202,
+      );
+      eq(peer.dashboardJobs(true).length, 0);
+      eq(
+        q.github.confirm(1, q.github.get(1)!.revision, "normal", {
+          ...current,
+          state: "closed",
+          updatedAt: edited,
+        }),
+        "closed",
+      );
+      eq(peer.dashboardJobs(true)[0].earlyFollowups?.awaitingClosure, 0);
+      eq(peer.dashboardJobs(true)[0].earlyFollowups?.unmatched, 1);
+      eq(peer.dashboardJobs()[0].earlyFollowups, undefined);
+      eq(peer.github.followups.list().length, 0);
+      eq(await checkSweep(peer), "waiting");
+      eq(
+        await post("removed", {
+          action: "deleted",
+          comment: { ...comment, id: 52 },
+        }),
+        202,
+      );
+      eq(await checkSweep(peer), "idle");
+      eq(peer.dashboardJobs(true)[0].earlyFollowups, undefined);
+      eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
+    } finally {
+      peer.close();
+    }
+  },
+);

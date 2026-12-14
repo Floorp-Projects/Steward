@@ -186,7 +186,7 @@ export async function monitorServices(
       if (entry === null) {
         return {
           next: null,
-          state: q.github.followups.waiting() ? "waiting" : "idle",
+          state: q.github.followups.needsAttention() ? "waiting" : "idle",
         };
       }
       const { record, issue } = entry;

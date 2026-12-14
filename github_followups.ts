@@ -16,6 +16,15 @@ export const readyFollowups =
        AND g.assigned=0 AND g.state='closed' AND f.created>=coalesce(c.closed_at,g.updatedAt)
        AND (SELECT mode FROM settings WHERE id=1)='running'`;
 
+// Only unresolved notices on visible issues. The fact that a comment
+// arrived does not make it eligible for reassessment or public delivery.
+export const visibleEarlyFollowups = `SELECT e.issue,
+  (g.revision=e.prior AND g.state='open') AS awaiting
+  FROM github_early_followups e JOIN github_followups f USING(issue,comment)
+  JOIN github_intake g USING(issue) JOIN jobs j USING(issue)
+  WHERE f.intake=0 AND f.eligible=1 AND f.deleted=0 AND j.hold IS NOT 'security'
+    AND g.tracked=1 AND g.pending=0`;
+
 export type Followup =
   & Pick<
     CommentNotice,
@@ -124,6 +133,10 @@ export class Followups {
   }
   waiting() {
     return !!this.db.prepare(readyFollowups + " LIMIT 1").get();
+  }
+  needsAttention() {
+    return this.waiting() ||
+      !!this.db.prepare(visibleEarlyFollowups + " LIMIT 1").get();
   }
   active(issue: number) {
     return !!this.db.prepare(readyFollowups + " AND f.issue=? LIMIT 1").get(

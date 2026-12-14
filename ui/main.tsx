@@ -166,6 +166,7 @@ type State = summary.Summary & {
     closing: boolean;
     proposed?: boolean;
     followupPending?: boolean;
+    earlyFollowups?: { awaitingClosure: number; unmatched: number };
   })[];
   historyNext: number | null;
   auditNext: number | null;
@@ -254,6 +255,7 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
 function SessionSummary(
   { job }: { job: State["jobs"][number] },
 ) {
+  const early = job.earlyFollowups;
   const followup = job.stage === "closed" && job.followupPending === true;
   const stop = (job.stage === "blocked" || job.stopping) && job.workspaceStop &&
       Object.hasOwn(workspaceStopLabels, job.workspaceStop)
@@ -266,7 +268,18 @@ function SessionSummary(
   return (
     <>
       {job.roles.map(name).join(" · ") ||
-        (wait || stop || followup ? null : "—")}
+        (wait || stop || followup || early ? null : "—")}
+      {early && early.awaitingClosure > 0 && (
+        <span className="followup-notice">
+          追記 {early.awaitingClosure} 件の終了通知待ち
+        </span>
+      )}
+      {early && early.unmatched > 0 && (
+        <span className="followup-notice attention">
+          追記 {early.unmatched}{" "}
+          件と終了記録が一致しません。GitHub の履歴を確認してください。
+        </span>
+      )}
       {followup && (
         <span className="qa-wait">終了後の追記を確認してください</span>
       )}

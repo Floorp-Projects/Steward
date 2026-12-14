@@ -221,6 +221,44 @@ if (
       author: "User",
     }) !== "closed" || !queue.github.followups.waiting()
 ) throw Error("Expected human close");
+for (const issue of [13, 14]) {
+  const start = { ...opening, issue, delivery: "start-" + issue };
+  queue.github.observe(start);
+  queue.github.confirm(issue, 1, "normal", { ...start, author: "User" });
+  for (let n = 0; n < (issue === 13 ? 2 : 1); n++) {
+    const early = await signedDelivery("issue_comment", {
+      ...payload,
+      issue: { ...payload.issue, number: issue },
+      sender: user,
+      action: "created",
+      comment: {
+        id: issue * 1000 + n,
+        user,
+        issue_url: githubApi + "/issues/" + issue,
+        created_at: when,
+        updated_at: when,
+      },
+    });
+    if ((await early(queue, "early-" + issue + "-" + n)).status !== 202) {
+      throw Error("Missing early notice");
+    }
+  }
+  if (issue === 14) {
+    const later = {
+      ...closed,
+      issue,
+      delivery: "later-" + issue,
+      updatedAt: when,
+    };
+    queue.github.observe(later);
+    if (
+      queue.github.confirm(issue, queue.github.get(issue)!.revision, "normal", {
+        ...later,
+        author: "User",
+      }) !== "closed"
+    ) throw Error("Expected other close");
+  }
+}
 if (
   control(queue, worker, { id: "discord/private-fixture", grants: ["view"] }, {
     action: "pause",
@@ -236,7 +274,7 @@ queue.observations.finish(openingEcho, "processed", now - 5000);
 const recheck = queue.observations.begin("reassessments", 3600000, now - 6000);
 queue.observations.finish(
   recheck,
-  queue.github.followups.waiting() ? "waiting" : "idle",
+  queue.github.followups.needsAttention() ? "waiting" : "idle",
   now - 5000,
 );
 const observedWorker = queue.observations.begin("worker", 3600000, now - 6000);

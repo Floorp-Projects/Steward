@@ -1,4 +1,8 @@
-import { lastProposal, readyFollowups } from "./github_followups.ts";
+import {
+  lastProposal,
+  readyFollowups,
+  visibleEarlyFollowups,
+} from "./github_followups.ts";
 import type { WorkspaceStop } from "./ui/workspace_stop.ts";
 import { FormalWaits, qaWait } from "./formal_wait.ts";
 import {
@@ -1056,8 +1060,11 @@ export class Queue {
     // preserving their original registration order without loading session IDs.
     const rows = this.db.prepare(
       `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue),
-       followups AS (${readyFollowups})
+       followups AS (${readyFollowups}),
+       early AS (SELECT issue,sum(awaiting) AS awaiting,count(*)-sum(awaiting) AS unmatched
+         FROM (${visibleEarlyFollowups}) WHERE ? GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
+         early.awaiting,early.unmatched,
          CASE WHEN ? AND j.stage='closed' THEN EXISTS(SELECT 1 FROM followups f WHERE f.issue=j.issue) END AS followup,
          CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
            CASE WHEN json_extract(stop.plan,'$.next.stage')='blocked'
@@ -1072,6 +1079,7 @@ export class Queue {
          json_group_array(s.role ORDER BY s.rowid) FILTER (WHERE s.role IS NOT NULL) AS roles
        FROM jobs j LEFT JOIN github_intake i ON i.issue=j.issue
          LEFT JOIN revisions r ON r.issue=j.issue
+         LEFT JOIN early ON early.issue=j.issue
          LEFT JOIN formal_waits w ON w.issue=j.issue AND w.revision=r.revision
          LEFT JOIN github_rechecks retry ON retry.issue=j.issue AND j.stage='queued'
             AND retry.github_revision=coalesce(i.revision,0)
@@ -1084,7 +1092,12 @@ export class Queue {
            CASE WHEN retry.yielded=1 THEN retry.retry_at END,
            CASE WHEN j.stage='queued' AND j.manual IS NULL THEN j.backlog ELSE 0 END,
            CASE WHEN j.stage='queued' THEN coalesce(j.manual,j.priority) END, j.seq`,
-    ).all(Number(showProposals), Number(showProposals), Date.now());
+    ).all(
+      Number(showProposals),
+      Number(showProposals),
+      Number(showProposals),
+      Date.now(),
+    );
     return rows.map((row) => ({
       issue: Number(row.issue),
       workspaceStop: workspaceStop(
@@ -1093,6 +1106,10 @@ export class Queue {
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
+      earlyFollowups: row.awaiting === null ? undefined : {
+        awaitingClosure: Number(row.awaiting),
+        unmatched: Number(row.unmatched),
+      },
       followupPending: row.followup === 1 ? true : undefined,
       proposed: row.proposed === null ? undefined : Boolean(row.proposed),
       revision: Number(row.revision),
