@@ -73,6 +73,39 @@ function scenario(
   }
 }
 
+Deno.test("保留理由の相談は現在の条件に応じた手順だけを返し、解除や内部メモの転記をしない", () => {
+  for (const hold of ["quota", "interrupted", "spec", "handoff"] as const) {
+    scenario((ask, q) => {
+      q.release(q.claim()!, "internal", {
+        stage: "blocked",
+        hold,
+        reason: "internal @here",
+      });
+      const revision = q.revision(first.issue);
+      const answer = ask("何を確認すればいい？", {
+        id: "viewer",
+        roles: ["read"],
+      });
+      if (answer.kind !== "status") throw Error(answer.kind);
+      eq(
+        answer.text.includes(
+          {
+            quota: "契約枠",
+            interrupted: "中断",
+            spec: "仕様",
+            handoff: "引き継ぎ",
+          }[hold],
+        ),
+        true,
+      );
+      eq(answer.text.includes("internal"), false);
+      eq(answer.text.includes("緊急停止"), false);
+      eq(q.revision(first.issue), revision);
+      eq(q.get(first.issue)?.hold, hold);
+    });
+  }
+});
+
 Deno.test("スレッドの状況は現在の段階と件数に限り、確認だけで返信を消費しない", () => {
   scenario((ask, q, m) => {
     const pending = q.outbox.pending().length;

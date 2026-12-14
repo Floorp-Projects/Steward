@@ -295,6 +295,7 @@ async function handle(
             : q.revision(issue),
           digest: sourceDigest(text, attachments),
           kind: response.kind,
+          consult: result.kind === "status" && result.consult,
           answer: response.text,
         };
         if (
@@ -324,6 +325,7 @@ type ThreadReply = DiscordNotice & {
   revision: number;
   digest: string;
   kind: "status" | "clarify";
+  consult?: boolean;
   answer: string;
 };
 export type ReplyPolicy = { inbox: DiscordInbox; inputs: DiscordInputs };
@@ -348,7 +350,12 @@ export function replySuperseded(
   ) return true;
   if (!thread || stored !== n.kind || q.github.get(op.issue)) return false;
   if (n.revision !== q.revision(op.issue)) return true;
-  const text = statusText(q, inbox.delivery.threads, op.issue);
+  const text = statusText(
+    q,
+    inbox.delivery.threads,
+    op.issue,
+    n.consult === true,
+  );
   return n.kind === "status" && !!text && text !== n.answer;
 }
 export function replyCurrent(
@@ -368,7 +375,12 @@ export function replyCurrent(
     !sameRoute(target, inputs.target(n.channelId)) || !inbox.matches(target) ||
     inbox.outcome(n) !== n.kind || n.revision !== q.revision(op.issue)
   ) return false;
-  const current = statusText(q, inbox.delivery.threads, op.issue);
+  const current = statusText(
+    q,
+    inbox.delivery.threads,
+    op.issue,
+    n.consult === true,
+  );
   return !!current &&
     (n.kind === "status" ? n.answer === current : n.kind === "clarify" &&
       Object.values<string>(prompts).includes(n.answer));

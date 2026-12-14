@@ -445,6 +445,7 @@ Deno.test("照合や実行の途中で停止しても未確認の指示を再起
 for (
   const variant of [
     "status",
+    "consult",
     "clarify",
     "attachments",
     "edited",
@@ -480,7 +481,9 @@ for (
         const before = remote.posts.length;
         s.options.respond = true;
         const n = { messageId: "999" };
-        const text = variant === "clarify"
+        const text = variant === "consult"
+          ? "何を確認すればいい？"
+          : variant === "clarify"
           ? "private-clarification"
           : variant === "attachments"
           ? "private-caption"
@@ -489,6 +492,9 @@ for (
           s.fake.message.attachments = [{ id: "411" }, { id: "412" }];
         }
         const result = await s.send(text, n);
+        if (variant === "consult") {
+          check(result.kind === "status" && result.text.includes("優先度"));
+        }
         check(result.kind === "status" || result.kind === "clarify");
         const pending = () =>
           s.q.outbox.pending("discord").filter((o) => o.event === "reply");

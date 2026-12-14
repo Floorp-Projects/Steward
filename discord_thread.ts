@@ -1,3 +1,4 @@
+import { guidance } from "./discord_guidance.ts";
 import { control, discord, parse } from "./controls.ts";
 import type { LegacyStore } from "./legacy_store.ts";
 import type { Queue, Stage } from "./queue.ts";
@@ -38,7 +39,12 @@ export const prompts = {
   attachments:
     "添付を含む依頼です。どの内容を調査するか教えてください。操作は実行していません。",
 } as const;
-export function statusText(q: Queue, threads: LegacyStore, issue: number) {
+export function statusText(
+  q: Queue,
+  threads: LegacyStore,
+  issue: number,
+  consult = false,
+) {
   const job = q.get(issue), thread = threads.get(issue);
   if (!job || job.hold === "security" || q.github.get(issue) || !thread) return;
   const requests = thread.requests.filter((r) => r.state === "pending").length;
@@ -47,7 +53,12 @@ export function statusText(q: Queue, threads: LegacyStore, issue: number) {
     ? "終了確認中"
     : stageNames[job.stage];
   return stage + "。添付 " + thread.reports.length + " 件、未処理の依頼 " +
-    requests + " 件、未処理の返信 " + replies + " 件。";
+    requests + " 件、未処理の返信 " + replies + " 件。" +
+    (consult
+      ? (stage === "終了確認中"
+        ? "作業環境の終了確認を待ってください。"
+        : guidance(job))
+      : "");
 }
 const denied = { kind: "denied" } as const;
 const accepted = { kind: "accepted" } as const;
@@ -72,7 +83,11 @@ export function discordThread(
   );
   if (!user) return denied;
   const text = message.text.trim();
-  const command = parse(text === "この件の状況は？" ? "/status" : text);
+  const consult = text === "何を確認すればいい？" ||
+    text === "この件はどうすればいい？";
+  const command = parse(
+    consult || text === "この件の状況は？" ? "/status" : text,
+  );
   // Emergency handling must also work when the thread registry is unavailable.
   if (command?.action === "emergency") {
     return control(q, worker, user, command, message.messageId)
@@ -132,6 +147,7 @@ export function discordThread(
   return {
     kind: "status",
     revision: q.revision(c.issue),
-    text: statusText(q, threads, c.issue)!,
+    consult,
+    text: statusText(q, threads, c.issue, consult)!,
   } as const;
 }
