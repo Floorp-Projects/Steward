@@ -134,21 +134,32 @@ export async function readIssue(
   if (!Number.isSafeInteger(issue) || issue <= 0) {
     throw new IssueReadError("invalid_issue");
   }
-  const combined = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const deadline = new AbortController();
+  const combined = AbortSignal.any([signal, deadline.signal]);
   const stopped = () =>
     new IssueReadError(
       combined.reason?.name === "TimeoutError" ? "timeout" : "aborted",
     );
   if (combined.aborted) throw stopped();
   // Bound the entire request, even if an injected transport ignores cancellation.
-  const interrupted = new Promise<never>((_, reject) => {
-    combined.addEventListener("abort", () => reject(stopped()), { once: true });
-  });
+  const interrupted = Promise.withResolvers<never>();
+  const abort = () => interrupted.reject(stopped());
+  combined.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(
+    () => deadline.abort(new DOMException("Timeout", "TimeoutError")),
+    10_000,
+  );
   try {
-    return await Promise.race([interrupted, load(issue, combined, request)]);
+    return await Promise.race([
+      interrupted.promise,
+      load(issue, combined, request),
+    ]);
   } catch (error) {
     if (combined.aborted) throw stopped();
     if (error instanceof IssueReadError) throw error;
     throw new IssueReadError("network");
+  } finally {
+    clearTimeout(timer);
+    combined.removeEventListener("abort", abort);
   }
 }
