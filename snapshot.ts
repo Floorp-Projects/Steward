@@ -52,7 +52,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
     ).all();
     if (active.length > 1) return null;
     const lookup = m.prepare(
-      "SELECT phase,outcome,observed,contradiction FROM manager_slots WHERE generation=?",
+      "SELECT phase,outcome,observed,contradiction,elapsed,restriction FROM manager_slots WHERE generation=?",
     );
     const claims = q.prepare(
       "SELECT generation,outcome FROM managed_claims ORDER BY generation",
@@ -61,7 +61,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       "SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?",
     );
     const job = q.prepare("SELECT attempt FROM jobs WHERE issue=?");
-    let retired = 0, pending = 0, unapplied = 0;
+    let retired = 0, pending = 0, unapplied = 0, restricted = 0;
     for (const claim of claims.iterate()) {
       const gen = claim.generation;
       if (typeof gen !== "string" || !/^\d+\/\d+$/.test(gen)) return null;
@@ -74,6 +74,15 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       const slot = lookup.get(gen);
       if (
         !slot || slot.contradiction !== 0 ||
+        typeof slot.elapsed !== "number" || !Number.isFinite(slot.elapsed) ||
+        slot.elapsed < 0 ||
+        (slot.restriction !== null &&
+          !["legacy", "network", "resource", "clock"].includes(
+            String(slot.restriction),
+          )) ||
+        (slot.observed !== 1 &&
+          (slot.elapsed > 0 ||
+            (slot.restriction !== null && slot.restriction !== "legacy"))) ||
         !["creating", "live", "fenced", "retiring", "retired"].includes(
           String(slot.phase),
         )
@@ -90,6 +99,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       if (claim.outcome === null) {
         if (active[0]?.generation !== gen) return null;
         if (slot.phase === "retired") unapplied++;
+        else if (slot.restriction !== null) restricted++;
         pending++;
       } else {
         if (slot.phase !== "retired" || slot.outcome !== claim.outcome) {
@@ -104,7 +114,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
         retired + pending ||
       snapshotDigest(copy.path) !== copy.digest
     ) return null;
-    return { retired, pending, unapplied };
+    return { retired, pending, unapplied, restricted };
   } finally {
     m.close();
   }

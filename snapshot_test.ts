@@ -77,7 +77,7 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
   const qp = dir + "/q", mp = dir + "/m";
   const q = new Queue(qp), db = new DatabaseSync(mp);
   const binding = initializeManager(db, profile);
-  let current = "";
+  let current = "", network = false;
   const runtime = new WorkspaceManager(db, {
     list: () => ({
       complete: true,
@@ -93,7 +93,7 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
       generation,
       nonce,
       usage: { cpu: 1, memoryMiB: 1, diskMiB: 1, seconds: 1 },
-      network: false,
+      network,
     }),
     revokeLostOwner: () => ({ state: "unknown" }),
     retire(generation) {
@@ -132,6 +132,13 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
       state?.workspaces?.pending === 1 && !state.releaseAllowed &&
         state.workspaces.unapplied === 0,
     );
+    network = true;
+    check(runtime.sample("87651/1", "test")?.network);
+    network = false;
+    const denied = inspectSnapshot(live.path, live.digest, copy(mp, "denied"));
+    check(
+      denied?.workspaces?.restricted === 1 && denied.workspaces.pending === 1,
+    );
     check(w.stop(a, "checkpoint", { stage: "blocked", reason: "fixture" }));
     const released = copy(qp, "2"), after = copy(mp, "2");
     check(
@@ -142,6 +149,7 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     const done = inspectSnapshot(released.path, released.digest, after);
     check(
       done?.workspaces?.retired === 1 && done.workspaces.pending === 0 &&
+        done.workspaces.restricted === 0 &&
         !done.releaseAllowed,
     );
     check(
