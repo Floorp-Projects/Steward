@@ -156,3 +156,79 @@ Deno.test("人間の Close は終了確認で占有を区切り、再開を数�
     q.close();
   }
 });
+Deno.test("重複した受付で滞留を短縮せず、集計済みレビューの後に見つかった矛盾も除外", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    const [a, b] = q.history();
+    const steps = (e: typeof a) => [
+      { ...e, ts: utc(10), event: "claimed" },
+      { ...e, ts: utc(20), event: "qa" },
+      {
+        ...e,
+        ts: utc(30),
+        event: "result",
+        detail: JSON.stringify({ stage: "review" }),
+      },
+    ];
+    q.history = () => [
+      { ...a, ts: utc(0) },
+      { ...a, ts: utc(5) },
+      ...steps(a),
+      { ...b, ts: utc(1) },
+      ...steps(b),
+      { ...b, ts: utc(35), event: "backlog" },
+    ];
+    const m = metrics(q, now);
+    eq(m.newIssues.unknownAge, 2);
+    eq(m.newIssues.oldestSeconds, null);
+    eq(m.firstReview.count, 0);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("担当着手の記録がない報告者待ちはレビューまでの占有時間を確定しない", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const [a] = q.history();
+    q.history = () => [
+      { ...a, ts: utc(0) },
+      { ...a, ts: utc(1), event: "reporter" },
+      { ...a, ts: utc(5), event: "resumed" },
+      { ...a, ts: utc(10), event: "claimed" },
+      { ...a, ts: utc(20), event: "qa" },
+      {
+        ...a,
+        ts: utc(30),
+        event: "result",
+        detail: JSON.stringify({ stage: "review" }),
+      },
+    ];
+    eq(metrics(q, now).firstReview.count, 0);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("後続のQAで初回レビュー時点に不足した証拠を補わない", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const [a] = q.history();
+    q.history = () => [
+      { ...a, ts: utc(0) },
+      {
+        ...a,
+        ts: utc(10),
+        event: "result",
+        detail: JSON.stringify({ stage: "review" }),
+      },
+      { ...a, ts: utc(20), event: "claimed" },
+      { ...a, ts: utc(30), event: "qa" },
+    ];
+    eq(metrics(q, now).firstReview.count, 0);
+  } finally {
+    q.close();
+  }
+});

@@ -51,12 +51,13 @@ export function queueMetrics(
       {
         group: j.backlog ? backlog : newIssues,
         open: j.stage !== "closed",
+        opened: false,
         received: NaN,
         last: NaN,
         claimed: null as number | null,
         working: 0,
         qa: false,
-        reviewed: false,
+        reviewed: null as number | null,
       },
     ]),
   );
@@ -69,15 +70,15 @@ export function queueMetrics(
     if (event === "reopened" || event === "human-reopened") reopened++;
     if (event === "claimed" && row.qa) postQaClaims++;
     if (event === "qa") row.qa = true;
-    if (row.reviewed) continue;
-
-    const time = seconds(ts);
     if (event === "opened" || event === "backlog") {
       // Direct intake and pre-timestamp rows only record their queue entry.
-      row.received = receivedSeconds(ts, detail);
-      row.last = time;
+      row.received = row.opened ? NaN : receivedSeconds(ts, detail);
+      row.opened = true;
+      row.last = seconds(ts);
       continue;
     }
+    if (row.reviewed !== null) continue;
+    const time = seconds(ts);
     // Incomplete or reversed intervals cannot establish working vs waiting time.
     if (!(time >= row.last)) row.working = NaN;
     row.last = time;
@@ -93,21 +94,28 @@ export function queueMetrics(
       if (row.claimed !== null) {
         row.working += time - row.claimed;
         row.claimed = null;
-      } else if (event === "qa") row.working = NaN;
+      } else if (event === "qa" || event === "reporter") row.working = NaN;
     } else if (event === "result" && field(detail, "stage") === "review") {
-      row.reviewed = true;
-      const duration = time - row.received;
+      // Later QA can count towards retries, never towards this first review.
+      row.reviewed = row.qa && row.claimed === null ? time : NaN;
+    }
+  }
+  // Check the entire history for conflicting intake before counting a review.
+  for (
+    const { group, open, received, reviewed, working } of cases
+      .values()
+  ) {
+    if (reviewed !== null) {
+      const duration = reviewed - received;
       if (
-        time <= until && row.claimed === null && row.qa &&
-        row.working >= 0 && row.working <= duration
+        reviewed <= until && working >= 0 &&
+        working <= duration
       ) {
         count++;
         elapsed += duration;
-        occupied += row.working;
+        occupied += working;
       }
     }
-  }
-  for (const { group, open, received } of cases.values()) {
     if (!open) continue;
     group.open++;
     if (received <= until) {
