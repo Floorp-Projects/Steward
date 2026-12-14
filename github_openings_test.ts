@@ -145,6 +145,7 @@ Deno.test("署名付きの新着を一度だけ分類し、担当済み・機密
     check(q.claimCandidate()?.issue === 1 && q.get(2)?.hold === "assigned");
     check(q.github.get(4)?.revision === 1 && !q.get(4));
     check(q.get(privateIssue)?.hold === "security");
+    check(q.github.referrals.pending()[0].issue === privateIssue);
     const [handoff] = q.github.privateHandoffs();
     check(
       handoff.issue === privateIssue && handoff.authority === authority &&

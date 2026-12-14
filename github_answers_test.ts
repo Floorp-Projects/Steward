@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { deliverConfigured } from "./delivery.ts";
 import { receiver } from "./github.ts";
 import { reviewAnswer } from "./github_answers.ts";
@@ -497,6 +498,42 @@ for (const action of ["edited", "deleted"]) {
   );
 }
 
+disk(
+  "回答の隔離確定中に監査が失敗しても、非公開の引き継ぎ待ちを失わず通常扱いに戻さない",
+  async (q, path) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "CREATE TRIGGER interrupt_review BEFORE INSERT ON audit WHEN NEW.action='classify' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+      );
+      await reviewAnswer(q, 51, {
+        ...f.policy,
+        classify: () => ({ classification: "security" }),
+      });
+      db.exec("DROP TRIGGER interrupt_review");
+    } finally {
+      db.close();
+    }
+    const other = new Queue(path);
+    try {
+      eq(other.get(1)?.hold, "security");
+      const pending = other.github.get(1)!;
+      eq(pending.action, "answer");
+      const [ref] = other.github.referrals.pending();
+      eq(ref.issue, 1);
+      eq(other.github.confirm(1, pending.revision, "normal"), "stale");
+      eq(other.dashboardJobs().length, 0);
+      eq(other.outbox.pending().length, 0);
+      eq(other.github.confirm(1, pending.revision, "security"), "security");
+      eq(other.github.referrals.pending().length, 1);
+      eq(other.github.referrals.pending()[0].reference, ref.reference);
+    } finally {
+      other.close();
+    }
+  },
+);
 for (const source of ["issue", "answer"]) {
   disk(
     "機密への再分類で処理中の回答も隔離、画面と未送信の配信から除外 " + source,
@@ -537,6 +574,7 @@ for (const source of ["issue", "answer"]) {
           );
         }
         eq(q.get(1)?.hold, "security");
+        eq(other.github.referrals.pending()[0].issue, 1);
         eq(q.github.answers.list().length, 0);
         eq(q.dashboardJobs().length, 0);
         eq(q.outbox.pending().length, 0);

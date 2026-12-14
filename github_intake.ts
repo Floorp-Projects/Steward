@@ -1,3 +1,4 @@
+import { PrivateHandoffs } from "./private_handoff.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { TransitionStore } from "./github_transition_store.ts";
 import { type OpeningProof, OpeningStore } from "./github_opening_store.ts";
@@ -67,6 +68,7 @@ function validatePage(limit: number, after: number) {
 // The revision is local to this issue. Delivery IDs are only deduplication keys.
 // No network or user callbacks run under the SQLite write lock.
 export class GitHubIntake {
+  readonly referrals: PrivateHandoffs;
   readonly openingClaims: OpeningStore;
   readonly stateWrites: TransitionStore;
   readonly publications: PublicationStore;
@@ -102,9 +104,17 @@ export class GitHubIntake {
         issue INTEGER PRIMARY KEY,stage TEXT NOT NULL,hold TEXT,reason TEXT,expected TEXT);
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
+    this.referrals = new PrivateHandoffs(db);
     this.answers = new GitHubAnswers(db, tx);
     this.openingClaims = new OpeningStore(db, tx);
     tx(() => {
+      // Older builds could stop after marking a confidential answer pending,
+      // before the terminal hold and withdrawal. Keep it for private review.
+      db.exec(`UPDATE jobs SET hold='security', reason='security', expected=NULL
+          WHERE stage='blocked' AND hold='github-check' AND issue IN
+          (SELECT issue FROM github_intake WHERE pending=1 AND tracked=1 AND action='answer');
+        UPDATE operations SET withdrawn=1 WHERE receipt IS NULL AND withdrawn=0
+          AND issue IN (SELECT issue FROM github_intake WHERE pending=1 AND tracked=1 AND action='answer');`);
       const columns = db.prepare("PRAGMA table_info(inbox)").all();
       if (!columns.some((c) => c.name === "backlog")) {
         db.exec(
@@ -176,9 +186,11 @@ export class GitHubIntake {
     const { issue } = candidate;
     const revision = this.tx(() => {
       if (!this.answers.matches(candidate)) return;
-      GitHubIntake.rememberWait(this.db, this.job(issue)!);
-      this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
-        reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
+      this.db.prepare(`UPDATE jobs SET stage='blocked',hold='security',
+        reason='security',expected=NULL WHERE issue=?`).run(issue);
+      this.db.prepare(
+        "UPDATE operations SET withdrawn=1 WHERE issue=? AND receipt IS NULL",
+      ).run(issue);
       return Number(
         this.db.prepare(`UPDATE github_intake SET pending=1,
         revision=revision+1,action='answer' WHERE issue=? RETURNING revision`)
@@ -447,6 +459,10 @@ export class GitHubIntake {
       }
       const current = this.job(issue);
       const confidential = decision === "security";
+      if (
+        !confidential &&
+        (current?.hold === "security" || row.action === "answer")
+      ) return "stale";
       let cancelledClose: number | undefined;
       if (current?.stage === "working" && !confidential) return "stopping";
       if (!confidential) {
