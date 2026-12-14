@@ -141,6 +141,10 @@ function workspaceStop(reason: unknown): WorkspaceStop | undefined {
       return "measurement";
     case "workspace deadline exceeded":
       return "deadline";
+    case "role preparation timed out":
+      return "preparationTimeout";
+    case "role flow timed out":
+      return "executionTimeout";
     case "workspace ownership unconfirmed":
       return "ownership";
     case "workspace owner lost":

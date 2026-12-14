@@ -351,6 +351,13 @@ def exercise_retirement(browser, root, command):
             expect(slots).to_have_text("1 / 1")
             expect(job.locator(".workspace-stop")).to_contain_text("終了・削除の証明を確認できませんでした")
             expect(job).not_to_contain_text("private-stop")
+            for issue, label in [(16, "担当の準備が時間内に完了しませんでした"),
+                                 (17, "担当の作業が時間内に完了しませんでした")]:
+                held = page.locator(".jobs tr").filter(has=page.get_by_text(f"#{issue}", exact=True))
+                expect(held).to_contain_text("中断")
+                expect(held.locator(".workspace-stop")).to_have_text(label)
+                expect(held).not_to_contain_text("private-stop")
+                assert held.evaluate("(e) => e.scrollWidth <= e.clientWidth")
             assert job.evaluate("(e) => e.scrollWidth <= e.clientWidth")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.reload()

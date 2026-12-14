@@ -4,6 +4,8 @@ export const workspaceStopLabels = {
   resource: "資源の使用上限を超えました",
   measurement: "資源の使用状況を確認できません",
   deadline: "作業時間の上限を超えました",
+  preparationTimeout: "担当の準備が時間内に完了しませんでした",
+  executionTimeout: "担当の作業が時間内に完了しませんでした",
   ownership: "作業環境の管理状態を確認できません",
   lost: "作業環境の管理プロセスとの連携が失われました",
 };

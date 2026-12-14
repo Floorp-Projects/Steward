@@ -318,6 +318,23 @@ queue.observations.finish(creation, "unconfirmed", now - 1000);
 const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
 queue.observations.finish(incoming, "unconfirmed", now - 1000);
 if (retirement) {
+  for (
+    const [issue, reason] of [[16, "role preparation timed out"], [
+      17,
+      "role flow timed out",
+    ]] as const
+  ) {
+    queue.receive(opened(issue));
+    const held = worker.start();
+    if (
+      held?.issue !== issue ||
+      !worker.stop(held, "private-stop-ref", {
+        stage: "blocked",
+        hold: "interrupted",
+        reason,
+      })
+    ) throw Error("Missing deadline fixture");
+  }
   queue.receive(opened(15));
   const job = worker.start();
   if (job?.issue !== 15) throw Error("Missing retirement fixture");
