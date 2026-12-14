@@ -254,3 +254,68 @@ Deno.test("Actions の保留と失敗を成功と区別し、未承認の取得�
     q.close();
   }
 });
+Deno.test("QA 複数ページの再照合中に増えた試行を記録し、再起動後に古い一覧だけで通さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const signal = new AbortController().signal;
+  const base = "/actions/workflows/11/runs?head_sha=" + sha +
+    "&event=pull_request&per_page=100";
+  const url = "https://api.github.com/repos/" + REPO + base;
+  const links = "https://api.github.com/repositories/7" + base;
+  let local = 2, remote = 2, calls = 0, change = false;
+  const read = () =>
+    githubWorkflowRuns(
+      q,
+      (req) => {
+        calls++;
+        const second = calls % 2 === 0;
+        check(req.url === url + (second ? "&page=2" : ""));
+        if (change && calls === 4) remote++;
+        const rows = second
+          ? [{ ...row, id: 101, run_attempt: remote }]
+          : Array.from({ length: 100 }, (_, i) => ({ ...row, id: i + 1 }));
+        const link = second
+          ? "<" + links + '&page=1>; rel="prev", <' + links +
+            '&page=1>; rel="first"'
+          : "<" + links + '&page=2>; rel="next", <' + links +
+            '&page=2>; rel="last"';
+        return Promise.resolve(
+          Response.json({ total_count: 101, workflow_runs: rows }, {
+            headers: { link },
+          }),
+        );
+      },
+      [binding],
+      () =>
+        Promise.resolve({
+          complete: true,
+          executions: Array.from(
+            { length: 101 },
+            (_, i) => ({
+              ...current,
+              runId: i + 1,
+              attempt: i === 100 ? local : 2,
+            }),
+          ),
+        }),
+      { maxPages: 2 },
+    )(binding, signal);
+  try {
+    check((await read()).complete && calls === 4);
+    calls = 0;
+    change = true;
+    check(!(await read()).complete && calls === 4);
+    q.close();
+    q = new Queue(path);
+    calls = 0;
+    change = false;
+    remote = 2;
+    check(!(await read()).complete);
+    local = remote = 3;
+    check((await read()).complete);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

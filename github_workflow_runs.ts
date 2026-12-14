@@ -4,7 +4,8 @@ import {
   type SchedulingInputs,
   type Selector,
 } from "./formal_sources.ts";
-import { type GitHubTransport, readGithubJson } from "./github_http.ts";
+import { actionPages, pageLimit } from "./github_action_pages.ts";
+import type { GitHubTransport } from "./github_http.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 // Approved outside the candidate PR. Actions does not attest to the policy
@@ -66,14 +67,16 @@ function agrees(run: unknown, history: Map<number, Execution>) {
     ) && typeof run.status === "string";
 }
 
-// One complete bounded page per workflow and head. No success filter, no
+// Complete bounded listing per workflow and head. No success filter, no
 // following Link URLs and no fallback to the last passing attempt.
 export function githubWorkflowRuns(
   q: Queue,
   request: GitHubTransport,
   bindings: readonly WorkflowBinding[],
   approved: SchedulingInputs["runs"],
+  options: { maxPages?: number } = {},
 ): SchedulingInputs["runs"] {
+  const limit = pageLimit(options.maxPages);
   const policies = structuredClone(bindings);
   const incomplete = () => ({ complete: false, executions: [] });
   return async (selector, signal) => {
@@ -106,29 +109,38 @@ export function githubWorkflowRuns(
         const prev = latest.get(run.runId);
         if (!prev || run.attempt > prev.attempt) latest.set(run.runId, run);
       }
-      if (latest.size > 100) return incomplete();
+      if (latest.size > 1000) return incomplete();
       const approvedCurrent = q.observeWorkflowAttempts(
         p,
         new Map(Array.from(latest, ([id, r]) => [id, r.attempt])),
       );
-      const response = await readGithubJson(
+      if (latest.size > 100 * limit) return incomplete();
+      const rows = await actionPages(
         request,
         "/actions/workflows/" + p.workflowId + "/runs?head_sha=" + p.sha +
           "&event=pull_request&per_page=100",
+        p.repositoryId,
+        "workflow_runs",
+        limit,
         signal,
+        (page) => {
+          const seen = new Map<number, number>();
+          if (!page.every((run) => observed(run, p, seen))) {
+            throw Error("Unbound execution");
+          }
+          // Persist a newer attempt even when a later page fails or changes.
+          // This subset can only fence older attempts; never authorize from it.
+          q.observeWorkflowAttempts(p, seen);
+        },
       );
       const observedAttempts = new Map<number, number>();
       if (
-        signal.aborted || !record(response) ||
-        !Array.isArray(response.workflow_runs) ||
-        response.workflow_runs.length > 100 ||
-        response.workflow_runs.length !== response.total_count ||
-        !response.workflow_runs.every((run) =>
+        signal.aborted || !rows.every((run) =>
           observed(run, p, observedAttempts)
         ) ||
         !q.observeWorkflowAttempts(p, observedAttempts) ||
         !approvedCurrent || observedAttempts.size !== latest.size ||
-        !response.workflow_runs.every((run) => agrees(run, latest))
+        !rows.every((run) => agrees(run, latest))
       ) return incomplete();
       return history;
     } catch {
