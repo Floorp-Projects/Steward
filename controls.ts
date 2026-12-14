@@ -406,7 +406,11 @@ export function control(
   messageId?: string,
   observedRevision?: number,
   request?: { id: string; intent: string },
+  discordReceipt?: import("./discord_command_receipts.ts").CommandReceipt,
 ) {
+  if (discordReceipt && discordReceipt.message !== messageId) {
+    throw Error("Mismatched command");
+  }
   // Pin host work in the same transaction as the decision. Another worker
   // may finish recovery and start a new generation as soon as it commits.
   let generation: string | undefined;
@@ -462,6 +466,7 @@ export function control(
       }
     },
     request && { ...request, forbidden: !user.grants.includes(c.action) },
+    discordReceipt,
   );
   // Replayed receipts and idle commands have no generation to stop.
   // A separate control process never touches host resources. The durable

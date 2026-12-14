@@ -339,6 +339,7 @@ async function handle(
     return unavailable;
   }
   const expires = performance.now() + options.timeoutMs;
+  let receipt: ReturnType<DiscordInbox["startCommand"]>;
   try {
     const { roles, text, attachments, directory, user, review } =
       await authorizedRead(
@@ -361,12 +362,18 @@ async function handle(
     }
     const reviewedRevision = n.reviewedRevision ??
       (user.grants.includes("view") ? review?.() : undefined);
-    check(
-      route() && inbox.begin(n) && !signal.aborted &&
-        performance.now() < expires,
-    );
+    const changesState = (command && command.action !== "view") ||
+      (!attachments.length && reviewAction(text.trim()) &&
+        reviewedRevision !== undefined);
+    check(route());
+    if (changesState) {
+      receipt = inbox.startCommand(n, target?.issue);
+      check(receipt);
+    } else check(inbox.begin(n));
+    check(!signal.aborted && performance.now() < expires);
     const result = discordThread(q, worker, inbox.delivery.threads, directory, {
       source: "live",
+      receipt,
       messageId: n.messageId,
       id: actor,
       roles,
@@ -424,7 +431,10 @@ async function handle(
     if (!inbox.finish(n, result.kind, attachments)) return unavailable;
     return result;
   } catch {
-    inbox.finish(n, "unconfirmed");
+    // A host interruption can throw after the queue transaction committed.
+    // If the result cannot be read, keep the applying fence intact.
+    const decision = receipt && q.discordDecision(receipt);
+    inbox.finish(n, decision ?? "unconfirmed");
     return unavailable;
   }
 }

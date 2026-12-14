@@ -1,3 +1,4 @@
+import { commandReceipt } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   DiscordDeliveryStore,
@@ -26,6 +27,7 @@ export class DiscordInbox {
         channel TEXT NOT NULL,generation INTEGER NOT NULL, issue INTEGER,
         outcome TEXT NOT NULL,attachments TEXT
       );
+      CREATE TABLE IF NOT EXISTS discord_attempts(message TEXT PRIMARY KEY,attempt TEXT NOT NULL UNIQUE);
       CREATE TABLE IF NOT EXISTS discord_reply_queue(
         message TEXT PRIMARY KEY,issue INTEGER NOT NULL,payload TEXT NOT NULL
       );
@@ -114,6 +116,61 @@ export class DiscordInbox {
           AND h.generation=discord_incoming.generation))`)
       .run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation)
       .changes;
+  }
+  startCommand(n: Envelope, issue?: number) {
+    const attempt = crypto.randomUUID();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (
+        !this.begin(n) ||
+        !this.db.prepare(`INSERT INTO discord_attempts(message,attempt)
+        SELECT message,? FROM discord_incoming WHERE message=? AND issue IS ?`)
+          .run(attempt, n.messageId, issue ?? null).changes
+      ) return;
+      this.db.exec("COMMIT");
+      return commandReceipt(n, issue ?? null, attempt);
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+  // Offline recovery only. The receiver must have exited. Never infer the
+  // absence of a command from a missing receipt or the current queue state.
+  recoverDecisions(q: Queue) {
+    const counts = { accepted: 0, denied: 0, held: 0 };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db.prepare(`SELECT i.*,a.attempt FROM discord_incoming i
+        LEFT JOIN discord_attempts a USING(message) WHERE outcome='applying'`)
+        .all();
+      for (const row of rows) {
+        if (typeof row.attempt !== "string") {
+          counts.held++;
+          continue;
+        }
+        const n = {
+          messageId: String(row.message),
+          accountId: String(row.account),
+          guildId: String(row.guild),
+          channelId: String(row.channel),
+          generation: Number(row.generation),
+        };
+        const receipt = commandReceipt(
+          n,
+          row.issue === null ? null : Number(row.issue),
+          row.attempt,
+        );
+        const result = q.discordDecision(receipt);
+        if (!result || !this.finish(n, result)) {
+          counts.held++;
+          continue;
+        }
+        counts[result]++;
+      }
+      this.db.exec("COMMIT");
+      return counts;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
   }
   finish(
     n: Envelope,

@@ -8,6 +8,7 @@ import type { Worker } from "./worker.ts";
 export type DiscordMessage = {
   source: "live" | "history";
   messageId: string;
+  receipt?: import("./discord_command_receipts.ts").CommandReceipt;
   id: string;
   roles: string[];
   text: string;
@@ -104,11 +105,20 @@ export function discordThread(
   const command = parse(
     consult || text === "この件の状況は？" ? "/status" : text,
   );
+  const apply = (command: Parameters<typeof control>[3]) =>
+    control(
+      q,
+      worker,
+      user,
+      command,
+      message.messageId,
+      message.observedRevision,
+      undefined,
+      message.receipt,
+    );
   // Emergency handling must also work when the thread registry is unavailable.
   if (command?.action === "emergency") {
-    return control(q, worker, user, command, message.messageId)
-      ? accepted
-      : denied;
+    return apply(command) ? accepted : denied;
   }
   const c = message.context;
   if (!c || !Number.isSafeInteger(c.issue) || c.issue <= 0) return denied;
@@ -133,9 +143,7 @@ export function discordThread(
       issue: c.issue,
       revision: c.revision ?? 0,
     } as const;
-    return control(q, worker, user, request, message.messageId)
-      ? accepted
-      : denied;
+    return apply(request) ? accepted : denied;
   }
   if (!command) {
     if (!user.grants.length) return denied;
@@ -146,14 +154,7 @@ export function discordThread(
   }
   if ("issue" in command && command.issue !== c.issue) return denied;
   if (
-    !control(
-      q,
-      worker,
-      user,
-      command,
-      message.messageId,
-      message.observedRevision,
-    )
+    !apply(command)
   ) return denied;
   if (command.action !== "view") return accepted;
   return {

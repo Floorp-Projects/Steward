@@ -1,3 +1,8 @@
+import {
+  type CommandReceipt,
+  readDecision,
+  saveDecision,
+} from "./discord_command_receipts.ts";
 import { ServiceObservations } from "./service_observations.ts";
 import { ServiceProgress } from "./service_progress.ts";
 import type { Denial } from "./ui/audit.ts";
@@ -141,6 +146,7 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,issue INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS discord_commands(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS discord_decisions(message TEXT PRIMARY KEY,binding TEXT NOT NULL UNIQUE,audit INTEGER NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS human_state(issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,mode TEXT NOT NULL);
     INSERT OR IGNORE INTO settings VALUES(1,'running');
@@ -554,6 +560,9 @@ export class Queue {
       reason: String(row.reason),
     };
   }
+  discordDecision(receipt: CommandReceipt) {
+    return readDecision(this.db, receipt);
+  }
   // Capture the decision and both values in the same write transaction as the
   // command. Host calls happen after commit, outside the SQLite write lock.
   auditedCommand(
@@ -562,7 +571,9 @@ export class Queue {
     issue: number | undefined,
     apply: (reject: Reject) => boolean,
     request?: { id: string; intent: string; forbidden: boolean },
+    discordReceipt?: CommandReceipt,
   ) {
+    if (request && discordReceipt) throw Error("Ambiguous command source");
     if (this.inCommand) throw Error("Nested command");
     const state = () => {
       if (issue === undefined) return JSON.stringify(this.mode());
@@ -593,7 +604,15 @@ export class Queue {
         if (typeof ok !== "boolean") {
           throw Error("Expected synchronous command");
         }
-        this.audit(actor, action, before, state(), ok, ok ? "applied" : denial);
+        const audit = this.audit(
+          actor,
+          action,
+          before,
+          state(),
+          ok,
+          ok ? "applied" : denial,
+        );
+        if (discordReceipt) saveDecision(this.db, discordReceipt, audit, ok);
         if (request) {
           const reason = ok
             ? "applied"
@@ -618,9 +637,11 @@ export class Queue {
     allowed: boolean,
     reason: Denial | "applied" | null = null,
   ) {
-    this.db.prepare(
+    const row = this.db.prepare(
       "INSERT INTO audit(actor,action,before,after,allowed,reason) VALUES(?,?,?,?,?,?)",
     ).run(actor, action, before, after, Number(allowed), reason);
+    if (row.changes !== 1) throw Error("Missing audit record");
+    return row.lastInsertRowid;
   }
   audits(limit?: number, before?: number) {
     if (limit !== undefined) {

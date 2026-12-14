@@ -1317,3 +1317,78 @@ Deno.test("通常の確認枠が満杯でも停止と削除は処理し、溢れ
     );
     check((await g.dispatch("live", frame(12))).kind === "disconnected");
   }));
+for (const permitted of [true, false]) {
+  Deno.test(
+    "操作結果の保存直後に停止。受信記録だけ復元し再実行せず担当交代 " +
+      permitted,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let s = setup(path);
+      try {
+        if (!permitted) s.fake.member.roles = [];
+        s.inbox.finish = () => false;
+        check((await s.send("/pause", initial)).kind === "unconfirmed");
+        check(s.q.mode() === (permitted ? "paused" : "running"));
+        const audits = s.q.audits().length;
+        check(!s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+        s.close();
+        s = setup(path);
+        const wrong = new Queue();
+        try {
+          check(s.inbox.recoverDecisions(wrong).held === 1);
+        } finally {
+          wrong.close();
+        }
+        s.db.exec("UPDATE discord_incoming SET generation=9");
+        check(s.inbox.recoverDecisions(s.q).held === 1);
+        s.db.exec("UPDATE discord_incoming SET generation=1");
+        const saved = s.inbox.recoverDecisions(s.q);
+        check(
+          saved.held === 0 && saved.accepted === Number(permitted) &&
+            saved.denied === Number(!permitted),
+        );
+        check(s.inbox.outcome(initial) === (permitted ? "accepted" : "denied"));
+        check((await s.send("/emergency", initial)).kind === "duplicate");
+        check(
+          s.q.audits().length === audits &&
+            s.q.mode() === (permitted ? "paused" : "running"),
+        );
+        const repeat = s.inbox.recoverDecisions(s.q);
+        check(!repeat.accepted && !repeat.denied && !repeat.held);
+        check(s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+      } finally {
+        s.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+Deno.test("操作受領が保存できなければ監査・モード・消費記録を同時に取り消す", () =>
+  scenario(async (s) => {
+    // In-memory fixtures have separate inbox and queue databases.
+    const original = s.q.audit.bind(s.q);
+    s.q.audit = (...args) => {
+      original(...args);
+      return -1;
+    };
+    const before = s.q.audits().length;
+    check((await s.send("/pause", initial)).kind === "unconfirmed");
+    check(s.q.mode() === "running" && s.q.audits().length === before);
+    check(s.q.requestMode("paused", initial.messageId));
+    check((await s.send("/emergency", initial)).kind === "duplicate");
+  }));
+Deno.test("緊急停止直後にホストから応答を得られなくても受領と削除未確認を区別", () =>
+  scenario(async (s) => {
+    check(s.worker.start()?.issue === issue);
+    s.worker.interrupt = () => {
+      throw Error("fixture interrupted");
+    };
+    const n = { ...initial, ...room };
+    check((await s.send("/emergency", n)).kind === "unconfirmed");
+    check(
+      s.q.mode() === "emergency" && s.inbox.outcome(n) === "accepted" &&
+        !!s.q.workingJob(),
+    );
+    check((await s.send("/resume", n)).kind === "duplicate");
+  }));
