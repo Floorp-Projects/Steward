@@ -225,7 +225,7 @@ Deno.test("初回掲載後の応答喪失は確認元の停止中でも照合だ
     q.close();
   }
 });
-const manual = (body = "local-only-report") => () =>
+const manual = (body = "local-only-report", patch: object = {}) => () =>
   Promise.resolve(Response.json({
     number: issue,
     state: "open",
@@ -235,6 +235,7 @@ const manual = (body = "local-only-report") => () =>
     assignees: [],
     title: "local-only-title",
     body,
+    ...patch,
   }));
 async function approve(q: Queue, read = manual()) {
   const result = await reviewIntake(q, ["inspect", String(issue)], read);
@@ -408,5 +409,33 @@ Deno.test("旧版の手動承認は初回起動で一度だけ保留。作業中
   } finally {
     q.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("手動承認後に投稿者情報が欠けた案件は保留し、後続案件の着手を妨げない", async () => {
+  const q = new Queue(), worker = new Worker(q, new MockGVisor());
+  try {
+    q.github.observe(notice);
+    await approve(q);
+    const second = issue + 1;
+    q.github.observe({ ...notice, issue: second, delivery: "second" });
+    const read = manual(undefined, { number: second });
+    const seen = await reviewIntake(q, ["inspect", String(second)], read);
+    if (!seen.ok || !("ref" in seen)) throw Error("Expected reference");
+    eq((await reviewIntake(q, ["accept", seen.ref], read)).ok, true);
+    eq(
+      (await startVerified(q, worker, {
+        ...options,
+        request: manual(undefined, { user: null }),
+      })).state,
+      "held",
+    );
+    eq(q.github.get(issue)?.action, "preflight");
+    eq(q.claimCandidate()?.issue, second);
+    eq(
+      (await startVerified(q, worker, { ...options, request: read })).state,
+      "started",
+    );
+  } finally {
+    q.close();
   }
 });

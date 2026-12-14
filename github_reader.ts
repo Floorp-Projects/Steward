@@ -220,11 +220,18 @@ export async function readIssue(
   );
 }
 
-function accountId(value: unknown) {
+// The resource and its metadata were verified, but the report can no
+// longer be compared. Keep only the validated metadata for suspension.
+export class IncompleteReport extends IssueReadError {
+  constructor(readonly state: IssueState) {
+    super("invalid_response");
+  }
+}
+function accountId(value: unknown, state: IssueState) {
   if (
     !record(value) || typeof value.id !== "number" ||
     !Number.isSafeInteger(value.id) || value.id <= 0
-  ) throw new IssueReadError("invalid_response");
+  ) throw new IncompleteReport(state);
   return value.id;
 }
 
@@ -240,17 +247,20 @@ export async function readReviewedIssue(
     !record(data) || typeof data.title !== "string" || !data.title.trim() ||
     !(data.body === null || typeof data.body === "string") ||
     !Array.isArray(data.assignees)
-  ) throw new IssueReadError("invalid_response");
-  const ids = data.assignees.map(accountId).sort((a, b) => a - b);
+  ) throw new IncompleteReport(state);
+  const ids = data.assignees.map((value) => accountId(value, state)).sort((
+    a,
+    b,
+  ) => a - b);
   if (
     new Set(ids).size !== ids.length ||
-    (data.assignee != null && !ids.includes(accountId(data.assignee)))
-  ) throw new IssueReadError("invalid_response");
+    (data.assignee != null && !ids.includes(accountId(data.assignee, state)))
+  ) throw new IncompleteReport(state);
   const contentDigest = "sha256:" + createHash("sha256").update(JSON.stringify([
     "manual-v1",
     REPO,
     issue,
-    accountId(data.user),
+    accountId(data.user, state),
     state.author,
     ids,
     data.title,

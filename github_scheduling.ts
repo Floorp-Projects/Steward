@@ -1,4 +1,5 @@
 import {
+  IncompleteReport,
   IssueReadError,
   readIssue,
   readOpenIssues,
@@ -110,6 +111,11 @@ export async function startVerified(
     if (error instanceof IssueReadError) {
       if (error.code === "aborted" || signal.aborted) {
         return { state: "aborted" } as const;
+      }
+      if (error instanceof IncompleteReport) {
+        return q.deferClaim(candidate, error.state)
+          ? { state: "held" } as const
+          : { state: "stale" } as const;
       }
       if (
         error.code === "http" && (error.status === 404 || error.status === 410)
