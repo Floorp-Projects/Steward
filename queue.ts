@@ -5,7 +5,11 @@ import {
   unconfirmedClosures,
   visibleEarlyFollowups,
 } from "./github_followups.ts";
-import type { WorkspaceStop } from "./ui/workspace_stop.ts";
+import {
+  type RetirementWait,
+  retirementWaitLabels,
+  type WorkspaceStop,
+} from "./ui/workspace_stop.ts";
 import { FormalWaits, qaWait } from "./formal_wait.ts";
 import {
   type CommandReceipt,
@@ -196,6 +200,12 @@ export class Queue {
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,kind TEXT NOT NULL,record TEXT NOT NULL,
       PRIMARY KEY(issue,attempt,kind));
     CREATE TABLE IF NOT EXISTS stops(issue INTEGER PRIMARY KEY,attempt INTEGER,plan TEXT);
+    CREATE TABLE IF NOT EXISTS retirement_wait(issue INTEGER PRIMARY KEY,attempt INTEGER NOT NULL,
+      step TEXT NOT NULL CHECK(step IN ('inventory','receipt','empty','release')));
+    CREATE TRIGGER IF NOT EXISTS clear_retirement_on_plan AFTER INSERT ON stops
+      BEGIN DELETE FROM retirement_wait WHERE issue=NEW.issue; END;
+    CREATE TRIGGER IF NOT EXISTS clear_retirement_on_release AFTER DELETE ON stops
+      BEGIN DELETE FROM retirement_wait WHERE issue=OLD.issue; END;
     CREATE TABLE IF NOT EXISTS workspace_manager_binding(id INTEGER PRIMARY KEY CHECK(id=1),lineage TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS managed_claims(
        generation TEXT PRIMARY KEY, outcome TEXT CHECK(outcome IN ('exited','never-started')));
@@ -1066,7 +1076,7 @@ export class Queue {
        early AS (SELECT issue,sum(awaiting) AS awaiting,count(*)-sum(awaiting) AS unmatched
          FROM (${visibleEarlyFollowups}) WHERE ? GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
-         early.awaiting,early.unmatched,
+         early.awaiting,early.unmatched,rw.step AS retirementWait,
          EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue) AS closurePending,
          CASE WHEN ? AND j.stage='closed' THEN EXISTS(SELECT 1 FROM followups f WHERE f.issue=j.issue) END AS followup,
          CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
@@ -1087,6 +1097,7 @@ export class Queue {
          LEFT JOIN github_rechecks retry ON retry.issue=j.issue AND j.stage='queued'
             AND retry.github_revision=coalesce(i.revision,0)
          LEFT JOIN stops stop ON stop.issue=j.issue AND stop.attempt=j.attempt
+         LEFT JOIN retirement_wait rw ON rw.issue=stop.issue AND rw.attempt=stop.attempt
          LEFT JOIN sessions s ON s.issue=j.issue AND s.attempt=j.attempt
        WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1
          GROUP BY j.seq ORDER BY
@@ -1122,6 +1133,10 @@ export class Queue {
       closing: Boolean(row.closing),
       stage: row.stage as Stage,
       stopping: Boolean(row.stopping),
+      retirementWait: row.stopping && typeof row.retirementWait === "string" &&
+          Object.hasOwn(retirementWaitLabels, row.retirementWait)
+        ? row.retirementWait as RetirementWait
+        : undefined,
       priority: Number(row.priority),
       attempt: Number(row.attempt),
       failures: Number(row.failures),
@@ -1779,6 +1794,24 @@ export class Queue {
         JSON.stringify({ ref, next }),
       );
     });
+  }
+  // Diagnostic only. A peer can replace the stop plan or finish retirement
+  // while a synchronous host call is in flight. Never attach to its successor.
+  noteRetirementWait(
+    job: Job,
+    plan: NonNullable<ReturnType<Queue["stopPlan"]>>,
+    step: RetirementWait,
+  ) {
+    this.db.prepare(`INSERT INTO retirement_wait(issue,attempt,step)
+      SELECT issue,attempt,? FROM stops WHERE issue=? AND attempt=? AND plan=?
+      ON CONFLICT(issue) DO UPDATE SET step=excluded.step
+      WHERE retirement_wait.step<>excluded.step`).run(
+      step,
+      job.issue,
+      job.attempt,
+      JSON.stringify(plan),
+    );
+    return false;
   }
   stopPlan(job: Job) {
     const r = this.db.prepare(

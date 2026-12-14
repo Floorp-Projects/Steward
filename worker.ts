@@ -421,7 +421,9 @@ export class Worker {
     }
     if (!plan) return false;
     if (this.owner?.generation === generation) this.owner.end.abort();
-    if (!this.matchesInventory(generation)) return false;
+    if (!this.matchesInventory(generation)) {
+      return this.q.noteRetirementWait(j, plan, "inventory");
+    }
     const proof = observe(() => this.host.retire(generation));
     if (
       proof.state === "retired" && proof.generation === generation &&
@@ -430,9 +432,11 @@ export class Worker {
     if (
       proof.state !== "retired" || proof.generation !== generation ||
       (proof.outcome !== "exited" && proof.outcome !== "never-started") ||
-      proof.startFenced !== true || proof.resourcesDeleted !== true ||
-      this.inventory().state !== "idle"
-    ) return false;
+      proof.startFenced !== true || proof.resourcesDeleted !== true
+    ) return this.q.noteRetirementWait(j, plan, "receipt");
+    if (this.inventory().state !== "idle") {
+      return this.q.noteRetirementWait(j, plan, "empty");
+    }
     if (
       JSON.stringify(this.q.stopPlan(j)) !== JSON.stringify(plan) ||
       (this.q.mode() === "emergency" && !preserveHold(plan.next))
@@ -446,7 +450,7 @@ export class Worker {
         this.host.lineage,
       ) === false
     ) {
-      return false;
+      return this.q.noteRetirementWait(j, plan, "release");
     }
     if (this.owner?.generation === generation) this.owner = undefined;
     return true;

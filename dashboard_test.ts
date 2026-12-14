@@ -94,7 +94,11 @@ Deno.test("管理画面の版、優先度の変更履歴と非表示案件の作
       assigned: false,
       state: "open",
     });
+    const active = q.workingJob()!;
+    const plan = q.stopPlan(active)!;
+    q.noteRetirementWait(active, plan, "receipt");
     const pending = snapshot(q, admin);
+    eq(JSON.stringify(pending).includes("retirementWait"), false);
     eq(pending.occupied, true);
     eq(pending.jobs.length, 0);
     eq(JSON.stringify(pending).includes(String(issue)), false);

@@ -253,6 +253,7 @@ disk(
     host.retire = () => proof;
     eq(w.recover(), false);
     eq(host.active?.id, key(job));
+    eq(q.dashboardJobs()[0].retirementWait, "empty");
     host.retire = (id) => {
       retire(id);
       throw Error("reply lost");
@@ -276,6 +277,7 @@ disk(
       eq(q.claim(), null);
     }
     q = restart();
+    eq(q.dashboardJobs()[0].retirementWait, "receipt");
     host.retire = retire;
     const s = new Supervisor(q, host);
     eq(s.tick(ready), "stopped");
@@ -304,6 +306,7 @@ disk(
     const next = new Worker(q, host);
     eq(next.recover(id), false);
     eq(q.stopPlan(job)?.next.stage, "qa");
+    eq(q.dashboardJobs()[0].retirementWait, "release");
     eq(q.history().some((e) => e.event === "qa"), false);
     host.retire = retire;
     eq(next.recover(id), true);
@@ -498,5 +501,55 @@ disk(
     eq(q.resume(1, "generic", "manual"), false);
     eq(decideConflict(q, s.worker, principal, job, pair, 1), true);
     eq(q.get(1)?.stage, "queued");
+  },
+);
+
+disk(
+  "終了の照合失敗は同じ作業と停止計画に限定し、計画差し替えと解放で消える",
+  (q, restart, path) => {
+    const host = new MockGVisor();
+    const worker = new Worker(q, host);
+    const job = worker.start()!;
+    q.prepareStop(job, "private-ref", {
+      stage: "reporter",
+      reason: "private-reason",
+    });
+    const inventory = host.inventory.bind(host);
+    host.inventory = () => {
+      throw Error("private-host-error");
+    };
+    eq(worker.recover(), false);
+    const state = q.dashboardJobs()[0];
+    eq(state.retirementWait, "inventory");
+    eq(JSON.stringify(state).includes("private-"), false);
+    q = restart();
+    eq(q.dashboardJobs()[0].retirementWait, "inventory");
+    const peer = new Queue(path);
+    try {
+      host.inventory = inventory;
+      const retire = host.retire.bind(host);
+      host.retire = () => {
+        peer.setMode("emergency");
+        peer.prepareStop(job, "interrupted", {
+          stage: "blocked",
+          hold: "interrupted",
+          reason: "emergency",
+        });
+        return { state: "unknown" };
+      };
+      const recovery = new Worker(q, host);
+      eq(recovery.recover(), false);
+      eq(q.dashboardJobs()[0].retirementWait, undefined);
+      host.retire = retire;
+      host.confirm = false;
+      eq(recovery.recover(), false);
+      eq(q.dashboardJobs()[0].retirementWait, "receipt");
+      host.confirm = true;
+      eq(recovery.recover(), true);
+      eq(q.occupied(), false);
+      eq(q.dashboardJobs().some((j) => j.retirementWait), false);
+    } finally {
+      peer.close();
+    }
   },
 );

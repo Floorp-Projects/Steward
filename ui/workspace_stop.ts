@@ -8,3 +8,11 @@ export const workspaceStopLabels = {
   lost: "作業環境の管理プロセスとの連携が失われました",
 };
 export type WorkspaceStop = keyof typeof workspaceStopLabels;
+
+export const retirementWaitLabels = {
+  inventory: "終了対象の作業環境を照合できませんでした。",
+  receipt: "終了・削除の証明を確認できませんでした。",
+  empty: "削除後に作業環境が残っていないことを確認できませんでした。",
+  release: "終了の記録を作業キューに反映できませんでした。",
+};
+export type RetirementWait = keyof typeof retirementWaitLabels;
