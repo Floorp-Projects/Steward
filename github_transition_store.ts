@@ -1,13 +1,16 @@
+import type { Followup } from "./github_followups.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { Operation } from "./outbox.ts";
 import type { TransitionIntent } from "./github_transitions.ts";
 import { REPO } from "./queue.ts";
 
 type Echo = {
+  followup?: Followup & { closedAt: string };
   issue: number;
   action: "closed" | "reopened";
   revision: number;
   noticeAt: string;
+  eventAt: string;
   botId: number;
   event: number;
   operation: number;
@@ -63,10 +66,23 @@ export class TransitionStore {
       ORDER BY g.issue LIMIT 1`).get(after, botId);
     return row ? Number(row.issue) : null;
   }
+  // Re-read the same candidate at acceptance under the ledger write lock.
+  // An unresolved prior reopen must not be released using a later comment.
+  private afterClose(issue: number, revision: number) {
+    return this.db.prepare(
+      `SELECT f.issue,f.comment,f.reporter,f.created,f.updated,
+      f.seen,f.version,f.intake,c.closed_at AS closedAt FROM github_followups f
+      JOIN github_followup_closures c USING(issue,intake)
+      JOIN jobs j USING(issue) WHERE f.issue=? AND f.intake=? AND j.stage='closed'
+      AND j.hold IS NULL AND f.deleted=0 AND f.eligible=1 AND f.created>=c.closed_at
+      ORDER BY f.seen DESC,f.updated DESC,f.comment DESC LIMIT 1`,
+    ).get(issue, revision) as Echo["followup"];
+  }
   pending(issue: number): Echo | undefined {
     const row = this.db.prepare(
       `SELECT g.issue,g.action,g.revision,g.updatedAt noticeAt,n.bot botId,
-      o.id operation,o.receipt FROM github_intake g JOIN github_own_events n USING(issue,revision)
+      o.id operation,o.receipt,c.closed_at FROM github_intake g JOIN github_own_events n USING(issue,revision)
+      LEFT JOIN github_followup_closures c ON c.issue=g.issue AND c.intake=g.revision
       JOIN operations o ON o.id=(SELECT max(id) FROM operations WHERE target='github'
         AND issue=g.issue AND event=g.action)
       WHERE g.issue=? AND g.pending=1 AND g.assigned=0 AND g.tracked=1 AND n.event IS NULL AND
@@ -75,12 +91,17 @@ export class TransitionStore {
     if (!row || typeof row.receipt !== "string") return;
     try {
       const r = JSON.parse(row.receipt);
+      const eventAt = r?.eventAt === undefined ? r?.updatedAt : r.eventAt;
       if (
         r?.kind !== row.action || r.id !== row.operation || r.repo !== REPO ||
         r.issue !== issue ||
         r.botId !== row.botId || !Number.isSafeInteger(r.event) ||
         r.event <= 0 ||
-        typeof r.updatedAt !== "string" || String(row.noticeAt) > r.updatedAt
+        typeof r.updatedAt !== "string" || String(row.noticeAt) > r.updatedAt ||
+        typeof eventAt !== "string" || eventAt > r.updatedAt ||
+        eventAt > String(row.noticeAt) ||
+        (row.action === "closed" && row.closed_at !== null &&
+          row.closed_at !== eventAt)
       ) return;
       const { issue: n, action, revision, noticeAt, botId, operation } = row;
       return {
@@ -88,8 +109,12 @@ export class TransitionStore {
         action,
         revision,
         noticeAt,
+        eventAt,
         botId,
         operation,
+        followup: action === "closed"
+          ? this.afterClose(issue, Number(revision))
+          : undefined,
         event: r.event,
         updatedAt: r.updatedAt,
       } as Echo;

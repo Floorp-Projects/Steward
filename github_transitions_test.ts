@@ -78,6 +78,7 @@ function setup(file: string) {
     missing: false,
     refuse: false,
     wrongOwner: false,
+    eventAt: undefined as string | undefined,
     state: "open",
     at: first,
     assigned: false,
@@ -133,7 +134,7 @@ function setup(file: string) {
             issue: { number: 1, repository_url: api },
             actor: bot,
             event: intent.to === "closed" ? "closed" : "reopened",
-            created_at: this.at,
+            created_at: this.eventAt ?? this.at,
           });
           events.set("/issues/comments/" + comment, {
             id: comment,
@@ -323,7 +324,13 @@ async function echo(s: ReturnType<typeof setup>, botId = bot.id) {
     installation: { id: 17 },
     sender: { type: "Bot", id: botId },
     repository: { full_name: REPO },
-    issue: { number: 1, state: s.state, updated_at: s.at, assignees: [] },
+    issue: {
+      number: 1,
+      state: s.state,
+      updated_at: s.at,
+      closed_at: s.eventAt,
+      assignees: [],
+    },
     action,
   }));
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
@@ -966,3 +973,131 @@ for (
     },
   );
 }
+scenario(
+  "自 Bot の終了直後に追記された場合は終了受領、現在の報告者、コメント、時刻を照合",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    const notice = {
+      issue: 1,
+      comment: 51,
+      reporter: 23,
+      created: third,
+      updated: third,
+      seen: third,
+      delivery: "before-close",
+      action: "created" as const,
+      eligible: true,
+    };
+    eq(s.q.github.followups.observe(notice, true, second), true);
+    s.restart();
+    await echo(s);
+    const report = {
+      number: 1,
+      repository_url: api,
+      state: "closed",
+      updated_at: third,
+      closed_at: second,
+      assignees: [],
+      closed_by: bot,
+      user: { type: "User", id: 23 },
+      title: "synthetic",
+      body: null,
+    };
+    const comment = {
+      id: 51,
+      issue_url: api + "/issues/1",
+      created_at: third,
+      updated_at: third,
+      user: report.user,
+      body: "synthetic-comment",
+    };
+    const run = (
+      issuePatch: object = {},
+      commentPatch: object = {},
+      event = 31,
+      edit = false,
+    ) =>
+      confirmOwnTransition(s.q, 1, {
+        ...confirmation(s, event),
+        request: (req) => {
+          eq(req.method, "GET");
+          if (req.url === api + "/issues/1") {
+            return Promise.resolve(Response.json({ ...report, ...issuePatch }));
+          }
+          eq(req.url, api + "/issues/comments/51");
+          if (edit) {
+            eq(
+              s.q.github.followups.observe(
+                { ...notice, action: "edited", delivery: "second-edit" },
+                true,
+                second,
+              ),
+              true,
+            );
+          }
+          return Promise.resolve(
+            Response.json({ ...comment, ...commentPatch }),
+          );
+        },
+      });
+    eq(await run({ closed_at: third }), false);
+    eq(await run({ closed_at: undefined }), false);
+    eq(await run({ user: { type: "User", id: 42 } }), false);
+    eq(await run({ updated_at: "2026-12-01T10:00:03Z" }), false);
+    eq(await run({}, { issue_url: api + "/issues/2" }), false);
+    eq(await run({}, {}, 32), false);
+    eq(await run({}, {}, 31, true), false);
+    eq(s.q.github.followups.waiting(), false);
+    eq(s.q.claimCandidate(), null);
+    s.restart();
+    eq(await run(), true);
+    eq(s.q.closedTarget(1)?.ownedEvent, 31);
+    eq(s.q.github.followups.list()[0]?.version, 2);
+    eq(s.q.get(1)?.stage, "closed");
+    eq(s.writes.length, 1);
+    eq(s.q.claimCandidate(), null);
+  },
+);
+scenario(
+  "Bot の終了と案内の時刻が異なる場合は案内の時刻で開閉履歴を代用しない",
+  async (s) => {
+    s.eventAt = first;
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    s.restart();
+    const base = confirmation(s, 31);
+    const run = (closedAt: string, updatedAt: string) =>
+      confirmOwnTransition(s.q, 1, {
+        ...base,
+        request: () =>
+          Promise.resolve(
+            Response.json({
+              number: 1,
+              repository_url: api,
+              state: "closed",
+              updated_at: second,
+              assignees: [],
+              closed_by: bot,
+              closed_at: closedAt,
+            }),
+          ),
+        latest: () =>
+          Promise.resolve({
+            repo: REPO,
+            issue: 1,
+            botId: bot.id,
+            action: "closed",
+            event: 31,
+            updatedAt,
+          }),
+      });
+    eq(await run(second, second), false);
+    eq(await run(first, second), false);
+    eq(await run(first, first), true);
+    eq(s.q.closedTarget(1)?.closedAt, first);
+    eq(s.q.closedTarget(1)?.updatedAt, second);
+    eq(s.q.github.stateWrites.ownedClose(1)?.updatedAt, second);
+  },
+);

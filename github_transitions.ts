@@ -1,3 +1,4 @@
+import { readReply } from "./github_answers.ts";
 import { deliveryTransport } from "./delivery_transport.ts";
 import type { DispatchCheck } from "./delivery.ts";
 import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
@@ -82,23 +83,42 @@ export async function confirmOwnTransition(q: Queue, issue: number, input: {
       ? deliveryTransport(input.request, stop, current)
       : input.request;
     const raw = await githubJson(request, "/issues/" + issue) as {
+      closed_at?: string;
+      user?: { type: string; id: number };
       closed_by?: { id: number; type: string };
     };
     const snapshot = issueState(issue, raw);
     const closed = pending.action === "closed";
     if (
       snapshot.assigned || snapshot.state !== (closed ? "closed" : "open") ||
-      snapshot.updatedAt !== pending.updatedAt ||
+      (closed && raw.closed_at !== undefined &&
+        raw.closed_at !== pending.eventAt) ||
       (closed &&
         (raw.closed_by?.type !== "Bot" || raw.closed_by.id !== pending.botId))
     ) return false;
-    if (!current()) return false;
+    const followup = pending.followup;
+    if (followup && snapshot.updatedAt < followup.seen) return false;
+    if (snapshot.updatedAt !== pending.updatedAt) {
+      // Never infer ownership from a comment. The signed state event and
+      // independent timeline must still agree with the original receipt.
+      if (
+        !closed || !followup || snapshot.updatedAt < pending.updatedAt ||
+        raw.closed_at !== pending.eventAt ||
+        followup.closedAt !== pending.eventAt ||
+        followup.seen !== snapshot.updatedAt ||
+        followup.updated !== snapshot.updatedAt ||
+        raw.user?.type !== "User" || raw.user.id !== followup.reporter ||
+        !current()
+      ) return false;
+      await readReply(request, followup);
+    }
+    if (!current() || !timestamp(pending.eventAt)) return false;
     const event = await bounded((signal) => input.latest(issue, signal), stop);
     if (
       !current() || event?.repo !== REPO || event.issue !== issue ||
       event.botId !== pending.botId ||
       event.action !== pending.action || event.event !== pending.event ||
-      event.updatedAt !== pending.updatedAt
+      event.updatedAt !== pending.eventAt
     ) return false;
     return q.github.stateWrites.accept(pending, revision);
   } catch {
@@ -301,6 +321,7 @@ export function githubTransitions(
       id,
       botId,
       event: proof.event,
+      eventAt: event.created_at,
       comment: proof.comment,
       created: comment.created_at,
       updatedAt: proof.updatedAt,
