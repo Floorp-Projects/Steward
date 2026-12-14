@@ -43,6 +43,11 @@ function attach(db: DatabaseSync, binding: Binding) {
   db.exec("PRAGMA busy_timeout=10");
 }
 
+function contention(error: unknown) {
+  const code = (error as { errcode?: number } | null)?.errcode;
+  return code === 5 || code === 6;
+}
+
 // Synchronous Exchange must run in the supervisor process only, never on the
 // manager's event loop. The caller's wait has an independent monotonic limit.
 export function channelExchange(
@@ -79,7 +84,16 @@ export function channelExchange(
           end - Date.now(),
         );
         if (remaining <= 0) return;
-        const row = read.get(id);
+        // A busy response read says nothing about whether the host acted.
+        // Retry only the same SELECT within the original two deadlines.
+        let row;
+        try {
+          row = read.get(id);
+        } catch (error) {
+          if (!contention(error)) return;
+          Atomics.wait(pause, 0, 0, Math.min(5, remaining));
+          continue;
+        }
         if (!row) return;
         if (row.phase === "answered") {
           if (
@@ -160,8 +174,7 @@ export async function serveChannel(
       delay = poll() ? 5 : Math.min(100, delay * 2);
     } catch (error) {
       // Retry transient lock contention only. A claimed frame stays claimed.
-      const code = (error as { errcode?: number })?.errcode;
-      if (code !== 5 && code !== 6) throw error;
+      if (!contention(error)) throw error;
       delay = 25;
     }
     if (signal.aborted) return;

@@ -1339,3 +1339,53 @@ Deno.test("管理画面は停止の定型分類だけを返し診断文や保存
     q.close();
   }
 });
+
+Deno.test("管理応答の一時的な読取競合では同じ要求だけを再確認し、期限超過や他の障害は不明とする", () => {
+  for (const fault of ["busy", "locked", "persistent", "other"]) {
+    const { db, binding, runtime, calls } = setup();
+    const channel = new DatabaseSync(":memory:");
+    try {
+      initializeChannel(channel, binding);
+      const poll = channelReceiver(
+        channel,
+        new WorkspaceManager(db, runtime, binding),
+      );
+      const prepare = channel.prepare.bind(channel);
+      let reads = 0, handled = false;
+      channel.prepare = (sql) => {
+        const stmt = prepare(sql);
+        if (sql.startsWith("SELECT phase,response")) {
+          const get = stmt.get.bind(stmt);
+          stmt.get = new Proxy(get, {
+            apply(_target, _this, args) {
+              if (++reads === 1) handled = poll();
+              if (reads === 1 || (fault === "persistent" && reads <= 100)) {
+                throw Object.assign(Error("synthetic contention"), {
+                  errcode: fault === "locked" ? 6 : fault === "other" ? 10 : 5,
+                });
+              }
+              return get(...args);
+            },
+          });
+        }
+        return stmt;
+      };
+      const client = new ManagedSandbox(
+        binding,
+        channelExchange(channel, binding, fault === "persistent" ? 100 : 1000),
+      );
+      const started = client.start("1/1", defaults);
+      eq(handled, true);
+      eq(calls.creates, 1);
+      eq(
+        started.state,
+        fault === "busy" || fault === "locked" ? "started" : "unknown",
+      );
+      if (fault !== "persistent") eq(reads, fault === "other" ? 1 : 2);
+      eq(poll(), false);
+    } finally {
+      channel.close();
+      db.close();
+    }
+  }
+});
