@@ -293,3 +293,65 @@ Deno.test("Jira の事前照合中に中断しても遅着した結果で遷移�
     ledger.close();
   }
 });
+Deno.test("別接続からの停止・再開で Jira の状態照合が応答しなくても中断し、送信済みの遷移は保留する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, writes, workflow, run } = await setup(path);
+  const peer = new Queue(path);
+  try {
+    for (const phase of ["read", "lookup"]) {
+      if (phase === "lookup") await run();
+      const stalled = Promise.withResolvers<null>();
+      let stopped = false, timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stalled.resolve(null);
+      }, 800);
+      try {
+        const stall = (_: unknown, s: AbortSignal) => {
+          s.addEventListener("abort", () => stopped = true);
+          peer.requestMode("emergency");
+          peer.requestMode("running");
+          return stalled.promise;
+        };
+        await run(q, ledger, { ...workflow, [phase]: stall });
+        check(stopped && !timedOut);
+        const count = phase === "read" ? 0 : 1;
+        check(writes.length === count && q.jira.waiting() === count);
+      } finally {
+        clearTimeout(timer);
+        stalled.resolve(null);
+      }
+    }
+  } finally {
+    peer.close();
+    ledger.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("Jira 遷移の送信開始後に運転世代が変わっても書き込みの結果を待ち、再送しない", async () => {
+  const { q, ledger, workflow, run } = await setup(":memory:");
+  let completed = false, aborted = false, writes = 0;
+  try {
+    const policy: JiraWorkflow = {
+      ...workflow,
+      async transitionIfUnchanged(_intent, s) {
+        writes++;
+        q.requestMode("emergency");
+        q.requestMode("running");
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        aborted = s.aborted;
+        completed = true;
+        throw Error("lost");
+      },
+    };
+    await run(q, ledger, policy);
+    check(completed && !aborted && q.jira.waiting() === 1);
+    await run(q, ledger, policy);
+    check(writes === 1 && q.jira.waiting() === 1);
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});

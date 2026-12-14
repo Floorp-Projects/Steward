@@ -64,6 +64,7 @@ export async function prepareBranches(
   ready: (op: Readonly<Operation>) => boolean,
   readOpening: OpeningReader | undefined,
   signal: AbortSignal,
+  shutdown = signal,
 ) {
   const store = q.github.branches, mode = q.modeRevision();
   const stopped = () =>
@@ -149,7 +150,7 @@ export async function prepareBranches(
       });
       if (store.reserve(op, intent, mode, a.retry)) {
         await bounded((s) =>
-          policy.publishIfUnchanged(intent, AbortSignal.any([s, signal]))
+          policy.publishIfUnchanged(intent, AbortSignal.any([s, shutdown]))
         );
       }
     } catch {

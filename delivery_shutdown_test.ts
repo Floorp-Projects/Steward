@@ -7,7 +7,7 @@ import { deliverServices } from "./service_delivery.ts";
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Unexpected shutdown state");
 }
-for (const fault of ["unresponsive", "stream", "emergency"]) {
+for (const fault of ["unresponsive", "stream", "emergency", "mode-stall"]) {
   Deno.test(
     "Jira 事前照合の停止で試行回数を減らさず復帰後に一度だけ登録 " + fault,
     async () => {
@@ -41,6 +41,11 @@ for (const fault of ["unresponsive", "stream", "emergency"]) {
                       "abort",
                       () => interrupted = true,
                     );
+                    if (fault === "mode-stall") {
+                      q.requestMode("emergency");
+                      q.requestMode("running");
+                      return await stalled.promise;
+                    }
                     if (fault === "emergency") {
                       q.requestMode("emergency");
                       q.requestMode("running");

@@ -122,6 +122,7 @@ export async function reconcileWorkflow(
   canWrite: (op: Operation, creating: boolean) => boolean,
   readOpening: OpeningReader | undefined,
   signal: AbortSignal,
+  shutdown = signal,
 ) {
   const mode = q.modeRevision();
   const stopped = () =>
@@ -183,7 +184,7 @@ export async function reconcileWorkflow(
         canWrite({ ...op }, false) !== true || stopped()
       ) continue;
       if (q.jira.claim(intent, mode)) {
-        await bounded(signal, (s) => p.transitionIfUnchanged(intent, s));
+        await bounded(shutdown, (s) => p.transitionIfUnchanged(intent, s));
       }
     } catch {
       /* Subsequent passes reconcile a durable claim, never repeat it. */

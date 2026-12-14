@@ -103,7 +103,35 @@ export async function deliverServices(
   target?: Target,
 ) {
   const mode = q.modeRevision();
-  const current = () => q.mode() !== "emergency" && mode === q.modeRevision();
+  if (signal.aborted || q.mode() === "emergency") return;
+  // Other SQLite connections cannot signal this process directly. Watch only
+  // while a pass is active. A stop followed by a restart still changes the epoch.
+  const changed = new AbortController();
+  const reads = AbortSignal.any([changed.signal, signal]);
+  const watch = setInterval(() => {
+    try {
+      if (q.modeRevision() === mode) return;
+    } catch { /* Unavailable state stops reads. */ }
+    changed.abort();
+    clearInterval(watch);
+  }, 100);
+  try {
+    await deliverPass(q, services, reads, target, mode, signal);
+  } finally {
+    clearInterval(watch);
+  }
+}
+
+async function deliverPass(
+  q: Queue,
+  services: Services,
+  signal: AbortSignal,
+  target: Target | undefined,
+  mode: number,
+  shutdown: AbortSignal,
+) {
+  const current = () =>
+    !signal.aborted && q.mode() !== "emergency" && mode === q.modeRevision();
   const wrap = (send: Parameters<typeof deliveryTransport>[0]) =>
     deliveryTransport(send, signal, current);
   const github = services.github &&
@@ -207,6 +235,7 @@ export async function deliverServices(
       eligible,
       services.readOpening,
       signal,
+      shutdown,
     );
     if (signal.aborted || mode !== q.modeRevision()) return;
   }
@@ -301,6 +330,7 @@ export async function deliverServices(
       tracking.canWrite,
       services.readOpening,
       signal,
+      shutdown,
     );
   }
 }
