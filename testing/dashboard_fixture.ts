@@ -157,8 +157,42 @@ if (
     tracker: 900002,
   }, "ja")
 ) throw Error("Missing pending close");
-queue.receive(opened(9));
-queue.observeHumanState(9, "closed", 1);
+const opening = {
+  issue: 9,
+  delivery: "open9",
+  action: "opened",
+  state: "open",
+  assigned: false,
+  updatedAt: "2026-12-01T00:00:00Z",
+} as const;
+const closed = {
+  ...opening,
+  delivery: "close9",
+  action: "closed",
+  state: "closed",
+  updatedAt: "2026-12-01T00:00:01Z",
+} as const;
+queue.github.observe(opening);
+queue.github.confirm(9, 1, "normal", { ...opening, author: "User" });
+queue.github.observe(closed);
+if (
+  queue.github.confirm(9, queue.github.get(9)!.revision, "normal", {
+    ...closed,
+    author: "User",
+  }) !== "closed"
+) throw Error("Expected human close");
+const when = "2026-12-01T00:00:02Z";
+queue.github.followups.observe({
+  issue: 9,
+  comment: 5223,
+  reporter: 145,
+  delivery: "followup9",
+  action: "created",
+  eligible: true,
+  created: when,
+  updated: when,
+  seen: when,
+}, true);
 if (
   control(queue, worker, { id: "discord/private-fixture", grants: ["view"] }, {
     action: "pause",
@@ -172,7 +206,11 @@ const openingEcho = queue.observations.begin(
 );
 queue.observations.finish(openingEcho, "processed", now - 5000);
 const recheck = queue.observations.begin("reassessments", 3600000, now - 6000);
-queue.observations.finish(recheck, "waiting", now - 5000);
+queue.observations.finish(
+  recheck,
+  queue.github.followups.waiting() ? "waiting" : "idle",
+  now - 5000,
+);
 const observedWorker = queue.observations.begin("worker", 3600000, now - 6000);
 queue.observations.finish(observedWorker, "idle", now - 5000);
 const backlog = queue.observations.begin("backlog", 60000, now - 180000);

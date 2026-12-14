@@ -6,6 +6,14 @@ export const lastProposal =
         ('human-closed','human-reopened','reopen-proposed')
         ORDER BY id DESC LIMIT 1`;
 
+export const readyFollowups =
+  `SELECT f.comment,f.issue,f.intake,f.reporter,f.created,f.updated,f.seen,f.version
+       FROM github_followups f JOIN github_intake g ON g.issue=f.issue AND g.revision=f.intake
+       JOIN jobs j ON j.issue=f.issue WHERE f.eligible=1 AND f.deleted=0 AND j.stage='closed'
+       AND (j.hold IS NULL OR (j.hold='human-closed' AND (${lastProposal}) IS NOT 'reopen-proposed')) AND g.tracked=1 AND g.pending=0
+       AND g.assigned=0 AND g.state='closed' AND f.created>=g.updatedAt
+       AND (SELECT mode FROM settings WHERE id=1)='running'`;
+
 export type Followup =
   & Pick<
     CommentNotice,
@@ -69,29 +77,24 @@ export class Followups {
         ).changes;
     });
   }
-  private readonly ready =
-    `SELECT f.comment,f.issue,f.intake,f.reporter,f.created,f.updated,f.seen,f.version
-       FROM github_followups f JOIN github_intake g ON g.issue=f.issue AND g.revision=f.intake
-       JOIN jobs j ON j.issue=f.issue WHERE f.eligible=1 AND f.deleted=0 AND j.stage='closed'
-       AND (j.hold IS NULL OR (j.hold='human-closed' AND (${lastProposal}) IS NOT 'reopen-proposed')) AND g.tracked=1 AND g.pending=0
-       AND g.assigned=0 AND g.state='closed' AND f.created>=g.updatedAt
-       AND (SELECT mode FROM settings WHERE id=1)='running'`;
   list(after = 0) {
     if (!Number.isSafeInteger(after) || after < 0) {
       throw Error("Invalid followup cursor");
     }
     return this.db.prepare(
-      this.ready + " AND f.comment>? ORDER BY f.comment LIMIT 100",
+      readyFollowups + " AND f.comment>? ORDER BY f.comment LIMIT 100",
     ).all(after) as unknown as Followup[];
   }
   waiting() {
-    return !!this.db.prepare(this.ready + " LIMIT 1").get();
+    return !!this.db.prepare(readyFollowups + " LIMIT 1").get();
   }
   active(issue: number) {
-    return !!this.db.prepare(this.ready + " AND f.issue=? LIMIT 1").get(issue);
+    return !!this.db.prepare(readyFollowups + " AND f.issue=? LIMIT 1").get(
+      issue,
+    );
   }
   get(comment: number) {
-    return this.db.prepare(this.ready + " AND f.comment=?").get(comment) as
+    return this.db.prepare(readyFollowups + " AND f.comment=?").get(comment) as
       | Followup
       | undefined;
   }

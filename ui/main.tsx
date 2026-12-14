@@ -165,6 +165,7 @@ type State = summary.Summary & {
     reopening: boolean;
     closing: boolean;
     proposed?: boolean;
+    followupPending?: boolean;
   })[];
   historyNext: number | null;
   auditNext: number | null;
@@ -253,6 +254,7 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
 function SessionSummary(
   { job }: { job: State["jobs"][number] },
 ) {
+  const followup = job.stage === "closed" && job.followupPending === true;
   const stop = (job.stage === "blocked" || job.stopping) && job.workspaceStop &&
       Object.hasOwn(workspaceStopLabels, job.workspaceStop)
     ? workspaceStopLabels[job.workspaceStop]
@@ -263,7 +265,11 @@ function SessionSummary(
     : null;
   return (
     <>
-      {job.roles.map(name).join(" · ") || (wait || stop ? null : "—")}
+      {job.roles.map(name).join(" · ") ||
+        (wait || stop || followup ? null : "—")}
+      {followup && (
+        <span className="qa-wait">終了後の追記を確認してください</span>
+      )}
       {stop && <span className="workspace-stop">{stop}</span>}
       {wait && <span className="qa-wait">{wait}</span>}
     </>

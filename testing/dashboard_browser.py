@@ -250,6 +250,11 @@ def exercise(browser, base, width):
             expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
             expect(retry).to_have_count(0)
             assert len(commands) == before + 1
+        followup = page.locator(".jobs tr").filter(has=page.get_by_text("#9", exact=True))
+        pending = followup.get_by_text("終了後の追記を確認してください", exact=True)
+        if width == 320:
+            expect(pending).to_be_visible()
+            assert followup.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         proposal = page.get_by_role("form", name="#9 再開提案")
         if width == 320:
             page.get_by_text("#9 の再開提案", exact=True).click()
@@ -265,6 +270,7 @@ def exercise(browser, base, width):
             page.reload()
             assert len(commands) == before + 1
         expect(proposal).to_contain_text("再開提案を記録済み")
+        expect(pending).to_have_count(0)
         expect(proposal).to_contain_text("担当者がクローズ済み")
         expect(proposal.get_by_role("button")).to_have_count(0)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

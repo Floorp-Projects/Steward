@@ -972,8 +972,11 @@ disk(
       return result;
     };
     eq(await observe(), "waiting");
+    eq(q.dashboardJobs()[0].followupPending, undefined);
+    eq(q.dashboardJobs(true)[0].followupPending, true);
     eq(await reassessClosed(q, 1, 13, source), "dismissed");
     eq(await observe(), "idle");
+    eq(q.dashboardJobs(true)[0].followupPending, undefined);
     eq(q.audits().filter((a) => a.action === "followup-unrelated").length, 1);
     const peer = new Queue(path);
     try {

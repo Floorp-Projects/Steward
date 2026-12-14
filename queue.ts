@@ -1,4 +1,4 @@
-import { lastProposal } from "./github_followups.ts";
+import { lastProposal, readyFollowups } from "./github_followups.ts";
 import type { WorkspaceStop } from "./ui/workspace_stop.ts";
 import { FormalWaits, qaWait } from "./formal_wait.ts";
 import {
@@ -1050,8 +1050,10 @@ export class Queue {
     // Batch revisions and roles. Only return roles for the current attempt,
     // preserving their original registration order without loading session IDs.
     const rows = this.db.prepare(
-      `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue)
+      `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue),
+       followups AS (${readyFollowups})
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
+         CASE WHEN ? AND j.stage='closed' THEN EXISTS(SELECT 1 FROM followups f WHERE f.issue=j.issue) END AS followup,
          CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
            CASE WHEN json_extract(stop.plan,'$.next.stage')='blocked'
              THEN json_extract(stop.plan,'$.next.reason') END END AS stop_reason,
@@ -1077,7 +1079,7 @@ export class Queue {
            CASE WHEN retry.yielded=1 THEN retry.retry_at END,
            CASE WHEN j.stage='queued' AND j.manual IS NULL THEN j.backlog ELSE 0 END,
            CASE WHEN j.stage='queued' THEN coalesce(j.manual,j.priority) END, j.seq`,
-    ).all(Number(showProposals), Date.now());
+    ).all(Number(showProposals), Number(showProposals), Date.now());
     return rows.map((row) => ({
       issue: Number(row.issue),
       workspaceStop: workspaceStop(
@@ -1086,6 +1088,7 @@ export class Queue {
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
+      followupPending: row.followup === 1 ? true : undefined,
       proposed: row.proposed === null ? undefined : Boolean(row.proposed),
       revision: Number(row.revision),
       retryAt: row.retryAt === null ? null : Number(row.retryAt),
