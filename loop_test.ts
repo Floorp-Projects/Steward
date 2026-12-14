@@ -331,3 +331,23 @@ Deno.test("監視元が無応答でも所有者の実時間上限で停止し、
     q.close();
   }
 });
+
+Deno.test("監視の次周期より前でも期限後の担当権限を認めず、他の監視者は停止を代行しない", async () => {
+  const q = new Queue(),
+    host = Object.assign(new MockGVisor(), {
+      limits: { ...defaults, seconds: 0.1 },
+    });
+  const s = new Supervisor(q, host), peer = new Supervisor(q, host);
+  try {
+    q.receive(opened(1));
+    eq(s.worker.start()?.issue, 1);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    eq(s.worker.owns("1/1"), false);
+    eq(peer.recoverPending(), undefined);
+    eq(q.occupied(), true);
+    eq(s.recoverPending(), "stopped");
+    eq(q.get(1)?.reason, "workspace deadline exceeded");
+  } finally {
+    q.close();
+  }
+});

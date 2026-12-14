@@ -211,8 +211,11 @@ export class Worker {
     return inventory.state === "active" && inventory.generation === generation;
   }
   ownershipFailure(generation: string) {
+    if (this.deadlineExceeded(generation)) return "workspace deadline exceeded";
     // Inventory is also durable evidence of a start for non-owning observers.
     const inventory = this.inventory();
+    // The manager exchange itself may have crossed the local deadline.
+    if (this.deadlineExceeded(generation)) return "workspace deadline exceeded";
     if (
       inventory.state === "active" && inventory.generation === generation &&
       this.owner?.generation === generation && !this.owner.end.signal.aborted
