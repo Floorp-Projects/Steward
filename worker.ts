@@ -40,6 +40,7 @@ export type Retirement =
 // and retirement receipts must survive restarts. An empty inventory by itself
 // proves neither deletion nor the absence of an outstanding create request.
 export interface Sandbox {
+  readonly lineage?: string;
   inventory(): Inventory;
   readonly limits?: Readonly<Limits>;
   // Physical presence can outlive permission to run. Read this only in
@@ -159,6 +160,9 @@ export class Worker {
     ) this.observed = generation;
   }
   inventory() {
+    if (!this.q.managerMatches(this.host.lineage, true)) {
+      return { state: "unknown" } as const;
+    }
     const inventory = observe(() => this.host.inventory());
     if (inventory.state === "active") this.recordStart(inventory.generation);
     if (inventory.state === "idle" && inventory.ready === false) {
@@ -221,7 +225,7 @@ export class Worker {
   }
   start(expected?: Parameters<Queue["claim"]>[0]) {
     if (this.inventory().state !== "idle") return null;
-    const j = this.q.claim(expected);
+    const j = this.q.claim(expected, this.host.lineage);
     if (!j) return null;
     const id = key(j);
     // One monotonic budget includes host startup, preparation and every role.
@@ -353,6 +357,7 @@ export class Worker {
     return this.recover(generation);
   }
   private matchesInventory(generation: string) {
+    if (!this.q.managerMatches(this.host.lineage)) return false;
     const inventory = this.host.cleanupInventory
       ? observe(() => this.host.cleanupInventory!(generation))
       : this.inventory();
@@ -391,7 +396,15 @@ export class Worker {
       JSON.stringify(this.q.stopPlan(j)) !== JSON.stringify(plan) ||
       (this.q.mode() === "emergency" && !preserveHold(plan.next))
     ) return false;
-    if (this.q.release(j, plan.ref, plan.next, proof.outcome) === false) {
+    if (
+      this.q.release(
+        j,
+        plan.ref,
+        plan.next,
+        proof.outcome,
+        this.host.lineage,
+      ) === false
+    ) {
       return false;
     }
     if (this.owner?.generation === generation) this.owner = undefined;

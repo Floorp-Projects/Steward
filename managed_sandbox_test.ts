@@ -920,3 +920,41 @@ Deno.test("管理側の処理終了前にクライアントが離脱した場合
     db.close();
   }
 });
+Deno.test("管理台帳が異なる同名の世代で旧作業の削除を証明できず、再起動後も元の台帳だけを使う", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const a = setup(), b = setup();
+  let q = new Queue(path);
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    const owner = new Worker(q, a.client());
+    const job = owner.start()!;
+    q.prepareStop(job, "saved", {
+      stage: "blocked",
+      reason: "interrupted",
+      hold: "interrupted",
+    });
+    eq(b.client().start("1/1", defaults).state, "started");
+    q.close();
+    q = new Queue(path);
+    const other = new Worker(q, b.client());
+    eq(other.recover("1/1"), false);
+    eq(b.calls.retires, 0);
+    eq(a.active.size, 1);
+    eq(b.active.size, 1);
+    eq(q.occupied(), true);
+    eq(q.release(job, "saved", q.stopPlan(job)!.next, "exited"), false);
+    eq(new Worker(q, a.client()).recover("1/1"), true);
+    eq(a.active.size, 0);
+    eq(q.claim(), null);
+    eq(b.client().retire("1/1").state, "retired");
+    eq(other.start(), null);
+    eq(new Worker(q, a.client()).start()?.issue, 2);
+  } finally {
+    q.close();
+    a.db.close();
+    b.db.close();
+    Deno.removeSync(path);
+  }
+});

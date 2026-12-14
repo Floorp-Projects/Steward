@@ -135,6 +135,9 @@ export class ManagedSandbox implements Sandbox {
   ) {
     this.binding = pin(binding);
   }
+  get lineage() {
+    return this.binding.lineage;
+  }
   get limits() {
     return this.binding.profile.limits;
   }

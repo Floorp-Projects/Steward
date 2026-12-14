@@ -130,6 +130,10 @@ export class Queue {
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,kind TEXT NOT NULL,record TEXT NOT NULL,
       PRIMARY KEY(issue,attempt,kind));
     CREATE TABLE IF NOT EXISTS stops(issue INTEGER PRIMARY KEY,attempt INTEGER,plan TEXT);
+    CREATE TABLE IF NOT EXISTS workspace_manager_binding(id INTEGER PRIMARY KEY CHECK(id=1),lineage TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS managed_claims(
+       generation TEXT PRIMARY KEY, outcome TEXT CHECK(outcome IN ('exited','never-started')));
+    CREATE UNIQUE INDEX IF NOT EXISTS managed_owner ON managed_claims(1) WHERE outcome IS NULL;
     CREATE TABLE IF NOT EXISTS workspace_starts(
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,PRIMARY KEY(issue,attempt));
     CREATE TABLE IF NOT EXISTS github_rechecks(
@@ -1203,11 +1207,35 @@ export class Queue {
       return this.github.deferStart(snapshot);
     });
   }
-  claim(expected?: ClaimCandidate) {
+  // A generation number is only unique within one workspace manager.
+  // Never infer the owner of an already occupied unbound (legacy) slot.
+  managerMatches(lineage: string | undefined, initial = false) {
+    const row = this.db.prepare(
+      "SELECT lineage FROM workspace_manager_binding WHERE id=1",
+    ).get();
+    if (row) return row.lineage === lineage;
+    if (this.db.prepare("SELECT 1 FROM managed_claims LIMIT 1").get()) {
+      return false;
+    }
+    return lineage === undefined ||
+      (initial && typeof lineage === "string" &&
+        /^[a-f0-9-]{36}$/.test(lineage) && !this.occupied());
+  }
+  claim(expected?: ClaimCandidate, lineage?: string) {
     return this.tx(() => {
       const row = this.claimCandidate(expected);
       // Expiry permits another check. It never authorizes an unchecked start.
       if (!row || (row.recheck && !expected)) return null;
+      if (
+        !this.managerMatches(lineage, true) ||
+        this.db.prepare("SELECT 1 FROM managed_claims WHERE outcome IS NULL")
+          .get()
+      ) return null;
+      if (lineage !== undefined) {
+        this.db.prepare(
+          "INSERT OR IGNORE INTO workspace_manager_binding VALUES(1,?)",
+        ).run(lineage);
+      }
       const n = Number(row.issue);
       this.db.prepare("DELETE FROM github_rechecks WHERE issue=?").run(n);
       // Even with a polling interval longer than the delay, let other issues
@@ -1217,6 +1245,11 @@ export class Queue {
       this.db.prepare(
         "UPDATE jobs SET stage='working', attempt=attempt+1, reason=NULL WHERE issue=?",
       ).run(n);
+      if (lineage !== undefined) {
+        this.db.prepare(
+          "INSERT INTO managed_claims(generation) SELECT issue||'/'||attempt FROM jobs WHERE issue=?",
+        ).run(n);
+      }
       this.log(n, "claimed");
       return this.get(n)!;
     });
@@ -1346,6 +1379,7 @@ export class Queue {
       hold?: "spec" | "quota" | "interrupted" | "handoff" | "github-check";
     },
     outcome?: "exited" | "never-started",
+    lineage?: string,
   ) {
     if (
       !checkpoint.trim() ||
@@ -1354,6 +1388,7 @@ export class Queue {
         : !next.reason.trim())
     ) throw Error("Missing checkpoint, SHA or reason");
     return this.tx(() => {
+      if (!this.managerMatches(lineage)) return false;
       const saved = this.stopPlan(job);
       if (
         saved && (saved.ref !== checkpoint ||
@@ -1372,6 +1407,16 @@ export class Queue {
         !(next.stage === "blocked" && (next.hold === "interrupted" ||
           (saved && next.hold === "spec")))
       ) throw Error("Emergency stop");
+      if (lineage !== undefined) {
+        if (!saved || (outcome !== "exited" && outcome !== "never-started")) {
+          return false;
+        }
+        if (
+          !this.db.prepare(
+            "UPDATE managed_claims SET outcome=? WHERE generation=? AND outcome IS NULL",
+          ).run(outcome, job.issue + "/" + job.attempt).changes
+        ) return false;
+      }
       this.db.prepare("DELETE FROM stops WHERE issue=? AND attempt=?").run(
         job.issue,
         job.attempt,
