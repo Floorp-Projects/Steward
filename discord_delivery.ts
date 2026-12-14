@@ -387,3 +387,25 @@ export function discordDelivery(
     },
   };
 }
+
+// Offline comparison reuses the exact original public projection. Never
+// expose rendered content or issue a request while inspecting a backup.
+export async function matchesDiscordRecord(
+  op: Operation,
+  key: string,
+  fingerprint: unknown,
+  receipt: unknown,
+  target: DiscordTarget | null,
+  rendering: number,
+) {
+  if (rendering !== 1 && rendering !== 2) return false;
+  const intent = await prepare(key, op, () => target, rendering);
+  if (intent.fingerprint !== fingerprint) return false;
+  if ("suppressed" in intent) {
+    return !target && receipt === "discord/suppressed/" + op.id;
+  }
+  if (receipt === null) return true;
+  const prefix = "discord/" + intent.target.threadId + "/";
+  return typeof receipt === "string" && receipt.startsWith(prefix) &&
+    id(receipt.slice(prefix.length));
+}

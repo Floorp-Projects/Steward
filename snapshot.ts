@@ -22,8 +22,8 @@ export function snapshotDigest(path: string) {
   return "sha256:" + hash.digest("hex");
 }
 
-type Copy = { path: string; digest: string };
-function verified(db: DatabaseSync) {
+export type Copy = { path: string; digest: string };
+export function verified(db: DatabaseSync) {
   db.exec("PRAGMA query_only=ON; BEGIN");
   return db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check ===
       "ok" && !db.prepare("PRAGMA foreign_key_check").get();
