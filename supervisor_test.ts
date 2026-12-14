@@ -215,3 +215,67 @@ Deno.test("別案件の稼働中に契約枠が復活しても二重着手せず
     q.close();
   }
 });
+
+Deno.test("作業中の枠消失は終了確認まで占有し、復活後は再キューを経て次の試行に進む", () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  const restored = { issue: 1, attempt: 1, changeId: "restored-1" };
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    eq(s.tick(ready), "started");
+    eq(new Supervisor(q, new MockGVisor()).tick(unavailable), "unconfirmed");
+    eq(q.stopPlan(q.get(1)!), null);
+    host.confirm = false;
+    eq(s.tick(unavailable), "stopping");
+    eq(q.get(1)?.stage, "working");
+    eq(host.active?.id, "1/1");
+    eq(s.tick({ ...ready, restored }), "stopping");
+    eq(q.get(2)?.attempt, 0);
+    host.confirm = true;
+    eq(s.tick({ ...ready, restored }), "stopped");
+    eq(host.active, undefined);
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.hold, "quota");
+    eq(q.get(1)?.checkpoint, "1/1");
+    eq(q.get(1)?.failures, 0);
+    eq(s.tick({ ...unavailable, restored }), "quota");
+    eq(s.tick({ ...ready, restored }), "resumed");
+    eq(s.tick({ ...ready, restored }), "ignored");
+    eq(q.get(1)?.stage, "queued");
+    eq(s.tick(ready), "started");
+    eq(host.active?.id, "1/2");
+    eq(s.tick(unavailable), "stopped");
+    eq(q.get(1)?.checkpoint, "1/1");
+    eq(q.get(1)?.hold, "quota");
+    eq(q.get(2)?.attempt, 0);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("契約枠消失と同時の資源超過、終了待ち中の緊急停止を優先する", () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    eq(s.tick(ready), "started");
+    const sample = {
+      generation: "1/1",
+      usage: { ...defaults, cpu: defaults.cpu + 1 },
+    };
+    eq(s.tick({ ...unavailable, sample }), "stopped");
+    eq(q.get(1)?.reason, "resource limit exceeded");
+    eq(q.get(1)?.hold, null);
+    eq(s.tick(ready), "started");
+    host.confirm = false;
+    eq(s.tick({ ...unavailable, sample }), "stopping");
+    q.setMode("emergency");
+    host.confirm = true;
+    eq(s.tick(unavailable), "stopped");
+    eq(q.get(2)?.hold, "interrupted");
+    eq(q.get(2)?.reason, "emergency");
+    eq(s.tick(ready), "emergency");
+  } finally {
+    q.close();
+  }
+});

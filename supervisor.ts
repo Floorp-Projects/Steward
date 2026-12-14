@@ -7,6 +7,11 @@ export type Tick = {
   restored?: { issue: number; attempt: number; changeId: string };
 };
 
+const quotaHold = {
+  hold: "quota",
+  reason: "contract quota exhausted",
+} as const;
+
 // A single local observation. Reuse this worker for ACP and control commands.
 export class Supervisor {
   readonly worker: Worker;
@@ -40,6 +45,17 @@ export class Supervisor {
         );
         return stopped ? "stopped" : "stopping";
       }
+      if (quotaAvailable !== true) {
+        const stopped = this.worker.stop(
+          current,
+          current.checkpoint ?? generation,
+          {
+            stage: "blocked",
+            ...quotaHold,
+          },
+        );
+        return stopped ? "stopped" : "stopping";
+      }
       if (!restored) return "working";
     } else if (this.host.active) return "unconfirmed";
     if (mode !== "running") {
@@ -50,17 +66,12 @@ export class Supervisor {
       const { issue, attempt, changeId } = restored;
       if (!changeId.trim()) return "ignored";
       // A restoration only requeues. A later tick applies normal scheduling priority.
-      const expected = {
-        attempt,
-        hold: "quota",
-        reason: "contract quota exhausted",
-      };
       const resumed = this.q.resume(
         issue,
         changeId,
         "contract quota restored",
         "blocked",
-        expected,
+        { attempt, ...quotaHold },
       );
       return resumed ? "resumed" : "ignored";
     }
