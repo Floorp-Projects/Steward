@@ -541,6 +541,13 @@ time {
 .spec-choice fieldset {
   min-width: 0;
 }
+.spec-choice fieldset > strong {
+  display: block;
+  margin: 12px 0 4px;
+}
+.spec-choice fieldset > p + .spec-check {
+  margin-top: 12px;
+}
 .spec-options {
   display: grid;
   grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr));

@@ -39,6 +39,31 @@ if (await runRoleFlow(queue, worker, worker.start()!, driver) !== "blocked") {
   throw Error("Expected decision");
 }
 queue.note(7, "tabs", "approved", "spec-2", "owner", "new");
+queue.receive(opened(8));
+for (let n = 0; n < 2; n++) {
+  const job = queue.claim();
+  if (job?.issue !== 8) throw Error("Expected failure fixture");
+  queue.release(job, "fixture", {
+    stage: "failed",
+    reason: "synthetic timeout",
+  });
+}
+if (queue.get(8)?.hold !== "unchanged") {
+  throw Error("Expected repeated failure");
+}
+const change = {
+  authority: "fixture",
+  record: 42,
+  issue: 8,
+  revision: queue.revision(8),
+  attempt: 2,
+  hold: "unchanged" as const,
+  kind: "environment" as const,
+  summary: "検証用の実行環境を更新し、起動時間の短縮を確認しました。",
+  before: "sha256:" + "a".repeat(64),
+  after: "sha256:" + "b".repeat(64),
+  expires: Date.now() + 3600000,
+};
 queue.receive(opened(900001));
 queue.resolve(900001, queue.revision(900001), {
   kind: "duplicate",
@@ -54,6 +79,10 @@ const handle = workspaceDashboard({
   origin,
   queue,
   worker,
+  failureReview: {
+    authority: "fixture",
+    read: (issue) => issue === 8 ? change : null,
+  },
   timeoutMs: 2000,
   sessionSeconds: 300,
   loginSeconds: 60,

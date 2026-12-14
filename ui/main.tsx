@@ -1,3 +1,4 @@
+import { FailureReview, type PendingChange } from "./FailureReview.tsx";
 import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
@@ -100,6 +101,7 @@ type State = summary.Summary & {
   jobs: {
     issue: number;
     question?: PendingChoice;
+    change?: PendingChange;
     revision: number;
     stage: string;
     attempt: number;
@@ -518,6 +520,20 @@ function App() {
                   issue={j.issue}
                   revision={j.revision}
                   disabled={locked || mode === "emergency"}
+                  send={load}
+                />
+              )
+            )}
+            {!error && grants.includes("decision") && jobs.map((j) =>
+              j.change && (
+                <FailureReview
+                  key={j.change.source}
+                  change={j.change}
+                  issue={j.issue}
+                  revision={j.revision}
+                  hold={j.hold}
+                  attempt={j.attempt}
+                  disabled={locked || mode !== "running"}
                   send={load}
                 />
               )
