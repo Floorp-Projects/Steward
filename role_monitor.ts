@@ -111,6 +111,7 @@ export async function monitorRoles(
         report: config.report,
         checkpoint: config.checkpoint,
         handoff: config.handoff,
+        reuse: config.reuse,
         actors: config.actors,
         signal: lifetime,
         timeoutMs: Math.min(remaining, config.timeoutMs ?? remaining),

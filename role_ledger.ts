@@ -28,6 +28,7 @@ interface Observation {
   actor: number;
   receipt: string;
   sha?: string;
+  reuse?: import("./knowledge_reuse.ts").ReuseReference;
   specification?: string;
   implementation?: string;
   question?: Question;
@@ -54,6 +55,8 @@ export class RoleLedger {
         id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, attempt INTEGER NOT NULL,
         source TEXT NOT NULL, decision TEXT NOT NULL,
         UNIQUE(issue,attempt,source));
+      CREATE INDEX IF NOT EXISTS feature_decisions ON knowledge(feature,id)
+        WHERE status IN ('approved','obsolete','conflict');
       CREATE INDEX IF NOT EXISTS role_authors
         ON role_observations(actor,json_extract(detail,'$.sha'))
         WHERE role='implement';`);
@@ -88,6 +91,15 @@ export class RoleLedger {
        AND actor=? AND json_extract(detail,'$.sha')=?`,
     ).get(actor, sha);
   }
+  // A later hidden decision must not silently resurrect the last visible one.
+  reusable(id: number) {
+    return this.db.prepare(`SELECT k.feature,k.source,k.summary FROM knowledge k
+      JOIN jobs j ON j.issue=k.issue LEFT JOIN github_intake g ON g.issue=k.issue
+      WHERE k.id=? AND k.status='approved' AND j.hold IS NOT 'security' AND g.pending IS NOT 1
+      AND NOT EXISTS (SELECT 1 FROM knowledge newer WHERE newer.feature=k.feature
+        AND newer.id>k.id AND newer.status IN ('approved','obsolete','conflict'))`)
+      .get(id);
+  }
   record(job: Job, run: string, proof: Observation) {
     return this.tx(() => {
       const { issue, attempt } = job;
@@ -98,6 +110,12 @@ export class RoleLedger {
         ).get(issue, attempt, run)
       ) return false;
       const previous = this.observations(job);
+      const reuse = previous.find((p) => p.role === "investigate")?.reuse ??
+        proof.reuse;
+      if (
+        proof.outcome !== "conflict" && reuse &&
+        (reuse.expires <= Date.now() || !this.reusable(reuse.note))
+      ) return false;
       const prior = this.latestQuestion(issue);
       const sessions = this.db.prepare(
         "SELECT role,session FROM sessions WHERE issue=? AND attempt=?",

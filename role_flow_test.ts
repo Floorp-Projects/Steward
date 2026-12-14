@@ -742,3 +742,128 @@ Deno.test("管理画面の判断は閲覧と決定権限・提示版・最新の
     q.close();
   }
 });
+for (
+  const fault of [
+    "none",
+    "revoked",
+    "actor",
+    "summary",
+    "status",
+    "source",
+    "hidden",
+    "late",
+    "receipt",
+    "superseded",
+    "reported",
+    "expired",
+  ]
+) {
+  Deno.test(
+    "別案件の承認済み知識は個別許可した要約だけを調査担当へ渡し、失効時に進めない " +
+      fault,
+    async () => {
+      const { q, job, worker, driver, openedRoles, prompts } = setup();
+      try {
+        q.receive(opened(9));
+        q.note(
+          9,
+          "tabs",
+          "approved",
+          "private-source",
+          "private-editor",
+          "authorized-summary",
+        );
+        const grant = {
+          authority: "fixture",
+          record: 42,
+          note: knowledgeFor(q, "tabs").approved[0].id,
+          feature: "tabs",
+          source: "private-source",
+          summary: "authorized-summary",
+          actor: 2,
+          issue: 7,
+          attempt: 1,
+          expires: Date.now() + 60000,
+        };
+        if (fault === "actor") grant.actor++;
+        if (fault === "summary") grant.summary = "substitute";
+        if (fault === "source") grant.source = "another";
+        if (fault === "expired") grant.expires = 1;
+        if (fault === "status") {
+          q.note(9, "tabs", "obsolete", "revision", "editor", "outdated");
+        }
+        if (fault === "hidden") {
+          q.github.observe({
+            issue: 9,
+            action: "edited",
+            state: "open",
+            assigned: false,
+            delivery: "edit",
+            updatedAt: "2026-12-01T00:00:00Z",
+          });
+        }
+        if (fault === "superseded") {
+          q.note(7, "tabs", "approved", "revision", "editor", "new");
+        }
+        let allowed = true;
+        driver.reuse = {
+          authority: "fixture",
+          read: () => allowed ? grant : null,
+        };
+        driver.inspect = (r) => {
+          const proof = evidence(r);
+          if (r.role === "investigate") {
+            if (fault === "revoked") {
+              allowed = false;
+            }
+            if (fault === "reported") {
+              q.note(7, "tabs", "conflict", "revision", "editor", "changed");
+              return Promise.resolve({
+                ...r,
+                receipt: "conflict-report",
+                outcome: "conflict" as const,
+                pair: {
+                  feature: "tabs",
+                  approved: grant.note,
+                  conflict: knowledgeFor(q, "tabs").conflict[0].id,
+                },
+              });
+            }
+            if (fault === "late") {
+              q.note(7, "tabs", "conflict", "revision", "editor", "changed");
+            }
+            if (fault === "receipt") {
+              delete proof.reuseDigest;
+            }
+          }
+          return Promise.resolve(proof);
+        };
+        const result = await runRoleFlow(q, worker, job, driver);
+        const valid = fault === "none",
+          shared = valid ||
+            ["revoked", "late", "receipt", "reported"].includes(fault);
+        eq(result, valid ? "qa" : "blocked");
+        eq(openedRoles.includes("implement"), valid);
+        if (fault === "reported") eq(q.get(7)?.hold, "spec");
+        if (shared) eq(q.singleUseSession("session/investigate"), true);
+        eq(
+          prompts.filter((p) => p.includes("authorized-summary")).length,
+          shared ? 1 : 0,
+        );
+        if (shared) {
+          eq(prompts[1].includes("authorized-summary"), true);
+        }
+        eq(prompts.join().includes("private-editor"), false);
+        eq(prompts.join().includes("private-source"), false);
+        const observations = q.roles.observations(job);
+        eq(
+          observations.find((p) => p.role === "investigate")?.reuse?.record,
+          valid || fault === "reported" ? 42 : undefined,
+        );
+        eq(JSON.stringify(observations).includes("authorized-summary"), false);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}

@@ -1,3 +1,4 @@
+import { reuseFor, type ReusePolicy } from "./knowledge_reuse.ts";
 import type { Transport } from "./acp.ts";
 import {
   recordBaseline,
@@ -20,6 +21,7 @@ interface Assignment {
   actor: number;
   head: string | null;
   decisionId: number | null;
+  reuseDigest?: string;
 }
 interface Request extends Assignment {
   run: string;
@@ -57,6 +59,7 @@ export interface RoleDriver {
   report: string;
   checkpoint: string;
   handoff?: WorkspaceHandoff;
+  reuse?: ReusePolicy;
   signal: AbortSignal;
   // Bounds the whole flow, including providers that ignore cancellation.
   timeoutMs?: number;
@@ -81,7 +84,8 @@ function matches(
   expected: Request,
   proof: RoleEvidence | null,
 ): proof is RoleEvidence {
-  return !!proof && proof.run === expected.run &&
+  return !!proof && proof.reuseDigest === expected.reuseDigest &&
+    proof.run === expected.run &&
     proof.issue === expected.issue && proof.attempt === expected.attempt &&
     proof.role === expected.role && proof.session === expected.session &&
     proof.actor === expected.actor && proof.head === expected.head &&
@@ -117,7 +121,8 @@ export async function runRoleFlow(
 ): Promise<FlowState> {
   const job = { ...claim }, generation = key(job);
   const { issue, attempt } = job;
-  const { cwd, handoff } = driver;
+  const { cwd, handoff, reuse } = driver;
+  let selectedNote: ReturnType<typeof reuseFor> = null;
   let report = driver.report;
   // Never discard a prior reviewed checkpoint if preparation or restore fails.
   let checkpoint = job.checkpoint?.startsWith("checkpoint/")
@@ -192,6 +197,13 @@ export async function runRoleFlow(
         (role === "verify" || role === "review") &&
         (!head || q.roles.authored(actors[role], head))
       ) return hold("independent checker required");
+      if (role === "investigate" && reuse) {
+        selectedNote = reuseFor(q, job, actors.investigate, reuse);
+        if (!selectedNote) {
+          return hold("knowledge authorization unavailable", "interrupted");
+        }
+      }
+      const context = role === "investigate" ? selectedNote : null;
       const assignment: Assignment = Object.freeze({
         issue,
         attempt,
@@ -199,8 +211,9 @@ export async function runRoleFlow(
         actor: actors[role],
         head,
         decisionId: decision?.id ?? null,
+        ...(context ? { reuseDigest: context.reference.digest } : {}),
       });
-      const guard = () => {
+      const guard = (reportingConflict = false) => {
         if (performance.now() >= expiresAt || !worker.remainingMs(generation)) {
           deadline.abort();
         }
@@ -220,6 +233,14 @@ export async function runRoleFlow(
           throw Error("Decision expired");
         }
         signal.throwIfAborted();
+        if (
+          !reportingConflict && reuse && selectedNote &&
+          reuseFor(q, job, actors.investigate, reuse)?.reference.digest !==
+            selectedNote.reference.digest
+        ) {
+          hold("knowledge authorization changed", "interrupted");
+          throw Error("Source changed");
+        }
         if (!active()) throw Error("Inactive generation");
       };
       if (role === "triage" && handoff) {
@@ -232,8 +253,13 @@ export async function runRoleFlow(
         if (priorWork) report = JSON.stringify({ report, priorWork });
       }
       const task = {
+        singleUse: !!context,
         report,
-        criteria: JSON.stringify({ criteria, selected }),
+        criteria: JSON.stringify({
+          criteria,
+          selected,
+          approvedKnowledge: context?.context,
+        }),
         diff,
         evidence,
       };
@@ -259,7 +285,9 @@ export async function runRoleFlow(
         driver.inspect(request, signal),
         cancelled.promise,
       ]);
-      guard();
+      // A contradiction may itself have superseded the grant. Only allow
+      // recording that hold here, never another prompt or a successful result.
+      guard(proof?.outcome === "conflict");
       if (!matches(request, proof)) return hold("role evidence unconfirmed");
       const stamp = {
         role,
@@ -270,7 +298,11 @@ export async function runRoleFlow(
         receipt: proof.receipt,
       };
       if (proof.outcome === "conflict") {
-        if (!q.roles.record(job, run, stamp)) {
+        if (
+          (selectedNote &&
+            proof.pair.approved !== selectedNote.reference.note) ||
+          !q.roles.record(job, run, { ...stamp, reuse: context?.reference })
+        ) {
           return hold("invalid conflict receipt");
         }
         const result = holdForConflict(q, worker, job, proof.pair, checkpoint);
@@ -301,6 +333,7 @@ export async function runRoleFlow(
             !text(proof.implementation) ||
             !q.roles.record(job, run, {
               ...stamp,
+              reuse: context?.reference,
               specification: proof.specification,
               implementation: proof.implementation,
             }) || !recordBaseline(q, job, proof.baseline)
