@@ -1,3 +1,4 @@
+import { exerciseSweep, pageLost } from "./testing/sweep_recovery.ts";
 import { snapshotDigest } from "./snapshot.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
@@ -24,6 +25,7 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "sweep") return await exerciseSweep(local + "-sweep", true);
   if (step === "reply") {
     return await exerciseReply(local + "-discord", remote + "-discord", true);
   }
@@ -112,6 +114,8 @@ async function exercise() {
     );
   };
   try {
+    await run("sweep", pageLost);
+    await exerciseSweep(local + "-sweep", false);
     const live = new Queue(local + "-live"), host = new MockGVisor();
     const owner = new Supervisor(live, host);
     const stop = new AbortController();
@@ -241,6 +245,7 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-sweep");
     removeExercise(local + "-live");
     removeExercise(local + "-discord");
     removeExercise(remote + "-discord");
@@ -248,7 +253,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: manager crash after creation, live cross-process stop during stalled observation, Discord reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, Discord reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
