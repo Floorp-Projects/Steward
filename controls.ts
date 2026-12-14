@@ -201,6 +201,7 @@ function trackingLinks(
 }
 
 type Page = {
+  failureReview?: import("./failure_review.ts").FailureReview;
   historyBefore?: number;
   auditBefore?: number;
   period?: { start: Date; until: Date; current: string };
@@ -280,6 +281,10 @@ function readSnapshot(
   const published = tracking === false ? undefined : publications(q);
   const jobs = q.dashboardJobs().map((job) => ({
     ...job,
+    change: page?.failureReview && user.grants.includes("decision") &&
+        (job.hold === "limit" || job.hold === "unchanged")
+      ? q.failureReviews.preview(job.issue, page.failureReview)
+      : undefined,
     question: page && job.hold === "spec" && user.grants.includes("view") &&
         user.grants.includes("decision")
       ? q.roles.pendingChoice(job.issue)

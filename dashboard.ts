@@ -35,6 +35,19 @@ function outcomeCommand(text: string) {
     outcome: m[3] as OutcomeDecision["outcome"],
   };
 }
+function retryCommand(text: string) {
+  const match =
+    /^\/retry #([1-9]\d*) ([a-f0-9]{64}) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u.exec(
+      text,
+    );
+  if (!match || !match[3].trim() || match[3].includes("\uFFFD")) return null;
+  return {
+    action: "decision" as const,
+    issue: +match[1],
+    retry: match[2],
+    reason: match[3].trim(),
+  };
+}
 function choiceCommand(text: string) {
   const m =
     /^\/choose #([1-9]\d*) (\d+(?:\/\d+){4}) (0|[1-9]\d*) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
@@ -69,6 +82,7 @@ function observation(req: Request) {
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Options = {
+  failureReview?: import("./failure_review.ts").FailureReview;
   origin: string;
   queue: Queue;
   worker: Worker;
@@ -83,7 +97,16 @@ type Options = {
   demo?: boolean;
 };
 export function dashboardApi(
-  { origin, queue, worker, identify, sample, tracking, demo = false }: Options,
+  {
+    origin,
+    queue,
+    worker,
+    identify,
+    sample,
+    tracking,
+    failureReview,
+    demo = false,
+  }: Options,
 ) {
   if (
     new URL(origin).origin !== origin ||
@@ -128,7 +151,8 @@ export function dashboardApi(
       const bytes = await readBoundedBody(req, 256, 3000, /^text\/plain$/);
       if (typeof bytes === "number") return fail(bytes);
       const text = new TextDecoder().decode(bytes);
-      command = choiceCommand(text) ?? outcomeCommand(text) ?? parse(text);
+      command = retryCommand(text) ?? choiceCommand(text) ??
+        outcomeCommand(text) ?? parse(text);
       if (!command || command.action === "view") return fail(403);
       if (
         "issue" in command &&
@@ -174,7 +198,7 @@ export function dashboardApi(
         ? {
           id,
           intent: JSON.stringify([
-            "choice" in command
+            "choice" in command || "retry" in command
               ? {
                 ...command,
                 reason: createHash("sha256").update(command.reason).digest(
@@ -187,7 +211,8 @@ export function dashboardApi(
         }
         : undefined;
       if (
-        command && ("eventId" in command || "choice" in command) &&
+        command &&
+        ("eventId" in command || "choice" in command || "retry" in command) &&
         (!request || revision === undefined)
       ) return fail(428);
       if (!user.grants.includes("view")) {
@@ -201,7 +226,17 @@ export function dashboardApi(
         return fail(403);
       }
       const applied = command &&
-        ("choice" in command
+        ("retry" in command
+          ? queue.failureReviews.decide(
+            user,
+            demo ? undefined : failureReview,
+            command.issue,
+            revision!,
+            command.retry,
+            command.reason,
+            request!,
+          )
+          : "choice" in command
           ? queue.roles.decide(
             user,
             {
@@ -247,7 +282,12 @@ export function dashboardApi(
           queue,
           user,
           sample?.(),
-          { historyBefore, auditBefore, period },
+          {
+            historyBefore,
+            auditBefore,
+            period,
+            failureReview: demo ? undefined : failureReview,
+          },
           references,
         ),
         demo,

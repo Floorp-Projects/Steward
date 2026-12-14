@@ -1,6 +1,7 @@
 import { ContractObservations } from "./contract_quota.ts";
 import { AgingAlerts } from "./aging_alerts.ts";
 import { JiraWorkflowStore } from "./jira_workflow_store.ts";
+import { FailureReviews } from "./failure_review.ts";
 import { Outbox, type Target } from "./outbox.ts";
 import { RoleLedger } from "./role_ledger.ts";
 import { OutcomeLedger } from "./outcome_metrics.ts";
@@ -84,6 +85,7 @@ export function parseIssue(payload: unknown) {
 export class Queue {
   private db: DatabaseSync;
   readonly outbox: Outbox;
+  readonly failureReviews: FailureReviews;
   readonly jira: JiraWorkflowStore;
   readonly github: GitHubIntake;
   readonly roles: RoleLedger;
@@ -163,6 +165,7 @@ export class Queue {
       }
     });
     this.outbox = new Outbox(this.db);
+    this.failureReviews = new FailureReviews(this, this.db);
     this.jira = new JiraWorkflowStore(this.db);
     // Earlier versions retained pending drafts after failed checks or merge.
     // Preserve uncertain attempts for lookup and leave suspended QA alone.

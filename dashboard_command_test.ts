@@ -440,3 +440,127 @@ Deno.test("月次指標の分類は権限・対象・前回の判定・操作 ID
     q.close();
   }
 });
+Deno.test("失敗保留は独立した変更証拠、直近の案件と運転の版、権限、理由が揃った時だけ解除", async () =>
+  await shared(async (path) => {
+    const q = new Queue(path, 1);
+    try {
+      q.receive(opened(1));
+      q.release(q.claim()!, "fixture", {
+        stage: "failed",
+        reason: "private_failure",
+      });
+      const revision = q.revision(1);
+      const entry = {
+        authority: "fixture",
+        record: 15,
+        issue: 1,
+        revision,
+        attempt: 1,
+        hold: "limit" as const,
+        kind: "environment" as const,
+        summary: "検証環境を更新",
+        before: "sha256:" + "a".repeat(64),
+        after: "sha256:" + "b".repeat(64),
+        expires: Date.now() + 60000,
+      };
+      let current: import("./failure_review.ts").ChangeEvidence | null = entry;
+      let user: Principal = { id: "reviewer", grants: ["view", "decision"] };
+      const api = dashboardApi({
+        origin,
+        queue: q,
+        worker: new Worker(q, new MockGVisor()),
+        identify: () => user,
+        failureReview: { authority: "fixture", read: () => current },
+      });
+      const pending = async () => {
+        const json = await (await api(request())).json();
+        check(
+          !JSON.stringify(json).includes("private_failure") &&
+            !JSON.stringify(json).includes("sha256:"),
+        );
+        return json.jobs[0].change;
+      };
+      for (
+        const invalid of [
+          null,
+          { ...entry, authority: "other" },
+          { ...entry, after: entry.before },
+          { ...entry, expires: 0 },
+          { ...entry, attempt: 2 },
+          { ...entry, revision: 0 },
+          { ...entry, issue: 2 },
+          { ...entry, hold: "unchanged" as const },
+        ]
+      ) {
+        current = invalid;
+        check(!await pending());
+      }
+      current = entry;
+      const cmd = async () =>
+        "/retry #1 " + (await pending()).source + " 環境変更を確認";
+      const first = await cmd();
+      user = { id: "reviewer", grants: ["view"] };
+      check(!await pending());
+      check(
+        (await api(request(crypto.randomUUID(), first, revision))).status ===
+          403,
+      );
+      user = { id: "reviewer", grants: ["view", "decision"] };
+      check((await api(request(undefined, first, revision))).status === 428);
+      current = { ...entry, after: "sha256:" + "c".repeat(64) };
+      check(
+        (await api(request(crypto.randomUUID(), first, revision))).status ===
+          409,
+      );
+      const stale = await cmd();
+      q.requestMode("emergency");
+      q.requestMode("running");
+      check(
+        (await api(request(crypto.randomUUID(), stale, revision))).status ===
+          409,
+      );
+      check(q.get(1)?.hold === "limit");
+      const last = await cmd(), id = crypto.randomUUID();
+      const previous = current;
+      current = { ...entry, expires: 0 };
+      check(
+        (await api(request(crypto.randomUUID(), last, revision))).status ===
+          409,
+      );
+      current = previous;
+      const reply = await api(request(id, last, revision));
+      check(
+        reply.status === 200 &&
+          !JSON.stringify(await reply.json()).includes("環境変更を確認"),
+      );
+      check(q.get(1)?.stage === "queued" && q.get(1)?.failures === 0);
+      check((await api(request(id, last, revision))).status === 200);
+      check(
+        (await api(request(crypto.randomUUID(), last, revision))).status ===
+          409,
+      );
+      check(q.history().filter((row) => row.event === "resumed").length === 1);
+      check(!JSON.stringify(q.outbox.pending()).includes("環境変更を確認"));
+      const peer = new Queue(path, 1);
+      try {
+        const saved = peer.failureReviews.record(1, revision);
+        peer.release(peer.claim()!, "fixture", {
+          stage: "failed",
+          reason: "another",
+        });
+        check(peer.get(1)?.hold === "limit");
+        current = { ...entry, revision: peer.revision(1), attempt: 2 };
+        check(!await pending());
+        current = { ...current, record: 16 };
+        check(!!await pending());
+        check(
+          saved?.actor === "reviewer" && saved.reason === "環境変更を確認" &&
+            saved.record === 15,
+        );
+      } finally {
+        peer.close();
+      }
+    } finally {
+      q.close();
+    }
+  }));
