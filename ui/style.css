@@ -242,6 +242,12 @@ h2 {
 .monitor-report time {
   font-variant-numeric: tabular-nums;
 }
+.monitor-report li p.attention {
+  margin-block: 8px;
+  padding: 6px 9px;
+  line-height: 1.6;
+  border-radius: 4px;
+}
 .flow p,
 .services p {
   margin-top: 10px;

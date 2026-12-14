@@ -108,6 +108,8 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 {r.key === "discordInbox" && r.result === "unconfirmed" && (
                   <p className="attention">
                     指示を再送せず、現在の運転状態と操作履歴を照合してください。
+                    <br />
+                    返信は元投稿と送信予約も確認してください。
                   </p>
                 )}
                 {r.key === "discordThreads" && r.result === "unconfirmed" && (

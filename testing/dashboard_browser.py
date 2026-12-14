@@ -8,7 +8,7 @@ import subprocess
 from playwright.sync_api import expect, sync_playwright
 
 
-def exercise(browser, base, width):
+def exercise(browser, base, width, screenshots=None):
     context = browser.new_context(
         locale="ja-JP",
         timezone_id="Asia/Tokyo",
@@ -103,7 +103,11 @@ def exercise(browser, base, width):
             expect(item.locator("time")).to_have_count(2)
         expect(monitors.get_by_role("listitem").filter(has_text="正式 QA")).to_contain_text("記録なし")
         expect(monitors.get_by_text(re.compile("指示を再送せず"))).to_be_visible()
+        expect(monitors.get_by_text(re.compile("返信は元投稿と送信予約"))).to_be_visible()
         assert monitors.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            item = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳")
+            item.screenshot(path=screenshots / f"Steward-Discord-Inbox-{width}.png")
         toggle.press("Space")
         expect(monitors.locator("ul")).not_to_be_visible()
         expect(page.get_by_text("クローズ受領待ち", exact=True)).to_be_visible()
@@ -394,7 +398,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="Build root containing ui/dist")
-    root = parser.parse_args().root.resolve()
+    parser.add_argument("--screenshots", type=Path, help="Save synthetic inbox monitor views")
+    args = parser.parse_args()
+    root = args.root.resolve()
     assert (root / "ui/dist/index.html").is_file()
     fixture = Path(__file__).with_name("dashboard_fixture.ts").resolve()
     command = ["deno", "run", "--cached-only", "--no-prompt", "--allow-net=127.0.0.1",
@@ -408,7 +414,7 @@ def main():
                 "--disable-background-networking", "--no-first-run", "--disable-sync",
             ])
             for width in (320, 390, 1366):
-                exercise(browser, base, width)
+                exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
             exercise_retirement(browser, root, command)
             browser.close()
