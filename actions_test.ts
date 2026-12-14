@@ -329,3 +329,131 @@ Deno.test("ハッシュ実測中の再実行・追コミットでは旧結果を
     }
   }
 });
+const edit = {
+  issue: 1,
+  delivery: "edit",
+  action: "edited",
+  state: "open",
+  assigned: false,
+  updatedAt: "2026-12-01T12:00:00Z",
+} as const;
+
+Deno.test("GitHub 編集の確認中も変更要求・head・QA・必須 CI の更新は失効させない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  for (const change of ["review", "head", "expect", "check"]) {
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    try {
+      q.receive(opened(1));
+      q.release(q.claim()!, "branch", { stage: "qa", sha: plan.sha });
+      eq(schedule(q, 1, { ...plan, checkRuns }), true);
+      const success = { ...report, checks: [build, test] };
+      eq(assess(q, 1, success), "review");
+      const notice = () =>
+        q.outbox.pending().some((o) =>
+          o.target === "discord" && o.event === "result" &&
+          JSON.parse(o.payload).job.stage === "review"
+        );
+      eq(notice(), true);
+      eq(q.github.observe(edit), true);
+      const count = q.outbox.pending().length;
+      const sha = "e".repeat(40);
+      const update = () => {
+        switch (change) {
+          case "review":
+            return q.reviewChange(1, 1, plan.sha, "changes-requested", 42);
+          case "head":
+            return q.changeHead(1, plan.sha, sha);
+          case "expect":
+            return schedule(q, 1, { ...plan, checkRuns, attempt: 2 });
+          default:
+            return rescheduleCheck(q, 1, identity, "build", {
+              runId: 101,
+              attempt: 3,
+            });
+        }
+      };
+      eq(update(), true);
+      eq(update(), false);
+      eq(q.get(1)?.hold, "github-check");
+      eq(q.claim(), null);
+      eq(q.finish(1, plan.sha), false);
+      eq(q.outbox.pending().length < count, true);
+      eq(notice(), false);
+      q.close();
+      q = new Queue(path);
+      eq(
+        q.github.confirm(1, 1, "normal", { ...edit, author: "User" }),
+        change === "review" ? "queued" : "held",
+      );
+      eq(q.get(1)?.stage, change === "review" ? "queued" : "qa");
+      eq(q.get(1)?.sha, change === "head" ? sha : plan.sha);
+      eq(
+        q.get(1)?.expected,
+        change === "expect" ? "10/2" : change === "check" ? "10/1" : null,
+      );
+      eq(assess(q, 1, success), change === "check" ? "qa" : "ignored");
+      eq(q.finish(1, plan.sha), false);
+      eq(notice(), false);
+      if (change === "check") {
+        eq(
+          assess(q, 1, { ...report, checks: [{ ...build, attempt: 3 }, test] }),
+          "review",
+        );
+      }
+    } finally {
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});
+
+Deno.test("同じ SHA の再着手と再起動を挟んでも QA・必須 CI を古い試行へ戻さない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    q.receive(opened(1));
+    const send = () =>
+      q.release(q.claim()!, "branch", { stage: "qa", sha: plan.sha });
+    send();
+    eq(schedule(q, 1, { ...plan, attempt: 2, checkRuns }), true);
+    eq(
+      assess(q, 1, {
+        ...report,
+        attempt: 2,
+        checks: [build, test],
+        artifacts: [{ ...win, attempt: 2, status: "failed" }],
+      }),
+      "queued",
+    );
+    send();
+    q.close();
+    q = new Queue(path);
+    eq(schedule(q, 1, { ...plan, checkRuns }), false);
+    eq(schedule(q, 1, { ...plan, runId: 9, attempt: 4, checkRuns }), false);
+    eq(schedule(q, 1, { ...plan, attempt: 3 }), false);
+    eq(
+      schedule(q, 1, {
+        ...plan,
+        attempt: 3,
+        checkRuns: { ...checkRuns, build: { runId: 101, attempt: 1 } },
+      }),
+      false,
+    );
+    eq(q.get(1)?.expected, null);
+    eq(schedule(q, 1, { ...plan, attempt: 3, checkRuns }), true);
+    eq(
+      assess(q, 1, {
+        ...report,
+        attempt: 3,
+        checks: [build, test],
+        artifacts: report.artifacts.map((a) => ({ ...a, attempt: 3 })),
+      }),
+      "review",
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

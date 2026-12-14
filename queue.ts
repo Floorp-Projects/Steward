@@ -567,6 +567,42 @@ export class Queue {
       return true;
     });
   }
+  // An edit freezes publication and completion. Trusted invalidations must still
+  // update the suspended state that GitHubIntake will restore on confirmation.
+  private reviewState(issue: number) {
+    const job = this.get(issue);
+    if (!job) return;
+    if (
+      job.hold === "github-check" && job.stage === "blocked" &&
+      this.github.get(issue)
+    ) {
+      const saved = this.db.prepare(
+        "SELECT stage,expected FROM github_waits WHERE issue=? AND stage IN ('qa','review')",
+      ).get(issue);
+      if (saved) return { job, suspended: true, expected: saved.expected };
+    }
+    if (!job.hold && (job.stage === "qa" || job.stage === "review")) {
+      return { job, suspended: false, expected: job.expected };
+    }
+  }
+  private reviseQA(
+    issue: number,
+    suspended: boolean,
+    sha: string,
+    run: string | null,
+    event: "expect" | "head" | "check-rerun",
+    detail: string,
+  ) {
+    if (event === "head") this.outbox.withdrawWork(issue);
+    this.db.prepare("UPDATE jobs SET sha=? WHERE issue=?").run(sha, issue);
+    const table = suspended ? "github_waits" : "jobs";
+    this.db.prepare(
+      `UPDATE ${table} SET expected=?,stage='qa',reason=NULL WHERE issue=?`,
+    ).run(run, issue);
+    if (!suspended) return this.log(issue, event, detail);
+    this.outbox.withdrawReview(issue);
+    this.recordHistory(issue, event, detail);
+  }
   private requeueReview(
     issue: number,
     event: "review-change" | "reinvestigate",
@@ -586,22 +622,24 @@ export class Queue {
     eventId: number,
   ) {
     return this.tx(() => {
-      const job = this.get(issue);
-      if (
-        !job || job.hold || job.sha !== sha || job.attempt !== attempt ||
-        !["qa", "review"].includes(job.stage)
-      ) return false;
+      const state = this.reviewState(issue);
+      if (!state || state.job.sha !== sha || state.job.attempt !== attempt) {
+        return false;
+      }
       if (
         !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
           issue,
           "github/review/" + eventId,
         ).changes
       ) return false;
-      this.requeueReview(
-        issue,
-        "review-change",
-        JSON.stringify({ attempt, sha, reason, eventId }),
-      );
+      const detail = JSON.stringify({ attempt, sha, reason, eventId });
+      if (state.suspended) {
+        // No saved review means a normal unassigned issue returns to the queue.
+        this.db.prepare("DELETE FROM github_waits WHERE issue=?").run(issue);
+        this.outbox.withdrawReview(issue);
+        this.outbox.withdrawWork(issue);
+        this.recordHistory(issue, "review-change", detail);
+      } else this.requeueReview(issue, "review-change", detail);
       return true;
     });
   }
@@ -947,13 +985,9 @@ export class Queue {
   changeHead(issue: number, previous: string, sha: string) {
     if (!/^[a-f0-9]{40}$/.test(sha) || sha === previous) return false;
     return this.tx(() => {
-      if (
-        !this.db.prepare(
-          "UPDATE jobs SET stage='qa',expected=NULL,reason=NULL,sha=? WHERE issue=? AND sha=? AND stage IN ('qa','review')",
-        ).run(sha, issue, previous).changes
-      ) return false;
-      this.outbox.withdrawWork(issue);
-      this.log(issue, "head", sha);
+      const state = this.reviewState(issue);
+      if (!state || state.job.sha !== previous) return false;
+      this.reviseQA(issue, state.suspended, sha, null, "head", sha);
       return true;
     });
   }
@@ -968,20 +1002,33 @@ export class Queue {
     issue: number,
     sha: string,
     run: string,
-    plan?: { runId: number; attempt: number },
+    plan?: import("./actions.ts").Plan,
   ) {
     if (!run.trim()) return false;
     return this.tx(() => {
-      const j = this.get(issue);
-      if (!j || j.sha !== sha || (j.stage !== "qa" && j.stage !== "review")) {
-        return false;
+      const state = this.reviewState(issue);
+      if (!state || state.job.sha !== sha) return false;
+      // Keep the ordering evidence even after failure, a new attempt, a head
+      // change back to this SHA, or a restart with jobs.expected cleared.
+      for (
+        const row of this.db.prepare(
+          "SELECT plan FROM plans WHERE issue=? AND json_extract(plan,'$.sha')=?",
+        ).iterate(issue, sha)
+      ) {
+        const old = JSON.parse(String(row.plan)) as import("./actions.ts").Plan;
+        if (
+          !plan || old.runId > plan.runId ||
+          (old.runId === plan.runId && old.attempt >= plan.attempt)
+        ) return false;
+        for (const name of plan.required) {
+          const prior = old.checkRuns?.[name];
+          const pin = plan.checkRuns?.[name];
+          if (
+            prior && (!pin || prior.runId > pin.runId ||
+              (prior.runId === pin.runId && prior.attempt > pin.attempt))
+          ) return false;
+        }
       }
-      const old = j.expected && this.plan(issue, j.expected);
-      if (
-        plan && old &&
-        (old.runId > plan.runId ||
-          (old.runId === plan.runId && old.attempt >= plan.attempt))
-      ) return false;
       if (
         !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
           issue,
@@ -995,11 +1042,14 @@ export class Queue {
           JSON.stringify(plan),
         );
       }
-      this.db.prepare(
-        "UPDATE jobs SET expected=?,stage='qa',reason=NULL WHERE issue=?",
-      )
-        .run(run, issue);
-      this.log(issue, "expect", JSON.stringify({ sha, run }));
+      this.reviseQA(
+        issue,
+        state.suspended,
+        sha,
+        run,
+        "expect",
+        JSON.stringify({ sha, run }),
+      );
       return true;
     });
   }
@@ -1013,11 +1063,10 @@ export class Queue {
     next: { runId: number; attempt: number },
   ) {
     return this.tx(() => {
-      const job = this.get(issue);
-      if (
-        !job || job.expected !== run || job.sha !== sha ||
-        !["qa", "review"].includes(job.stage)
-      ) return false;
+      const state = this.reviewState(issue);
+      if (!state || state.expected !== run || state.job.sha !== sha) {
+        return false;
+      }
       const plan = this.plan(issue, run);
       const current = plan?.checkRuns?.[name];
       if (
@@ -1033,10 +1082,11 @@ export class Queue {
       plan.checkRuns[name] = check;
       this.db.prepare("UPDATE plans SET plan=? WHERE issue=? AND run=?")
         .run(JSON.stringify(plan), issue, run);
-      this.db.prepare("UPDATE jobs SET stage='qa',reason=NULL WHERE issue=?")
-        .run(issue);
-      this.log(
+      this.reviseQA(
         issue,
+        state.suspended,
+        sha,
+        run,
         "check-rerun",
         JSON.stringify({ sha, run, name, prior: current, next: check }),
       );
