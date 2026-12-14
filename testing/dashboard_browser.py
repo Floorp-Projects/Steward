@@ -19,6 +19,7 @@ def exercise(browser, base, width, screenshots=None):
     missing_month = width == 320
     missing_decisions = width == 390
     missing_classify = width == 1366
+    capacity = None
 
     def dispatch(route):
         nonlocal missing_month, missing_decisions, missing_classify
@@ -36,6 +37,8 @@ def exercise(browser, base, width, screenshots=None):
             return route.abort()
         if req.url == base + "/api" and req.method == "POST" and faults:
             return faults.pop(0)(route)
+        if capacity and req.url == base + "/api" and req.method == "GET":
+            return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity})
         return route.continue_()
 
     context.route("**/*", dispatch)
@@ -124,6 +127,25 @@ def exercise(browser, base, width, screenshots=None):
             storage.screenshot(path=screenshots / f"Steward-Archive-{width}.png")
             item = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳")
             item.screenshot(path=screenshots / f"Steward-Discord-Inbox-{width}.png")
+        capacity = "capacityFull"
+        refresh.click()
+        expect(toggle).to_contain_text("QA 保管先 · 保存余力なし")
+        expect(storage).to_contain_text("既存の原本を残したまま")
+        expect(storage).not_to_contain_text("保管上限とディスクの空き")
+        assert storage.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            storage.screenshot(path=screenshots / f"Steward-Archive-Full-{width}.png")
+        capacity = "capacityOk"
+        refresh.click()
+        expect(storage).to_contain_text("残量に余裕あり")
+        expect(storage).not_to_contain_text("保留分を再取得")
+        expect(toggle).not_to_contain_text("QA 保管先")
+        expect(toggle).to_contain_text("要確認 4 件")
+        expect(toggle).to_contain_text("Discord 受信結果が未確認")
+        capacity = "capacityLow"
+        refresh.click()
+        expect(toggle).to_contain_text("QA 保管先 · 残量わずか")
+        capacity = None
         toggle.press("Space")
         expect(monitors.locator("ul")).not_to_be_visible()
         expect(page.get_by_text("クローズ受領待ち", exact=True)).to_be_visible()

@@ -457,6 +457,17 @@ Deno.serve({
   const u = new URL(req.url);
   if (u.origin !== local) return new Response(null, { status: 400 });
   const headers = new Headers(req.headers);
+  // Test-only measurements let the same browser session observe recovery.
+  const sample = headers.get("X-Fixture-Archive");
+  if (
+    req.method === "GET" && u.pathname === "/api" &&
+    (sample === "capacityFull" || sample === "capacityOk" ||
+      sample === "capacityLow")
+  ) {
+    const cycle = queue.observations.begin("archive", 3600000, Date.now());
+    queue.observations.finish(cycle, sample);
+  }
+  headers.delete("X-Fixture-Archive");
   if (req.method === "POST") {
     if (headers.get("Origin") !== local) {
       return new Response(null, { status: 403 });
