@@ -1,0 +1,168 @@
+import { Queue } from "./queue.ts";
+import { opened } from "./demo.ts";
+import { MockServices } from "./outbox.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+import { control } from "./controls.ts";
+
+// An optional process-boundary exercise. Only the child we start exits early.
+// Its queue and synthetic receiver use separate, disposable SQLite databases.
+const lost = 73;
+const stopped = 74;
+function check(value: unknown, message: string): asserts value {
+  if (!value) throw Error(message);
+}
+function paths(id: string) {
+  if (!/^[a-f\d-]{36}$/.test(id)) throw Error("Invalid exercise ID");
+  const prefix = ".test/process-" + id;
+  return [prefix + "-queue.sqlite", prefix + "-remote.sqlite"] as const;
+}
+function child(step: string, id: string) {
+  const [local, remote] = paths(id);
+  const q = new Queue(local);
+  if (step === "delivery") {
+    const receiver = new MockServices(remote);
+    q.receive(opened(1));
+    q.outbox.drain({
+      lookup: () => {
+        throw Error("Unexpected lookup");
+      },
+      apply: (key, op) => {
+        receiver.apply(key, op);
+        // Simulate loss of the sender after the receiver has committed.
+        Deno.exit(lost);
+      },
+    });
+  }
+  if (step === "stop") {
+    const host = new MockGVisor();
+    const worker = new Worker(q, host);
+    q.receive(opened(2));
+    const job = worker.start();
+    check(job?.issue === 1, "Wrong claim");
+    host.confirm = false;
+    check(
+      control(q, worker, { id: "discord/synthetic", grants: ["emergency"] }, {
+        action: "emergency",
+      }, "stop-1"),
+      "Stop not accepted",
+    );
+    check(q.stopPlan(job), "Stop not saved");
+    Deno.exit(stopped);
+  }
+  throw Error("Child did not reach expected exit");
+}
+function removeExercise(path: string) {
+  try {
+    Deno.removeSync(path);
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+}
+async function exercise() {
+  Deno.mkdirSync(".test", { recursive: true });
+  const id = crypto.randomUUID();
+  const [local, remote] = paths(id);
+  const run = async (step: string, code: number) => {
+    const result = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "--no-prompt",
+        "--cached-only",
+        "--deny-net",
+        "--allow-read=./.test",
+        "--allow-write=./.test",
+        "recovery_smoke.ts",
+        step,
+        id,
+      ],
+      clearEnv: true,
+      env: { DENO_NO_UPDATE_CHECK: "1" },
+      stdin: "null",
+    }).output();
+    check(
+      result.code === code,
+      "Unexpected child exit for " + step + ": " + result.code,
+    );
+  };
+  try {
+    await run("delivery", lost);
+    const first = new Queue(local), receiver = new MockServices(remote);
+    try {
+      const pending = first.outbox.pending();
+      check(
+        pending.length === 3 && pending[0].uncertain,
+        "Missing uncertainty",
+      );
+      check(receiver.effects().length === 1, "Expected one remote commit");
+      let lookups = 0, writes = 0;
+      await first.outbox.drainAsync({
+        lookup(key, op) {
+          lookups++;
+          return Promise.resolve(receiver.lookup(key, op));
+        },
+        apply(key, op) {
+          writes++;
+          return Promise.resolve(receiver.apply(key, op));
+        },
+      });
+      check(
+        lookups === 1 && writes === 2 && receiver.effects().length === 3 &&
+          first.outbox.pending().length === 0,
+        "Duplicate or missing delivery",
+      );
+    } finally {
+      first.close();
+      receiver.close();
+    }
+    await run("stop", stopped);
+    const q = new Queue(local);
+    try {
+      check(
+        q.mode() === "emergency" && q.audits().at(-1)?.allowed === 1,
+        "Missing emergency audit",
+      );
+      const host = new MockGVisor(), worker = new Worker(q, host);
+      check(
+        !worker.recover() && q.claim() === null,
+        "Empty inventory falsely released the slot",
+      );
+      check(!q.requestMode("running"), "Resume without retirement");
+      // A simulated independent manager now confirms retirement of that same generation.
+      const id = "1/1";
+      host.retire = (generation) =>
+        generation === id
+          ? {
+            state: "retired",
+            generation,
+            outcome: "exited",
+            resourcesDeleted: true,
+            startFenced: true,
+          }
+          : { state: "unknown" };
+      check(
+        worker.recover() && q.get(1)?.hold === "interrupted",
+        "Recovery not bound to claim",
+      );
+      check(
+        q.requestMode("running") && worker.start()?.issue === 2,
+        "Did not resume on next issue",
+      );
+      check(
+        !q.requestMode("emergency", "stop-1"),
+        "Duplicate command replayed",
+      );
+    } finally {
+      q.close();
+    }
+  } finally {
+    removeExercise(local);
+    removeExercise(remote);
+  }
+  console.log(
+    "Process recovery OK: committed delivery reconciled once, emergency held until retirement",
+  );
+}
+if (import.meta.main) {
+  if (Deno.args.length === 2) child(Deno.args[0], Deno.args[1]);
+  else await exercise();
+}
