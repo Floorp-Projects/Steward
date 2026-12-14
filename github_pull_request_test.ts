@@ -4,7 +4,13 @@ import {
   submitProposal,
 } from "./case_record.ts";
 import { opened } from "./demo.ts";
-import { githubPullRequests, type Publication } from "./github_pull_request.ts";
+import {
+  type AtomicDraftUpdates,
+  githubPullRequests,
+  previewPublication,
+  type Publication,
+  type PublicationTarget,
+} from "./github_pull_request.ts";
 import { MockServices, NotSent, type Operation } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
@@ -38,7 +44,7 @@ const proposal = {
     decidedBy: "internal actor",
   }],
 };
-const publication: Publication = {
+const target: PublicationTarget = {
   repo: REPO,
   issue: 1,
   issueUpdatedAt: "2026-12-01T12:00:00Z",
@@ -66,6 +72,16 @@ const op: Operation = {
 const key = "Floorp/github/1/10";
 const api = "https://api.github.com/repos/" + REPO;
 
+async function approve(
+  operation: Operation,
+  input: PublicationTarget,
+): Promise<Publication> {
+  const reviewed = structuredClone(input);
+  const preview = await previewPublication(operation, reviewed);
+  return { ...reviewed, approvedDigest: preview.digest };
+}
+const publication = await approve(op, target);
+
 class GitHubFixture {
   calls: Request[] = [];
   writes: Record<string, unknown>[] = [];
@@ -80,6 +96,38 @@ class GitHubFixture {
   change: Record<string, unknown> = {};
   beforeRef = () => {};
   beforeRead = () => {};
+  beforeReplace = () => {};
+  replacements = 0;
+  atomic = false;
+  readonly updates: AtomicDraftUpdates = {
+    guarantee: "compare-and-swap",
+    replaceIfUnchanged: (expected, body, signal) => {
+      this.replacements++;
+      signal.throwIfAborted();
+      this.beforeReplace();
+      const current = this.pull();
+      if (
+        !this.saved || current.number !== expected.number ||
+        current.user.type !== "Bot" || current.user.id !== expected.botId ||
+        current.state !== expected.state || current.draft !== expected.draft ||
+        current.merged !== expected.merged ||
+        current.title !== expected.title ||
+        current.head.repo.full_name !== expected.repo ||
+        current.base.repo.full_name !== expected.repo ||
+        current.head.ref !== expected.head ||
+        current.base.ref !== expected.base ||
+        current.head.sha !== expected.sha || current.body !== expected.body
+      ) {
+        return Promise.resolve({ kind: "conflict" });
+      }
+      this.saved.body = body;
+      this.writes.push({ body });
+      if (this.lost) {
+        throw new NotSent("synthetic conditional update reply lost");
+      }
+      return Promise.resolve({ kind: "updated", pull: this.pull() });
+    },
+  };
   pull() {
     return {
       number: 19,
@@ -138,10 +186,6 @@ class GitHubFixture {
     this.writes.push(data);
     if (req.method === "POST" && req.url === api + "/pulls" && !this.saved) {
       this.saved = { title: data.title, body: data.body };
-    } else if (
-      req.method === "PATCH" && req.url === api + "/pulls/19" && this.saved
-    ) {
-      this.saved.body = data.body;
     } else return new Response(null, { status: 422 });
     if (this.lost) throw new NotSent("synthetic lost response");
     return Response.json(this.pull(), {
@@ -159,6 +203,7 @@ class GitHubFixture {
       botId: 8,
       reviewed: () => this.approved,
       canPublish: () => this.active,
+      updates: this.atomic ? this.updates : undefined,
     }, other);
   }
 }
@@ -174,6 +219,10 @@ Deno.test("調査記録から専用ブランチの draft PR を予約し、応�
     eq(recordBaseline(q, job, base), true);
     eq(recordProposal(q, job, proposal), true);
     eq(submitProposal(q, worker, job, "branch"), true);
+    const pending = q.outbox.pending().find((entry) =>
+      entry.target === "github"
+    )!;
+    remote.approved = await approve(pending, target);
     remote.lost = true;
     await q.outbox.drainAsync(remote.adapter(other));
     eq(remote.writes.length, 1);
@@ -230,7 +279,9 @@ Deno.test("調査記録から専用ブランチの draft PR を予約し、応�
 });
 
 Deno.test("次の修正は前回の受領と同一の PR だけを更新し、手動編集や別 PR を上書きしない", async () => {
-  const remote = new GitHubFixture(), adapter = remote.adapter();
+  const remote = new GitHubFixture();
+  remote.atomic = true;
+  const adapter = remote.adapter();
   const receipt = await adapter.apply(key, op);
   eq(JSON.parse(receipt).number, 19);
   eq(remote.calls.at(-1)?.url, api + "/pulls/19");
@@ -249,7 +300,7 @@ Deno.test("次の修正は前回の受領と同一の PR だけを更新し、�
   };
   const id = "Floorp/github/1/11";
   remote.current = next;
-  const updated = { ...publication, sha: next, previousReceipt: receipt };
+  const updated = { ...target, sha: next, previousReceipt: receipt };
   const original = remote.saved!.body;
   for (
     const previousReceipt of [
@@ -258,13 +309,13 @@ Deno.test("次の修正は前回の受領と同一の PR だけを更新し、�
       receipt,
     ]
   ) {
-    remote.approved = { ...updated, previousReceipt };
+    remote.approved = await approve(request, { ...updated, previousReceipt });
     if (previousReceipt === receipt) remote.saved!.body += "manual edit";
     await refused(() => adapter.apply(id, request));
     eq(remote.writes.length, 1);
   }
   remote.saved!.body = original;
-  remote.approved = updated;
+  remote.approved = await approve(request, updated);
   remote.beforeRef = () => {
     remote.saved!.body += "edit during preflight";
   };
@@ -277,7 +328,8 @@ Deno.test("次の修正は前回の受領と同一の PR だけを更新し、�
   eq(JSON.parse(newReceipt).sha, next);
   eq(Object.keys(remote.writes[1]).join(), "body");
   eq(remote.saved!.body.includes("再修正"), true);
-  eq(remote.calls.filter((r) => r.method === "PATCH").length, 1);
+  eq(remote.calls.filter((r) => r.method === "PATCH").length, 0);
+  eq(remote.replacements, 1);
   eq((await adapter.lookup(id, request)).kind, "confirmed");
   eq(remote.writes.length, 2);
 });
@@ -291,6 +343,138 @@ async function refused(run: () => string | Promise<string>) {
   }
   throw Error("Expected publication to be withheld");
 }
+
+Deno.test("公開前のプレビューと送信するタイトル・本文・リンクが一致し、未承認の差し替えは照合にも使わない", async () => {
+  const remote = new GitHubFixture(), adapter = remote.adapter();
+  const preview = await previewPublication(op, target);
+  eq(preview.digest, publication.approvedDigest);
+  eq(/^sha256:[0-9a-f]{64}$/.test(preview.digest), true);
+  eq(Object.isFrozen(preview) && Object.isFrozen(preview.links), true);
+  eq(preview.links.length, 4);
+  eq(preview.links.every((link) => preview.body.includes(link)), true);
+  eq(preview.body.includes("internal"), false);
+  const changed = {
+    ...op,
+    payload: JSON.stringify({
+      job: { sha },
+      summary: { ...base, ...proposal, fix: "未承認の変更" },
+    }),
+  };
+  eq(
+    (await previewPublication(changed, target)).digest === preview.digest,
+    false,
+  );
+  await refused(() => adapter.apply(key, changed));
+  eq((await adapter.lookup(key, changed)).kind, "unknown");
+  for (
+    const mismatched of [
+      target as Publication,
+      { ...publication, approvedDigest: "sha256:" + "0".repeat(64) },
+      { ...publication, publicLinks: undefined },
+      { ...publication, publicLinks: { ...target.publicLinks!, page: 27 } },
+      {
+        ...publication,
+        publicLinks: { ...target.publicLinks!, jira: "OTHER-8" },
+      },
+      { ...publication, base: "release" },
+      { ...publication, issueUpdatedAt: "2026-12-01T12:00:01Z" },
+      { ...publication, previousReceipt: "{}" },
+    ]
+  ) {
+    remote.approved = mismatched;
+    await refused(() => adapter.apply(key, op));
+    eq((await adapter.lookup(key, op)).kind, "unknown");
+  }
+  remote.approved = publication;
+  await refused(() => adapter.apply("Floorp/github/1/11", { ...op, id: 11 }));
+  eq(remote.calls.length, 0);
+  await adapter.apply(key, op);
+  eq(remote.writes.length, 1);
+  eq(remote.writes[0].title, preview.title);
+  eq(remote.writes[0].body, preview.body);
+});
+
+Deno.test("事前照合中に承認が取り消されたら送信しない", async () => {
+  const remote = new GitHubFixture(), adapter = remote.adapter();
+  remote.beforeRef = () => {
+    remote.approved = null;
+  };
+  await refused(() => adapter.apply(key, op));
+  eq(remote.writes.length, 0);
+});
+
+async function revision() {
+  const remote = new GitHubFixture();
+  const receipt = await remote.adapter().apply(key, op);
+  remote.current = "b".repeat(40);
+  const next = {
+    ...op,
+    id: 11,
+    payload: JSON.stringify({
+      job: { sha: remote.current },
+      summary: { ...base, ...proposal, fix: "再検証後の修正" },
+    }),
+  };
+  remote.approved = await approve(next, {
+    ...target,
+    sha: remote.current,
+    previousReceipt: receipt,
+  });
+  return { remote, next, id: "Floorp/github/1/11" };
+}
+
+Deno.test("既存 PR の条件付き更新を保証できない場合は通常の PATCH に切り替えない", async () => {
+  const { remote, next, id } = await revision();
+  const original = remote.saved!.body;
+  await refused(() => remote.adapter().apply(id, next));
+  eq(remote.replacements, 0);
+  remote.atomic = true;
+  remote.updates.replaceIfUnchanged = () =>
+    Promise.resolve({ kind: "unsupported" });
+  await refused(() => remote.adapter().apply(id, next));
+  eq(remote.writes.length, 1);
+  eq(remote.saved!.body, original);
+  eq(remote.calls.some((r) => r.method === "PATCH"), false);
+});
+
+for (const change of ["body", "title", "head", "draft"]) {
+  Deno.test(
+    "最終照合後から条件付き更新までの人手変更を保護 " + change,
+    async () => {
+      const { remote, next, id } = await revision();
+      const original = remote.saved!.body;
+      remote.atomic = true;
+      remote.beforeReplace = () => {
+        if (change === "body") remote.saved!.body = "manual";
+        if (change === "title") remote.saved!.title = "manual";
+        if (change === "head") remote.current = "c".repeat(40);
+        if (change === "draft") remote.change = { draft: false };
+      };
+      await refused(() => remote.adapter().apply(id, next));
+      eq(remote.replacements, 1);
+      eq(remote.writes.length, 1);
+      eq(remote.saved!.body, change === "body" ? "manual" : original);
+      eq(remote.calls.some((r) => r.method === "PATCH"), false);
+    },
+  );
+}
+
+Deno.test("条件付き更新の受領消失後は承認本文を読取照合し、再度更新しない", async () => {
+  const { remote, next, id } = await revision();
+  remote.atomic = true;
+  remote.lost = true;
+  const result = await Promise.resolve(remote.adapter().apply(id, next))
+    .catch((e: unknown) => e);
+  eq(result instanceof Error && !(result instanceof NotSent), true);
+  eq(remote.replacements, 1);
+  eq(remote.writes.length, 2);
+  remote.atomic = false;
+  remote.active = false;
+  const lookup = await remote.adapter().lookup(id, next);
+  eq(lookup.kind, "confirmed");
+  eq(remote.replacements, 1);
+  eq(remote.writes.length, 2);
+});
 
 Deno.test("未承認・担当済み・不一致のブランチ・GET 中の停止では書き込まない", async () => {
   const remote = new GitHubFixture(), adapter = remote.adapter();
@@ -323,7 +507,10 @@ Deno.test("未承認・担当済み・不一致のブランチ・GET 中の停�
     })
   );
   eq(remote.calls.length, 0);
-  remote.approved = { ...publication, issueUpdatedAt: "2026-11-01T12:00:00Z" };
+  remote.approved = await approve(op, {
+    ...target,
+    issueUpdatedAt: "2026-11-01T12:00:00Z",
+  });
   await refused(() => adapter.apply(key, op));
   remote.approved = publication;
   remote.assigned = true;
@@ -341,7 +528,7 @@ Deno.test("未承認・担当済み・不一致のブランチ・GET 中の停�
 
 Deno.test("作成直後の読み戻しで本文が変わった場合は、成功応答だけで受領を確定しない", async () => {
   const remote = new GitHubFixture(), adapter = remote.adapter();
-  remote.approved = { ...publication, publicLinks: undefined };
+  remote.approved = await approve(op, { ...target, publicLinks: undefined });
   remote.beforeRead = () => {
     remote.change = { body: "changed" };
   };

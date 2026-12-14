@@ -1,4 +1,5 @@
 import { readIssue } from "./github_reader.ts";
+import { timestamp } from "./github_intake.ts";
 import {
   type AsyncAdapter,
   type Lookup,
@@ -13,9 +14,7 @@ const web = "https://github.com/" + REPO;
 const owner = REPO.split("/")[0];
 const media = /^application\/(?:vnd\.github\+)?json(?:\s*;\s*charset=utf-8)?$/i;
 
-// The publication review is immutable per operation, including the previous
-// receipt. Retain it for read-only reconciliation after a withdrawal or restart.
-export type Publication = {
+export type PublicationTarget = {
   repo: typeof REPO;
   issue: number;
   issueUpdatedAt: string;
@@ -30,12 +29,44 @@ export type Publication = {
     page: number;
   };
 };
+// The reviewer signs off on the rendered preview. The trusted store must
+// retain this exact approval for reconciliation after withdrawal or restart.
+export type Publication = PublicationTarget & { approvedDigest: string };
+
+// A trusted provider must compare every field at the point of mutation,
+// including the original body, and change only the body of that draft.
+// A separate GET and ordinary REST PATCH do not implement this contract.
+export type AtomicDraftUpdates = {
+  guarantee: "compare-and-swap";
+  replaceIfUnchanged(
+    expected: Readonly<{
+      repo: typeof REPO;
+      number: number;
+      botId: number;
+      state: "open";
+      draft: true;
+      merged: false;
+      base: string;
+      head: string;
+      sha: string;
+      title: string;
+      body: string;
+    }>,
+    replacement: string,
+    signal: AbortSignal,
+  ): Promise<
+    | { kind: "updated"; pull: unknown }
+    // Both outcomes guarantee no write was issued or can subsequently commit.
+    | { kind: "conflict" | "unsupported" }
+  >;
+};
 type Options = {
   botId: number;
   request: (request: Request) => Promise<Response>;
   reviewed: (operationId: number) => Publication | null;
   // Check the live queue, ownership and withdrawal immediately before dispatch.
   canPublish: (op: Readonly<Operation>) => boolean;
+  updates?: AtomicDraftUpdates;
 };
 
 function requireMatch(value: unknown): asserts value {
@@ -61,10 +92,15 @@ function items(value: unknown) {
   requireMatch(Array.isArray(value) && value.length && value.length <= 64);
   return value.map((line, i) => (i + 1) + ". " + text(line)).join("\n");
 }
-function content(key: string, op: Operation, publication: Publication | null) {
+function content(
+  key: string,
+  op: Readonly<Operation>,
+  publication: PublicationTarget,
+) {
   const { issue, id } = op;
   requireMatch(
-    positive(issue) && positive(id) &&
+    op.target === "github" && op.event === "qa" &&
+      positive(issue) && positive(id) &&
       key === "Floorp/github/" + issue + "/" + id &&
       publication?.repo === REPO && publication.issue === issue,
   );
@@ -76,7 +112,9 @@ function content(key: string, op: Operation, publication: Publication | null) {
   const s = data.summary;
   record(s);
   requireMatch(
-    typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) &&
+    timestamp(issueUpdatedAt) &&
+      (previousReceipt === null || typeof previousReceipt === "string") &&
+      typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) &&
       data.job.sha === sha && typeof base === "string" &&
       /^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$/.test(base),
   );
@@ -128,62 +166,102 @@ function content(key: string, op: Operation, publication: Publication | null) {
     sha,
     title,
     body,
+    links: Object.freeze(links),
     previousReceipt,
   };
 }
 type Draft = ReturnType<typeof content>;
 
-async function json(
-  request: Options["request"],
-  path: string,
-  method: "GET" | "POST" | "PATCH" = "GET",
-  data?: object,
+async function fingerprint(draft: Draft) {
+  return "sha256:" + await digest(JSON.stringify([REPO, draft]));
+}
+
+// Render only. An operator must independently approve and retain this digest.
+export async function previewPublication(
+  op: Readonly<Operation>,
+  target: PublicationTarget,
 ) {
-  const url = api + path;
+  const draft = content("Floorp/github/" + op.issue + "/" + op.id, op, target);
+  return Object.freeze({
+    title: draft.title,
+    body: draft.body,
+    links: draft.links,
+    digest: await fingerprint(draft),
+  });
+}
+
+async function approvedDraft(
+  key: string,
+  op: Operation,
+  approval: Publication | null,
+) {
+  requireMatch(approval);
+  const { approvedDigest } = approval;
+  const draft = content(key, op, approval);
+  requireMatch(approvedDigest === await fingerprint(draft));
+  return { draft, approvedDigest };
+}
+
+async function bounded<T>(perform: (signal: AbortSignal) => Promise<T>) {
   const controller = new AbortController();
   const expired = Promise.withResolvers<never>();
   const timer = setTimeout(() => {
     controller.abort();
     expired.reject(Error("GitHub response timed out"));
   }, 10000);
-  let response: Response | undefined;
   try {
-    const headers = new Headers({
-      Accept: "application/vnd.github+json",
-      "User-Agent": "Floorp-Steward",
-    });
-    if (data) headers.set("Content-Type", "application/json");
-    const req = new Request(url, {
-      method,
-      headers,
-      body: data && JSON.stringify(data),
-      cache: "no-store",
-      credentials: "omit",
-      redirect: "error",
-      signal: controller.signal,
-    });
-    response = await Promise.race([request(req), expired.promise]);
-    requireMatch(
-      response.status === (method === "POST" ? 201 : 200) &&
-        !response.redirected && (!response.url || response.url === url) &&
-        !response.headers.has("link") && response.body &&
-        media.test(response.headers.get("content-type") ?? ""),
-    );
-    // Bound decoded bytes, including responses whose size is not announced.
-    const input = new Request(url, {
-      method: "POST",
-      body: response.body,
-      signal: controller.signal,
-    });
-    const bytes = await readBoundedBody(input, 2 ** 20, 10000, media);
-    requireMatch(typeof bytes !== "number");
-    return JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    ) as unknown;
+    return await Promise.race([perform(controller.signal), expired.promise]);
   } finally {
     clearTimeout(timer);
-    if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});
   }
+}
+
+async function json(
+  request: Options["request"],
+  path: string,
+  method: "GET" | "POST" = "GET",
+  data?: object,
+) {
+  const url = api + path;
+  return await bounded(async (signal) => {
+    let response: Response | undefined;
+    try {
+      const headers = new Headers({
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Floorp-Steward",
+      });
+      if (data) headers.set("Content-Type", "application/json");
+      const req = new Request(url, {
+        method,
+        headers,
+        body: data && JSON.stringify(data),
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        signal,
+      });
+      response = await request(req);
+      requireMatch(
+        response.status === (method === "POST" ? 201 : 200) &&
+          !response.redirected && (!response.url || response.url === url) &&
+          !response.headers.has("link") && response.body &&
+          media.test(response.headers.get("content-type") ?? ""),
+      );
+      // Bound decoded bytes, including responses whose size is not announced.
+      const input = new Request(url, {
+        method: "POST",
+        body: response.body,
+        signal,
+      });
+      const bytes = await readBoundedBody(input, 2 ** 20, 10000, media);
+      requireMatch(typeof bytes !== "number");
+      return JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      ) as unknown;
+    } finally {
+      if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});
+    }
+  });
 }
 
 function pull(data: unknown, draft: Draft, botId: number, number?: number) {
@@ -273,7 +351,7 @@ export function githubPullRequests(
   options: Options,
   other: AsyncAdapter,
 ): AsyncAdapter {
-  const { botId, request, reviewed, canPublish } = options;
+  const { botId, request, reviewed, canPublish, updates } = options;
   requireMatch(positive(botId) && typeof request === "function");
   const proposal = (op: Operation) =>
     op.target === "github" && op.event === "qa";
@@ -281,7 +359,7 @@ export function githubPullRequests(
     async lookup(key, op): Promise<Lookup> {
       if (!proposal(op)) return await other.lookup(key, op);
       try {
-        const draft = content(key, op, reviewed(op.id));
+        const { draft } = await approvedDraft(key, op, reviewed(op.id));
         const receipt = await match(draft, await find(request, draft, botId));
         if (receipt) return { kind: "confirmed", receipt };
       } catch {
@@ -289,16 +367,27 @@ export function githubPullRequests(
       }
       return { kind: "unknown" };
     },
-    async apply(key, op) {
-      if (!proposal(op)) return await other.apply(key, op);
+    async apply(key, input) {
+      if (!proposal(input)) return await other.apply(key, input);
+      const op = Object.freeze({ ...input });
       let dispatched = false;
-      const guarded = (req: Request) => {
-        requireMatch(canPublish(op) === true);
-        if (req.method !== "GET") dispatched = true;
-        return request(req);
-      };
       try {
-        const draft = content(key, op, reviewed(op.id));
+        const { draft, approvedDigest } = await approvedDraft(
+          key,
+          op,
+          reviewed(op.id),
+        );
+        const allow = () => {
+          requireMatch(
+            canPublish(op) === true &&
+              reviewed(op.id)?.approvedDigest === approvedDigest,
+          );
+        };
+        const guarded = (req: Request) => {
+          allow();
+          if (req.method !== "GET") dispatched = true;
+          return request(req);
+        };
         const issue = await readIssue(
           draft.issue,
           new AbortController().signal,
@@ -315,21 +404,53 @@ export function githubPullRequests(
           ref.ref === "refs/heads/" + draft.head &&
             ref.object.type === "commit" && ref.object.sha === draft.sha,
         );
-        // Read the PR as the final preflight. A change after this observation
-        // still needs service-side concurrency control for live deployment.
         const found = await find(guarded, draft, botId);
         const receipt = await match(draft, found);
         if (receipt) return receipt;
         const { title, body, head, base } = draft;
-        const result = found
-          ? await json(guarded, "/pulls/" + found.number, "PATCH", { body })
-          : await json(guarded, "/pulls", "POST", {
+        let result: unknown;
+        if (found) {
+          requireMatch(
+            updates?.guarantee === "compare-and-swap" &&
+              typeof updates.replaceIfUnchanged === "function",
+          );
+          const outcome = await bounded((signal) => {
+            allow();
+            dispatched = true;
+            return updates.replaceIfUnchanged(
+              Object.freeze(
+                {
+                  repo: REPO,
+                  number: found.number,
+                  botId,
+                  state: "open",
+                  draft: true,
+                  merged: false,
+                  base,
+                  head,
+                  sha: draft.sha,
+                  title,
+                  body: found.body,
+                } as const,
+              ),
+              body,
+              signal,
+            );
+          });
+          if (outcome.kind === "conflict" || outcome.kind === "unsupported") {
+            dispatched = false;
+          }
+          requireMatch(outcome.kind === "updated");
+          result = outcome.pull;
+        } else {
+          result = await json(guarded, "/pulls", "POST", {
             title,
             body,
             head,
             base,
             draft: true,
           });
+        }
         const saved = pull(result, draft, botId, found?.number);
         requireMatch(saved.body === body);
         const latest = pull(
