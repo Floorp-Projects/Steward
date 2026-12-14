@@ -164,6 +164,35 @@ const shared = {
 };
 const archives = new Map([[archive.id, archive]]);
 
+Deno.test("同じ SHA の必須 CI 再実行を QA とは別の実行・試行で照合", async () => {
+  const checkRuns = {
+    build: { runId: 101, attempt: 2 },
+    test: { runId: 102, attempt: 1 },
+  };
+  const build = { ...report.checks[0], ...checkRuns.build };
+  const test = { ...report.checks[1], ...checkRuns.test };
+  const old = { ...build, attempt: 1 };
+  check("qa", { checks: [build, test] });
+  check("qa", { checks: [...report.checks, old] });
+  check("qa", { checks: [old, test] }, { checkRuns });
+  check("qa", { checks: [{ ...build, runId: 100 }, test] }, { checkRuns });
+  check("qa", {}, { checkRuns });
+  check("qa", { checks: [build, test] }, {
+    checkRuns: { build: checkRuns.build },
+  });
+  check("queued", { checks: [old, { ...build, status: "failed" }, test] }, {
+    checkRuns,
+  });
+  const q = start();
+  try {
+    eq(schedule(q, 1, { ...plan, checkRuns }), true);
+    const checks = [{ ...old, status: "failed" as const }, build, test];
+    eq(await assessArchives(q, 1, { ...shared, checks }, archives), "review");
+  } finally {
+    q.close();
+  }
+});
+
 Deno.test("自己申告が一致しても対象実行の成果物原本と実測値が揃うまで保留", async () => {
   const q = start();
   try {

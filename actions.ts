@@ -1,19 +1,23 @@
 import { type Queue, REPO, type Result } from "./queue.ts";
 type OS = "windows" | "macos" | "linux";
 type Case = { os: OS; name: string };
-type Identity = { sha: string; runId: number; attempt: number };
+type Run = { runId: number; attempt: number };
+type Identity = Run & { sha: string };
 export type Plan = Identity & {
   enabled: boolean;
   version: string;
   build: string;
   required: string[];
+  // Required workflows may run separately from QA. Pin all of them when supplied.
+  checkRuns?: Partial<Record<string, Run>>;
   cases: Case[];
   excluded: Partial<Record<OS, string>>;
 };
 export type Report = Identity & {
   repo: string;
   mode: Result["mode"];
-  checks: { name: string; status: Result["ci"]; sha: string }[];
+  checks:
+    (Partial<Run> & { name: string; status: Result["ci"]; sha: string })[];
   artifacts: (Identity & Case & {
     id: number;
     digest: string;
@@ -92,10 +96,12 @@ export async function assessArchives(
   // Snapshot before awaiting crypto. Never persist archive bytes or accept a reported measurement.
   const r: Report = {
     ...input,
-    checks: input.checks.map(({ name, sha, status }) => ({
-      name,
-      sha,
-      status,
+    checks: input.checks.map((c) => ({
+      name: c.name,
+      sha: c.sha,
+      status: c.status,
+      runId: c.runId,
+      attempt: c.attempt,
     })),
     artifacts: input.artifacts.map((a) => ({
       id: a.id,
@@ -136,9 +142,17 @@ export async function assessArchives(
 export function assess(q: Queue, issue: number, r: Report) {
   const p = q.plan(issue, token(r)) as Plan | undefined;
   if (!p || r.repo !== REPO || !same(p, r)) return "ignored";
-  const checks = r.checks.filter((c) =>
+  const current = r.checks.filter((c) =>
     c.sha === p.sha && p.required.includes(c.name)
   );
+  // Only accept a legacy aggregate when neither side supplies CI run IDs.
+  const legacy = p.checkRuns === undefined &&
+    current.every((c) => c.runId === undefined && c.attempt === undefined);
+  const checks = legacy ? current : current.filter((c) => {
+    const expected = p.checkRuns?.[c.name];
+    return expected && positive(expected.runId) && positive(expected.attempt) &&
+      c.runId === expected.runId && c.attempt === expected.attempt;
+  });
   const ci = checks.some((c) => c.status === "failed")
     ? "failed"
     : p.required.length && p.required.every((n) =>
