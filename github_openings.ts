@@ -1,4 +1,5 @@
 import type { Opening } from "./github_intake.ts";
+import { beforeDeadline } from "./service_deadline.ts";
 import type { ClassificationRef } from "./github_opening_store.ts";
 import { type IssueState, readIssue } from "./github_reader.ts";
 import { type Queue, REPO } from "./queue.ts";
@@ -94,7 +95,9 @@ export async function reconcileOpening(
   issue: number,
   options: Pick<OpeningOptions, "authority" | "lookup">,
   signal: AbortSignal,
+  deadline = performance.now() + 10000,
 ) {
+  const mode = q.modeRevision();
   const store = q.github.openingClaims, prior = store.get(issue);
   if (
     !prior || prior.phase !== "checking" || prior.expires > Date.now() ||
@@ -115,29 +118,30 @@ export async function reconcileOpening(
     reservation: prior.reservation,
     step: prior.step,
   });
-  const cancelled = Promise.withResolvers<null>();
-  const abort = () => cancelled.resolve(null);
-  signal.addEventListener("abort", abort, { once: true });
+  const lookup = options.lookup;
   let result;
   try {
-    result = await Promise.race([
-      options.lookup(subject, signal, ref),
-      cancelled.promise,
-    ]);
+    result = await beforeDeadline(
+      deadline,
+      (s) => lookup(subject, s, ref),
+      signal,
+    );
   } catch {
     return false;
-  } finally {
-    signal.removeEventListener("abort", abort);
   }
   if (
     !result || result.reservation !== ref.reservation ||
     result.step !== ref.step ||
     result.authority !== prior.authority
   ) return false;
-  if (result.state === "never-started") return store.settle(ref, null);
+  const active = current(q, mode, signal) && performance.now() < deadline;
+  if (result.state === "never-started") {
+    return active && store.settle(ref, null);
+  }
   if (result.state !== "decided") return false;
   const proof = decision(subject, prior.authority, result.decision);
-  return !!proof && proof !== "unknown" && store.settle(ref, proof);
+  return !!proof && proof !== "unknown" &&
+    (active || proof.verdict === "security") && store.settle(ref, proof);
 }
 
 // After the deadline only the private classification barrier can be
@@ -150,10 +154,13 @@ async function inspect(
   options: OpeningOptions,
   signal: AbortSignal,
   reservation: string,
+  deadline: number,
 ) {
   const store = q.github.openingClaims;
   const active = () => {
-    if (!current(q, mode, signal)) return false;
+    if (!current(q, mode, signal) || performance.now() >= deadline) {
+      return false;
+    }
     const row = store.get(opening.issue);
     return row?.reservation === reservation && row.expires > Date.now() &&
       q.github.get(opening.issue)?.revision === opening.revision;
@@ -172,6 +179,9 @@ async function inspect(
     // A complete, explicitly undecided record can be reviewed by an
     // operator. A missing or malformed reply still needs reconciliation.
     if (!proof) return null;
+    // The original callback can close its own outstanding request after
+    // expiry. Only an active review may use it to queue a job. A late
+    // security finding remains private across retries.
     if (proof === "unknown") {
       store.settle(ref, null);
       return null;
@@ -209,6 +219,7 @@ async function review(
   const interrupt = () => stopped.resolve(null);
   combined.addEventListener("abort", interrupt, { once: true });
   const expires = Date.now() + options.timeoutMs;
+  const deadline = performance.now() + options.timeoutMs;
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
   const store = q.github.openingClaims;
   let reservation: string | undefined;
@@ -219,13 +230,16 @@ async function review(
     if (prior?.phase === "checking") {
       if (
         !await Promise.race([
-          reconcileOpening(q, issue, options, combined),
+          reconcileOpening(q, issue, options, combined, deadline),
           stopped.promise,
         ])
       ) return "held";
       prior = store.get(issue);
     }
-    if (!current(q, mode, combined) || Date.now() >= expires) return "held";
+    if (
+      !current(q, mode, combined) || Date.now() >= expires ||
+      performance.now() >= deadline
+    ) return "held";
     if (prior?.phase === "security") {
       if (
         prior.authority !== options.authority || !prior.record ||
@@ -248,10 +262,13 @@ async function review(
     reservation = store.reserve(opening, options.authority, mode, expires);
     if (!reservation) return "held";
     const result = await Promise.race([
-      inspect(q, opening, mode, options, combined, reservation),
+      inspect(q, opening, mode, options, combined, reservation, deadline),
       stopped.promise,
     ]);
-    if (!result || !current(q, mode, combined) || Date.now() >= expires) {
+    if (
+      !result || !current(q, mode, combined) || Date.now() >= expires ||
+      performance.now() >= deadline
+    ) {
       return "held";
     }
     const { snapshot, proof } = result;

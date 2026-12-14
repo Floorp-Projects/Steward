@@ -147,15 +147,18 @@ async function readJson(
   const interrupted = Promise.withResolvers<never>();
   const abort = () => interrupted.reject(stopped());
   combined.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(
-    () => deadline.abort(new DOMException("Timeout", "TimeoutError")),
-    10_000,
-  );
+  const expiresAt = performance.now() + 10000;
+  const expire = () =>
+    deadline.abort(new DOMException("Timeout", "TimeoutError"));
+  const timer = setTimeout(expire, 10_000);
   try {
-    return await Promise.race([
+    const result = await Promise.race([
       interrupted.promise,
       load(repository + "/" + path, combined, request),
     ]);
+    if (performance.now() >= expiresAt) expire();
+    if (combined.aborted) throw stopped();
+    return result;
   } catch (error) {
     if (combined.aborted) throw stopped();
     if (error instanceof IssueReadError) throw error;

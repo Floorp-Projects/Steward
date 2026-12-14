@@ -681,6 +681,35 @@ Deno.test("分類の応答消失後に編集が届いても、同じ旧版を照
   }
 });
 
+Deno.test("分類の照合が期限を超えたときは未着の返答でも再分類せず元の予約を維持する", async () => {
+  const q = new Queue(), options = policy();
+  try {
+    q.github.observe(notice(1));
+    options.classify = () => Promise.reject(Error("lost"));
+    check((await run(q, options)).held === 1);
+    const original = q.github.openingClaims.get(1);
+    check(original?.phase === "checking");
+    options.timeoutMs = 25;
+    let reads = 0;
+    options.lookup = (_, __, ref) => {
+      reads++;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      return Promise.resolve({ ...ref, authority, state: "never-started" });
+    };
+    check((await run(q, options)).held === 1 && reads === 1);
+    check(q.github.openingClaims.get(1)?.reservation === original.reservation);
+    check(q.github.openingClaims.get(1)?.phase === "checking");
+    check(q.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+    check(!q.get(1) && !q.outbox.pending().length);
+    const retry = policy();
+    retry.lookup = (_, __, ref) =>
+      Promise.resolve({ ...ref, authority, state: "never-started" });
+    check((await run(q, retry)).queued === 1);
+  } finally {
+    q.close();
+  }
+});
+
 Deno.test("空の返答・不一致・照合停止では未確定の分類を破棄せず、確証なしに次の分類を開始しない", async () => {
   for (
     const result of [null, {

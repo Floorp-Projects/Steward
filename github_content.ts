@@ -1,4 +1,5 @@
 import type { OpeningDecision } from "./github_openings.ts";
+import { beforeDeadline } from "./service_deadline.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 type Proof = NonNullable<ReturnType<Queue["openingProof"]>>;
@@ -29,12 +30,12 @@ export async function verifyOpening(
   }
   const controller = new AbortController();
   const combined = AbortSignal.any([controller.signal, signal]);
-  const cancel = Promise.withResolvers<null>();
-  const stop = () => cancel.resolve(null);
-  combined.addEventListener("abort", stop, { once: true });
-  const timer = setTimeout(() => controller.abort(), 10000);
   try {
-    const value = await Promise.race([read(issue, combined), cancel.promise]);
+    const value = await beforeDeadline(
+      performance.now() + 10000,
+      (s) => read(issue, s),
+      combined,
+    );
     if (combined.aborted || q.openingProof(issue)?.id !== proof.id) {
       return false;
     }
@@ -63,8 +64,6 @@ export async function verifyOpening(
   } catch {
     return false;
   } finally {
-    clearTimeout(timer);
-    combined.removeEventListener("abort", stop);
     controller.abort();
   }
 }
