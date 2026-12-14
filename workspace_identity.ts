@@ -68,8 +68,15 @@ function timestamp(value: unknown): value is number {
 // share the same failure result. Never forward claims or provider exceptions.
 export async function verifyWorkspaceIdentity(
   idToken: string,
-  { audience, nonce, consumeNonce, keys, directory }: WorkspaceLogin,
+  login: WorkspaceLogin,
 ): Promise<Principal | null> {
+  return (await verifyWorkspaceSession(idToken, login))?.principal ?? null;
+}
+
+export async function verifyWorkspaceSession(
+  idToken: string,
+  { audience, nonce, consumeNonce, keys, directory }: WorkspaceLogin,
+): Promise<{ principal: Principal; subject: string; expires: number } | null> {
   try {
     if (
       typeof idToken !== "string" || idToken.length > 16 * 1024 ||
@@ -115,7 +122,14 @@ export async function verifyWorkspaceIdentity(
       directory,
     );
     if (!principal || consumeNonce(nonce) !== true) return null;
-    return { id: principal.id, grants: Object.freeze([...principal.grants]) };
+    return {
+      subject: c.sub,
+      principal: {
+        id: principal.id,
+        grants: Object.freeze([...principal.grants]),
+      },
+      expires: c.exp,
+    };
   } catch {
     return null;
   }
