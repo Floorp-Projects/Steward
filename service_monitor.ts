@@ -1,3 +1,4 @@
+import { type CapacityWatch, capacityWatch } from "./artifact_capacity.ts";
 import { confirmOwnTransition } from "./github_transitions.ts";
 import {
   reassessClosed,
@@ -17,6 +18,7 @@ import type { Queue } from "./queue.ts";
 import type { Target } from "./outbox.ts";
 
 type ServicesByName = {
+  archive: CapacityWatch;
   aging: { thresholdSeconds: number; limit: number };
   backlog: { request: typeof fetch };
   openings: Omit<OpeningOptions, "after">;
@@ -101,6 +103,10 @@ export async function monitorServices(
       ) return "waiting";
       return result.state;
     });
+  }
+  if (schedule.archive) {
+    const { intervalMs, config } = schedule.archive;
+    add("archive", intervalMs, capacityWatch(config, signal));
   }
   if (aging) {
     const { thresholdSeconds, limit } = aging.config;
@@ -333,7 +339,7 @@ export async function monitorServices(
           try {
             const mode = q.mode();
             if (
-              mode === "running" ||
+              service === "archive" || mode === "running" ||
               (service === "delivery" && mode === "paused")
             ) state = await run();
             else suspended = true;

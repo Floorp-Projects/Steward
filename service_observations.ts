@@ -8,6 +8,11 @@ import {
 } from "./ui/monitor_types.ts";
 export type SweepResult = Exclude<Result, "suspended">;
 type Cycle = Readonly<{ key: MonitorKey; id: string }>;
+function validResult(key: MonitorKey, result: Result) {
+  if (!monitorResults.includes(result)) return false;
+  if (result === "unavailable") return true;
+  return (key === "archive") === result.startsWith("capacity");
+}
 const instant = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n >= 0 &&
   n <= 8640000000000000;
@@ -77,7 +82,7 @@ export class ServiceObservations {
     return { key, id };
   }
   finish(cycle: Cycle, result: Result, now = Date.now()) {
-    if (!monitorResults.includes(result) || !instant(now)) {
+    if (!validResult(cycle.key, result) || !instant(now)) {
       throw Error("Invalid service result");
     }
     return !!this.db.prepare(`UPDATE service_observations SET
@@ -114,7 +119,7 @@ export class ServiceObservations {
           !instant(now) || !instant(started) || started > now ||
           !instant(interval) || interval < 1 || interval > 2147483647 ||
           (last === null ? result !== null : !instant(last) || last > now ||
-            !monitorResults.includes(result as Result)) ||
+            !validResult(key, result as Result)) ||
           (finished !== null
             ? !instant(finished) || finished < started || finished !== last
             : last !== null && Number(last) > started) ||

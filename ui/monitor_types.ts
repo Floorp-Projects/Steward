@@ -4,6 +4,7 @@ export const monitorKeys = [
   "openings",
   "answers",
   "formal",
+  "archive",
   "aging",
   "github",
   "transitions",
@@ -15,6 +16,9 @@ export const monitorKeys = [
   "confluence",
 ] as const;
 export const monitorResults = [
+  "capacityOk",
+  "capacityLow",
+  "capacityFull",
   "idle",
   "waiting",
   "processed",
