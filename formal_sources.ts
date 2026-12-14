@@ -46,7 +46,17 @@ export type Execution = ExecutionRef & {
   status: FormalFacts["qa"]["conclusion"];
 };
 export type Metadata = Pick<Artifact, "id" | "digest" | "version" | "build">;
+type PullState =
+  & Subject
+  & { complete: true }
+  & ({ status: "clear" } | {
+    status: "conflict" | "changes-requested";
+    eventId: number;
+  });
 export interface SchedulingInputs {
+  // A complete current observation, independent of webhook content. A closed,
+  // unresolved or unreadable PR must not be reported as clear.
+  pullState?(issue: number, signal: AbortSignal): Promise<PullState | null>;
   // Per-read deadline, including transports that do not honour cancellation.
   timeoutMs?: number;
   change(
@@ -256,6 +266,29 @@ async function latest(
   return { ...selector, ...pin(winner), status: winner.status };
 }
 
+export async function readPullState(
+  issue: number,
+  target: FormalTarget,
+  source: SchedulingInputs,
+  signal: AbortSignal,
+) {
+  const load = source.pullState;
+  ensure(load);
+  const state = structuredClone(
+    await readBounded(source, signal, (s) => load.call(source, issue, s)),
+  );
+  ensure(
+    state?.complete === true &&
+      sameSubject(state, { repo: REPO, issue, sha: target.sha, pr: target.pr }),
+  );
+  ensure(
+    state.status === "clear" ||
+      ((state.status === "changes-requested" || state.status === "conflict") &&
+        positive(state.eventId)),
+  );
+  return state;
+}
+
 async function readPlan(
   q: Queue,
   issue: number,
@@ -285,7 +318,13 @@ async function readPlan(
   ]);
   // A second PR can legitimately point at the same SHA. Its approvals
   // cannot be borrowed for the Steward-owned PR recorded in the outbox.
-  if (target) ensure(change.pr === target.pr && change.sha === target.sha);
+  if (target) {
+    ensure(change.pr === target.pr && change.sha === target.sha);
+    ensure(
+      (await readPullState(issue, target, source, signal)).status === "clear",
+    );
+    bound();
+  }
   const input = policy(q, issue, change, definition);
   const { d, cases, excluded } = input;
   const [qa, required] = await Promise.all([

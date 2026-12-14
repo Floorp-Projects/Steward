@@ -123,6 +123,8 @@ function setup(q = new Queue()) {
   };
   const reads = { runs: 0, originals: 0, index: 0 };
   const source: FormalInputs = {
+    pullState: () =>
+      Promise.resolve({ ...target, complete: true, status: "clear" }),
     change: () => Promise.resolve({ ...target, implementers: ["author"] }),
     definition: () => Promise.resolve(definition),
     runs(selector) {
@@ -1018,5 +1020,85 @@ Deno.test("署名済みPR通知は受領済みの専用PRだけを再審査に�
   } finally {
     q.close();
     Deno.removeSync(path);
+  }
+});
+
+for (const reason of ["conflict", "changes-requested"] as const) {
+  Deno.test(
+    "受領した専用PRの現行指摘を再取得し、同じ証拠が揃うまで修正に戻さない " +
+      reason,
+    async () => {
+      const f = setup(), { q, source, stop } = f;
+      const run = () =>
+        reviewFormalPage(
+          q,
+          { limit: 1, inputs: source, timeoutMs: 1000 },
+          stop.signal,
+        );
+      try {
+        acknowledge(q);
+        eq(await f.sync(), "scheduled");
+        await f.decide();
+        eq((await run()).review, 1);
+        const state = {
+          ...target,
+          complete: true as const,
+          status: reason,
+          eventId: 999,
+        };
+        source.pullState = () =>
+          Promise.resolve({ ...state, pr: target.pr + 1 });
+        eq((await run()).invalidated, 1);
+        eq(q.get(issue)?.stage, "qa");
+        source.pullState = () =>
+          Promise.resolve({ ...state, sha: "e".repeat(40) });
+        eq((await run()).unavailable, 1);
+        let calls = 0;
+        source.pullState = () =>
+          Promise.resolve({ ...state, eventId: ++calls });
+        eq((await run()).unavailable, 1);
+        eq(q.get(issue)?.stage, "qa");
+        source.pullState = () => Promise.resolve(state);
+        eq((await run()).requeued, 1);
+        eq(q.get(issue)?.stage, "queued");
+        eq((await run()).requeued, 0);
+        eq(q.history().filter((h) => h.event === "review-change").length, 1);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+Deno.test("再確認中に停止・再開やPR通知があれば以前の指摘で再着手しない", async () => {
+  for (const action of ["stop", "notice"]) {
+    const f = setup(), { q, source, stop } = f;
+    try {
+      acknowledge(q);
+      let calls = 0;
+      source.pullState = () => {
+        if (++calls === 2) {
+          if (action === "stop") {
+            q.requestMode("paused");
+            q.requestMode("running");
+          } else q.observePullRequest(issue, target.pr, "change");
+        }
+        return Promise.resolve({
+          ...target,
+          complete: true,
+          status: "conflict",
+          eventId: 88,
+        });
+      };
+      const result = await reviewFormalPage(q, {
+        limit: 1,
+        inputs: source,
+        timeoutMs: 1000,
+      }, stop.signal);
+      eq(result.stale, 1);
+      eq(calls, 2);
+      eq(q.get(issue)?.stage, "qa");
+    } finally {
+      q.close();
+    }
   }
 });

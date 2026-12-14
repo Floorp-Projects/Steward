@@ -2,6 +2,7 @@ import {
   type FormalInputs,
   formalSources,
   type FormalTarget,
+  readPullState,
   syncFormalPlan,
 } from "./formal_sources.ts";
 import { assessFormalQA, formalReviewState } from "./formal_qa.ts";
@@ -21,6 +22,7 @@ type Options = {
   timeoutMs: number;
 };
 type Outcome =
+  | "requeued"
   | "invalidated"
   | "pending"
   | "review"
@@ -64,6 +66,39 @@ async function inspect(
   const abort = () => cancelled.resolve(false);
   combined.addEventListener("abort", abort, { once: true });
   try {
+    // A signed notification is only a wake-up. Recheck the same current
+    // finding before withdrawing work, even when formal QA is unavailable.
+    const finding = await readPullState(
+      issue,
+      target,
+      options.inputs,
+      combined,
+    );
+    if (finding.status !== "clear") {
+      const again = await readPullState(
+        issue,
+        target,
+        options.inputs,
+        combined,
+      );
+      if (signal.aborted || !active() || q.revision(issue) !== revision) {
+        return "stale";
+      }
+      if (
+        combined.aborted || again.status !== finding.status ||
+        again.eventId !== finding.eventId
+      ) return revoke();
+      const applied = q.reviewChange(
+        issue,
+        target.attempt,
+        target.sha,
+        finding.status,
+        finding.eventId,
+        { revision, modeRevision: target.modeRevision, pr: target.pr },
+      );
+      return applied ? "requeued" : revoke(true);
+    }
+    if (!active() || revision !== q.revision(issue)) return "stale";
     const status = await syncFormalPlan(
       q,
       issue,
@@ -131,6 +166,7 @@ export async function reviewFormalPage(
     signal.aborted || q.mode() !== "running" ||
     q.modeRevision() !== modeRevision;
   const counts = {
+    requeued: 0,
     invalidated: 0,
     pending: 0,
     review: 0,

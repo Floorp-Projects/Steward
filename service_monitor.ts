@@ -99,7 +99,7 @@ export async function monitorServices(
       qa = r.next ?? 0;
       return r.unavailable || r.pending || r.stale || r.stopped
         ? "waiting"
-        : r.review + r.invalidated + r.merged
+        : r.review + r.invalidated + r.merged + r.requeued
         ? "processed"
         : "idle";
     });

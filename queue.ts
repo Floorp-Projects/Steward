@@ -1002,8 +1002,17 @@ export class Queue {
     sha: string,
     reason: "changes-requested" | "conflict",
     eventId: number,
+    guard?: { revision: number; modeRevision: number; pr: number },
   ) {
     return this.tx(() => {
+      if (
+        guard &&
+        (this.mode() !== "running" ||
+          this.modeRevision() !== guard.modeRevision ||
+          this.revision(issue) !== guard.revision ||
+          this.github.restricted(issue) ||
+          this.dashboardPublications(issue)[0]?.publication !== guard.pr)
+      ) return false;
       const state = this.reviewState(issue);
       if (!state || state.job.sha !== sha || state.job.attempt !== attempt) {
         return false;
