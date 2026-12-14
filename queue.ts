@@ -2,6 +2,13 @@ import { Outbox, type Target } from "./outbox.ts";
 import { DatabaseSync } from "node:sqlite";
 
 export const REPO = "Floorp-Projects/Floorp";
+const knowledgeStatuses = [
+  "hypothesis",
+  "verified",
+  "approved",
+  "obsolete",
+  "conflict",
+] as const;
 export type Stage =
   | "queued"
   | "working"
@@ -120,9 +127,12 @@ export class Queue {
       throw e;
     }
   }
-  private log(issue: number, event: string, detail = "") {
+  private recordHistory(issue: number, event: string, detail: string) {
     this.db.prepare("INSERT INTO history(issue,event,detail) VALUES(?,?,?)")
       .run(issue, event, detail);
+  }
+  private log(issue: number, event: string, detail = "") {
+    this.recordHistory(issue, event, detail);
     const j = this.get(issue)!;
     if (j.hold === "security") return;
     const targets: Target[] = ["jira", "confluence", "discord"];
@@ -338,25 +348,44 @@ export class Queue {
   note(
     issue: number,
     feature: string,
-    status: "hypothesis" | "verified" | "approved" | "obsolete" | "conflict",
+    status: typeof knowledgeStatuses[number],
     source: string,
     actor: string,
     summary: string,
   ) {
+    if (
+      !Number.isSafeInteger(issue) || issue <= 0 ||
+      !knowledgeStatuses.includes(status) ||
+      [feature, source, actor, summary].some((x) =>
+        typeof x !== "string" || !x.trim()
+      )
+    ) return false;
     return this.tx(() => {
       const j = this.get(issue);
-      if (
-        !j || j.hold === "security" ||
-        [feature, source, actor, summary].some((x) => !x.trim())
-      ) return false;
-      this.db.prepare(
+      if (!j || j.hold === "security") return false;
+      const { lastInsertRowid } = this.db.prepare(
         "INSERT INTO knowledge(issue,feature,status,source,actor,summary) VALUES(?,?,?,?,?,?)",
       ).run(issue, feature, status, source, actor, summary);
+      const knowledgeId = Number(lastInsertRowid);
+      // Knowledge is a separate Confluence entry, not an Issue status update.
+      this.recordHistory(
+        issue,
+        "knowledge",
+        JSON.stringify({ knowledgeId, status }),
+      );
       this.outbox.reserve(
         issue,
         "knowledge",
         ["confluence"],
-        JSON.stringify({ issue, feature, status, source, actor, summary }),
+        JSON.stringify({
+          knowledgeId,
+          issue,
+          feature,
+          status,
+          source,
+          actor,
+          summary,
+        }),
       );
       return true;
     });

@@ -109,6 +109,8 @@ export class MockServices implements Adapter {
     if (legacy && legacy.owner !== "steward") throw Error("Legacy owner");
     const ref = legacy
       ? "discord/thread/" + legacy.thread
+      : op.target === "confluence" && op.event === "knowledge"
+      ? "confluence/knowledge/" + op.issue + "/" + op.id
       : op.target + "/" + op.issue;
     if (
       op.target === "github" &&

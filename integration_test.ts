@@ -240,7 +240,8 @@ Deno.test("正式QA、人間のマージ確認、Close、再発を追跡", () =>
   eq(q.knowledge("tabs").length, 2);
   q.outbox.drain(m);
   eq(m.receipts().filter((x) => x.ref === "github/1").length, 3);
-  eq(m.objects().length, 4);
+  eq(m.objects().length, 6);
+  eq(m.objects().filter((o) => o.ref === "confluence/1").length, 1);
   m.close();
   q.close();
 });
