@@ -1045,20 +1045,26 @@ export class Queue {
   prepareStop(job: Job, ref: string, next: Parameters<Queue["release"]>[2]) {
     this.tx(() => {
       const j = this.get(job.issue);
+      const interrupt = next.stage === "blocked" && next.hold === "interrupted";
+      if (j?.stage !== "working" || j.attempt !== job.attempt) {
+        // A peer may have retired this generation after the interrupt read.
+        if (interrupt) return;
+        throw Error("Invalid stop");
+      }
       if (
-        j?.stage !== "working" || j.attempt !== job.attempt || !ref.trim() ||
+        !ref.trim() ||
         (next.stage === "qa"
           ? !/^[a-f0-9]{40}$/.test(next.sha)
           : !next.reason.trim())
       ) throw Error("Invalid stop");
       const saved = this.stopPlan(job);
       if (saved) {
-        if (!(next.stage === "blocked" && next.hold === "interrupted")) {
-          throw Error("Already stopping");
-        }
-        if (saved.next.stage === "blocked" && saved.next.hold === "spec") {
-          return;
-        }
+        if (!interrupt) throw Error("Already stopping");
+        if (
+          saved.next.stage === "blocked" &&
+          (saved.next.hold === "spec" || saved.next.hold === "interrupted")
+        ) return;
+        ref = saved.ref;
       }
       this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
         job.issue,

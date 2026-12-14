@@ -1,6 +1,6 @@
 import type { Job, Queue } from "./queue.ts";
 import { queueMetrics } from "./metrics.ts";
-import type { Limits, Worker } from "./worker.ts";
+import { key, type Limits, type Worker } from "./worker.ts";
 type Action =
   | "pause"
   | "resume"
@@ -185,14 +185,15 @@ export function control(
   observedRevision?: number,
   request?: { id: string; intent: string },
 ) {
-  let executed = false;
+  // Pin host work in the same transaction as the decision. Another worker
+  // may finish recovery and start a new generation as soon as it commits.
+  let generation: string | undefined;
   const accepted = q.auditedCommand(
     user.id,
     c.action,
     "issue" in c ? c.issue : undefined,
     () => {
       if (!user.grants.includes(c.action)) return false;
-      executed = true;
       switch (c.action) {
         case "view":
           return true;
@@ -200,8 +201,12 @@ export function control(
           return q.requestMode("paused", messageId, observedRevision);
         case "resume":
           return q.requestMode("running", messageId, observedRevision);
-        case "emergency":
-          return q.requestMode("emergency", messageId);
+        case "emergency": {
+          if (!q.requestMode("emergency", messageId)) return false;
+          const active = q.list().find((j) => j.stage === "working");
+          if (active) generation = key(active);
+          return true;
+        }
         case "priority":
           return q.get(c.issue)?.hold !== "security" &&
             q.rank(c.issue, c.priority, user.id, "human", {
@@ -217,22 +222,27 @@ export function control(
             c.expected,
           );
         case "handoff":
-        case "reinvestigate":
-          return !!messageId &&
-            q.followUp(c.issue, c.revision, c.action, user.id, messageId);
+        case "reinvestigate": {
+          if (
+            !messageId ||
+            !q.followUp(c.issue, c.revision, c.action, user.id, messageId)
+          ) return false;
+          if (c.action === "handoff") {
+            const job = q.get(c.issue);
+            if (job?.stage === "working" && job.hold === "handoff") {
+              generation = key(job);
+            }
+          }
+          return true;
+        }
       }
     },
     request && { ...request, forbidden: !user.grants.includes(c.action) },
   );
-  // Replaying a receipt must never interrupt a later generation.
-  if (accepted && executed) {
-    if (c.action === "emergency") worker.interrupt();
-    if (c.action === "handoff") {
-      const job = q.get(c.issue);
-      if (job?.stage === "working" && job.hold === "handoff") {
-        worker.recover(c.issue + "/" + job.attempt);
-      }
-    }
+  // Replayed receipts and idle commands have no generation to stop.
+  if (accepted && generation) {
+    if (c.action === "emergency") worker.interrupt(generation);
+    if (c.action === "handoff") worker.recover(generation);
   }
   return accepted;
 }

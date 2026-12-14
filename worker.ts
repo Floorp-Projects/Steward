@@ -301,8 +301,9 @@ export class Worker {
     if (this.owner === generation) this.owner = undefined;
     return true;
   }
-  interrupt() {
+  interrupt(expected?: string) {
     const j = this.q.list().find((j) => j.stage === "working");
+    if (expected !== undefined && (!j || key(j) !== expected)) return false;
     if (!j) return true;
     this.prepareInterrupt(j);
     return this.recover(key(j));

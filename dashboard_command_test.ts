@@ -247,6 +247,95 @@ Deno.test("緊急停止は版不要。再開後の別世代を以前の緊急停
   }
 });
 
+for (
+  const race of ["別案件", "同じ案件の再試行", "稼働なし", "停止計画の保存直前"]
+) {
+  Deno.test(`初回の緊急停止が遅れても別接続で再開した世代を中断しない ${race}`, () =>
+    shared(async (path) => {
+      const q = new Queue(path), other = new Queue(path);
+      const host = new MockGVisor(), worker = new Worker(q, host);
+      const next = new Worker(other, host);
+      const api = dashboardApi({
+        origin,
+        queue: q,
+        worker,
+        identify: () => admin,
+      });
+      try {
+        q.receive(opened(1));
+        q.receive(opened(2));
+        const idle = race === "稼働なし", retry = race === "同じ案件の再試行";
+        if (!idle) check(worker.start()?.issue === 1);
+        const restart = () => {
+          check(other.mode() === "emergency");
+          if (!idle) {
+            check(next.recover("1/1"));
+            check(other.get(1)?.hold === "interrupted");
+          }
+          check(other.requestMode("running"));
+          if (retry) check(other.resume(1, "change", "manual review"));
+          check(next.start()?.issue === (idle || retry ? 1 : 2));
+        };
+        if (race === "停止計画の保存直前") {
+          const prepare = q.prepareStop.bind(q);
+          q.prepareStop = (...args) => {
+            restart();
+            return prepare(...args);
+          };
+        } else {
+          const command = q.auditedCommand.bind(q);
+          q.auditedCommand = (...args) => {
+            const applied = command(...args);
+            restart();
+            return applied;
+          };
+        }
+        const id = idle ? undefined : crypto.randomUUID();
+        check((await api(request(id, "/emergency"))).status === 200);
+        check(q.mode() === "running" && q.audits().length === 1);
+        check(next.owns(idle ? "1/1" : retry ? "1/2" : "2/1"));
+        const active = q.get(idle || retry ? 1 : 2)!;
+        check(active.stage === "working" && !q.stopPlan(active));
+        if (id) check((await result(api, id)).reason === "applied");
+      } finally {
+        q.close();
+        other.close();
+      }
+    }));
+}
+
+Deno.test("緊急停止の保存直前に別接続で確定した同世代のチェックポイントを残す", () =>
+  shared(async (path) => {
+    const q = new Queue(path), other = new Queue(path);
+    const worker = new Worker(q, new MockGVisor());
+    const api = dashboardApi({
+      origin,
+      queue: q,
+      worker,
+      identify: () => admin,
+    });
+    try {
+      q.receive(opened(1));
+      const job = worker.start()!;
+      const prepare = q.prepareStop.bind(q);
+      q.prepareStop = (...args) => {
+        other.prepareStop(job, "latest", {
+          stage: "reporter",
+          reason: "version",
+        });
+        return prepare(...args);
+      };
+      check((await api(request(undefined, "/emergency"))).status === 200);
+      check(
+        q.get(1)?.hold === "interrupted" && q.get(1)?.checkpoint === "latest",
+      );
+      check(worker.interrupt() && !worker.interrupt("1/1"));
+    } finally {
+      q.close();
+      other.close();
+    }
+  }));
+
 Deno.test("監査失敗時は ID も状態も取り消し、不正な ID は受け付けず、ID なしの既存 API を保つ", async () => {
   const q = new Queue(), id = crypto.randomUUID(), api = endpoint(q);
   try {
