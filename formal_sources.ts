@@ -18,6 +18,7 @@ export type FormalTarget = Readonly<{
   sha: string;
   attempt: number;
   modeRevision: number;
+  merged?: boolean;
 }>;
 
 // Normalized, independently approved operator input. No assumptions about
@@ -49,7 +50,7 @@ export type Metadata = Pick<Artifact, "id" | "digest" | "version" | "build">;
 type PullState =
   & Subject
   & { complete: true }
-  & ({ status: "clear" } | {
+  & ({ status: "clear" } | { status: "merged" } | {
     status: "conflict" | "changes-requested";
     eventId: number;
   });
@@ -282,7 +283,7 @@ export async function readPullState(
       sameSubject(state, { repo: REPO, issue, sha: target.sha, pr: target.pr }),
   );
   ensure(
-    state.status === "clear" ||
+    state.status === "clear" || state.status === "merged" ||
       ((state.status === "changes-requested" || state.status === "conflict") &&
         positive(state.eventId)),
   );
@@ -321,7 +322,8 @@ async function readPlan(
   if (target) {
     ensure(change.pr === target.pr && change.sha === target.sha);
     ensure(
-      (await readPullState(issue, target, source, signal)).status === "clear",
+      (await readPullState(issue, target, source, signal)).status ===
+        (target.merged ? "merged" : "clear"),
     );
     bound();
   }

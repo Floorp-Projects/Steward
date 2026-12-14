@@ -1657,6 +1657,26 @@ export class Queue {
   }
   // A required check or approved policy can change without a new run ID.
   // Keep the immutable pins for comparison, but retract the review notice.
+  suppressMergedNotice(
+    issue: number,
+    pr: number,
+    sha: string,
+    revision: number,
+    modeRevision: number,
+  ) {
+    return this.tx(() => {
+      const proof = this.reviewProof(issue);
+      if (
+        !proof || proof.pr !== pr || proof.sha !== sha ||
+        this.revision(issue) !== revision ||
+        this.modeRevision() !== modeRevision || this.mode() !== "running" ||
+        this.github.restricted(issue) ||
+        this.dashboardPublications(issue)[0]?.publication !== pr
+      ) return false;
+      this.outbox.withdrawReview(issue);
+      return true;
+    });
+  }
   invalidateFormalReview(
     issue: number,
     run: string,

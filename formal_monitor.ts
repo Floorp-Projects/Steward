@@ -74,7 +74,16 @@ async function inspect(
       options.inputs,
       combined,
     );
-    if (finding.status !== "clear") {
+    if (finding.status === "merged") {
+      target = { ...target, merged: true };
+      q.suppressMergedNotice(
+        issue,
+        target.pr,
+        target.sha,
+        revision,
+        target.modeRevision,
+      );
+    } else if (finding.status !== "clear") {
       const again = await readPullState(
         issue,
         target,
@@ -116,6 +125,15 @@ async function inspect(
     if (original.stage === "qa") {
       const result = await assessFormalQA(q, issue, source);
       if (combined.aborted || !active()) return "stale";
+      if (result === "review" && target.merged) {
+        q.suppressMergedNotice(
+          issue,
+          target.pr,
+          target.sha,
+          q.revision(issue),
+          target.modeRevision,
+        );
+      }
       return result === "review"
         ? "review"
         : result === "ignored"
@@ -127,7 +145,8 @@ async function inspect(
     if (state === "stale" || revision !== q.revision(issue)) return "stale";
     if (state !== "same") return revoke(state === "changed");
     const merge = options.merge, locale = merge?.locale(issue);
-    if (!merge || !locale) return "unchanged";
+    if (!target.merged) return "unchanged";
+    if (!merge || !locale) return "pending";
     const merged = await Promise.race([
       cancelled.promise,
       confirmHumanMerge(
@@ -140,7 +159,7 @@ async function inspect(
         merge.request,
       ),
     ]);
-    return merged ? "merged" : combined.aborted ? "unavailable" : "unchanged";
+    return merged ? "merged" : combined.aborted ? "unavailable" : "pending";
   } catch {
     return revoke();
   } finally {
@@ -261,6 +280,44 @@ export async function confirmReviewNotice(
   if (!target) return false;
   const revision = q.revision(issue), run = q.get(issue)?.expected;
   if (!run) return false;
+  try {
+    const finding = await readPullState(issue, target, inputs, signal);
+    if (
+      signal.aborted || revision !== q.revision(issue) ||
+      target.modeRevision !== q.modeRevision()
+    ) return false;
+    if (finding.status === "merged") {
+      q.suppressMergedNotice(
+        issue,
+        target.pr,
+        target.sha,
+        revision,
+        target.modeRevision,
+      );
+      return false;
+    }
+    if (finding.status !== "clear") {
+      q.invalidateFormalReview(
+        issue,
+        run,
+        revision,
+        target.modeRevision,
+        "formal approval changed",
+      );
+      return false;
+    }
+  } catch {
+    if (!signal.aborted) {
+      q.invalidateFormalReview(
+        issue,
+        run,
+        revision,
+        target.modeRevision,
+        "formal evidence unavailable",
+      );
+    }
+    return false;
+  }
   const state = await formalReviewState(
     q,
     issue,

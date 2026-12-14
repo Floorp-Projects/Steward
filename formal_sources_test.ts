@@ -872,7 +872,16 @@ function acknowledge(q: Queue) {
   });
 }
 
-for (const kind of ["revoked", "rerun", "unavailable", "lost", "disabled"]) {
+for (
+  const kind of [
+    "revoked",
+    "rerun",
+    "unavailable",
+    "lost",
+    "disabled",
+    "merged",
+  ]
+) {
   Deno.test(
     "レビュー通知の宛先確認中にも正式判定を再照合する " + kind,
     async () => {
@@ -897,6 +906,10 @@ for (const kind of ["revoked", "rerun", "unavailable", "lost", "disabled"]) {
             o.target === "discord" && o.event === "result"
           );
         remote.duringChannel = () => {
+          if (kind === "merged") {
+            source.pullState = () =>
+              Promise.resolve({ ...target, complete: true, status: "merged" });
+          }
           if (kind === "revoked") f.review.unresolvedMajor = 1;
           if (kind === "rerun") f.ci.test.attempt++;
           if (kind === "unavailable") {
@@ -917,7 +930,10 @@ for (const kind of ["revoked", "rerun", "unavailable", "lost", "disabled"]) {
           eq(pending(), undefined);
         } else {
           eq(remote.posts.length, 0);
-          if (kind === "disabled") {
+          if (kind === "merged") {
+            eq(q.get(issue)?.stage, "review");
+            eq(pending(), undefined);
+          } else if (kind === "disabled") {
             eq(pending()?.tries, 0);
             eq(remote.calls.length, 0);
           } else {
@@ -1100,5 +1116,68 @@ Deno.test("再確認中に停止・再開やPR通知があれば以前の指摘�
     } finally {
       q.close();
     }
+  }
+});
+
+Deno.test("PRのマージ済み表示だけでは完了せず、本人権限とマージ両親を正式巡回で確認する", async () => {
+  const f = setup(), { q, source, stop } = f;
+  const commit = "d".repeat(40), repo = { full_name: REPO };
+  let allowed = false;
+  const run = () =>
+    reviewFormalPage(q, {
+      limit: 1,
+      inputs: source,
+      timeoutMs: 1000,
+      merge: {
+        locale: () => "ja",
+        policy: {
+          targetBranch: "stable",
+          authority: (id) =>
+            Promise.resolve(allowed && id === 6 ? "operator-6" : null),
+        },
+        request: (input, init) => {
+          eq(init?.method, "GET");
+          const url = "https://api.github.com/repos/" + REPO;
+          if (String(input) === url + "/git/commits/" + commit) {
+            return Promise.resolve(
+              Response.json({ sha: commit, parents: [{ sha: base }, { sha }] }),
+            );
+          }
+          eq(String(input), url + "/pulls/" + target.pr);
+          return Promise.resolve(Response.json({
+            number: target.pr,
+            state: "closed",
+            draft: false,
+            merged: true,
+            merged_by: { type: "User", id: 6 },
+            merged_at: "2026-01-01T12:00:00Z",
+            merge_commit_sha: commit,
+            base: { ref: "stable", repo },
+            head: { ref: "steward/" + issue, sha, repo },
+          }));
+        },
+      },
+    }, stop.signal);
+  try {
+    acknowledge(q);
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    source.pullState = () =>
+      Promise.resolve({ ...target, complete: true, status: "merged" });
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    eq(
+      q.outbox.pending().some((o) =>
+        o.target === "discord" && o.event === "result"
+      ),
+      false,
+    );
+    eq((await run()).merged, 0);
+    eq(q.get(issue)?.stage, "review");
+    allowed = true;
+    eq((await run()).merged, 1);
+    eq(q.get(issue)?.stage, "closed");
+  } finally {
+    q.close();
   }
 });
