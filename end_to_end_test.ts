@@ -1,4 +1,11 @@
-import { type Plan, schedule } from "./actions.ts";
+import { createHash } from "node:crypto";
+import { reviewFormalPage } from "./formal_monitor.ts";
+import type { Plan } from "./actions.ts";
+import {
+  type FormalInputs,
+  formalSources,
+  syncFormalPlan,
+} from "./formal_sources.ts";
 import {
   assessFormalQA,
   formalContext,
@@ -6,11 +13,12 @@ import {
   type FormalSources,
 } from "./formal_qa.ts";
 import { confirmHumanMerge } from "./github_merge.ts";
+import { runRoleFlow } from "./role_flow.ts";
 import {
-  recordBaseline,
-  recordProposal,
-  submitProposal,
-} from "./case_record.ts";
+  driverFixture,
+  evidence,
+  modelOutput,
+} from "./testing/role_fixture.ts";
 import { opened } from "./demo.ts";
 import { receiver } from "./github.ts";
 import { reviewIntake } from "./review_intake.ts";
@@ -144,60 +152,120 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(supervisor.tick({ quotaAvailable: true }), "started");
     eq(host.active?.id, issue + "/1");
     const job = q.get(issue)!;
-    eq(
-      recordBaseline(q, job, {
-        os: "windows",
-        version: "12",
-        steps: ["open synthetic tab", "restore"],
-        actual: "selection lost",
-        expected: "preserve selection",
-        impact: "tab restore",
-        reproduced: true,
-        before: "selection lost before change",
-        criteria: ["restored tab is selected"],
-      }),
-      true,
-    );
-    eq(
-      recordProposal(q, job, {
-        cause: "selection reset on restore",
-        approaches: [{
-          plan: "defer selection",
-          accepted: true,
-          reason: "internal rationale",
-          decidedBy: "internal decision maker",
-        }],
-        fix: "restore selection last",
-        after: "selection preserved",
-        risks: "restore order on restart",
-        sha: run.sha,
-        regression: "_qa/tabs.yaml",
-      }),
-      true,
-    );
-    eq(submitProposal(q, supervisor.worker, job, "branch"), true);
+    const baseline = {
+      os: "windows",
+      version: "12",
+      steps: ["open synthetic tab", "restore"],
+      actual: "selection lost",
+      expected: "preserve selection",
+      impact: "tab restore",
+      reproduced: true,
+      before: "selection lost before change",
+      criteria: ["restored tab is selected"],
+    };
+    const proposal = {
+      cause: "selection reset on restore",
+      approaches: [{
+        plan: "defer selection",
+        accepted: true,
+        reason: "internal rationale",
+        decidedBy: "internal decision maker",
+      }],
+      fix: "restore selection last",
+      after: "selection preserved",
+      risks: "restore order on restart",
+      sha: run.sha,
+      regression: "_qa/tabs.yaml",
+    };
+    const { driver, openedRoles } = driverFixture();
+    driver.checkpoint = "branch";
+    driver.inspect = (request) => {
+      const inspect = () => {
+        const result = evidence(request);
+        switch (result.outcome) {
+          case "investigated":
+            return { ...result, baseline };
+          case "changed":
+            return { ...result, sha: run.sha };
+          case "verified":
+            return { ...result, passed: baseline.criteria };
+          case "approved":
+            return { ...result, proposal };
+          default:
+            return result;
+        }
+      };
+      return Promise.resolve(inspect());
+    };
+    eq(await runRoleFlow(q, supervisor.worker, job, driver), "qa");
+    eq(openedRoles.join(), "triage,investigate,implement,verify,review");
+    eq(new Set(q.sessions().map((s) => s.session)).size, 5);
+    eq(q.roles.observations(job).map((o) => o.role).join(), openedRoles.join());
+    eq(JSON.stringify(q.history()).includes(modelOutput), false);
     eq(host.active, undefined);
-    eq(schedule(q, issue, plan), true);
-    mock.loseReply = "github";
-    q.outbox.drain(mock);
-    eq(q.outbox.pending()[0]?.uncertain, true);
-
-    q.close();
-    mock.close();
-    q = new Queue(local);
-    mock = new MockServices(remote);
-    eq((await send(q)).status, 204);
-    eq(q.awaitingClassification().length, 0);
-    eq(schedule(q, issue, plan), false);
-    q.outbox.drain(mock);
-    eq(q.outbox.pending().length, 0);
-    eq(q.finish(issue, run.sha), false);
-    const context = (await formalContext(q, issue, facts))!.digest;
+    const signal = new AbortController().signal;
+    const yaml = new TextEncoder().encode("name: tabs\nplatforms: [windows]\n");
+    const sourceDigest = "sha256:" +
+      new Uint8Array(await crypto.subtle.digest("SHA-256", yaml)).toHex();
+    let context = "";
     const finding = { outcome: "passed", caseIndex: 0 } as const;
-    const sources: FormalSources = {
+    let mergedState = false;
+    const sweep = () =>
+      reviewFormalPage(q, { inputs, limit: 1, timeoutMs: 2000 }, signal);
+    const inputs: FormalInputs = {
+      pullState: () =>
+        Promise.resolve({
+          ...facts.change,
+          complete: true,
+          status: mergedState ? "merged" : "clear",
+        }),
       change: () => Promise.resolve(facts.change),
-      requiredChecks: () => Promise.resolve(facts.checks),
-      latestQA: () => Promise.resolve(facts.qa),
+      definition: () =>
+        Promise.resolve({
+          ...facts.change,
+          ...build,
+          revision: "approved-1",
+          enabled: true,
+          qa: { authority: "qa", workflow: "tabs" },
+          checks: [{ name: "build", authority: "ci", workflow: "build" }],
+          cases: [{
+            ...plan.cases[0],
+            source: proposal.regression,
+            sourceDigest,
+          }],
+          excluded: plan.excluded,
+          criteria: [{ criterion: baseline.criteria[0], caseIndex: 0 }],
+          regression: { reference: proposal.regression, caseIndex: 0 },
+        }),
+      caseFile: (ref) => {
+        eq(ref.path, proposal.regression);
+        eq(ref.sha, run.sha);
+        return Promise.resolve({ ...ref, bytes: yaml });
+      },
+      runs: (selector) => {
+        const execution = selector.check === null
+          ? run
+          : plan.checkRuns!.build!;
+        return Promise.resolve({
+          complete: true,
+          executions: [{
+            ...selector,
+            ...execution,
+            mode: "enforce",
+            status: "passed",
+          }],
+        });
+      },
+      results: (r) => Promise.resolve({ ...r, artifacts: facts.qa.artifacts }),
+      index: (r) =>
+        Promise.resolve({
+          ...r,
+          entries: [{ ...build, id: 9, digest, cases: plan.cases }],
+        }),
+      original: (r, id) => {
+        const archive = archives.get(id);
+        return Promise.resolve(archive ? { ...r, ...build, ...archive } : null);
+      },
       verification: () =>
         Promise.resolve({
           id: "verify-1",
@@ -214,9 +282,72 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
           unresolvedMajor: 0,
           verdict: "approved",
         }),
-      archive: (id) => Promise.resolve(archives.get(id) ?? null),
     };
-    eq(await assessFormalQA(q, issue, sources), "review");
+    mock.loseReply = "github";
+    q.outbox.drain(mock);
+    eq(q.outbox.pending()[0]?.uncertain, true);
+    eq((await sweep()).unavailable, 1);
+    eq(q.get(issue)?.expected, null);
+
+    q.close();
+    mock.close();
+    q = new Queue(local);
+    mock = new MockServices(remote);
+    eq((await send(q)).status, 204);
+    eq(q.awaitingClassification().length, 0);
+    eq((await sweep()).unavailable, 1);
+    // Simulate a PR receipt only for the previously committed operation.
+    // No write is allowed to replace the lookup after the process restart.
+    q.outbox.drain({
+      apply: (key, op) => {
+        if (op.target === "github" && op.event === "qa") {
+          throw Error("Unexpected PR replay");
+        }
+        return mock.apply(key, op);
+      },
+      lookup: (key, op) => {
+        const result = mock.lookup(key, op);
+        if (
+          result.kind !== "confirmed" || op.target !== "github" ||
+          op.event !== "qa"
+        ) return result;
+        const effect = mock.effects().find((e) => e.key === key);
+        const recorded = JSON.parse(String(effect?.body));
+        eq(recorded.sha, run.sha);
+        eq(recorded.action, "upsert-pr");
+        return {
+          kind: "confirmed",
+          receipt: JSON.stringify({
+            repo: REPO,
+            issue,
+            id: op.id,
+            number: facts.change.pr,
+            sha: recorded.sha,
+            head: recorded.branch,
+            digest: createHash("sha256").update(String(effect!.body)).digest(
+              "hex",
+            ),
+          }),
+        };
+      },
+    });
+    const pinned = {
+      pr: facts.change.pr,
+      sha: run.sha,
+      attempt: job.attempt,
+      modeRevision: q.modeRevision(),
+    };
+    eq(await syncFormalPlan(q, issue, inputs, signal, pinned), "scheduled");
+    const scheduled = q.plan(issue, "71/1") as Plan;
+    eq(!!scheduled.definitionDigest, true);
+    facts.qa.plan = { ...plan, definitionDigest: scheduled.definitionDigest };
+    eq(await syncFormalPlan(q, issue, inputs, signal, pinned), "current");
+    q.outbox.drain(mock);
+    eq(q.outbox.pending().length, 0);
+    eq(q.finish(issue, run.sha), false);
+    context = (await formalContext(q, issue, facts))!.digest;
+    let sources = formalSources(q, issue, inputs, signal, pinned);
+    eq((await sweep()).review, 1);
     eq(await assessFormalQA(q, issue, sources), "ignored");
     q.outbox.drain(mock);
     const review = mock.effects().find((e) =>
@@ -230,6 +361,12 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(q.finish(issue, run.sha), false);
     q.close();
     q = new Queue(local);
+    mergedState = true;
+    sources = formalSources(q, issue, inputs, signal, {
+      ...pinned,
+      merged: true,
+      modeRevision: q.modeRevision(),
+    });
     const repo = { full_name: REPO };
     const merged = {
       number: facts.change.pr,
@@ -248,7 +385,11 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     };
     const confirm = (
       data: unknown,
-      check: FormalSources = sources,
+      check: FormalSources = formalSources(q, issue, inputs, signal, {
+        ...pinned,
+        merged: true,
+        modeRevision: q.modeRevision(),
+      }),
       commit: unknown = ancestry,
     ) =>
       confirmHumanMerge(
@@ -358,16 +499,17 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(q.outbox.pending().length, 0);
 
     const events =
-      "opened,claimed,baseline,proposal,qa,expect,result,closed,reopened,claimed";
+      "opened,claimed,session,session,baseline,session,session,session,proposal,qa,expect,result,closed,reopened,claimed";
     eq(q.history().map((h) => h.event).join(), events);
     const effects = mock.effects();
+    eq(JSON.stringify(effects).includes(modelOutput), false);
     const posts = (target: string) =>
       effects.filter((e) => e.ref === target + "/" + issue);
     for (const target of ["jira", "confluence", "discord"]) {
       eq(
         posts(target).map((e) => e.event).join(),
         target === "discord"
-          ? events.replace(",baseline,proposal", "")
+          ? events.replace(",baseline", "").replace(",proposal", "")
           : events,
       );
     }
