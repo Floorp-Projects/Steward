@@ -1,13 +1,61 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { BranchIntent, BranchPolicy } from "./github_branch.ts";
+import type {
+  BranchIntent,
+  BranchPolicy,
+  BranchRejection,
+  BranchRetry,
+} from "./github_branch.ts";
 import type { Publication } from "./github_pull_request.ts";
 import type { Operation } from "./outbox.ts";
+function matches(intent: BranchIntent, received: BranchIntent | null) {
+  return !!received &&
+    Object.entries(intent).every(([k, v]) =>
+      received[k as keyof BranchIntent] === v
+    );
+}
 export class BranchStore {
   constructor(private db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS github_branch_writes(
       operation INTEGER PRIMARY KEY,issue INTEGER NOT NULL,intent TEXT NOT NULL,
       confirmed INTEGER NOT NULL DEFAULT 0);
-      CREATE UNIQUE INDEX IF NOT EXISTS github_branch_busy ON github_branch_writes(issue) WHERE confirmed=0;`);
+      CREATE UNIQUE INDEX IF NOT EXISTS github_branch_busy ON github_branch_writes(issue) WHERE confirmed=0;
+      CREATE TABLE IF NOT EXISTS github_branch_rejections(
+        seq INTEGER PRIMARY KEY,operation INTEGER NOT NULL,issue INTEGER NOT NULL,
+        dispatch TEXT NOT NULL UNIQUE,fence TEXT NOT NULL,intent TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS github_branch_prior ON github_branch_rejections(operation,seq);
+      CREATE TRIGGER IF NOT EXISTS github_branch_retire AFTER INSERT ON github_branch_rejections
+      BEGIN
+        DELETE FROM github_branch_writes WHERE operation=NEW.operation AND issue=NEW.issue
+          AND intent=NEW.intent AND confirmed=0;
+      END;`);
+  }
+  reject(intent: BranchIntent, proof: BranchRejection) {
+    if (
+      proof.kind !== "fenced-absent" || !matches(intent, proof.intent) ||
+      typeof proof.fence !== "string" ||
+      !/^[A-Za-z0-9_.:-]{1,160}$/.test(proof.fence)
+    ) return false;
+    return !!this.db.prepare(
+      `INSERT OR IGNORE INTO github_branch_rejections(operation,issue,dispatch,fence,intent)
+      SELECT operation,issue,?,?,intent FROM github_branch_writes
+      WHERE operation=? AND issue=? AND confirmed=0 AND intent=?`,
+    )
+      .run(
+        intent.key,
+        proof.fence,
+        intent.operation,
+        intent.issue,
+        JSON.stringify(intent),
+      ).changes;
+  }
+  authorized(op: Readonly<Operation>, botId: number, retry?: BranchRetry) {
+    const prior = this.db.prepare(
+      "SELECT dispatch,fence,intent FROM github_branch_rejections WHERE operation=? ORDER BY seq DESC LIMIT 1",
+    ).get(op.id);
+    return prior
+      ? prior.dispatch === retry?.key && prior.fence === retry?.fence &&
+        JSON.parse(String(prior.intent)).botId === botId
+      : retry === undefined;
   }
   waiting() {
     return Number(
@@ -37,8 +85,10 @@ export class BranchStore {
     ).get(op.id, op.issue);
     if (!row) {
       return !policy &&
-        !this.db.prepare("SELECT 1 FROM github_branch_writes WHERE issue=?")
-          .get(op.issue);
+        !this.db.prepare(
+          "SELECT 1 FROM github_branch_writes WHERE issue=? UNION ALL SELECT 1 FROM github_branch_rejections WHERE issue=? LIMIT 1",
+        )
+          .get(op.issue, op.issue);
     }
     if (policy?.guarantee !== "atomic-fast-forward") return false;
     const intent: BranchIntent = JSON.parse(String(row.intent));
@@ -49,7 +99,12 @@ export class BranchStore {
       !!a && a.digest === intent.digest && a.sha === intent.sha &&
       a.botId === botId && a.baseSha === intent.baseSha;
   }
-  reserve(op: Readonly<Operation>, intent: BranchIntent, revision: number) {
+  reserve(
+    op: Readonly<Operation>,
+    intent: BranchIntent,
+    revision: number,
+    retry?: BranchRetry,
+  ) {
     if (intent.previousReceipt !== null) {
       const prior = JSON.parse(intent.previousReceipt);
       const row = this.db.prepare(
@@ -77,6 +132,8 @@ export class BranchStore {
       AND (o.tries=0 OR o.error='not sent') AND j.hold IS NULL AND j.sha=?
       AND j.stage IN ('qa','review') AND (SELECT mode FROM settings)='running'
       AND (SELECT revision FROM mode_revision WHERE id=1)=?
+      AND (SELECT dispatch FROM github_branch_rejections WHERE operation=o.id ORDER BY seq DESC LIMIT 1) IS ?
+      AND (SELECT fence FROM github_branch_rejections WHERE operation=o.id ORDER BY seq DESC LIMIT 1) IS ?
       AND NOT EXISTS (SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)
       AND (SELECT receipt FROM operations WHERE target='github' AND event='qa' AND issue=o.issue
            AND receipt IS NOT NULL ORDER BY id DESC LIMIT 1) IS ?
@@ -92,16 +149,13 @@ export class BranchStore {
         op.tries,
         intent.sha,
         revision,
+        retry?.key ?? null,
+        retry?.fence ?? null,
         intent.previousReceipt,
       ).changes;
   }
   confirm(intent: BranchIntent, receipt: BranchIntent | null) {
-    if (
-      !receipt ||
-      !Object.entries(intent).every(([k, v]) =>
-        receipt[k as keyof BranchIntent] === v
-      )
-    ) return false;
+    if (!matches(intent, receipt)) return false;
     return !!this.db.prepare(
       "UPDATE github_branch_writes SET confirmed=1 WHERE operation=? AND intent=? AND confirmed=0",
     )

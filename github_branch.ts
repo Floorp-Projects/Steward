@@ -6,6 +6,12 @@ import type { Operation } from "./outbox.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 type Approval = { digest: string; botId: number; baseSha: string; sha: string };
+export type BranchRetry = Readonly<{ key: string; fence: string }>;
+// An authoritative, permanent rejection for this exact operation. The writer
+// must prevent even a delayed original request from committing under this key.
+export type BranchRejection = Readonly<
+  { kind: "fenced-absent"; intent: BranchIntent; fence: string }
+>;
 export type BranchIntent = Readonly<
   Approval & {
     key: string;
@@ -25,12 +31,15 @@ export type BranchIntent = Readonly<
 // Lookup must independently attest the exact committed intent and live tip.
 export type BranchPolicy = {
   guarantee: "atomic-fast-forward";
-  approval: (id: number) => Approval | null;
+  approval: (id: number) => (Approval & { retry?: BranchRetry }) | null;
   publishIfUnchanged: (
     intent: BranchIntent,
     signal: AbortSignal,
   ) => Promise<void>;
-  lookup: (key: string, signal: AbortSignal) => Promise<BranchIntent | null>;
+  lookup: (
+    key: string,
+    signal: AbortSignal,
+  ) => Promise<BranchIntent | BranchRejection | null>;
 };
 
 function previous(doc: Publication, id: number) {
@@ -70,7 +79,9 @@ export async function prepareBranches(
       const receipt = await bounded((s) =>
         policy.lookup(intent.key, AbortSignal.any([s, signal]))
       );
-      if (!stopped()) store.confirm(intent, receipt);
+      if (stopped() || !receipt) continue;
+      if ("kind" in receipt) store.reject(intent, receipt);
+      else store.confirm(intent, receipt);
     } catch { /* Retain uncertainty until positive evidence. */ }
   }
   const seen = new Set<number>();
@@ -87,7 +98,7 @@ export async function prepareBranches(
         a.digest !== doc.approvedDigest ||
         typeof a.baseSha !== "string" || !/^[a-f0-9]{40}$/.test(a.baseSha) ||
         a.baseSha === doc.sha ||
-        store.reserved(op)
+        store.reserved(op) || !store.authorized(op, botId, a.retry)
       ) continue;
       const expected = previous(doc, op.id);
       if (
@@ -113,12 +124,15 @@ export async function prepareBranches(
         stopped() || !ready(op) ||
         reviewed(op.id)?.approvedDigest !== a.digest ||
         latest?.digest !== a.digest || latest.sha !== a.sha ||
+        latest.retry?.key !== a.retry?.key ||
+        latest.retry?.fence !== a.retry?.fence ||
         latest.botId !== botId || latest.baseSha !== a.baseSha
       ) {
         continue;
       }
       const intent: BranchIntent = Object.freeze({
-        key: "Floorp/branch/" + op.issue + "/" + op.id,
+        key: "Floorp/branch/" + op.issue + "/" + op.id +
+          (a.retry ? "/" + crypto.randomUUID() : ""),
         repo: REPO,
         issue: op.issue,
         operation: op.id,
@@ -132,7 +146,7 @@ export async function prepareBranches(
         baseSha: a.baseSha,
         sha: a.sha,
       });
-      if (store.reserve(op, intent, mode)) {
+      if (store.reserve(op, intent, mode, a.retry)) {
         await bounded((s) =>
           policy.publishIfUnchanged(intent, AbortSignal.any([s, signal]))
         );

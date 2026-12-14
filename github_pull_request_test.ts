@@ -719,10 +719,13 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     ).run(op.payload);
     const writes: BranchIntent[] = [];
     let doc = await approve(op, { ...target, previousReceipt: receipt });
-    let result: BranchIntent | null = null, pause = false;
+    let result: Awaited<ReturnType<BranchPolicy["lookup"]>> = null,
+      pause = false;
+    let retry: { key: string; fence: string } | undefined;
     const policy: BranchPolicy = {
       guarantee: "atomic-fast-forward",
       approval: () => ({
+        retry,
         digest: doc.approvedDigest,
         botId: 8,
         sha,
@@ -799,11 +802,54 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
       await run(peer);
       eq(q.github.branches.ready(pending, doc, 8, policy), false);
     }
-    result = writes[0];
+    const old = writes[0];
+    const rejected = {
+      kind: "fenced-absent" as const,
+      intent: old,
+      fence: "decision-1",
+    };
+    result = { ...rejected, intent: { ...old, baseSha: sha } };
+    await run(q);
+    eq(q.github.branches.waiting(), 1);
+    result = rejected;
+    await Promise.all([run(q), run(peer)]);
+    eq(q.github.branches.waiting(), 0);
+    eq(
+      q.github.branches.authorized(pending, 9, {
+        key: old.key,
+        fence: rejected.fence,
+      }),
+      false,
+    );
+    eq(q.github.branches.ready(pending, doc, 8), false);
+    eq(writes.length, 1);
+    const reopened = new Queue(path);
+    try {
+      retry = { key: old.key, fence: "wrong" };
+      await run(reopened);
+      eq(writes.length, 1);
+      retry = { key: old.key, fence: rejected.fence };
+      pause = true;
+      await run(reopened);
+      eq(writes.length, 1);
+      pause = false;
+      await Promise.all([run(q), run(reopened)]);
+      eq(writes.length, 2);
+      eq(writes[1].key === old.key, false);
+      eq(q.github.branches.waiting(), 1);
+      await run(reopened);
+      eq(q.github.branches.waiting(), 1);
+      result = old;
+      await run(reopened);
+      eq(q.github.branches.ready(pending, doc, 8, policy), false);
+    } finally {
+      reopened.close();
+    }
+    result = writes[1];
     await run(peer);
     eq(q.github.branches.ready(pending, doc, 8, policy), true);
     eq(q.github.branches.ready(pending, doc, 8), false);
-    eq(writes.length, 1);
+    eq(writes.length, 2);
   } finally {
     db.close();
     peer.close();
