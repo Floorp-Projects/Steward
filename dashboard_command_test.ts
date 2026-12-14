@@ -662,3 +662,64 @@ Deno.test("管理画面は指定した契約の最終観測のみを返し、再
       peer.close();
     }
   }));
+
+Deno.test("人間のCloseに対する提案は権限・版・再起動を越えて一度だけ、再開時に未送信を撤回", () =>
+  shared(async (path) => {
+    let q = new Queue(path);
+    const id = crypto.randomUUID();
+    let user: Principal = admin;
+    const api = () =>
+      dashboardApi({
+        origin,
+        queue: q,
+        worker: "supervised",
+        identify: () => user,
+      });
+    const command = "/propose #1 recurrence";
+    try {
+      q.receive(opened(1));
+      check(q.observeHumanState(1, "closed", 1));
+      const revision = q.revision(1);
+      const send = async (
+        key: string | undefined,
+        rev = revision,
+        body = command,
+      ) => (await api()(request(key, body, rev))).status;
+      check(
+        (await (await api()(request())).json()).jobs[0].proposed === undefined,
+      );
+      check(await send(crypto.randomUUID()) === 403);
+      user = { ...admin, grants: ["view", "decision"] };
+      check(await send(undefined) === 428);
+      check(await send(crypto.randomUUID(), revision - 1) === 409);
+      check(
+        await send(crypto.randomUUID(), revision, command + " extra") === 403,
+      );
+      check(await send(id) === 200);
+      q.close();
+      q = new Queue(path);
+      check((await result(api(), id)).reason === "applied");
+      check(await send(id) === 200);
+      check(await send(id, revision, "/propose #1 additional-info") === 409);
+      check(await send(crypto.randomUUID(), q.revision(1)) === 409);
+      check(q.get(1)?.hold === "human-closed" && !q.claimCandidate());
+      check(q.outbox.pending("github").length === 0);
+      check(
+        q.outbox.pending("discord").filter((o) => o.event === "reopen-proposed")
+          .length === 1,
+      );
+      check(q.observeHumanState(1, "open", 2));
+      check(
+        !q.outbox.pending("discord").some((o) => o.event === "reopen-proposed"),
+      );
+      check(await send(crypto.randomUUID(), q.revision(1)) === 409);
+      check(q.observeHumanState(1, "closed", 3));
+      check(await send(crypto.randomUUID(), q.revision(1)) === 200);
+      check(
+        q.history().filter((h) => h.event === "reopen-proposed").length === 2,
+      );
+      check(!q.outbox.pending("github").length);
+    } finally {
+      q.close();
+    }
+  }));

@@ -284,6 +284,10 @@ function readSnapshot(
   const published = tracking === false ? undefined : publications(q);
   const jobs = q.dashboardJobs().map((job) => ({
     ...job,
+    proposed: page && job.stage === "closed" && job.hold === "human-closed" &&
+        user.grants.includes("decision")
+      ? q.proposed(job.issue)
+      : undefined,
     change: page?.failureReview && user.grants.includes("decision") &&
         (job.hold === "limit" || job.hold === "unchanged")
       ? q.failureReviews.preview(job.issue, page.failureReview)

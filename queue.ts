@@ -749,6 +749,34 @@ export class Queue {
   reopen(issue: number, id: string, reason: string) {
     return this.resume(issue, id, reason, "closed");
   }
+  // Never delegate this command to reopen(), even if ownership changes.
+  proposed(issue: number) {
+    return this.db.prepare(
+      `SELECT event FROM history WHERE issue=? AND event IN
+        ('human-closed','human-reopened','reopen-proposed')
+        ORDER BY id DESC LIMIT 1`,
+    ).get(issue)?.event === "reopen-proposed";
+  }
+  proposeReopen(issue: number, revision: number, reason: string) {
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (
+        j?.stage !== "closed" || j.hold !== "human-closed" ||
+        this.mode() === "emergency" || this.github.get(issue) ||
+        this.revision(issue) !== revision || this.proposed(issue) ||
+        !["recurrence", "additional-info", "misclassification"].includes(reason)
+      ) return false;
+      this.log(
+        issue,
+        "reopen-proposed",
+        JSON.stringify({
+          changeId: "dashboard/proposal/" + revision,
+          reason,
+        }),
+      );
+      return true;
+    });
+  }
   // Only trusted, ordered observations of a human action. Never echo the change to GitHub.
   observeHumanState(issue: number, state: "open" | "closed", revision: number) {
     return this.tx(() => {
@@ -812,6 +840,9 @@ export class Queue {
   }
   private humanReopen(issue: number) {
     this.outbox.withdrawGitHub(issue);
+    this.db.prepare(
+      "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='discord' AND event='reopen-proposed' AND receipt IS NULL",
+    ).run(issue);
     if (!GitHubIntake.restoreWait(this.db, issue, "blocked")) {
       this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
       this.db.prepare(

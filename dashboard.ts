@@ -28,6 +28,16 @@ const local = "http://127.0.0.1:8787";
 // Only accept a closed vocabulary. The server supplies identity, time and
 // decision ID. Never include these generated fields in the retry intent.
 function outcomeCommand(text: string) {
+  const proposal =
+    /^\/propose #([1-9]\d*) (recurrence|additional-info|misclassification)$/
+      .exec(text);
+  if (proposal) {
+    return {
+      action: "decision" as const,
+      issue: +proposal[1],
+      proposal: proposal[2],
+    };
+  }
   const m =
     /^\/outcome #([1-9]\d*) ([1-9]\d*) (recurrence|misclassification|other|regression|clear)$/
       .exec(text);
@@ -223,7 +233,8 @@ export function dashboardApi(
         : undefined;
       if (
         command &&
-        ("eventId" in command || "choice" in command || "retry" in command) &&
+        ("proposal" in command || "eventId" in command || "choice" in command ||
+          "retry" in command) &&
         (!request || revision === undefined)
       ) return fail(428);
       if (!user.grants.includes("view")) {
@@ -237,7 +248,16 @@ export function dashboardApi(
         return fail(403);
       }
       const applied = command &&
-        ("retry" in command
+        ("proposal" in command
+          ? queue.auditedCommand(
+            user.id,
+            "decision",
+            command.issue,
+            () =>
+              queue.proposeReopen(command.issue, revision!, command.proposal),
+            { ...request!, forbidden: !user.grants.includes("decision") },
+          )
+          : "retry" in command
           ? queue.failureReviews.decide(
             user,
             demo ? undefined : failureReview,
