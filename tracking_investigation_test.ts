@@ -439,6 +439,45 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
     );
     const db = new DatabaseSync(path);
     try {
+      const step = ledger.get(key(last))!;
+      const intent = step.intent, receipt = step.result!;
+      check(ledger.confirm(intent, { ...receipt }));
+      check(!ledger.confirm(intent, { ...receipt, key: "another-page" }));
+      const change = db.prepare(
+        "UPDATE tracking_steps SET intent=? WHERE operation=?",
+      );
+      for (
+        const altered of [
+          { ...intent, key: key(entries[0]) },
+          { ...intent, serial: entries[0].id },
+          { ...intent, prior: { ...intent.prior, bodyHash: "0".repeat(64) } },
+          { ...intent, prior: { ...intent.prior, version: receipt.version } },
+          { ...intent, investigation: { ...intent.investigation, start: -1 } },
+        ]
+      ) {
+        change.run(JSON.stringify(altered), key(last));
+        check(!await restore(last));
+        const count = mock.reads;
+        check(!await readInvestigation(ledger, key(last), read));
+        check(mock.reads === count);
+      }
+      for (
+        const altered of [
+          { ...intent, fingerprint: "0".repeat(64) },
+          {
+            ...intent,
+            investigation: {
+              ...intent.investigation,
+              end: intent.investigation!.end + 1,
+            },
+          },
+        ]
+      ) {
+        change.run(JSON.stringify(altered), key(last));
+        check(!await restore(last));
+      }
+      change.run(JSON.stringify(intent), key(last));
+      check(!!await restore(last));
       db.prepare("UPDATE operations SET payload=payload||' ' WHERE id=?").run(
         last.id,
       );

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { approvedPriority, type PriorityPolicy } from "./tracking_priority.ts";
 import {
   type AsyncAdapter,
@@ -47,6 +48,12 @@ export function trackingScope(site: CloudSite): Promise<string> {
   return hash(scopeData(site));
 }
 
+function investigationFingerprint(scope: string, key: string, op: Operation) {
+  return createHash("sha256").update(
+    JSON.stringify([scope, key, op.event, op.payload, "investigation-v1"]),
+  ).digest("hex");
+}
+
 // Explicit historical export only. Never substitute this for live verification
 // of the page, the CI artifacts, or the current QA gate.
 export async function restoreInvestigation(
@@ -76,7 +83,9 @@ export async function restoreInvestigation(
     const preview = previewInvestigation(op, site, reviewer);
     const { digest, attempt, coverage, event } = step.record;
     ensure(
-      preview.digest === digest && preview.attempt === attempt &&
+      step.fingerprint === investigationFingerprint(scope, key, op) &&
+        step.record.end - step.record.start === preview.entry.length &&
+        preview.digest === digest && preview.attempt === attempt &&
         preview.coverage === coverage && preview.event === event,
     );
     return {
@@ -107,9 +116,9 @@ export async function readInvestigation(
     canRead: (issue: number) => boolean;
   },
 ) {
-  const step = ledger.investigation(key);
-  if (!step) return null;
   try {
+    const step = ledger.investigation(key);
+    if (!step) return null;
     const site = structuredClone(options.site);
     ensure(
       step.scope === await trackingScope(site) &&
@@ -172,15 +181,7 @@ export function trackingAdapter(
       return {
         scope,
         service: service as Service,
-        fingerprint: await hash(
-          JSON.stringify([
-            scope,
-            key,
-            op.event,
-            op.payload,
-            "investigation-v1",
-          ]),
-        ),
+        fingerprint: investigationFingerprint(scope, key, op),
       };
     }
     if (op.event === "tracking-link") {

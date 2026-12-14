@@ -48,6 +48,11 @@ export function investigationReceipt(intent: Intent, result: RemoteVersion) {
 
 type Step = { intent: Intent; result?: RemoteVersion };
 
+function sameVersion(a: RemoteVersion, b: RemoteVersion) {
+  return a.id === b.id && a.key === b.key && a.version === b.version &&
+    a.bodyHash === b.bodyHash && a.receipt === b.receipt;
+}
+
 // May share the queue's SQLite file. Persist only identifiers and digests.
 // A crash between this commit and outbox acknowledgement requires no write
 // to either cloud service. A pending intent only allows read reconciliation.
@@ -87,14 +92,33 @@ export class TrackingLedger {
   // A creation, link or progress receipt (including a pre-upgrade one)
   // never attests to the content of an investigation.
   investigation(key: string) {
-    const step = this.get(key);
+    const row = this.db.prepare(`
+      SELECT s.*, (SELECT p.result FROM tracking_steps p
+        WHERE p.issue=s.issue AND p.service=s.service AND p.serial<s.serial
+        ORDER BY p.serial DESC LIMIT 1) AS previous
+      FROM tracking_steps s WHERE s.operation=?`).get(key);
+    const step = this.parse(row);
     if (
-      !step?.result || !step.intent.investigation || !step.intent.prior ||
+      !row?.previous || !step?.result || !step.intent.investigation ||
+      !step.intent.prior ||
+      row.issue !== step.intent.issue || row.serial !== step.intent.serial ||
+      row.service !== step.intent.service || step.intent.key !== key ||
+      key !== "Floorp/confluence/" + row.issue + "/" + row.serial ||
+      !sameVersion(step.intent.prior, JSON.parse(String(row.previous))) ||
+      step.result.id !== step.intent.prior.id ||
+      step.result.key !== step.result.id ||
+      step.result.version !== step.intent.prior.version + 1 ||
       step.intent.service !== "confluence" ||
       step.result.receipt !== investigationReceipt(step.intent, step.result) ||
       step.result.bodyHash !== step.intent.expectedBodyHash
     ) return;
+    const { start, end } = step.intent.investigation;
+    if (
+      !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 ||
+      end <= start
+    ) return;
     return {
+      fingerprint: step.intent.fingerprint,
       issue: step.intent.issue,
       scope: step.intent.scope,
       prior: step.intent.prior,
@@ -159,7 +183,7 @@ export class TrackingLedger {
           "SELECT 1 FROM tracking_steps WHERE service=? AND issue<>? AND json_extract(result,'$.id')=? LIMIT 1",
         ).get(intent.service, intent.issue, result.id)
       ) return false;
-      if (step.result) return step.result.receipt === result.receipt;
+      if (step.result) return sameVersion(step.result, result);
       return !!this.db.prepare(
         "UPDATE tracking_steps SET result=? WHERE operation=? AND result IS NULL",
       ).run(JSON.stringify(result), intent.key).changes;
