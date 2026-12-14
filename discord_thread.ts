@@ -8,6 +8,8 @@ import type { Worker } from "./worker.ts";
 export type DiscordMessage = {
   source: "live" | "history";
   messageId: string;
+  // Live intake must durably reserve state changes before dispatch.
+  requireReceipt?: boolean;
   receipt?: import("./discord_command_receipts.ts").CommandReceipt;
   id: string;
   roles: string[];
@@ -108,6 +110,8 @@ export function discordThread(
     consult || text === "この件の状況は？" ? "/status" : text,
   );
   const apply = (command: Parameters<typeof control>[3]) =>
+    (!message.requireReceipt || command.action === "view" ||
+      !!message.receipt) &&
     control(
       q,
       worker,

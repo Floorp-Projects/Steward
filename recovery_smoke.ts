@@ -8,6 +8,7 @@ import {
   commandLost,
   exerciseCommand,
   exerciseReply,
+  queryLost,
   replyLost,
 } from "./testing/reply_recovery.ts";
 import { Queue } from "./queue.ts";
@@ -30,6 +31,14 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "query") {
+    return await exerciseCommand(
+      local + "-query",
+      remote + "-query",
+      true,
+      "view",
+    );
+  }
   if (step === "command") {
     return await exerciseCommand(local + "-command", remote + "-command", true);
   }
@@ -173,6 +182,8 @@ async function exercise() {
     );
   };
   try {
+    await run("query", queryLost);
+    await exerciseCommand(local + "-query", remote + "-query", false, "view");
     await run("command", commandLost);
     await recoverCommandCopy(local + "-command", remote + "-command");
     await exerciseCommand(local + "-command", remote + "-command", false);
@@ -307,6 +318,8 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-query");
+    removeExercise(remote + "-query");
     removeExercise(local + "-command");
     removeExercise(remote + "-command");
     removeExercise(local + "-sweep");
@@ -317,7 +330,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

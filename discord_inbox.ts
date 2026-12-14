@@ -18,6 +18,11 @@ export type Envelope = {
 };
 type Outcome = "accepted" | "status" | "denied" | "clarify" | "unconfirmed";
 
+const ownsIssue = `EXISTS (
+        SELECT 1 FROM legacy l JOIN handoffs h USING(issue)
+        WHERE l.issue=discord_incoming.issue AND l.owner='steward'
+          AND h.generation=discord_incoming.generation)`;
+
 // Share the Discord migration database, not a second copy of its ownership.
 // IDs and pending template replies only. No incoming text, URLs, file names or files.
 export class DiscordInbox {
@@ -115,10 +120,7 @@ export class DiscordInbox {
   begin(n: Envelope) {
     return !!this.db.prepare(`UPDATE discord_incoming SET outcome='applying'
       WHERE message=? AND account=? AND guild=? AND channel=? AND generation=? AND outcome='checking'
-      AND (issue IS NULL OR EXISTS (
-        SELECT 1 FROM legacy l JOIN handoffs h USING(issue)
-        WHERE l.issue=discord_incoming.issue AND l.owner='steward'
-          AND h.generation=discord_incoming.generation))`)
+      AND (issue IS NULL OR ${ownsIssue})`)
       .run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation)
       .changes;
   }
@@ -177,7 +179,8 @@ export class DiscordInbox {
     return !!this.db.prepare(
       `UPDATE discord_incoming SET outcome=?,attachments=?
       WHERE message=? AND account=? AND guild=? AND channel=? AND generation=?
-      AND outcome IN ('checking','applying')`,
+      AND outcome IN ('checking','applying')
+      AND (?=0 OR ${ownsIssue})`,
     )
       .run(
         result,
@@ -187,6 +190,7 @@ export class DiscordInbox {
         n.guildId,
         n.channelId,
         n.generation,
+        Number(result === "status" || result === "clarify"),
       ).changes;
   }
   hasStagedReplies(message?: string) {

@@ -369,11 +369,14 @@ async function handle(
     if (changesState) {
       receipt = inbox.startCommand(n, target?.issue);
       check(receipt);
-    } else check(inbox.begin(n));
+    }
+    // Read-only requests leave no applying marker if this process stops.
+    // The inbox rechecks ownership when saving the answer and reservation.
     check(!signal.aborted && performance.now() < expires);
     const result = discordThread(q, worker, inbox.delivery.threads, directory, {
       source: "live",
       receipt,
+      requireReceipt: true,
       messageId: n.messageId,
       id: actor,
       roles,

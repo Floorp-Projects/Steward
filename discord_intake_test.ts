@@ -1450,3 +1450,44 @@ for (
       }),
   );
 }
+for (const text of ["/status", "何を確認すればいい？", "この件を再調査して"]) {
+  Deno.test(
+    "照会結果の保存に失敗しても再起動後に操作中のまま残さず切り戻せる " + text,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let s = setup(path);
+      try {
+        s.options.respond = true;
+        s.inbox.finish = () => false;
+        check((await s.send(text, initial)).kind === "unconfirmed");
+        s.close();
+        s = setup(path);
+        check(s.inbox.outcome(initial) === "unconfirmed");
+        check(!s.inbox.hasStagedReplies());
+        check((await s.send("/pause", initial)).kind === "duplicate");
+        check(s.q.mode() === "running");
+        check(s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+      } finally {
+        s.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+Deno.test("回答保存直前に切り戻して再移管されたら旧世代の返信を登録しない", () =>
+  scenario(async (s) => {
+    const threads = s.inbox.delivery.threads;
+    const finish = s.inbox.finish.bind(s.inbox);
+    let switched = false;
+    s.inbox.finish = (...args) => {
+      switched = threads.switchOwner(issue, "steward", 1) &&
+        threads.switchOwner(issue, "legacy", 2);
+      return finish(...args);
+    };
+    s.options.respond = true;
+    check((await s.send("/status", initial)).kind === "unconfirmed");
+    check(switched);
+    check(!s.inbox.hasStagedReplies());
+    check(s.inbox.outcome(initial) === "unconfirmed");
+  }));

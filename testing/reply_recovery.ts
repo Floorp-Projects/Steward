@@ -18,6 +18,7 @@ const { issue } = target;
 const requestId = "999";
 export const replyLost = 75;
 export const commandLost = 79;
+export const queryLost = 80;
 const notice = {
   source: "live",
   event: "create",
@@ -69,6 +70,7 @@ export async function exerciseCommand(
   local: string,
   delivery: string,
   child: boolean,
+  grant: "view" | "emergency" = "emergency",
 ) {
   const q = new Queue(local), db = new DatabaseSync(delivery);
   try {
@@ -80,7 +82,7 @@ export async function exerciseCommand(
         q,
         new Worker(q, new MockGVisor()),
         inbox,
-        syntheticInputs(remote, child, "emergency"),
+        syntheticInputs(remote, child, grant),
         notice,
         new AbortController().signal,
       );
@@ -89,11 +91,24 @@ export async function exerciseCommand(
       check(threads.switchOwner(issue, "legacy", 0));
       check(q.receive(opened(issue)));
       inbox.finish = (_n, result) => {
+        if (grant === "view") {
+          check(result === "status" && q.mode() === "running");
+          Deno.exit(queryLost);
+        }
         check(result === "accepted" && q.mode() === "emergency");
         Deno.exit(commandLost);
       };
       await request();
       throw Error("Expected interruption after command");
+    }
+    if (grant === "view") {
+      check(q.mode() === "running" && inbox.outcome(notice) === "unconfirmed");
+      const audits = q.audits().length;
+      check(audits > 0 && !inbox.hasStagedReplies());
+      check((await request()).kind === "duplicate");
+      check(q.audits().length === audits && !remote.calls.length);
+      check(threads.switchOwner(issue, "steward", 1));
+      return;
     }
     check(q.mode() === "emergency" && inbox.outcome(notice) === "unconfirmed");
     check(!threads.switchOwner(issue, "steward", 1));
