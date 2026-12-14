@@ -1,3 +1,4 @@
+import { exerciseArchiveProcess } from "./testing/archive_process.ts";
 import {
   exerciseReceiver,
   receiverChild,
@@ -440,8 +441,9 @@ async function exerciseArchiveInspection() {
 async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   await exerciseArchiveInspection();
+  await exerciseArchiveProcess();
   console.log(
-    "Artifact recovery OK: capacity hold, read-only usage, interrupted import, retry, read-only match and replacement rejection",
+    "Artifact recovery OK: separate capacity monitor restart, capacity hold, read-only usage, interrupted import, retry, read-only match and replacement rejection",
   );
   const id = crypto.randomUUID();
   const [local, remote] = paths(id);
