@@ -129,9 +129,26 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
  AND deadline>? RETURNING request,deadline`,
   );
   const answer = db.prepare(
-    `UPDATE channel_frame SET phase='answered',response=? WHERE slot=1 AND id=? AND phase='claimed' AND deadline>?`,
+    `UPDATE channel_frame SET phase='answered',response=? WHERE slot=1 AND id=? AND phase='claimed'
+ AND request=? AND deadline=? AND deadline>?`,
   );
+  // A transient conflict writing the receipt must never replay the command.
+  // Retain at most one response in this receiver, bound to the original claim.
+  let retry: (() => void) | undefined;
+  const flush = (save: () => void) => {
+    retry = undefined;
+    try {
+      save();
+    } catch (error) {
+      if (contention(error)) retry = save;
+      throw error;
+    }
+  };
   return () => {
+    if (retry) {
+      flush(retry);
+      return true;
+    }
     const row = next.get(Date.now());
     if (!row) return false;
     const item = claim.get(row.id, Date.now());
@@ -157,7 +174,12 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
     } catch {
       /* Invalid or interrupted management frames never count as receipts. */
     }
-    answer.run(reply ?? null, row.id, Date.now());
+    flush(() => {
+      const now = Date.now();
+      if (now < Number(item.deadline)) {
+        answer.run(reply ?? null, row.id, item.request, item.deadline, now);
+      }
+    });
     return true;
   };
 }

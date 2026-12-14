@@ -1389,3 +1389,66 @@ Deno.test("管理応答の一時的な読取競合では同じ要求だけを再
     }
   }
 });
+
+Deno.test("管理応答の保存競合では処理を再実行せず、元の要求だけに応答する", () => {
+  for (const change of ["none", "deadline", "request", "cancelled", "id"]) {
+    const { db, binding, runtime, calls } = setup();
+    const channel = new DatabaseSync(":memory:");
+    try {
+      initializeChannel(channel, binding);
+      const prepare = channel.prepare.bind(channel);
+      let attempts = 0;
+      channel.prepare = (sql) => {
+        const stmt = prepare(sql);
+        if (sql.includes("SET phase='answered'")) {
+          const run = stmt.run.bind(stmt);
+          stmt.run = new Proxy(run, {
+            apply(_target, _this, args) {
+              if (++attempts <= 2) {
+                throw Object.assign(Error("busy"), { errcode: 5 });
+              }
+              return run(...args);
+            },
+          });
+        }
+        return stmt;
+      };
+      const poll = channelReceiver(
+        channel,
+        new WorkspaceManager(db, runtime, binding),
+      );
+      const capture = new ManagedSandbox(binding, (frame) => {
+        prepare("INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)").run(
+          "first",
+          Date.now() + 2000,
+          frame,
+        );
+        return;
+      });
+      capture.start("1/1", defaults);
+      throws(poll);
+      eq(calls.creates, 1);
+      throws(poll);
+      if (change === "deadline") {
+        channel.exec("UPDATE channel_frame SET deadline=deadline+1");
+      }
+      if (change === "request") {
+        channel.exec("UPDATE channel_frame SET request=x'7b7d'");
+      }
+      if (change === "cancelled") channel.exec("DELETE FROM channel_frame");
+      if (change === "id") channel.exec("UPDATE channel_frame SET id='other'");
+      poll();
+      eq(
+        prepare(
+          "SELECT COUNT(*) AS n FROM channel_frame WHERE phase='answered' AND response IS NOT NULL",
+        ).get()?.n,
+        change === "none" ? 1 : 0,
+      );
+      eq(poll(), false);
+      eq(calls.creates, 1);
+    } finally {
+      channel.close();
+      db.close();
+    }
+  }
+});
