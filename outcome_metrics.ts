@@ -2,6 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Principal } from "./controls.ts";
 import { timestamp } from "./github_intake.ts";
 import { receivedSeconds } from "./metrics.ts";
+import {
+  confirmedFixes,
+  installMergeEvidence,
+  visible,
+} from "./outcome_evidence.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 type Reason = "recurrence" | "misclassification" | "other";
@@ -21,6 +26,7 @@ type EventRow = {
   ts: string;
   detail: string | null;
   outcome?: OutcomeDecision["outcome"];
+  followUp?: OutcomeDecision["outcome"];
 };
 
 const positive = (n: unknown): n is number =>
@@ -28,32 +34,15 @@ const positive = (n: unknown): n is number =>
   Number.isSafeInteger(n) && n > 0;
 const instant = (value: unknown) =>
   timestamp(value) ? Date.parse(value) / 1000 : NaN;
-const visible = "j.hold IS NOT 'security' AND g.pending IS NOT 1";
-// Project only timing and merge evidence. Never load reports or comment bodies.
+// Project only timing. Never load reports or comment bodies.
 const events = `SELECT h.id,j.issue,h.event,h.ts,
   CASE WHEN h.event IN ('opened','backlog') THEN
     CASE WHEN h.detail='' THEN ''
       WHEN json_valid(h.detail) THEN json_object('received',json_extract(h.detail,'$.received')) END
-  WHEN h.event='closed' AND json_valid(h.detail) THEN
-    json_object('kind',json_extract(h.detail,'$.kind'),'sha',json_extract(h.detail,'$.sha'),
-      'confirmation',json_extract(h.detail,'$.confirmation'))
   END AS detail`;
 const joins = `FROM jobs j LEFT JOIN github_intake g ON g.issue=j.issue
   LEFT JOIN history h ON h.issue=j.issue`;
 
-function fixed(row: EventRow) {
-  if (row.event !== "closed" || !row.detail) return NaN;
-  const { kind, sha, confirmation: c } = JSON.parse(row.detail);
-  return kind === "merged" && /^[0-9a-f]{40}$/.test(sha) && positive(c?.pr) &&
-      typeof c.authority === "string" && /^[\w.:-]{1,128}$/.test(c.authority) &&
-      typeof c.run === "string" && c.run.trim() &&
-      /^[0-9a-f]{40}$/.test(c.commit) &&
-      Array.isArray(c.parents) && c.parents.length === 2 &&
-      c.parents[1] === sha &&
-      /^[0-9a-f]{40}$/.test(c.parents[0]) && c.parents[0] !== sha
-    ? instant(c.mergedAt)
-    : NaN;
-}
 function reopened(row: EventRow) {
   return row.event === "reopened" || row.event === "human-reopened";
 }
@@ -141,19 +130,166 @@ function response(timings: Map<number, Timing>, start: number, end: number) {
   };
 }
 
-export class OutcomeLedger {
-  constructor(private q: Queue, private db: DatabaseSync) {
+type Subject = {
+  kind: "fix" | "reopen";
+  previous: number;
+  outcome: OutcomeDecision["outcome"] | null;
+};
+
+function summary() {
+  const reopenReasons = {
+    total: 0,
+    recurrence: 0,
+    misclassification: 0,
+    other: 0,
+    unclassified: 0,
+  };
+  const fixes = new Map<number, "confirmed" | "clear" | "unclassified">();
+  return {
+    add(row: EventRow, outcome: EventRow["outcome"]) {
+      if (reopened(row)) {
+        reopenReasons.total++;
+        if (
+          outcome === "recurrence" || outcome === "misclassification" ||
+          outcome === "other"
+        ) {
+          reopenReasons[outcome]++;
+        } else reopenReasons.unclassified++;
+        return;
+      }
+      const prior = fixes.get(row.issue);
+      if (prior === "confirmed") return;
+      if (outcome === "regression") fixes.set(row.issue, "confirmed");
+      else if (outcome !== "clear" || prior === "unclassified") {
+        fixes.set(row.issue, "unclassified");
+      } else fixes.set(row.issue, "clear");
+    },
+    result() {
+      const regression = {
+        fixed: fixes.size,
+        confirmed: 0,
+        clear: 0,
+        unclassified: 0,
+        rate: null as number | null,
+      };
+      for (const result of fixes.values()) regression[result]++;
+      if (regression.fixed && !regression.unclassified) {
+        regression.rate = regression.confirmed / regression.fixed;
+      }
+      return { reopenReasons, regression };
+    },
+  };
+}
+
+// Same cohort, two observation cutoffs. A backdated observation entered
+// after the month closed cannot change the original month-end decision.
+const decision = `CASE WHEN h.event IN ('closed','reopened','human-reopened')
+  THEN (SELECT d.outcome FROM outcome_decisions d
+    WHERE d.event_id=h.id AND d.observed>=? AND d.observed*1000<=d.recorded_ms
+      AND d.recorded_ms<? AND length(trim(d.actor))>0
+    ORDER BY d.observed DESC LIMIT 1) END`;
+
+function install(db: DatabaseSync) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
     db.exec(`CREATE TABLE IF NOT EXISTS outcome_decisions(
       decision INTEGER PRIMARY KEY,event_id INTEGER NOT NULL,previous INTEGER NOT NULL,
-      observed INTEGER NOT NULL,outcome TEXT NOT NULL,
+      observed INTEGER NOT NULL,outcome TEXT NOT NULL,actor TEXT,recorded_ms INTEGER,
       UNIQUE(event_id,previous));
       CREATE INDEX IF NOT EXISTS outcomes_as_of ON outcome_decisions(event_id,observed DESC);
       CREATE INDEX IF NOT EXISTS github_response_times ON operations(issue,id)
         WHERE target='github' AND event IN ('reporter','closed','reopened');`);
+    // Legacy decisions remain inspectable without inventing an actor or date.
+    const columns = db.prepare("PRAGMA table_info(outcome_decisions)").all()
+      .map((c) => c.name);
+    if (!columns.includes("actor")) {
+      db.exec("ALTER TABLE outcome_decisions ADD COLUMN actor TEXT");
+    }
+    if (!columns.includes("recorded_ms")) {
+      db.exec("ALTER TABLE outcome_decisions ADD COLUMN recorded_ms INTEGER");
+    }
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS outcome_latest ON outcome_decisions(event_id,recorded_ms DESC,observed DESC)",
+    );
+    installMergeEvidence(db);
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export class OutcomeLedger {
+  constructor(private q: Queue, private db: DatabaseSync) {
+    install(db);
+  }
+
+  // Expose no actor, exact decision timestamps or machine evidence in the UI.
+  subjects(ids: number[]) {
+    const result = new Map<number, Subject>();
+    const wanted = [...new Set(ids.filter(positive))];
+    if (!wanted.length) return result;
+    this.db.exec("SAVEPOINT outcome_subjects");
+    try {
+      const fixes = confirmedFixes(this.db, wanted);
+      const rows = this.db.prepare(
+        `SELECT h.id,h.event,h.ts,d.decision,d.outcome,d.actor,d.recorded_ms
+        FROM history h JOIN jobs j ON j.issue=h.issue
+        LEFT JOIN github_intake g ON g.issue=j.issue
+        LEFT JOIN outcome_decisions d ON d.decision=(SELECT decision FROM outcome_decisions
+          WHERE event_id=h.id ORDER BY recorded_ms DESC,observed DESC LIMIT 1)
+        WHERE ${visible} AND h.event IN ('closed','reopened','human-reopened')
+        AND h.id IN (SELECT value FROM json_each(?))`,
+      );
+      for (const row of rows.iterate(JSON.stringify(wanted))) {
+        const id = Number(row.id), fix = row.event === "closed";
+        if (
+          fix
+            ? !fixes.has(id)
+            : !(receivedSeconds(String(row.ts), "") * 1000 <= Date.now())
+        ) continue;
+        result.set(id, {
+          kind: fix ? "fix" : "reopen",
+          previous: Number(row.decision ?? 0),
+          outcome: row.actor && row.recorded_ms !== null
+            ? row.outcome as Subject["outcome"]
+            : null,
+        });
+      }
+      return result;
+    } finally {
+      this.db.exec("RELEASE outcome_subjects");
+    }
+  }
+
+  history(user: Principal, issue: number, eventId: number) {
+    if (
+      !positive(issue) || !positive(eventId) || !user.id.trim() ||
+      !user.grants.includes("decision")
+    ) return [];
+    return this.db.prepare(
+      `SELECT d.decision,d.previous,d.observed,d.outcome,d.actor,d.recorded_ms
+       FROM outcome_decisions d JOIN history h ON h.id=d.event_id
+       JOIN jobs j ON j.issue=h.issue LEFT JOIN github_intake g ON g.issue=j.issue
+       WHERE ${visible} AND h.issue=? AND h.id=? ORDER BY d.recorded_ms,d.observed`,
+    ).all(issue, eventId).map((d) => ({
+      decisionId: Number(d.decision),
+      previous: Number(d.previous),
+      observedAt: new Date(Number(d.observed) * 1000).toISOString(),
+      outcome: d.outcome as OutcomeDecision["outcome"],
+      actor: d.actor as string | null,
+      recordedAt: d.recorded_ms === null
+        ? null
+        : new Date(Number(d.recorded_ms)).toISOString(),
+    }));
   }
   // Human classification is a separate decision, never inferred from a reopen
   // or a failing test. Corrections name the last decision and preserve history.
-  classify(user: Principal, input: OutcomeDecision) {
+  classify(
+    user: Principal,
+    input: OutcomeDecision,
+    request?: { id: string; intent: string },
+  ) {
     const { issue, eventId, decisionId, previous = 0, observedAt, outcome } =
       input;
     if (
@@ -167,26 +303,32 @@ export class OutcomeLedger {
       ).get(issue, eventId) as EventRow | undefined;
       if (!row) return false;
       const time = instant(observedAt);
+      const recorded = Date.now();
+      if (!(time * 1000 <= recorded)) return false;
       if (reopened(row)) {
         if (
           !["recurrence", "misclassification", "other"].includes(outcome) ||
           !(time >= receivedSeconds(row.ts, ""))
         ) return false;
       } else if (
-        !["regression", "clear"].includes(outcome) || !(time >= fixed(row))
+        row.event !== "closed" || !["regression", "clear"].includes(outcome) ||
+        !(time >= (confirmedFixes(this.db, [eventId]).get(eventId) ?? NaN))
       ) return false;
       const prior = this.db.prepare(
-        "SELECT decision,observed FROM outcome_decisions WHERE event_id=? ORDER BY observed DESC LIMIT 1",
+        "SELECT decision,observed,recorded_ms FROM outcome_decisions WHERE event_id=? ORDER BY recorded_ms DESC,observed DESC LIMIT 1",
       ).get(eventId);
       if (
         (prior?.decision ?? 0) !== previous ||
-        (prior && Number(prior.observed) >= time)
+        (prior && prior.recorded_ms !== null &&
+          (Number(prior.observed) >= time ||
+            Number(prior.recorded_ms) > recorded))
       ) return false;
       return !!this.db.prepare(
-        "INSERT OR IGNORE INTO outcome_decisions VALUES(?,?,?,?,?)",
+        "INSERT OR IGNORE INTO outcome_decisions(decision,event_id,previous,observed,outcome,actor,recorded_ms) VALUES(?,?,?,?,?,?,?)",
       )
-        .run(decisionId, eventId, previous, time, outcome).changes;
-    });
+        .run(decisionId, eventId, previous, time, outcome, user.id, recorded)
+        .changes;
+    }, request && { ...request, forbidden: !user.grants.includes("decision") });
   }
 
   // Intake cohort and decisions observed in [from, until). A missing older
@@ -235,66 +377,38 @@ export class OutcomeLedger {
     this.db.exec("SAVEPOINT outcome_snapshot");
     try {
       const timings = this.replies();
-      const reopenReasons = {
-        total: 0,
-        recurrence: 0,
-        misclassification: 0,
-        other: 0,
-        unclassified: 0,
-      };
-      const fixes = new Map<number, "confirmed" | "clear" | "unclassified">();
+      const repairs = confirmedFixes(this.db);
+      const period = summary(), followUp = summary();
+      const now = Date.now() + 1;
       const rows = this.db.prepare(
-        `${events}, CASE WHEN h.event IN ('closed','reopened','human-reopened')
-          THEN (SELECT d.outcome FROM outcome_decisions d
-            WHERE d.event_id=h.id AND d.observed>=? AND d.observed<?
-            ORDER BY d.observed DESC LIMIT 1) END AS outcome
+        `${events}, ${decision} AS outcome, ${decision} AS followUp
         ${joins} AND h.event IN ('opened','backlog','claimed','qa','blocked','reporter',
           'failure','human-closed','closed','reopened','human-reopened')
         WHERE ${visible} ORDER BY j.issue,h.id`,
       );
-      for (const item of rows.iterate(start, end)) {
+      for (
+        const item of rows.iterate(
+          start,
+          Math.min(now, until.getTime()),
+          start,
+          now,
+        )
+      ) {
         const row = item as EventRow;
         const t = timings.get(row.issue) ?? caseTiming();
         timings.set(row.issue, t);
         observe(row, t);
-        if (reopened(row)) {
-          const at = receivedSeconds(row.ts, "");
-          if (at >= start && at < end) {
-            reopenReasons.total++;
-            const reason = row.outcome;
-            if (
-              reason === "recurrence" || reason === "misclassification" ||
-              reason === "other"
-            ) {
-              reopenReasons[reason]++;
-            } else reopenReasons.unclassified++;
-          }
-        } else if (row.event === "closed") {
-          const at = fixed(row);
-          if (!(at >= start && at < end)) continue;
-          const prior = fixes.get(row.issue);
-          if (prior === "confirmed") continue;
-          if (row.outcome === "regression") fixes.set(row.issue, "confirmed");
-          else if (row.outcome !== "clear" || prior === "unclassified") {
-            fixes.set(row.issue, "unclassified");
-          } else fixes.set(row.issue, "clear");
-        }
-      }
-      const regression = {
-        fixed: fixes.size,
-        confirmed: 0,
-        clear: 0,
-        unclassified: 0,
-        rate: null as number | null,
-      };
-      for (const result of fixes.values()) regression[result]++;
-      if (regression.fixed && !regression.unclassified) {
-        regression.rate = regression.confirmed / regression.fixed;
+        const at = reopened(row)
+          ? receivedSeconds(row.ts, "")
+          : repairs.get(row.id);
+        if (at === undefined || !(at >= start && at < end)) continue;
+        period.add(row, row.outcome);
+        followUp.add(row, row.followUp);
       }
       return {
         firstResponse: response(timings, start, end),
-        reopenReasons,
-        regression,
+        ...period.result(),
+        followUp: followUp.result(),
       };
     } finally {
       this.db.exec("RELEASE outcome_snapshot");

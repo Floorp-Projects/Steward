@@ -3,6 +3,7 @@ import { opened } from "./demo.ts";
 import type { OutcomeDecision } from "./outcome_metrics.ts";
 import type { Operation } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
+import { mergeRepair } from "./testing/outcome.ts";
 
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
@@ -32,21 +33,7 @@ function setup() {
         .run(issue, sqlite(at), event, JSON.stringify(detail)).lastInsertRowid,
     );
   }
-  function merge(issue: number, at: number) {
-    const sha = "a".repeat(40);
-    return add(issue, at + 10, "closed", {
-      sha,
-      kind: "merged",
-      confirmation: {
-        pr: 88,
-        authority: "maintainer",
-        run: "123/1",
-        commit: "d".repeat(40),
-        parents: ["f".repeat(40), sha],
-        mergedAt: utc(at),
-      },
-    });
-  }
+  const merge = (issue: number, at: number) => mergeRepair(q, issue, utc(at));
   function reserve(issue: number, event = "reporter") {
     q.outbox.reserve(
       issue,
@@ -62,17 +49,26 @@ function setup() {
     outcome: OutcomeDecision["outcome"],
     at = 80,
     previous?: number,
+    recordedAt = at,
+    actor = operator.id,
   ) {
-    return q.outcomes.classify(operator, {
-      issue,
-      eventId,
-      decisionId,
-      observedAt: utc(at),
-      outcome,
-      previous,
-    });
+    const now = Date.now;
+    Date.now = () => date(recordedAt).getTime();
+    try {
+      return q.outcomes.classify({ ...operator, id: actor }, {
+        issue,
+        eventId,
+        decisionId,
+        observedAt: utc(at),
+        outcome,
+        previous,
+      });
+    } finally {
+      Date.now = now;
+    }
   }
   return {
+    db,
     get q() {
       return q;
     },
@@ -256,15 +252,19 @@ Deno.test("完了・再開はコメント作成時刻だけを採用し、旧受
   }
 });
 
-Deno.test("同期間の正式修正を案件別に集計。単純Close・旧修正・未分類を回帰なしと推測しない", () => {
+Deno.test("同期間の正式修正を案件別に集計。単純Close・旧修正・未分類を回帰なしと推測しない", async () => {
   const f = setup();
   try {
-    for (let i = 1; i <= 6; i++) f.open(i, -60);
-    const a = f.merge(1, 0),
-      b = f.merge(1, 50),
-      c = f.merge(2, 98),
-      d = f.merge(3, -1);
-    f.merge(4, 100);
+    f.open(1, -60);
+    const a = await f.merge(1, 0), b = await f.merge(1, 50);
+    f.open(2, -60);
+    const c = await f.merge(2, 98);
+    f.open(3, -60);
+    const d = await f.merge(3, -1);
+    f.open(4, -60);
+    await f.merge(4, 100);
+    f.open(5, -60);
+    f.open(6, -60);
     f.add(5, 1, "human-closed");
     const synthetic = f.add(6, 2, "closed", {
       kind: "merged",
@@ -361,7 +361,7 @@ Deno.test("後から機密に再分類した案件は、確認中から初回返
         }
         : undefined
     );
-    const fix = f.merge(7, 20), reopen = f.add(7, 40, "reopened");
+    const fix = await f.merge(7, 20), reopen = f.add(7, 40, "reopened");
     eq(f.classify(7, fix, 1, "regression"), true);
     eq(f.classify(7, reopen, 2, "recurrence"), true);
     eq(f.measure().regression.rate, 1);
