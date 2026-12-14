@@ -9,6 +9,13 @@ export class BranchStore {
       confirmed INTEGER NOT NULL DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS github_branch_busy ON github_branch_writes(issue) WHERE confirmed=0;`);
   }
+  waiting() {
+    return Number(
+      this.db.prepare(
+        "SELECT COUNT(*) AS n FROM github_branch_writes WHERE confirmed=0",
+      ).get()!.n,
+    );
+  }
   pending(): BranchIntent[] {
     return this.db.prepare(
       "SELECT intent FROM github_branch_writes WHERE confirmed=0 ORDER BY operation",

@@ -135,7 +135,8 @@ export async function monitorServices(
           signal,
           target,
         );
-        return q.outbox.deliverySummary(target).some((r) => r.pending)
+        return (target === "github" && q.github.branches.waiting() > 0) ||
+            q.outbox.deliverySummary(target).some((r) => r.pending)
           ? "waiting"
           : "idle";
       }, target);

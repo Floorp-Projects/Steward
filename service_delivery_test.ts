@@ -290,7 +290,7 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
       ["baseline", "proposal"].includes(o.event)
     );
     eq(pendingRecords.length, 2);
-    const counts = async (access: boolean) => {
+    const counts = async (access: boolean, branchChecks = 0) => {
       const api = dashboardApi({
         origin: "https://dashboard.invalid",
         queue: db.q,
@@ -301,6 +301,8 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
       const response = await api(new Request("https://dashboard.invalid/api"));
       const data = await response.json();
       eq(JSON.stringify(data).includes("internal"), false);
+      eq(data.branchChecks, branchChecks);
+      eq(JSON.stringify(data).includes("Floorp/branch/"), false);
       return data.investigations;
     };
     eq((await counts(true)).waiting, 2);
@@ -356,6 +358,7 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     eq(sent?.expected, null);
     eq(sent?.head, "steward/" + issue);
     eq(sent?.sha, sha);
+    await counts(true, 1);
     eq(writes, 0);
     restart();
     const disabled = services();
@@ -370,6 +373,7 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     await pass();
     eq(writes, 0);
     approved = saved;
+    await counts(true);
     await pass();
     eq(branchWrites, 1);
     eq(writes, 1);

@@ -623,6 +623,17 @@ function App() {
                   送信予約の合計 <b>{data.pending} 件</b>
                 </div>
                 <p>照合待ちと試行上限に達した分も送信予約に含みます。</p>
+                {!!data.branchChecks && (
+                  <div role="status">
+                    <b className="attention">
+                      GitHub ブランチの照合待ち {data.branchChecks} 件
+                    </b>
+                    <p>
+                      ブランチの反映を確認するまで、該当する PR
+                      の投稿を保留します。上の送信予約は PR などの投稿分です。
+                    </p>
+                  </div>
+                )}
                 <ApprovalStatus
                   title="閲覧できる調査記録の掲載状況"
                   counts={data.investigations}

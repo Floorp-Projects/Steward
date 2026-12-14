@@ -306,6 +306,7 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
+    branchChecks: q.github.branches.waiting(),
     priorities: tracking
       ? approvalCounts(q, user.id, tracking, "jira")
       : undefined,

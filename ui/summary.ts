@@ -30,6 +30,7 @@ type Usage = {
   seconds: number;
 };
 export type Summary = {
+  branchChecks?: number;
   resources: { issue: number; usage: Usage; limits: Usage } | null;
   pending: number;
   delivery: Delivery[];
