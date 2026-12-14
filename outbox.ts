@@ -310,6 +310,24 @@ export class Outbox {
     }));
   }
   // Stream only candidate records, not all pending payloads or past receipts.
+  *knowledgeHeads() {
+    const seen = new Set<string>();
+    for (
+      const row of this.db.prepare(
+        `SELECT id,issue,target,event,payload,tries,generation,error
+      FROM operations WHERE target='confluence' AND event='knowledge' AND ${outstanding} ORDER BY id`,
+      ).iterate()
+    ) {
+      const op = {
+        ...row,
+        uncertain: Number(row.tries) > 0 && row.error !== "not sent",
+      } as unknown as Operation;
+      const key = streamKey(op, true);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!op.uncertain) yield op;
+    }
+  }
   *awaitingApproval(service: "jira" | "confluence") {
     for (
       const row of this.db.prepare(

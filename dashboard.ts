@@ -1,3 +1,7 @@
+import {
+  type DashboardKnowledge,
+  knowledgeCounts,
+} from "./knowledge_status.ts";
 import { priorityStatus } from "./tracking_priority.ts";
 import { createHash } from "node:crypto";
 import {
@@ -82,6 +86,7 @@ function observation(req: Request) {
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Options = {
+  knowledge?: DashboardKnowledge;
   contractScope?: import("./contract_quota.ts").ContractScope;
   failureReview?: import("./failure_review.ts").FailureReview;
   origin: string;
@@ -104,6 +109,7 @@ export function dashboardApi(
     worker,
     identify,
     sample,
+    knowledge,
     tracking,
     failureReview,
     contractScope,
@@ -291,6 +297,9 @@ export function dashboardApi(
             historyBefore,
             auditBefore,
             period,
+            knowledge: knowledge && !demo
+              ? () => knowledgeCounts(queue, user.id, knowledge)
+              : undefined,
             failureReview: demo ? undefined : failureReview,
           },
           references,

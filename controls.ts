@@ -201,6 +201,9 @@ function trackingLinks(
 }
 
 type Page = {
+  knowledge?: () => ReturnType<
+    typeof import("./knowledge_status.ts").knowledgeCounts
+  >;
   failureReview?: import("./failure_review.ts").FailureReview;
   historyBefore?: number;
   auditBefore?: number;
@@ -324,6 +327,7 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
+    knowledge: page?.knowledge?.(),
     ...q.github.branches.dashboardCounts(),
     jiraWorkflow: tracking
       ? workflowCounts(

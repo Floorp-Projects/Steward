@@ -85,6 +85,9 @@ function describe(op: Readonly<Operation>) {
 function digestOf(text: string) {
   return createHash("sha256").update(text).digest("hex");
 }
+export function contributors(ledger: KnowledgeLedger, op: Readonly<Operation>) {
+  return ledger.issues(digestOf(describe(op).feature));
+}
 function wikiScope(site: CloudSite) {
   return digestOf(
     JSON.stringify([site.origin, site.spaceId, site.parentId, site.accountId]),
@@ -200,7 +203,7 @@ export function retainedChecks(
   signal: AbortSignal,
 ) {
   const mode = q.modeRevision();
-  const sources = ledger.issues(digestOf(describe(op).feature)).filter(
+  const sources = contributors(ledger, op).filter(
     (issue) => issue !== op.issue,
   ).map((issue) => ({ issue, proof: q.openingProof(issue) }));
   const active = () =>

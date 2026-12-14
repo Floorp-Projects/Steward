@@ -1,4 +1,7 @@
 import { ContractQuota } from "../contract_quota.ts";
+import { KnowledgeLedger } from "../knowledge_ledger.ts";
+import { KnowledgeFixture } from "./knowledge.ts";
+import { deliverServices } from "../service_delivery.ts";
 import { runRoleFlow } from "../role_flow.ts";
 import { driverFixture } from "./role_fixture.ts";
 // Browser tests only. Localhost simulates the HTTPS entry point and replaces
@@ -40,6 +43,19 @@ if (await runRoleFlow(queue, worker, worker.start()!, driver) !== "blocked") {
   throw Error("Expected decision");
 }
 queue.note(7, "tabs", "approved", "spec-2", "owner", "new");
+const wiki = new KnowledgeFixture();
+const knowledge = {
+  ...wiki.options(),
+  ledger: new KnowledgeLedger(":memory:"),
+  canView: () => true,
+};
+const note = () => queue.outbox.pending().find((o) => o.event === "knowledge")!;
+await wiki.review(note());
+await deliverServices(queue, { knowledge }, new AbortController().signal);
+wiki.approvals.clear();
+queue.note(7, "tabs", "verified", "spec-3", "owner", "follow-up");
+await wiki.review(note());
+queue.note(7, "search", "hypothesis", "spec-4", "owner", "draft");
 queue.receive(opened(8));
 for (let n = 0; n < 2; n++) {
   const job = queue.claim();
@@ -93,6 +109,7 @@ await new ContractQuota({
 }, queue.contracts).refresh(new AbortController().signal);
 let nonce = "";
 const handle = dashboardServer({
+  knowledge,
   contractScope,
   origin,
   queue,

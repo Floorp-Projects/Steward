@@ -55,6 +55,26 @@ main {
   font-weight: 650;
   margin-bottom: 4px;
 }
+.approvalCounts {
+  margin-top: 6px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr));
+  gap: 4px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.approvalCounts > div {
+  display: flex;
+  justify-content: space-between;
+  padding: 4px 8px;
+  background: #f3f6fa;
+  color: #43556e;
+  border-radius: 5px;
+}
+.approvalCounts [data-active="true"] {
+  color: #713700;
+  background: #fff5e7;
+  font-weight: 600;
+}
 .workspace-login h1 {
   font-size: clamp(20px,5vw,28px);
   margin: 26px 0 12px;
