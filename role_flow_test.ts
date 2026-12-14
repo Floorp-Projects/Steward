@@ -1,3 +1,4 @@
+import { dashboardApi } from "./dashboard.ts";
 import {
   baseline,
   driverFixture,
@@ -649,5 +650,79 @@ Deno.test("途中の利用枠切れ・確認元の例外時は次の役を開か
     } finally {
       q.close();
     }
+  }
+});
+
+Deno.test("管理画面の判断は閲覧と決定権限・提示版・最新の原典に固定し、重複送信も一度だけ反映", async () => {
+  const { q, worker, job, driver } = setup();
+  const origin = "https://dashboard.invalid";
+  let granted = false;
+  const handle = dashboardApi({
+    origin,
+    queue: q,
+    worker,
+    identify: () => ({
+      id: "operator",
+      grants: granted ? ["view", "decision"] : ["view"],
+    }),
+  });
+  const read = async () =>
+    (await (await handle(new Request(origin + "/api"))).json()).jobs[0];
+  const post = (
+    source: string,
+    revision: number,
+    id = crypto.randomUUID(),
+    choice = 1,
+  ) =>
+    handle(
+      new Request(origin + "/api", {
+        method: "POST",
+        headers: {
+          origin,
+          "content-type": "text/plain",
+          "x-steward-command": id,
+          "x-steward-revision": String(revision),
+        },
+        body: "/choose #7 " + source + " " + choice + " 互換性を維持する",
+      }),
+    );
+  try {
+    driver.inspect = ask;
+    eq(await runRoleFlow(q, worker, job, driver), "blocked");
+    const first = q.roles.latestQuestion(7)!;
+    eq((await read()).question, undefined);
+    eq((await post(first.source, q.revision(7))).status, 403);
+    granted = true;
+    const row = await read();
+    eq(row.question.options[1].impact, question.options[1].impact);
+    eq(row.question.source, first.source);
+    eq(q.rank(7, 2, "operator", "human"), true);
+    eq((await post(first.source, row.revision)).status, 409);
+    eq(q.note(7, "tabs", "approved", "spec-2", "owner", "new"), true);
+    eq((await post(first.source, q.revision(7))).status, 409);
+    const current = await read();
+    eq(current.question.needsReconfirmation, true);
+    const submit = (id = crypto.randomUUID(), choice = 1) =>
+      post(current.question.source, current.revision, id, choice);
+    eq((await submit(undefined, 9)).status, 409);
+    const id = crypto.randomUUID();
+    eq((await submit(id)).status, 200);
+    eq((await submit(id)).status, 200);
+    eq((await submit(id, 0)).status, 409);
+    eq((await read()).question, undefined);
+    eq(q.get(7)?.stage, "queued");
+    eq(q.roles.latestQuestion(7)?.decision?.reason, "互換性を維持する");
+    eq(
+      q.audits().filter((a) => a.action === "decision" && a.allowed).length,
+      1,
+    );
+    eq(
+      JSON.stringify([q.outbox.pending(), q.audits(), q.history()]).includes(
+        "互換性を維持する",
+      ),
+      false,
+    );
+  } finally {
+    q.close();
   }
 });

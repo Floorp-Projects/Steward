@@ -260,6 +260,10 @@ function readSnapshot(
   const published = tracking === false ? undefined : publications(q);
   const jobs = q.dashboardJobs().map((job) => ({
     ...job,
+    question: page && job.hold === "spec" && user.grants.includes("view") &&
+        user.grants.includes("decision")
+      ? q.roles.pendingChoice(job.issue)
+      : undefined,
     links: [
       ...(published?.get(job.issue) ?? []),
       ...(tracking ? trackingLinks(tracking, user.id, job.issue) : []),

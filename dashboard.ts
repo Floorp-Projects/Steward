@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   control,
   type DashboardTracking,
@@ -31,6 +32,22 @@ function outcomeCommand(text: string) {
     issue: +m[1],
     eventId: +m[2],
     outcome: m[3] as OutcomeDecision["outcome"],
+  };
+}
+function choiceCommand(text: string) {
+  const m =
+    /^\/choose #([1-9]\d*) (\d+(?:\/\d+){4}) (0|[1-9]\d*) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
+      .exec(text);
+  if (
+    !m || !Number.isSafeInteger(+m[3]) || !m[4].trim() ||
+    m[4].includes("\uFFFD")
+  ) return null;
+  return {
+    action: "decision" as const,
+    issue: +m[1],
+    source: m[2],
+    choice: +m[3],
+    reason: m[4].trim(),
   };
 }
 function observation(req: Request) {
@@ -109,7 +126,7 @@ export function dashboardApi(
       const bytes = await readBoundedBody(req, 256, 3000, /^text\/plain$/);
       if (typeof bytes === "number") return fail(bytes);
       const text = new TextDecoder().decode(bytes);
-      command = outcomeCommand(text) ?? parse(text);
+      command = choiceCommand(text) ?? outcomeCommand(text) ?? parse(text);
       if (!command || command.action === "view") return fail(403);
       if (
         "issue" in command &&
@@ -146,10 +163,24 @@ export function dashboardApi(
       if (id !== undefined && !uuidV4.test(id)) return fail(400);
       // Bind the parsed command and its precondition, never raw request text.
       const request = id && command
-        ? { id, intent: JSON.stringify([command, revision ?? null]) }
+        ? {
+          id,
+          intent: JSON.stringify([
+            "choice" in command
+              ? {
+                ...command,
+                reason: createHash("sha256").update(command.reason).digest(
+                  "hex",
+                ),
+              }
+              : command,
+            revision ?? null,
+          ]),
+        }
         : undefined;
       if (
-        command && "eventId" in command && (!request || revision === undefined)
+        command && ("eventId" in command || "choice" in command) &&
+        (!request || revision === undefined)
       ) return fail(428);
       if (!user.grants.includes("view")) {
         queue.auditedCommand(
@@ -162,7 +193,20 @@ export function dashboardApi(
         return fail(403);
       }
       const applied = command &&
-        ("eventId" in command
+        ("choice" in command
+          ? queue.roles.decide(
+            user,
+            {
+              issue: command.issue,
+              attempt: queue.get(command.issue)?.attempt ?? 0,
+            },
+            1 + Number.parseInt(crypto.randomUUID().slice(-12), 16),
+            command.choice,
+            command.reason,
+            command.source,
+            { ...request!, revision: revision! },
+          )
+          : "eventId" in command
           ? queue.outcomes.classify(user, {
             issue: command.issue,
             eventId: command.eventId,

@@ -171,6 +171,25 @@ export class RoleLedger {
         : null,
     };
   }
+  pendingChoice(issue: number) {
+    const job = this.q.get(issue);
+    if (
+      job?.stage !== "blocked" || job.hold !== "spec" ||
+      this.q.github.restricted(issue)
+    ) return;
+    const pending = this.latestQuestion(issue);
+    if (!pending || pending.decision || pending.reason !== job.reason) return;
+    const { source, needsReconfirmation, question } = pending;
+    return {
+      source,
+      needsReconfirmation,
+      kind: question.kind,
+      options: question.options.map(({ proposal, impact }) => ({
+        proposal,
+        impact,
+      })),
+    };
+  }
   // The authenticated human choice and requeue commit together. A plain
   // requeue cannot erase an unanswered question, even after owner loss.
   decide(
@@ -180,44 +199,60 @@ export class RoleLedger {
     choice: number,
     reason: string,
     reviewedSource?: string,
+    dashboard?: { id: string; intent: string; revision: number },
   ) {
     const { issue, attempt } = job;
-    return this.q.auditedCommand(principal.id, "decision", issue, () => {
-      const pending = this.latestQuestion(issue);
-      if (
-        !principal.grants.includes("decision") || !principal.id.trim() ||
-        !pending || pending.decision || !Number.isSafeInteger(id) || id < 1 ||
-        ((pending.needsReconfirmation || reviewedSource !== undefined) &&
-          reviewedSource !== pending.source) ||
-        this.db.prepare("SELECT 1 FROM signals WHERE token=?")
-          .get("knowledge/decision/" + id) ||
-        !Number.isSafeInteger(choice) || !pending.question.options[choice] ||
-        !reason.trim() ||
-        !this.q.resume(
-          issue,
-          "knowledge/decision/" + id,
-          pending.reason,
-          "blocked",
-          {
-            attempt,
-            hold: "spec",
-            reason: pending.reason,
-          },
-        )
-      ) return false;
-      const decision: Decision = { id, actor: principal.id, choice, reason };
-      if (
-        this.db.prepare(
-          "INSERT INTO role_decisions VALUES(?,?,?,?,?)",
-        ).run(
-          id,
-          issue,
-          pending.attempt,
-          pending.source,
-          JSON.stringify(decision),
-        ).changes !== 1
-      ) throw Error("Ambiguous role decision");
-      return true;
-    });
+    return this.q.auditedCommand(
+      principal.id,
+      "decision",
+      issue,
+      () => {
+        const pending = this.latestQuestion(issue);
+        if (
+          (dashboard &&
+            (this.q.revision(issue) !== dashboard.revision || !reviewedSource ||
+              !principal.grants.includes("view"))) ||
+          !principal.grants.includes("decision") || !principal.id.trim() ||
+          !pending || pending.decision || !Number.isSafeInteger(id) || id < 1 ||
+          ((pending.needsReconfirmation || reviewedSource !== undefined) &&
+            reviewedSource !== pending.source) ||
+          this.db.prepare("SELECT 1 FROM signals WHERE token=?")
+            .get("knowledge/decision/" + id) ||
+          !Number.isSafeInteger(choice) || !pending.question.options[choice] ||
+          !reason.trim() ||
+          !this.q.resume(
+            issue,
+            "knowledge/decision/" + id,
+            pending.reason,
+            "blocked",
+            {
+              attempt,
+              hold: "spec",
+              reason: pending.reason,
+            },
+          )
+        ) return false;
+        const decision: Decision = { id, actor: principal.id, choice, reason };
+        if (
+          this.db.prepare(
+            "INSERT INTO role_decisions VALUES(?,?,?,?,?)",
+          ).run(
+            id,
+            issue,
+            pending.attempt,
+            pending.source,
+            JSON.stringify(decision),
+          ).changes !== 1
+        ) throw Error("Ambiguous role decision");
+        return true;
+      },
+      dashboard &&
+        {
+          id: dashboard.id,
+          intent: dashboard.intent,
+          forbidden: !principal.grants.includes("view") ||
+            !principal.grants.includes("decision"),
+        },
+    );
   }
 }
