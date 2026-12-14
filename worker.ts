@@ -16,10 +16,15 @@ export const defaults: Limits = {
 export const key = (j: Job) => j.issue + "/" + j.attempt;
 type Unknown = { state: "unknown" };
 export type Inventory =
-  | { state: "idle" }
+  | { state: "idle"; ready?: boolean }
   | { state: "active"; generation: string }
   | Unknown;
 export type StartReceipt = { state: "started"; generation: string } | Unknown;
+export type ResourceSample = {
+  generation: string;
+  usage: Limits;
+  network?: boolean;
+};
 export type OwnerFence = { state: "fenced"; generation: string } | Unknown;
 export type Retirement =
   | {
@@ -36,6 +41,13 @@ export type Retirement =
 // proves neither deletion nor the absence of an outstanding create request.
 export interface Sandbox {
   inventory(): Inventory;
+  readonly limits?: Readonly<Limits>;
+  // Physical presence can outlive permission to run. Read this only in
+  // cancellation and recovery, never to authorize a session.
+  cleanupInventory?(id: string): Inventory;
+  // Managed workspaces supply their own fresh measurement; synthetic hosts
+  // may instead rely on observations supplied by the fixture.
+  sample?(id: string): ResourceSample & { network: boolean };
   // Atomically reject overlapping or already fenced generations.
   start(id: string, limits: Limits): StartReceipt;
   // Only fence a confirmed lost owner, never a healthy or unknown one.
@@ -137,10 +149,36 @@ export class Worker {
   inventory() {
     const inventory = observe(() => this.host.inventory());
     if (inventory.state === "active") this.recordStart(inventory.generation);
+    if (inventory.state === "idle" && inventory.ready === false) {
+      return { state: "unknown" } as const;
+    }
     return inventory;
   }
   permits(usage: Limits, network?: boolean) {
     return observe(() => this.host.permits(usage, network));
+  }
+  resourceFailure(generation: string, observation?: ResourceSample) {
+    const assess = (sample: ResourceSample) => {
+      const permitted = this.permits(sample.usage, sample.network);
+      if (permitted !== false) {
+        return permitted === true ? undefined : "resource policy unconfirmed";
+      }
+      return sample.network
+        ? "network not permitted"
+        : "resource limit exceeded";
+    };
+    if (observation?.generation === generation) {
+      const reason = assess(observation);
+      if (reason) return reason;
+    }
+    if (this.host.sample) {
+      const measured = observe(() => this.host.sample!(generation));
+      if (
+        !("generation" in measured) || measured.generation !== generation ||
+        typeof measured.network !== "boolean"
+      ) return "resource policy unconfirmed";
+      return assess(measured);
+    }
   }
   private active(generation: string) {
     const inventory = this.inventory();
@@ -174,19 +212,24 @@ export class Worker {
     const j = this.q.claim(expected);
     if (!j) return null;
     const id = key(j);
-    const receipt = observe(() => this.host.start(id, { ...defaults }));
+    const receipt = observe(() =>
+      this.host.start(id, { ...this.host.limits ?? defaults })
+    );
     const acknowledged = receipt.state === "started" &&
       receipt.generation === id;
     if (acknowledged) this.recordStart(id);
     // Either source proves a start. Using the workspace requires both.
     const started = this.active(id) && acknowledged;
+    const failure = started
+      ? this.resourceFailure(id)
+      : "workspace start unconfirmed";
     const current = this.q.get(j.issue);
     if (
       current?.stage === "working" && current.attempt === j.attempt &&
       !this.q.stopPlan(j)
     ) {
       if (this.q.mode() === "emergency") this.prepareInterrupt(j);
-      else if (started) {
+      else if (!failure) {
         this.owner?.end.abort();
         this.owner = {
           issue: j.issue,
@@ -198,7 +241,7 @@ export class Worker {
         // Do not open ACP or try another generation on a lost start reply.
         this.q.prepareStop(j, j.checkpoint ?? id, {
           stage: "blocked",
-          reason: "workspace start unconfirmed",
+          reason: failure,
         });
       }
     }
@@ -290,7 +333,10 @@ export class Worker {
     return this.recover(generation);
   }
   private matchesInventory(generation: string) {
-    const inventory = this.inventory();
+    const inventory = this.host.cleanupInventory
+      ? observe(() => this.host.cleanupInventory!(generation))
+      : this.inventory();
+    if (inventory.state === "active") this.recordStart(inventory.generation);
     return inventory.state === "idle" ||
       (inventory.state === "active" && inventory.generation === generation);
   }

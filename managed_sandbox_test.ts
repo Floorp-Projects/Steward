@@ -44,6 +44,7 @@ const usage = { cpu: 1, memoryMiB: 256, diskMiB: 128, seconds: 6 };
 const unknown = { state: "unknown" } as const;
 function synthetic() {
   const active = new Map<string, Profile>(),
+    revoked = new Set<string>(),
     created = new Set<string>(),
     retired = new Set<string>();
   const calls = { creates: 0, retires: 0, revocations: 0 };
@@ -53,6 +54,7 @@ function synthetic() {
       workspaces: [...active].map(([generation, profile]) => ({
         generation,
         profile,
+        accessRevoked: revoked.has(generation),
       })),
     }),
     create(generation, settings) {
@@ -88,10 +90,10 @@ function synthetic() {
       usage,
     }),
   };
-  return { active, calls, runtime };
+  return { active, calls, revoked, runtime };
 }
-function setup(path = ":memory:") {
-  const db = new DatabaseSync(path), binding = initializeManager(db, profile);
+function setup(path = ":memory:", settings = profile) {
+  const db = new DatabaseSync(path), binding = initializeManager(db, settings);
   const runtime = synthetic();
   const clock = { now: 100000 };
   const time = () => clock.now;
@@ -559,6 +561,263 @@ Deno.test("管理経由の世代別計測で CPU、メモリ、ディスク、�
     } finally {
       db.close();
       q.close();
+    }
+  }
+});
+
+Deno.test("管理台帳の前世代が確定するまで空の一覧でも別案件を確保しない", () => {
+  const { db, runtime, client, calls } = setup();
+  const q = new Queue();
+  try {
+    q.receive(opened(2));
+    const create = runtime.create;
+    runtime.create = () => unknown;
+    eq(client().start("1/1", defaults).state, "unknown");
+    runtime.create = create;
+    const s = new Supervisor(q, client());
+    eq(s.tick({ quotaAvailable: true }), "unconfirmed");
+    eq(s.worker.start(), null);
+    eq(q.get(2)?.attempt, 0);
+    eq(calls.creates, 0);
+    eq(client().retire("1/1").state, "retired");
+    eq(s.tick({ quotaAvailable: true }), "started");
+    eq(q.get(2)?.attempt, 1);
+  } finally {
+    q.close();
+    db.close();
+  }
+});
+
+Deno.test("管理側が固定した厳しい上限に従い、古い正常値や別世代の計測で超過を無視しない", () => {
+  for (const generation of ["1/1", "2/1"]) {
+    const limits = { ...defaults, seconds: 10 };
+    const { db, runtime, client, active } = setup(":memory:", {
+      ...profile,
+      limits,
+    });
+    const q = new Queue();
+    try {
+      q.receive(opened(1));
+      const s = new Supervisor(q, client());
+      eq(s.tick({ quotaAvailable: true }), "started");
+      eq(active.get("1/1")?.limits.seconds, 10);
+      const sample = { generation, usage, network: false };
+      eq(s.tick({ quotaAvailable: true, sample }), "working");
+      runtime.measure = (id, nonce) => ({
+        generation: id,
+        nonce,
+        usage: { ...usage, seconds: 11 },
+        network: false,
+      });
+      eq(s.tick({ quotaAvailable: true, sample }), "stopped");
+      eq(q.get(1)?.reason, "resource limit exceeded");
+    } finally {
+      q.close();
+      db.close();
+    }
+  }
+});
+
+Deno.test("起動直後の欠測では所有権を与えず、作業を始める前に停止を予約", () => {
+  const { db, runtime, client } = setup();
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    runtime.measure = () => unknown;
+    const w = new Worker(q, client());
+    throws(() => w.start(), StartUnconfirmed);
+    eq(w.owns("1/1"), false);
+    eq(q.sessions().length, 0);
+    eq(new Worker(q, client()).recover("1/1"), true);
+    eq(q.get(1)?.reason, "resource policy unconfirmed");
+  } finally {
+    q.close();
+    db.close();
+  }
+});
+
+Deno.test("監視時に管理側の計測が欠測・遅着・期限切れなら停止し、削除確定まで他の作業を保留", () => {
+  for (const mode of ["missing", "delayed", "expired", "error"]) {
+    const { db, runtime, client, clock } = setup();
+    const q = new Queue();
+    try {
+      q.receive(opened(1));
+      q.receive(opened(2));
+      const control = client(), s = new Supervisor(q, control);
+      eq(s.tick({ quotaAvailable: true }), "started");
+      const signal = s.worker.lifetime("1/1");
+      const retire = runtime.retire;
+      runtime.retire = () => unknown;
+      runtime.measure = (generation, nonce) => {
+        if (mode === "missing") return unknown;
+        if (mode === "error") throw Error("synthetic observation lost");
+        if (mode === "expired") clock.now += 5001;
+        return {
+          generation,
+          nonce: mode === "delayed" ? "old" : nonce,
+          usage,
+          network: false,
+        };
+      };
+      eq(s.tick({ quotaAvailable: true }), "stopping");
+      eq(signal.aborted, true);
+      eq(control.inventory().state, "unknown");
+      eq(control.permits(usage), false);
+      eq(q.get(2)?.attempt, 0);
+      runtime.retire = retire;
+      eq(new Worker(q, client()).recover("1/1"), true);
+      eq(q.get(1)?.reason, "resource policy unconfirmed");
+      eq(q.get(2)?.attempt, 0);
+    } finally {
+      q.close();
+      db.close();
+    }
+  }
+});
+
+Deno.test("構成が変化した世代は実行を拒否し、当該世代だけを停止後の復旧対象にする", () => {
+  for (const point of ["start", "running", "measurement"]) {
+    const { db, active, runtime, client, calls } = setup();
+    const q = new Queue();
+    try {
+      q.receive(opened(1));
+      const control = client(), s = new Supervisor(q, control);
+      const create = runtime.create;
+      if (point === "start") {
+        runtime.create = (id, settings) => {
+          const result = create(id, settings);
+          active.get(id)!.uid++;
+          return result;
+        };
+        eq(s.tick({ quotaAvailable: true }), "stopping");
+      } else {
+        eq(s.tick({ quotaAvailable: true }), "started");
+        if (point === "running") active.get("1/1")!.uid++;
+        else {
+          runtime.measure = (generation, nonce) => {
+            active.get(generation)!.uid++;
+            return { generation, nonce, usage, network: false };
+          };
+        }
+        const retire = runtime.retire;
+        runtime.retire = () => unknown;
+        eq(s.tick({ quotaAvailable: true }), "stopping");
+        runtime.retire = retire;
+      }
+      eq(control.inventory().state, "unknown");
+      eq(s.worker.owns("1/1"), false);
+      eq(control.cleanupInventory("2/1").state, "unknown");
+      eq(control.cleanupInventory("1/1").state, "active");
+      const recovery = new Worker(q, client());
+      active.set("2/1", profile);
+      eq(recovery.recover("1/1"), false);
+      eq(calls.retires, 0);
+      active.delete("2/1");
+      eq(recovery.recover("1/1"), true);
+      eq(calls.retires, 1);
+      eq(q.get(1)?.stage, "blocked");
+    } finally {
+      q.close();
+      db.close();
+    }
+  }
+});
+
+Deno.test("複数の一覧でも既知の世代の稼働は保存し、完了後の再出現には新しい削除証拠を要求", () => {
+  const { db, active, runtime, client, calls } = setup();
+  try {
+    const control = client();
+    eq(control.start("1/1", defaults).state, "started");
+    eq(control.retire("1/1").state, "retired");
+    active.set("1/1", profile);
+    active.set("9/1", profile);
+    eq(control.inventory().state, "unknown");
+    active.clear();
+    eq(control.start("2/1", defaults).state, "unknown");
+    active.set("1/1", profile);
+    eq(control.retire("1/1").state, "retired");
+    eq(calls.retires, 2);
+    eq(client().start("2/1", defaults).state, "started");
+    eq(control.permits(usage), false);
+    eq(control.retire("2/1").state, "retired");
+
+    runtime.create = () => unknown;
+    eq(control.start("3/1", defaults).state, "unknown");
+    active.set("3/1", profile);
+    active.set("9/1", profile);
+    eq(control.inventory().state, "unknown");
+    active.clear();
+    eq(control.retire("3/1").state, "unknown");
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("失効後の応答を管理側が失っても、一覧の失効記録を優先して復旧には証明を要求", () => {
+  const { db, runtime, client, revoked, binding, time } = setup();
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const first = new Worker(q, client());
+    eq(key(first.start()!), "1/1");
+    runtime.revokeLostOwner = (generation) => {
+      revoked.add(generation);
+      throw Error("synthetic lost receipt");
+    };
+    eq(new Worker(q, client()).reconcileOrphan("1/1"), false);
+    eq(first.owns("1/1"), false);
+    eq(q.stopPlan(q.get(1)!), null);
+    const restarted = client(
+      managementHandler(new WorkspaceManager(db, runtime, binding), time),
+    );
+    revoked.clear();
+    eq(restarted.inventory().state, "unknown");
+    throws(() => restarted.sample("1/1"));
+    runtime.revokeLostOwner = () => unknown;
+    const other = new Worker(q, restarted);
+    eq(other.reconcileOrphan("1/1"), false);
+    eq(q.stopPlan(q.get(1)!), null);
+    runtime.revokeLostOwner = (generation) => ({
+      state: "lost",
+      generation,
+      accessRevoked: true,
+    });
+    eq(other.reconcileOrphan("1/1"), true);
+    eq(q.get(1)?.reason, "workspace owner lost");
+  } finally {
+    q.close();
+    db.close();
+  }
+});
+
+Deno.test("計測中の緊急停止と別接続による停止予約を、同じ監視周期で通常の進行より優先", () => {
+  for (const emergency of [false, true]) {
+    const { db, runtime, client } = setup();
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const q = new Queue(path), peer = new Queue(path);
+    try {
+      q.receive(opened(1));
+      const s = new Supervisor(q, client());
+      eq(s.tick({ quotaAvailable: true }), "started");
+      const signal = s.worker.lifetime("1/1"), measure = runtime.measure;
+      runtime.measure = (generation, nonce) => {
+        if (emergency) peer.setMode("emergency");
+        else {peer.prepareStop(peer.get(1)!, "saved", {
+            stage: "blocked",
+            reason: "manual",
+          });}
+        return measure(generation, nonce);
+      };
+      eq(s.tick({ quotaAvailable: true }), "stopped");
+      eq(signal.aborted, true);
+      eq(q.get(1)?.reason, emergency ? "emergency" : "manual");
+      eq(q.get(1)?.hold, emergency ? "interrupted" : null);
+    } finally {
+      peer.close();
+      q.close();
+      db.close();
+      Deno.removeSync(path);
     }
   }
 });

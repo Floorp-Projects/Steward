@@ -2,7 +2,7 @@ import type { Job, Queue } from "./queue.ts";
 import { startVerified } from "./github_scheduling.ts";
 import {
   key,
-  type Limits,
+  type ResourceSample,
   type Sandbox,
   StartUnconfirmed,
   Worker,
@@ -10,7 +10,7 @@ import {
 
 export type Tick = {
   quotaAvailable: boolean;
-  sample?: { generation: string; usage: Limits; network?: boolean };
+  sample?: ResourceSample;
   restored?: { issue: number; attempt: number; changeId: string };
 };
 
@@ -26,49 +26,56 @@ export class Supervisor {
     this.worker = new Worker(q, host);
   }
 
+  private pending(current: Job) {
+    if (this.q.mode() === "emergency" || this.q.stopPlan(current)) {
+      return this.worker.recover(key(current)) ? "stopped" : "stopping";
+    }
+  }
+
   recoverPending() {
     this.worker.refreshLifetime();
     const current = this.q.list().find((j) => j.stage === "working");
-    if (
-      current && (this.q.mode() === "emergency" || this.q.stopPlan(current))
-    ) {
-      return this.worker.recover(key(current)) ? "stopped" : "stopping";
-    }
+    if (current) return this.pending(current);
     if (this.q.mode() === "emergency") return "emergency";
   }
 
   private evaluate({ quotaAvailable, sample, restored }: Tick) {
     const current = this.q.list().find((j) => j.stage === "working");
-    const mode = this.q.mode();
     if (current) {
       // Recovery has priority even when paused, out of quota or missing metrics.
-      if (mode === "emergency" || this.q.stopPlan(current)) {
-        return this.worker.recover(key(current)) ? "stopped" : "stopping";
-      }
+      const initial = this.pending(current);
+      if (initial) return initial;
       const generation = key(current);
-      if (!this.worker.owns(generation)) return "unconfirmed";
-      const permitted = sample?.generation === generation
-        ? this.worker.permits(sample.usage, sample.network)
-        : true;
-      if (permitted !== true) {
+      const owns = this.worker.owns(generation);
+      const reason = owns
+        ? this.worker.resourceFailure(generation, sample)
+        : "workspace ownership unconfirmed";
+      // Manager calls can take time. A concurrent stop or retirement takes
+      // precedence over this reading, including a normal measurement.
+      const latest = this.q.get(current.issue);
+      if (latest?.stage !== "working" || key(latest) !== generation) {
+        this.worker.refreshLifetime();
+        return "unconfirmed";
+      }
+      const pending = this.pending(latest);
+      if (pending) return pending;
+      // A passive observer cannot stop another owner's work. An active
+      // owner losing confirmation must cancel locally and await cleanup.
+      if (!owns && this.worker.lifetime(generation).aborted) {
+        return "unconfirmed";
+      }
+      if (reason) {
         const stopped = this.worker.stop(
-          current,
-          current.checkpoint ?? generation,
-          {
-            stage: "blocked",
-            reason: sample?.network
-              ? "network not permitted"
-              : permitted === false
-              ? "resource limit exceeded"
-              : "resource policy unconfirmed",
-          },
+          latest,
+          latest.checkpoint ?? generation,
+          { stage: "blocked", reason },
         );
         return stopped ? "stopped" : "stopping";
       }
       if (quotaAvailable !== true) {
         const stopped = this.worker.stop(
-          current,
-          current.checkpoint ?? generation,
+          latest,
+          latest.checkpoint ?? generation,
           {
             stage: "blocked",
             ...quotaHold,
@@ -78,6 +85,7 @@ export class Supervisor {
       }
       if (!restored) return "working";
     } else if (this.worker.inventory().state !== "idle") return "unconfirmed";
+    const mode = this.q.mode();
     if (mode !== "running") {
       return mode === "emergency" ? "emergency" : "paused";
     }

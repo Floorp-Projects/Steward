@@ -25,7 +25,13 @@ export type Exchange = (
   request: Uint8Array,
   deadline: number,
 ) => Uint8Array | undefined;
-type Operation = "inventory" | "start" | "fence" | "retire" | "sample";
+type Operation =
+  | "inventory"
+  | "cleanup"
+  | "start"
+  | "fence"
+  | "retire"
+  | "sample";
 interface Request {
   version: 1;
   lineage: string;
@@ -89,6 +95,9 @@ export function managementHandler(
         case "inventory":
           receipt = manager.inventory();
           break;
+        case "cleanup":
+          receipt = manager.cleanupInventory(gen);
+          break;
         case "start":
           receipt = manager.start(gen);
           break;
@@ -126,6 +135,9 @@ export class ManagedSandbox implements Sandbox {
   ) {
     this.binding = pin(binding);
   }
+  get limits() {
+    return this.binding.profile.limits;
+  }
   private request(operation: Operation, generation: string | null): Receipt {
     try {
       if (operation !== "inventory" && !validGeneration(generation!)) {
@@ -153,16 +165,25 @@ export class ManagedSandbox implements Sandbox {
         !sameProfile(reply.profile, this.binding.profile)
       ) return unknown;
       const r: Receipt = reply.receipt;
-      if (operation === "inventory") {
-        if (r.state === "idle" && Object.keys(r).length === 1) {
+      if (operation === "inventory" || operation === "cleanup") {
+        if (
+          r.state === "idle" && operation === "inventory" &&
+          Object.keys(r).length === 2 && typeof r.ready === "boolean"
+        ) {
+          return { state: "idle", ready: r.ready };
+        }
+        if (
+          r.state === "idle" && operation === "cleanup" &&
+          Object.keys(r).length === 1
+        ) {
           return { state: "idle" };
         }
-        // The revoked owner's channel must not turn a physical inventory
-        // observation back into permission. A fresh observer can still retire it.
+        // Cleanup observations are generation-bound. They never grant use.
         if (
           r.state === "active" && validGeneration(r.generation) &&
-          "fenced" in r && typeof r.fenced === "boolean" &&
-          (!r.fenced || this.owner !== r.generation)
+          (operation === "cleanup"
+            ? r.generation === generation
+            : "fenced" in r && r.fenced === false)
         ) {
           return { state: "active", generation: r.generation };
         }
@@ -210,6 +231,10 @@ export class ManagedSandbox implements Sandbox {
     const value = this.request("inventory", null);
     return value.state === "idle" || value.state === "active" ? value : unknown;
   }
+  cleanupInventory(id: string): Inventory {
+    const value = this.request("cleanup", id);
+    return value.state === "idle" || value.state === "active" ? value : unknown;
+  }
   start(id: string, limits: Limits): StartReceipt {
     if (!sameLimits(limits, this.binding.profile.limits)) return unknown;
     const value = this.request("start", id);
@@ -224,15 +249,18 @@ export class ManagedSandbox implements Sandbox {
     const value = this.request("fence", id);
     return value.state === "fenced" ? value : unknown;
   }
-  // For monitorVerified.observe: missing measurements are an unavailable
-  // observation, never an optional sample that silently waives limits.
+  // Worker asks the manager directly. A delayed or omitted observer sample
+  // cannot replace this generation-bound measurement.
   sample(generation: string): Measurement {
     const r = this.request("sample", generation);
     if (r.state !== "sample") throw Error("Workspace sample unavailable");
     return { generation: r.generation, usage: r.usage, network: r.network };
   }
   permits(usage: Limits, network = false) {
-    return within(usage, this.binding.profile.limits, network) &&
-      this.inventory().state === "active";
+    if (!this.owner || !within(usage, this.binding.profile.limits, network)) {
+      return false;
+    }
+    const inventory = this.inventory();
+    return inventory.state === "active" && inventory.generation === this.owner;
   }
 }

@@ -44,7 +44,13 @@ type Deleted = Extract<Retirement, { state: "retired" }> & {
 export interface WorkspaceRuntime {
   list(): {
     complete: true;
-    workspaces: { generation: string; profile: Profile }[];
+    // Revocation must remain observable even when its reply to the manager
+    // was lost. Physical presence does not attest that access is still live.
+    workspaces: {
+      generation: string;
+      profile: Profile;
+      accessRevoked: boolean;
+    }[];
   } | Unknown;
   create(generation: string, profile: Readonly<Profile>): StartReceipt;
   revokeLostOwner(
@@ -149,29 +155,43 @@ export class WorkspaceManager {
     return this.db.prepare("SELECT * FROM manager_slots WHERE generation=?")
       .get(id);
   }
-  private observed(id: string, listed = false) {
+  private observed(id: string, listed = false, revoked = false) {
     // A workspace seen after deletion invalidates even a previously confirmed
     // exit. Do not accept an old receipt again just because the list clears.
     this.db.prepare(
-      `UPDATE manager_slots SET observed=1, contradiction=CASE
+      `UPDATE manager_slots SET observed=1, revoked=MAX(revoked,?), contradiction=CASE
         WHEN phase='retired' AND (?=1 OR outcome='never-started') THEN 1
         ELSE contradiction END
-        WHERE generation=? AND (observed=0 OR phase='retired')`,
-    ).run(Number(listed), id);
+        WHERE generation=? AND (observed=0 OR phase='retired' OR revoked<?)`,
+    ).run(Number(revoked), Number(listed), id, Number(revoked));
   }
   private inspect(cleanup = false): Inventory {
     const list = this.runtime.list();
     if (
       !list || !("complete" in list) || list.complete !== true ||
-      !Array.isArray(list.workspaces) || list.workspaces.length > 1
+      !Array.isArray(list.workspaces)
     ) return unknown;
     if (!list.workspaces.length) return { state: "idle" };
-    const { generation, profile } = list.workspaces[0];
+    if (list.workspaces.length > 1) {
+      // The list cannot authorize any action, but sightings of known
+      // generations still contradict claims that they never ran.
+      for (const item of list.workspaces) {
+        if (validGeneration(item?.generation)) {
+          this.observed(item.generation, true, item.accessRevoked === true);
+        }
+      }
+      return unknown;
+    }
+    const { generation, profile, accessRevoked } = list.workspaces[0];
     if (!validGeneration(generation)) return unknown;
     const row = this.row(generation);
     if (!row) return unknown;
-    this.observed(generation, true);
-    if (row.phase === "retired") return unknown;
+    if (!row.observed || row.phase === "retired" || accessRevoked === true) {
+      this.observed(generation, true, accessRevoked === true);
+    }
+    if (!cleanup && (row.phase === "retired" || accessRevoked !== false)) {
+      return unknown;
+    }
     // A policy mismatch never grants execution. It must still be possible
     // to clean up the exact known generation under an explicit retire request.
     if (!cleanup && !sameProfile(profile, this.binding.profile)) return unknown;
@@ -179,13 +199,22 @@ export class WorkspaceManager {
   }
   inventory() {
     const result = this.inspect();
+    if (result.state === "idle") {
+      // Physical absence alone is not readiness to accept a new claim.
+      const pending = this.db.prepare(
+        "SELECT 1 FROM manager_slots WHERE phase!='retired' UNION ALL SELECT 1 FROM manager_slots WHERE contradiction=1 LIMIT 1",
+      ).get();
+      return { ...result, ready: !pending };
+    }
     if (result.state !== "active") return result;
     const row = this.row(result.generation);
-    if (!row || row.phase === "retired") return unknown;
-    return { ...result, fenced: row.revoked === 1 };
+    if (row?.phase !== "live" || row.revoked !== 0) return unknown;
+    return { ...result, fenced: false };
   }
   start(generation: string): StartReceipt {
-    if (!validGeneration(generation) || this.inventory().state !== "idle") {
+    if (!validGeneration(generation)) return unknown;
+    const before = this.inventory();
+    if (before.state !== "idle" || !before.ready) {
       return unknown;
     }
     // Commit intent before the host call, without holding a DB lock across it.
@@ -201,27 +230,30 @@ export class WorkspaceManager {
       return unknown;
     }
     this.observed(generation);
-    const actual = this.inventory();
+    const actual = this.inspect();
     if (
       actual.state !== "active" || actual.generation !== generation ||
       !this.db.prepare(
-        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating'",
+        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0",
       ).run(generation).changes
     ) return unknown;
     return { state: "started", generation };
   }
-  private matches(generation: string) {
-    if (!validGeneration(generation)) return false;
+  // A physical observation authorizes cleanup only. Never use it as proof
+  // that the owner is still allowed to execute or that the slot is free.
+  cleanupInventory(generation: string): Inventory {
+    if (!validGeneration(generation)) return unknown;
     const pending = this.db.prepare(
       "SELECT generation FROM manager_slots WHERE phase!='retired'",
     ).get();
-    if (pending && pending.generation !== generation) return false;
+    if (pending && pending.generation !== generation) return unknown;
     const inventory = this.inspect(true);
-    return inventory.state === "idle" ||
-      (inventory.state === "active" && inventory.generation === generation);
+    return inventory.state === "active" && inventory.generation !== generation
+      ? unknown
+      : inventory;
   }
   fenceOrphan(generation: string): OwnerFence {
-    if (!this.matches(generation)) return unknown;
+    if (this.cleanupInventory(generation).state === "unknown") return unknown;
     const row = this.row(generation);
     if (row?.phase === "retired" || row?.phase === "retiring") return unknown;
     if (row?.phase !== "fenced") {
@@ -241,7 +273,7 @@ export class WorkspaceManager {
       : unknown;
   }
   retire(generation: string): Retirement {
-    if (!this.matches(generation)) return unknown;
+    if (this.cleanupInventory(generation).state === "unknown") return unknown;
     // Also cover a lost request before create reached this manager. An empty
     // inventory is insufficient. The host must prove and fence non-creation.
     this.db.prepare(
@@ -261,7 +293,7 @@ export class WorkspaceManager {
         (proof.outcome !== "exited" && proof.outcome !== "never-started") ||
         proof.startFenced !== true || proof.resourcesDeleted !== true ||
         proof.workspaceDeleted !== true || proof.homeDeleted !== true ||
-        proof.limitsReleased !== true || this.inventory().state !== "idle"
+        proof.limitsReleased !== true || this.inspect().state !== "idle"
       ) return unknown;
       this.db.prepare(
         `UPDATE manager_slots SET phase='retired',outcome=?,contradiction=0 WHERE generation=?
@@ -294,8 +326,12 @@ export class WorkspaceManager {
     if (
       !result || !("nonce" in result) || result.nonce !== nonce ||
       result.generation !== generation || typeof result.network !== "boolean" ||
-      !measured(result.usage) || this.row(generation)?.phase !== "live"
+      !measured(result.usage)
     ) return null;
+    const current = this.inventory();
+    if (current.state !== "active" || current.generation !== generation) {
+      return null;
+    }
     return { generation, usage: result.usage, network: result.network };
   }
 }
