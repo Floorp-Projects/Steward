@@ -122,6 +122,11 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
     CREATE INDEX IF NOT EXISTS current_roles ON sessions(issue,attempt,role);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS dashboard_commands(
+      actor TEXT NOT NULL, id TEXT NOT NULL, action TEXT NOT NULL, intent TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(reason IN ('applied','forbidden','conflict')),
+      PRIMARY KEY(actor,id)
+    );
     `);
     this.tx(() => {
       if (this.db.prepare("PRAGMA user_version").get()?.user_version === 0) {
@@ -325,6 +330,23 @@ export class Queue {
       this.log(job.issue, "session", JSON.stringify({ role, ref }));
     });
   }
+  private dashboardCommand(actor: string, id: string) {
+    return this.db.prepare(
+      "SELECT action,intent,reason FROM dashboard_commands WHERE actor=? AND id=?",
+    ).get(actor, id);
+  }
+  // Project only the authenticated actor's outcome. Neither the target nor
+  // the command parameters belong in a receipt or the shared audit feed.
+  commandResult(actor: string, id: string, intent?: string) {
+    const row = this.dashboardCommand(actor, id);
+    if (!row || (intent !== undefined && intent !== row.intent)) return null;
+    return {
+      id,
+      action: String(row.action),
+      allowed: row.reason === "applied",
+      reason: String(row.reason),
+    };
+  }
   // Capture the decision and both values in the same write transaction as the
   // command. Host calls happen after commit, outside the SQLite write lock.
   auditedCommand(
@@ -332,6 +354,7 @@ export class Queue {
     action: string,
     issue: number | undefined,
     apply: () => boolean,
+    request?: { id: string; intent: string; forbidden: boolean },
   ) {
     if (this.inCommand) throw Error("Nested command");
     const state = () => {
@@ -344,14 +367,31 @@ export class Queue {
       });
     };
     return this.tx(() => {
+      if (request) {
+        const prior = this.dashboardCommand(actor, request.id);
+        if (prior) {
+          return !request.forbidden && prior.action === action &&
+            prior.intent === request.intent && prior.reason === "applied";
+        }
+      }
       const before = state();
       this.inCommand = true;
       try {
-        const ok = apply();
+        const ok = request?.forbidden ? false : apply();
         if (typeof ok !== "boolean") {
           throw Error("Expected synchronous command");
         }
         this.audit(actor, action, before, state(), ok);
+        if (request) {
+          const reason = ok
+            ? "applied"
+            : request.forbidden
+            ? "forbidden"
+            : "conflict";
+          this.db.prepare(
+            "INSERT INTO dashboard_commands(actor,id,action,intent,reason) VALUES(?,?,?,?,?)",
+          ).run(actor, request.id, action, request.intent, reason);
+        }
         return ok;
       } finally {
         this.inCommand = false;
@@ -369,7 +409,12 @@ export class Queue {
       "INSERT INTO audit(actor,action,before,after,allowed) VALUES(?,?,?,?,?)",
     ).run(actor, action, before, after, Number(allowed));
   }
-  audits() {
+  audits(limit?: number, before?: number) {
+    if (limit !== undefined) {
+      return this.db.prepare(
+        "SELECT id,action,allowed,ts,before,after FROM audit WHERE id<? ORDER BY id DESC LIMIT ?",
+      ).all(before ?? Number.MAX_SAFE_INTEGER, limit).reverse();
+    }
     return this.db.prepare("SELECT * FROM audit ORDER BY id").all();
   }
   revision(issue: number) {
@@ -603,7 +648,10 @@ export class Queue {
          LEFT JOIN stops stop ON stop.issue=j.issue AND stop.attempt=j.attempt
          LEFT JOIN sessions s ON s.issue=j.issue AND s.attempt=j.attempt
        WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1
-       GROUP BY j.seq ORDER BY j.seq`,
+         GROUP BY j.seq ORDER BY
+           CASE j.stage WHEN 'working' THEN 0 WHEN 'queued' THEN 1 WHEN 'closed' THEN 3 ELSE 2 END,
+           CASE WHEN j.stage='queued' AND j.manual IS NULL THEN j.backlog ELSE 0 END,
+           CASE WHEN j.stage='queued' THEN coalesce(j.manual,j.priority) END, j.seq`,
     ).all();
     return rows.map((row) => ({
       issue: Number(row.issue),

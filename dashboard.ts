@@ -10,6 +10,8 @@ import type { Worker } from "./worker.ts";
 import { readBoundedBody } from "./webhook_body.ts";
 
 const local = "http://127.0.0.1:8787";
+const uuidV4 =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Options = {
   origin: string;
   queue: Queue;
@@ -37,6 +39,15 @@ export function dashboardApi(
     }
     let command;
     let revision;
+    const cursor = (kind: string) => {
+      const value = req.headers.get("X-Steward-" + kind + "-Before");
+      if (value === null) return;
+      return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))
+        ? Number(value)
+        : null;
+    };
+    const historyBefore = cursor("History"), auditBefore = cursor("Audit");
+    if (historyBefore === null || auditBefore === null) return fail(400);
     if (req.method === "POST") {
       if (
         req.headers.get("origin") !== origin ||
@@ -46,6 +57,10 @@ export function dashboardApi(
       if (typeof bytes === "number") return fail(bytes);
       command = parse(new TextDecoder().decode(bytes));
       if (!command || command.action === "view") return fail(403);
+      if (
+        "issue" in command &&
+        (!Number.isSafeInteger(command.issue) || command.issue < 1)
+      ) return fail(400);
       if (command.action !== "emergency") {
         const raw = req.headers.get("X-Steward-Revision");
         if (raw === null && !demo) return fail(428);
@@ -59,22 +74,41 @@ export function dashboardApi(
     } else if (req.method !== "GET") return fail(405);
     try {
       const user = await identify(req);
-      if (!user) return fail(401);
+      if (!user?.id?.trim()) return fail(401);
+      const id = req.headers.get("X-Steward-Command")?.toLowerCase();
+      if (id !== undefined && !uuidV4.test(id)) return fail(400);
+      // Bind the parsed command and its precondition, never raw request text.
+      const request = id && command
+        ? { id, intent: JSON.stringify([command, revision ?? null]) }
+        : undefined;
       if (!user.grants.includes("view")) {
         queue.auditedCommand(
           user.id,
           command?.action ?? "view",
           command && "issue" in command ? command.issue : undefined,
           () => false,
+          request && { ...request, forbidden: true },
         );
         return fail(403);
       }
       if (
-        command && !control(queue, worker, user, command, undefined, revision)
+        command &&
+        !control(queue, worker, user, command, undefined, revision, request)
       ) {
-        return fail(user.grants.includes(command.action) ? 409 : 403);
+        const forbidden = !user.grants.includes(command.action) ||
+          (request &&
+            queue.commandResult(user.id, request.id, request.intent)?.reason ===
+              "forbidden");
+        return fail(forbidden ? 403 : 409);
       }
-      return Response.json({ ...snapshot(queue, user, sample?.()), demo }, {
+      const result = !command && id
+        ? { commandResult: queue.commandResult(user.id, id) }
+        : {};
+      return Response.json({
+        ...snapshot(queue, user, sample?.(), { historyBefore, auditBefore }),
+        demo,
+        ...result,
+      }, {
         headers,
       });
     } catch {

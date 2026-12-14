@@ -1,0 +1,280 @@
+import type { Principal } from "./controls.ts";
+import { dashboardApi } from "./dashboard.ts";
+import { opened } from "./demo.ts";
+import { Queue } from "./queue.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+
+const origin = "https://dashboard.invalid";
+const admin: Principal = {
+  id: "google/operator-one",
+  grants: ["view", "pause", "resume", "emergency", "priority"],
+};
+type Api = ReturnType<typeof dashboardApi>;
+
+function check(value: unknown): asserts value {
+  if (!value) throw Error("Dashboard command assertion failed");
+}
+
+function request(id?: string, body?: string, revision?: number) {
+  const headers = new Headers({ origin, "Content-Type": "text/plain" });
+  if (id !== undefined) headers.set("X-Steward-Command", id);
+  if (revision !== undefined) {
+    headers.set("X-Steward-Revision", String(revision));
+  }
+  return new Request(origin + "/api", {
+    method: body ? "POST" : "GET",
+    body,
+    headers,
+  });
+}
+
+async function result(api: Api, id: string) {
+  const response = await api(request(id));
+  check(
+    response.status === 200 &&
+      response.headers.get("Cache-Control") === "no-store",
+  );
+  const data = await response.json();
+  check(Array.isArray(data.jobs) && Array.isArray(data.audit));
+  const record = data.commandResult;
+  if (record !== null) {
+    check(
+      record.id === id &&
+        Object.keys(record).sort().join() === "action,allowed,id,reason",
+    );
+  }
+  return record;
+}
+
+function endpoint(queue: Queue) {
+  return dashboardApi({
+    origin,
+    queue,
+    worker: new Worker(queue, new MockGVisor()),
+    identify: () => admin,
+  });
+}
+
+async function shared(run: (path: string) => Promise<void>) {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  try {
+    await run(path);
+  } finally {
+    Deno.removeSync(path);
+  }
+}
+
+Deno.test("操作確定後の応答消失は直近5件から消えた後も再起動後の ID 照合で確認", () =>
+  shared(async (path) => {
+    let q = new Queue(path);
+    const id = crypto.randomUUID();
+    try {
+      const api = dashboardApi({
+        origin,
+        queue: q,
+        worker: new Worker(q, new MockGVisor()),
+        identify: () => admin,
+        sample: () => {
+          throw Error("Interrupted after commit");
+        },
+      });
+      check((await api(request(id, "/pause", 0))).status === 503);
+      check(q.mode() === "paused" && q.modeRevision() === 1);
+      const before = endpoint(q);
+      for (let i = 0; i < 7; i++) {
+        const body = i % 2 === 0 ? "/resume" : "/pause";
+        check(
+          (await before(request(crypto.randomUUID(), body, q.modeRevision())))
+            .status === 200,
+        );
+      }
+      check(q.audits().length === 8);
+      q.close();
+      q = new Queue(path);
+      const after = endpoint(q);
+      const saved = await result(after, id);
+      check(
+        saved.action === "pause" && saved.allowed && saved.reason === "applied",
+      );
+      check((await after(request(id, "/pause", 0))).status === 200);
+      check(
+        q.mode() === "running" && q.modeRevision() === 8 &&
+          q.audits().length === 8,
+      );
+      const normal = await (await after(request())).json();
+      check(
+        !Object.hasOwn(normal, "commandResult") &&
+          !JSON.stringify(normal).includes(id),
+      );
+    } finally {
+      q.close();
+    }
+  }));
+
+Deno.test("同じ操作は別接続からも一度だけ。ID を別の操作・対象・優先度・版へ流用できない", () =>
+  shared(async (path) => {
+    const a = new Queue(path), b = new Queue(path);
+    try {
+      a.receive(opened(1));
+      a.receive(opened(2));
+      const id = crypto.randomUUID();
+      const rev = a.revision(1);
+      const first = endpoint(a), second = endpoint(b);
+      const replies = await Promise.all([
+        first(request(id, "/priority #1 0", rev)),
+        second(request(id.toUpperCase(), "優先度 #1 0", rev)),
+      ]);
+      check(replies.every((r) => r.status === 200));
+      check(a.audits().length === 1 && a.get(1)?.manual === 0);
+      for (
+        const retry of [
+          request(id, "/pause", 0),
+          request(id, "/priority #2 0", b.revision(2)),
+          request(id, "/priority #1 1", rev),
+          request(id, "/priority #1 0", b.revision(1)),
+        ]
+      ) check((await second(retry)).status === 409);
+      check(
+        a.audits().length === 1 && a.get(2)?.manual === null &&
+          a.mode() === "running",
+      );
+      const saved = await result(second, id);
+      check(
+        saved.action === "priority" && saved.allowed &&
+          saved.reason === "applied",
+      );
+    } finally {
+      a.close();
+      b.close();
+    }
+  }));
+
+Deno.test("操作記録は本人だけに返し、未認証・閲覧権限喪失・認証障害では一切返さない", async () => {
+  const q = new Queue(), id = crypto.randomUUID();
+  let who: Principal | null = admin;
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: new Worker(q, new MockGVisor()),
+    identify: () => who,
+  });
+  try {
+    check((await api(request(id, "/pause", 0))).status === 200);
+    who = { ...admin, id: "google/operator-two" };
+    check(await result(api, id) === null);
+    check(!(await (await api(request(id))).text()).includes(id));
+    check((await api(request(id, "/resume", 1))).status === 200);
+    check((await result(api, id)).action === "resume");
+    who = null;
+    for (const req of [request(id), request(id, "/pause", 2)]) {
+      const denied = await api(req);
+      check(denied.status === 401 && denied.body === null);
+    }
+    who = { ...admin, grants: ["pause"] };
+    const denied = await api(request(id));
+    check(denied.status === 403 && denied.body === null);
+    const offline = dashboardApi({
+      origin,
+      queue: q,
+      worker: new Worker(q, new MockGVisor()),
+      identify: () => Promise.reject(Error("identity unavailable")),
+    });
+    const failed = await offline(request(id));
+    check(failed.status === 503 && failed.body === null);
+    who = { ...admin, grants: ["view"] };
+    check((await result(api, id)).action === "pause");
+    check((await api(request(id, "/pause", 0))).status === 403);
+    check(q.mode() === "running");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("権限不足と版の競合は別の結果で保存し、後から権限や状態が変わっても適用し直さない", async () => {
+  const q = new Queue();
+  let who = admin;
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: new Worker(q, new MockGVisor()),
+    identify: () => who,
+  });
+  try {
+    for (const grants of [["view"], ["pause"]] as const) {
+      const id = crypto.randomUUID();
+      who = { ...admin, grants };
+      check((await api(request(id, "/pause", 0))).status === 403);
+      who = admin;
+      check((await api(request(id, "/pause", 0))).status === 403);
+      const denied = await result(api, id);
+      check(!denied.allowed && denied.reason === "forbidden");
+    }
+    const stale = crypto.randomUUID();
+    check((await api(request(stale, "/pause", 1))).status === 409);
+    q.setMode("running");
+    check(q.modeRevision() === 1);
+    check((await api(request(stale, "/pause", 1))).status === 409);
+    const rejected = await result(api, stale);
+    check(!rejected.allowed && rejected.reason === "conflict");
+    check(q.audits().length === 3 && q.mode() === "running");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("緊急停止は版不要。再開後の別世代を以前の緊急停止 ID で中断しない", async () => {
+  const q = new Queue(), worker = new Worker(q, new MockGVisor());
+  const api = dashboardApi({ origin, queue: q, worker, identify: () => admin });
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    check(worker.start()?.issue === 1);
+    const id = crypto.randomUUID();
+    check((await api(request(id, "/emergency"))).status === 200);
+    check(q.get(1)?.hold === "interrupted");
+    check(
+      (await api(request(crypto.randomUUID(), "/resume", q.modeRevision())))
+        .status === 200,
+    );
+    check(worker.start()?.issue === 2);
+    check((await api(request(id, "/emergency", 0))).status === 200);
+    check(q.get(2)?.stage === "working" && !q.stopPlan(q.get(2)!));
+    check(q.mode() === "running" && q.audits().length === 2);
+    check((await result(api, id)).action === "emergency");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("監査失敗時は ID も状態も取り消し、不正な ID は受け付けず、ID なしの既存 API を保つ", async () => {
+  const q = new Queue(), id = crypto.randomUUID(), api = endpoint(q);
+  try {
+    const audit = q.audit.bind(q);
+    q.audit = () => {
+      throw Error("Unavailable");
+    };
+    check((await api(request(id, "/pause", 0))).status === 503);
+    check(await result(api, id) === null);
+    q.audit = audit;
+    check(q.mode() === "running" && q.modeRevision() === 0);
+    for (
+      const invalid of [
+        "",
+        "invalid",
+        id.slice(0, -1),
+        "11111111-1111-3111-8111-111111111111",
+        "11111111-1111-4111-0111-111111111111",
+      ]
+    ) {
+      check((await api(request(invalid))).status === 400);
+      check((await api(request(invalid, "/emergency"))).status === 400);
+    }
+    check(q.audits().length === 0);
+    check((await api(request(id, "/pause", 0))).status === 200);
+    check((await api(request(undefined, "/resume", 1))).status === 200);
+    check(q.mode() === "running" && q.audits().length === 2);
+  } finally {
+    q.close();
+  }
+});

@@ -172,3 +172,56 @@ Deno.test("別の接続は監査保存までは古い状態だけを読み、環
     Deno.removeSync(path);
   }
 });
+
+Deno.test("運転中と着手順を上に表示し、履歴のページ間で新着が増えても再表示や機密漏れがない", async () => {
+  const q = new Queue(), worker = new Worker(q, new MockGVisor());
+  const api = dashboardApi({ origin, queue: q, worker, identify: () => admin });
+  const read = async (before?: number) => {
+    const r = request();
+    if (before) r.headers.set("X-Steward-History-Before", String(before));
+    return await (await api(r)).json();
+  };
+  try {
+    q.receive(opened(1), true);
+    q.receive(opened(2));
+    q.receive(opened(3));
+    q.receive(opened(4));
+    q.receive(opened(5), false, "hidden", "security");
+    worker.start();
+    for (let i = 0; i < 50; i++) {
+      control(q, worker, admin, {
+        action: "priority",
+        issue: 4,
+        priority: i % 2,
+      });
+    }
+    const first = await read();
+    eq(first.jobs.map((j: { issue: number }) => j.issue).join(), "2,4,3,1");
+    eq(first.history.length, 25);
+    eq(first.audit.length, 25);
+    eq(first.historyNext, first.history[0].id);
+    q.receive(opened(6));
+    const second = await read(first.historyNext);
+    eq(second.history.length, 25);
+    eq(second.history.at(-1).id < first.history[0].id, true);
+    const last = await read(second.historyNext);
+    eq(last.historyNext, null);
+    eq(last.history.length, 5);
+    eq(
+      last.history.some((entry: { issue: number }) => entry.issue === 5),
+      false,
+    );
+    eq(last.metrics.newIssues.open, 4);
+    const older = request();
+    older.headers.set("X-Steward-Audit-Before", first.auditNext);
+    const audit = await (await api(older)).json();
+    eq(audit.audit.length, 25);
+    eq(audit.auditNext, null);
+    eq(audit.audit.at(-1).id < first.audit[0].id, true);
+    const invalid = request();
+    invalid.headers.set("X-Steward-Audit-Before", "-1");
+    eq((await api(invalid)).status, 400);
+  } finally {
+    q.close();
+  }
+});

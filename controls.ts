@@ -101,15 +101,33 @@ function measure(
   ) return null;
   return { issue: active.issue, usage, limits };
 }
-export function snapshot(q: Queue, user: Principal, sample?: Sample) {
+type Page = { historyBefore?: number; auditBefore?: number };
+export function snapshot(
+  q: Queue,
+  user: Principal,
+  sample?: Sample,
+  page?: Page,
+) {
   if (!user.grants.includes("view")) throw Error("Forbidden");
-  return q.readView(() => readSnapshot(q, user, sample));
+  return q.readView(() => readSnapshot(q, user, sample, page));
 }
-function readSnapshot(q: Queue, user: Principal, sample?: Sample) {
+function readSnapshot(q: Queue, user: Principal, sample?: Sample, page?: Page) {
   const jobs = q.dashboardJobs();
   const visible = new Set(jobs.map((j) => j.issue));
   const events = q.dashboardEvents();
-  const history = events.map(({ issue, ts, event }) => ({ issue, ts, event }));
+  const limit = 25;
+  const filtered = page?.historyBefore
+    ? events.filter((e) => e.id < page.historyBefore!)
+    : events;
+  const rows = page ? filtered.slice(-limit) : filtered;
+  const history = rows.map(({ id, issue, ts, event }) => ({
+    id,
+    issue,
+    ts,
+    event,
+  }));
+  const auditRows = q.audits(page ? limit + 1 : undefined, page?.auditBefore);
+  const auditPage = page ? auditRows.slice(-limit) : auditRows;
   const delivery = q.outbox.deliverySummary();
   return {
     mode: q.mode(),
@@ -121,10 +139,15 @@ function readSnapshot(q: Queue, user: Principal, sample?: Sample) {
     pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
     history,
+    historyNext: rows.length < filtered.length ? rows[0].id : null,
+    auditNext: auditPage.length < auditRows.length
+      ? Number(auditPage[0].id)
+      : null,
     limit: q.limit,
     grants: user.grants,
-    audit: q.audits().map((a) => {
+    audit: auditPage.map((a) => {
       const base = {
+        id: Number(a.id),
         action: String(a.action),
         allowed: Boolean(a.allowed),
         ts: String(a.ts),
@@ -160,13 +183,16 @@ export function control(
   c: Command,
   messageId?: string,
   observedRevision?: number,
+  request?: { id: string; intent: string },
 ) {
+  let executed = false;
   const accepted = q.auditedCommand(
     user.id,
     c.action,
     "issue" in c ? c.issue : undefined,
     () => {
       if (!user.grants.includes(c.action)) return false;
+      executed = true;
       switch (c.action) {
         case "view":
           return true;
@@ -196,8 +222,10 @@ export function control(
             q.followUp(c.issue, c.revision, c.action, user.id, messageId);
       }
     },
+    request && { ...request, forbidden: !user.grants.includes(c.action) },
   );
-  if (accepted) {
+  // Replaying a receipt must never interrupt a later generation.
+  if (accepted && executed) {
     if (c.action === "emergency") worker.interrupt();
     if (c.action === "handoff") {
       const job = q.get(c.issue);
