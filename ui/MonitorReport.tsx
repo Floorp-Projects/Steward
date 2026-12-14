@@ -1,6 +1,7 @@
 import type { MonitorKey, MonitorResult, MonitorRow } from "./monitor_types.ts";
 
 const labels: Record<MonitorKey, string> = {
+  worker: "作業監視",
   backlog: "既存案件の取込",
   openings: "新着の審査",
   answers: "報告者の回答",

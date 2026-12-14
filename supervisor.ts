@@ -52,6 +52,9 @@ export class Supervisor {
     if (this.q.mode() === "emergency") return "emergency";
   }
 
+  watch(intervalMs: number) {
+    return this.q.observations.watch("worker", intervalMs);
+  }
   contractQuota(policy: ContractPolicy) {
     return new ContractQuota(policy, this.q.contracts);
   }

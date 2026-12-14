@@ -32,6 +32,26 @@ type Outcome =
   | Awaited<ReturnType<Supervisor["tickVerified"]>>
   | "observation-unavailable"
   | "supervision-failed";
+function resultOf(state: Outcome) {
+  switch (state) {
+    case "paused":
+    case "emergency":
+      return "suspended";
+    case "observation-unavailable":
+    case "supervision-failed":
+    case "unconfirmed":
+      return "unavailable";
+    case "started":
+    case "stopped":
+    case "resumed":
+    case "working":
+      return "processed";
+    case "idle":
+      return "idle";
+    default:
+      return "waiting";
+  }
+}
 type MonitorOptions = {
   readOpening?: import("./github_content.ts").OpeningReader;
   intervalMs: number;
@@ -77,6 +97,8 @@ export async function monitorVerified(
   // A durable stop may come from another process while observe(), a GitHub
   // read, or the interval wait is stalled. This path can only retire work.
   let inFlight: AbortController | undefined;
+  const watch = supervisor.watch(intervalMs);
+  let interrupted: Outcome | undefined;
   let previous: Outcome | undefined;
   const recoveryTimer = setInterval(() => {
     if (signal.aborted) return;
@@ -87,6 +109,7 @@ export async function monitorVerified(
       state = "supervision-failed";
     }
     if (state) {
+      if (inFlight && !inFlight.signal.aborted) interrupted = state;
       inFlight?.abort();
       if (state !== previous) report(state);
     }
@@ -97,8 +120,12 @@ export async function monitorVerified(
   } finally {
     clearInterval(recoveryTimer);
     inFlight?.abort();
+    watch.stop();
   }
   async function tick() {
+    interrupted = undefined;
+    const finish = watch.start();
+    let result: Outcome | undefined;
     const cancel = new AbortController();
     inFlight = cancel;
     const pass = AbortSignal.any([signal, cancel.signal]);
@@ -106,6 +133,7 @@ export async function monitorVerified(
     try {
       const recovery = supervisor.recoverPending();
       if (recovery) {
+        result = recovery;
         report(recovery);
         return;
       }
@@ -128,11 +156,15 @@ export async function monitorVerified(
         signal: pass,
         onStarted: options.onStarted,
       });
+      result = unavailable ? "observation-unavailable" : state;
       if (unavailable) report("observation-unavailable");
       if (!pass.aborted) report(state);
     } catch {
+      result = "supervision-failed";
       if (!signal.aborted) report("supervision-failed");
     } finally {
+      const outcome = interrupted ?? result;
+      if (!signal.aborted && outcome) finish(resultOf(outcome));
       if (inFlight === cancel) inFlight = undefined;
       cancel.abort();
     }

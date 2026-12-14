@@ -77,8 +77,9 @@ def exercise(browser, base, width):
         expect(toggle).to_contain_text("記録なし 6 件")
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(9)
+        expect(monitors.get_by_role("listitem")).to_have_count(10)
         for service, phase, result in (
+            ("作業監視", "次回待ち", "今回の処理なし"),
             ("既存案件の取込", "次回予定超過", "処理あり"),
             ("Discord 配信", "監視終了", "巡回エラー"),
             ("Jira 配信", "終了未確認", "確認待ちあり"),

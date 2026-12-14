@@ -392,6 +392,14 @@ for (const phase of ["queued", "working", "restore"]) {
           await Promise.resolve();
         });
         eq(reads, 0);
+        const monitor = q.observations.report()?.find((row) =>
+          row.key === "worker"
+        );
+        if (!monitor || !("result" in monitor)) {
+          throw Error("Missing worker observation");
+        }
+        eq(monitor.phase, "stopped");
+        eq(monitor.result, "unavailable");
         eq(q.get(1)?.stage, phase === "queued" ? "queued" : "blocked");
         if (phase !== "queued") eq(q.get(1)?.hold, "quota");
         eq(host.active, undefined);
