@@ -6,6 +6,7 @@ export type Routes = {
   tracking?: AsyncAdapter;
   knowledge?: AsyncAdapter;
   proposal?: AsyncAdapter;
+  question?: AsyncAdapter;
   githubIssue?: AsyncAdapter;
   discord?: AsyncAdapter;
 };
@@ -32,7 +33,11 @@ export async function deliverConfigured(
       case "confluence":
         return op.event === "knowledge" ? routes.knowledge : routes.tracking;
       case "github":
-        return op.event === "qa" ? routes.proposal : routes.githubIssue;
+        return op.event === "qa"
+          ? routes.proposal
+          : op.event === "reporter"
+          ? routes.question
+          : routes.githubIssue;
       case "discord":
         return routes.discord;
     }

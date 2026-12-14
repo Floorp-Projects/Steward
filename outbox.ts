@@ -111,6 +111,14 @@ export class Outbox {
     return job?.attempt === attempt && job.issue === issue &&
       job.stage === "reporter";
   }
+  questionReceipt(issue: number, attempt: number) {
+    const rows = this.db.prepare(`SELECT id, receipt FROM operations
+      WHERE issue=? AND target='github' AND event='reporter' AND withdrawn=0 AND receipt IS NOT NULL
+      AND json_valid(payload) AND json_extract(payload,'$.job.attempt')=? LIMIT 2`)
+      .all(issue, attempt);
+    if (rows.length !== 1) return null;
+    return { id: Number(rows[0].id), receipt: String(rows[0].receipt) };
+  }
   pending(): Operation[] {
     const rows = this.db.prepare(
       `SELECT * FROM operations WHERE ${outstanding} ORDER BY id`,

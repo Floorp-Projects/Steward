@@ -7,12 +7,10 @@ import {
   type Operation,
 } from "./outbox.ts";
 import { REPO } from "./queue.ts";
-import { readBoundedBody } from "./webhook_body.ts";
+import { bounded, githubJson as json } from "./github_http.ts";
 
-const api = "https://api.github.com/repos/" + REPO;
 const web = "https://github.com/" + REPO;
 const owner = REPO.split("/")[0];
-const media = /^application\/(?:vnd\.github\+)?json(?:\s*;\s*charset=utf-8)?$/i;
 
 export type PublicationTarget = {
   repo: typeof REPO;
@@ -200,68 +198,6 @@ async function approvedDraft(
   const draft = content(key, op, approval);
   requireMatch(approvedDigest === await fingerprint(draft));
   return { draft, approvedDigest };
-}
-
-async function bounded<T>(perform: (signal: AbortSignal) => Promise<T>) {
-  const controller = new AbortController();
-  const expired = Promise.withResolvers<never>();
-  const timer = setTimeout(() => {
-    controller.abort();
-    expired.reject(Error("GitHub response timed out"));
-  }, 10000);
-  try {
-    return await Promise.race([perform(controller.signal), expired.promise]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function json(
-  request: Options["request"],
-  path: string,
-  method: "GET" | "POST" = "GET",
-  data?: object,
-) {
-  const url = api + path;
-  return await bounded(async (signal) => {
-    let response: Response | undefined;
-    try {
-      const headers = new Headers({
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Floorp-Steward",
-      });
-      if (data) headers.set("Content-Type", "application/json");
-      const req = new Request(url, {
-        method,
-        headers,
-        body: data && JSON.stringify(data),
-        cache: "no-store",
-        credentials: "omit",
-        redirect: "error",
-        signal,
-      });
-      response = await request(req);
-      requireMatch(
-        response.status === (method === "POST" ? 201 : 200) &&
-          !response.redirected && (!response.url || response.url === url) &&
-          !response.headers.has("link") && response.body &&
-          media.test(response.headers.get("content-type") ?? ""),
-      );
-      // Bound decoded bytes, including responses whose size is not announced.
-      const input = new Request(url, {
-        method: "POST",
-        body: response.body,
-        signal,
-      });
-      const bytes = await readBoundedBody(input, 2 ** 20, 10000, media);
-      requireMatch(typeof bytes !== "number");
-      return JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      ) as unknown;
-    } finally {
-      if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});
-    }
-  });
 }
 
 function pull(data: unknown, draft: Draft, botId: number, number?: number) {
