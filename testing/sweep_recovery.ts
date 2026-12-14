@@ -3,6 +3,75 @@ import { opened } from "../demo.ts";
 import { Queue, REPO } from "../queue.ts";
 import { monitorServices } from "../service_monitor.ts";
 
+export const revisitLost = 82;
+// Issue 21 moves onto page 1 after the original page has been read. Crash
+// after its import commits, before saving the independent revisit cursor.
+export async function exerciseRevisit(path: string, crash: boolean) {
+  const q = new Queue(path), stop = new AbortController();
+  const watchdog = setTimeout(() => stop.abort(), 4000);
+  const pages: number[] = [];
+  try {
+    if (crash) {
+      const save = q.progress.advance.bind(q.progress);
+      q.progress.advance = (from, next) => {
+        if (
+          from.position === 5 && from.visit === 1 && next === 2 &&
+          q.github.get(21)?.revision === 1
+        ) Deno.exit(revisitLost);
+        return save(from, next);
+      };
+    } else {
+      const persisted = q.progress.read("backlog");
+      if (
+        persisted?.position !== 5 || persisted.visit !== 1 ||
+        q.github.get(21)?.revision !== 1
+      ) throw Error("Unexpected interrupted revisit");
+    }
+    await monitorServices(
+      q,
+      {
+        backlog: {
+          intervalMs: 1,
+          config: {
+            request(input) {
+              const page = Number(
+                new URL(String(input)).searchParams.get("page"),
+              );
+              pages.push(page);
+              const first = (page - 1) * 20 +
+                (crash && pages.length === 1 ? 1 : 2);
+              return Promise.resolve(
+                Response.json(Array.from({ length: 20 }, (_, i) => ({
+                  number: first + i,
+                  state: "open",
+                  updated_at: "2026-01-01T00:00:00Z",
+                  repository_url: "https://api.github.com/repos/" + REPO,
+                  user: { type: "User" },
+                  assignees: [],
+                }))),
+              );
+            },
+          },
+        },
+      },
+      stop.signal,
+      () => {
+        if (pages.length >= (crash ? 5 : 2)) stop.abort();
+      },
+    );
+    const after = q.progress.read("backlog");
+    if (
+      crash || pages.join() !== "1,5" || after?.position !== 6 ||
+      after.revisit?.after !== 2 ||
+      q.github.get(21)?.revision !== 1 || q.github.get(101)?.revision !== 1 ||
+      q.outbox.pending().length
+    ) throw Error("Incorrect revisit recovery");
+  } finally {
+    clearTimeout(watchdog);
+    q.close();
+  }
+}
+
 export const tailLost = 81;
 // Crash after recording the full last page. A new arrival must not keep
 // the restarted monitor from checking the earlier issue that just aged in.

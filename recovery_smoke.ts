@@ -2,10 +2,12 @@ import synthetic from "./legacy.synthetic.json" with { type: "json" };
 import { earlyLost, exerciseEarly } from "./testing/early_recovery.ts";
 import {
   exerciseReassessment,
+  exerciseRevisit,
   exerciseSweep,
   exerciseTail,
   pageLost,
   proposalLost,
+  revisitLost,
   tailLost,
 } from "./testing/sweep_recovery.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -66,6 +68,9 @@ async function child(step: string, id: string) {
   }
   if (step === "sweep") return await exerciseSweep(local + "-sweep", true);
   if (step === "tail") return await exerciseTail(local + "-tail", true);
+  if (step === "revisit") {
+    return await exerciseRevisit(local + "-revisit", true);
+  }
   if (step === "reply") {
     return await exerciseReply(local + "-discord", remote + "-discord", true);
   }
@@ -305,6 +310,8 @@ async function exercise() {
     await exerciseSweep(local + "-sweep", false);
     await run("tail", tailLost);
     await exerciseTail(local + "-tail", false);
+    await run("revisit", revisitLost);
+    await exerciseRevisit(local + "-revisit", false);
     const live = new Queue(local + "-live"), host = new MockGVisor();
     const owner = new Supervisor(live, host);
     const stop = new AbortController();
@@ -445,6 +452,7 @@ async function exercise() {
     removeExercise(local + "-proposal");
     removeExercise(local + "-sweep");
     removeExercise(local + "-tail");
+    removeExercise(local + "-revisit");
     removeExercise(local + "-live");
     removeExercise(local + "-discord");
     removeExercise(remote + "-discord");
@@ -452,7 +460,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
