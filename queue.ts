@@ -399,8 +399,17 @@ export class Queue {
       this.outbox.withdrawGitHub(issue);
       if (j.hold === "human-closed") return true;
       if (j.stage === "working") {
-        const ref = this.stopPlan(j)?.ref ?? j.checkpoint ??
-          issue + "/" + j.attempt;
+        const plan = this.stopPlan(j);
+        if (plan?.next.stage === "blocked") {
+          GitHubIntake.rememberWait(this.db, {
+            issue,
+            stage: "blocked",
+            hold: plan.next.hold ?? null,
+            reason: plan.next.reason,
+            expected: null,
+          });
+        }
+        const ref = plan?.ref ?? j.checkpoint ?? issue + "/" + j.attempt;
         const next = {
           stage: "blocked",
           hold: "interrupted",
@@ -416,6 +425,10 @@ export class Queue {
     });
   }
   private humanClose(issue: number, checkpoint: string | null) {
+    const current = this.get(issue);
+    if (current?.stage === "blocked") {
+      GitHubIntake.rememberWait(this.db, current);
+    }
     this.db.prepare(
       "UPDATE jobs SET stage='closed',hold='human-closed',reason='closed by human',expected=NULL,checkpoint=? WHERE issue=?",
     ).run(checkpoint, issue);
@@ -429,10 +442,12 @@ export class Queue {
   }
   private humanReopen(issue: number) {
     this.outbox.withdrawGitHub(issue);
-    this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
-    this.db.prepare(
-      "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=0,expected=NULL WHERE issue=?",
-    ).run(issue);
+    if (!GitHubIntake.restoreWait(this.db, issue, "blocked")) {
+      this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
+      this.db.prepare(
+        "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=0,expected=NULL WHERE issue=?",
+      ).run(issue);
+    }
     this.log(issue, "human-reopened");
   }
   answer(issue: number, id: string) {

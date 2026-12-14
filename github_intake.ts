@@ -121,9 +121,35 @@ export class GitHubIntake {
       updatedAt,
     );
   }
-  private remember(j: Job) {
-    this.db.prepare("INSERT OR IGNORE INTO github_waits VALUES(?,?,?,?,?)")
+  // Both the ordered timeline and the webhook path own a write transaction
+  // when saving a wait. A close must not authorize an unrelated decision.
+  static rememberWait(
+    db: DatabaseSync,
+    j: Pick<Job, "issue" | "stage" | "hold" | "reason" | "expected">,
+  ) {
+    if (
+      j.stage === "blocked" &&
+      ["github-check", "assigned", "security", "human-closed"].includes(
+        j.hold ?? "",
+      )
+    ) return;
+    db.prepare("INSERT OR IGNORE INTO github_waits VALUES(?,?,?,?,?)")
       .run(j.issue, j.stage, j.hold, j.reason, j.expected);
+  }
+  static restoreWait(
+    db: DatabaseSync,
+    issue: number,
+    scope: "blocked" | "all",
+  ) {
+    const paused = db.prepare(
+      `DELETE FROM github_waits WHERE issue=? AND (?='all' OR stage='blocked')
+       RETURNING stage,hold,reason,expected`,
+    ).get(issue, scope);
+    if (!paused) return false;
+    db.prepare(
+      "UPDATE jobs SET stage=?,hold=?,reason=?,expected=? WHERE issue=?",
+    ).run(paused.stage, paused.hold, paused.reason, paused.expected, issue);
+    return true;
   }
   observe(n: Notice) {
     const { issue, delivery, action, updatedAt, state, assigned } = n;
@@ -200,7 +226,9 @@ export class GitHubIntake {
             .run(issue);
         }
       } else if (current.stage !== "closed" && current.stage !== "blocked") {
-        if (current.stage !== "queued") this.remember(current);
+        if (current.stage !== "queued") {
+          GitHubIntake.rememberWait(this.db, current);
+        }
         this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
           reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
       }
@@ -266,7 +294,9 @@ export class GitHubIntake {
         : "queued";
       const independent = current?.stage === "blocked" &&
         current.hold !== "github-check" && current.hold !== "assigned";
-      if (closed && current && independent) this.remember(current);
+      if (closed && current && independent) {
+        GitHubIntake.rememberWait(this.db, current);
+      }
       if (!confidential && !closed && independent) result = "held";
       if (confidential || closed || snapshot?.assigned) {
         // A confirmed close or change of ownership invalidates the old QA/reply
@@ -275,20 +305,10 @@ export class GitHubIntake {
           "DELETE FROM github_waits WHERE issue=? AND (?=1 OR stage!='blocked')",
         ).run(issue, Number(confidential));
       }
-      const paused = this.db.prepare("SELECT * FROM github_waits WHERE issue=?")
-        .get(issue);
-      if (paused && !closed && !confidential && !snapshot?.assigned) {
-        this.db.prepare(
-          "UPDATE jobs SET stage=?,hold=?,reason=?,expected=? WHERE issue=?",
-        )
-          .run(
-            paused.stage,
-            paused.hold,
-            paused.reason,
-            paused.expected,
-            issue,
-          );
-        this.db.prepare("DELETE FROM github_waits WHERE issue=?").run(issue);
+      if (
+        !closed && !confidential && !snapshot?.assigned &&
+        GitHubIntake.restoreWait(this.db, issue, "all")
+      ) {
         result = "held";
       }
       if (current?.stage === "working" && confidential) {
