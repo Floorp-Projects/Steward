@@ -10,10 +10,16 @@ function ages(q: Queue, now: Date) {
     ),
   );
   const result = new Map<number, number>();
+  const seen = new Set<number>();
   for (const { issue, event, ts, detail } of q.history()) {
     if (
       !open.has(Number(issue)) || (event !== "opened" && event !== "backlog")
     ) continue;
+    if (seen.has(Number(issue))) {
+      result.delete(Number(issue));
+      continue;
+    }
+    seen.add(Number(issue));
     const start = receivedSeconds(ts, detail);
     if (start <= at) result.set(Number(issue), at - start);
   }
@@ -50,6 +56,7 @@ export function prioritize(
   judge: Judge,
   now = new Date(),
 ) {
+  const expectedMode = q.modeRevision();
   const j = q.get(issue);
   if (
     !j || j.stage !== "queued" || j.hold || j.manual !== null ||
@@ -82,6 +89,6 @@ export function prioritize(
     priority,
     JSON.stringify({ factors, reason }),
     "agent",
-    { expectedRevision: revision },
+    { expectedRevision: revision, expectedMode },
   );
 }

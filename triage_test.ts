@@ -128,3 +128,38 @@ Deno.test("自動順位は経過を含む判断材料と理由を保存し、手
     q.close();
   }
 });
+Deno.test("受付が複数ある案件は滞留にも順位判定にも採用しない", () => {
+  const q = setup();
+  try {
+    const rows = q.history();
+    for (const ts of ["2026-01-01 00:00:01", "invalid"]) {
+      q.history = () => [...rows, { ...rows[0], event: "backlog", ts }];
+      eq(aging(q, 1, now).some((j) => j.issue === 1), false);
+      eq(
+        prioritize(q, 1, q.revision(1), facts, () => {
+          throw Error("ambiguous intake");
+        }, now),
+        false,
+      );
+    }
+  } finally {
+    q.close();
+  }
+});
+Deno.test("判定中に一時停止と再開を挟んだ古い自動順位を確定しない", () => {
+  const q = setup();
+  try {
+    eq(
+      prioritize(q, 1, q.revision(1), facts, () => {
+        eq(q.requestMode("paused"), true);
+        eq(q.requestMode("running"), true);
+        return { priority: 0, reason: "before pause" };
+      }, now),
+      false,
+    );
+    eq(q.get(1)?.priority, 3);
+    eq(q.outbox.pending().some((o) => o.event === "priority"), false);
+  } finally {
+    q.close();
+  }
+});

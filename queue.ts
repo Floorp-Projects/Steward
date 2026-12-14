@@ -1366,8 +1366,15 @@ export class Queue {
     priority: number,
     reason: string,
     source: "human" | "agent",
-    { messageId, expectedRevision, observedRevision, reject = () => false }: {
+    {
+      messageId,
+      expectedRevision,
+      expectedMode,
+      observedRevision,
+      reject = () => false,
+    }: {
       messageId?: string;
+      expectedMode?: number;
       expectedRevision?: number;
       observedRevision?: number;
       reject?: Reject;
@@ -1385,6 +1392,7 @@ export class Queue {
         this.revision(issue) !== observedRevision
       ) return reject("stale");
       if (
+        (expectedMode !== undefined && this.modeRevision() !== expectedMode) ||
         (source === "agent" && j.manual !== null) ||
         (expectedRevision !== undefined &&
           (this.revision(issue) !== expectedRevision || j.stage !== "queued" ||
