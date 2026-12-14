@@ -6,6 +6,8 @@ type Action =
   | "resume"
   | "emergency"
   | "priority"
+  | "handoff"
+  | "reinvestigate"
   | "decision"
   | "view";
 type Principal = { id: string; grants: readonly Action[] };
@@ -47,6 +49,10 @@ export type Command = { action: "pause" | "resume" | "emergency" | "view" } | {
   action: "priority";
   issue: number;
   priority: number;
+} | {
+  action: "handoff" | "reinvestigate";
+  issue: number;
+  revision: number;
 } | {
   action: "decision";
   issue: number;
@@ -159,6 +165,14 @@ export function control(
           "blocked",
           c.expected,
         );
+        break;
+      case "handoff":
+      case "reinvestigate":
+        ok = !!messageId &&
+          q.followUp(c.issue, c.revision, c.action, user.id, messageId);
+        if (
+          ok && c.action === "handoff" && q.get(c.issue)?.stage === "working"
+        ) worker.recover();
         break;
     }
     return ok;

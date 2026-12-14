@@ -1,4 +1,4 @@
-import { opened } from "./demo.ts";
+import { opened, sample } from "./demo.ts";
 import { type DiscordMessage, discordThread } from "./discord_thread.ts";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { MockServices } from "./outbox.ts";
@@ -18,7 +18,15 @@ const context = {
   thread: first.thread,
   generation: 1,
 };
-const all = ["view", "priority", "pause", "resume", "emergency"] as const;
+const all = [
+  "view",
+  "priority",
+  "pause",
+  "resume",
+  "emergency",
+  "handoff",
+  "reinvestigate",
+] as const;
 type Grants = readonly (typeof all)[number][];
 const directory = {
   users: new Map<string, Grants>([["admin", all], ["viewer", ["view"]]]),
@@ -218,5 +226,74 @@ Deno.test("停止予定の案件は環境の終了確認中として知らせる
     const ready = ask("/status");
     if (ready.kind !== "status") throw Error(ready.kind);
     eq(ready.text.startsWith("保留"), true);
+  });
+});
+
+Deno.test("再調査は確認中の版だけを対象とし、過去の QA 結果と同じ依頼を再利用しない", () => {
+  scenario((ask, q) => {
+    const job = q.claim()!;
+    q.release(job, "branch", { stage: "qa", sha: sample.sha });
+    q.expect(job.issue, sample.sha, sample.run);
+    const old = q.revision(job.issue);
+    eq(q.result(job.issue, sample), "review");
+    const current = { ...context, revision: q.revision(job.issue) };
+    const text = "この件を再調査して";
+    eq(ask(text).kind, "clarify");
+    eq(ask(text, { context: { ...context, revision: old } }).kind, "denied");
+    eq(ask(text, { context: current, id: "viewer" }).kind, "denied");
+    eq(ask(text, { context: current, roles: ["read"] }).kind, "denied");
+    eq(ask(text, { context: current, messageId: "71" }).kind, "accepted");
+    eq(q.get(job.issue)?.stage, "queued");
+    eq(q.get(job.issue)?.checkpoint, "branch");
+    eq(q.result(job.issue, sample), "ignored");
+    eq(q.finish(job.issue, sample.sha), false);
+    eq(q.outbox.pending().some((o) => o.target === "github"), false);
+    q.release(q.claim()!, "branch2", { stage: "qa", sha: sample.sha });
+    eq(
+      ask(text, {
+        messageId: "71",
+        context: { ...context, revision: q.revision(job.issue) },
+      }).kind,
+      "denied",
+    );
+    eq(q.get(job.issue)?.stage, "qa");
+    eq(q.history().filter((h) => h.event === "reinvestigate").length, 1);
+  });
+});
+
+Deno.test("引き継ぎは終了確認まで枠を保持し、確認後も自動再開せず判断待ちとする", () => {
+  scenario((ask, q) => {
+    const host = new MockGVisor(), worker = new Worker(q, host);
+    const job = worker.start()!;
+    const send = (text: string) =>
+      ask(text, { context: { ...context, revision: q.revision(job.issue) } });
+    eq(send("この件を再調査して").kind, "denied");
+    eq(send("人間に引き継いで").kind, "accepted");
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+    eq(q.get(job.issue)?.stage, "working");
+    eq(q.claim(), null);
+    eq(worker.recover(), true);
+    eq(q.get(job.issue)?.stage, "blocked");
+    eq(q.get(job.issue)?.hold, "handoff");
+    eq(send("この件を再調査して").kind, "denied");
+    eq(q.claim(), null);
+    eq(q.audits().some((a) => a.action === "handoff" && a.allowed === 1), true);
+  });
+});
+
+Deno.test("回答待ちから人間へ引き継ぐと未送信の質問を取り下げ、保留を上書きしない", () => {
+  scenario((ask, q) => {
+    const job = q.claim()!;
+    q.release(job, "ref", { stage: "reporter", reason: "ask/ja/steps" });
+    const send = () =>
+      ask("人間に引き継いで", {
+        context: { ...context, revision: q.revision(job.issue) },
+      });
+    eq(send().kind, "accepted");
+    eq(q.get(job.issue)?.hold, "handoff");
+    eq(q.outbox.pending().some((o) => o.target === "github"), false);
+    eq(send().kind, "denied");
+    eq(q.answer(job.issue, "late"), false);
+    eq(q.claim(), null);
   });
 });

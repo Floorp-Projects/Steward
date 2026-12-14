@@ -16,6 +16,7 @@ export type DiscordMessage = {
     channel: string;
     thread: string;
     generation: number;
+    revision?: number;
   };
 };
 type Directory = Parameters<typeof discord>[2];
@@ -68,6 +69,28 @@ export function discordThread(
   ) return denied;
   const job = q.get(c.issue);
   if (!job || job.hold === "security") return denied;
+  const action = text === "この件を再調査して"
+    ? "reinvestigate"
+    : text === "人間に引き継いで"
+    ? "handoff"
+    : null;
+  if (action) {
+    if (c.revision === undefined && user.grants.includes(action)) {
+      return {
+        kind: "clarify",
+        text:
+          "最新の状況を確認してから、その状況に対して操作を指定してください。",
+      } as const;
+    }
+    const request = {
+      action,
+      issue: c.issue,
+      revision: c.revision ?? 0,
+    } as const;
+    return control(q, worker, user, request, message.messageId)
+      ? accepted
+      : denied;
+  }
   if (!command) {
     if (!user.grants.length) return denied;
     return {
@@ -83,6 +106,7 @@ export function discordThread(
   const replies = thread.replies.filter((r) => r.state === "pending").length;
   return {
     kind: "status",
+    revision: q.revision(c.issue),
     text: `${
       job.stage === "working" && q.stopPlan(job)
         ? "終了確認中"

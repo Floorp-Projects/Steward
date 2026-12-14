@@ -457,6 +457,59 @@ export class Queue {
       return true;
     });
   }
+  followUp(
+    issue: number,
+    revision: number,
+    action: "handoff" | "reinvestigate",
+    actor: string,
+    messageId: string,
+  ) {
+    return this.tx(() => {
+      const job = this.get(issue);
+      if (
+        !job || job.hold || this.mode() === "emergency" ||
+        this.revision(issue) !== revision || this.stopPlan(job) ||
+        !actor.trim() || !messageId.trim() || !this.firstMessage(messageId)
+      ) return false;
+      const detail = JSON.stringify({ actor, revision });
+      if (action === "reinvestigate") {
+        if (job.stage !== "qa" && job.stage !== "review") return false;
+        this.outbox.withdrawGitHub(issue);
+        this.db.prepare(
+          "UPDATE jobs SET stage='queued',expected=NULL,reason='reinvestigate' WHERE issue=?",
+        ).run(issue);
+        this.log(issue, action, detail);
+        return true;
+      }
+      if (
+        action !== "handoff" || job.stage === "blocked" ||
+        job.stage === "closed"
+      ) return false;
+      this.outbox.withdrawGitHub(issue);
+      if (job.stage === "working") {
+        const ref = job.checkpoint ?? issue + "/" + job.attempt;
+        const next = {
+          stage: "blocked",
+          hold: "handoff",
+          reason: "human handoff",
+        };
+        this.db.prepare("INSERT INTO stops VALUES(?,?,?)").run(
+          issue,
+          job.attempt,
+          JSON.stringify({ ref, next }),
+        );
+        this.db.prepare("UPDATE jobs SET hold='handoff' WHERE issue=?").run(
+          issue,
+        );
+      } else {
+        this.db.prepare(
+          "UPDATE jobs SET stage='blocked',hold='handoff',reason='human handoff',expected=NULL WHERE issue=?",
+        ).run(issue);
+      }
+      this.log(issue, action, detail);
+      return true;
+    });
+  }
   claim() {
     return this.tx(() => {
       if (this.mode() !== "running") return null;
@@ -561,7 +614,7 @@ export class Queue {
     next: { stage: "qa"; sha: string } | {
       stage: "blocked" | "reporter" | "failed";
       reason: string;
-      hold?: "spec" | "quota" | "interrupted";
+      hold?: "spec" | "quota" | "interrupted" | "handoff";
     },
   ) {
     if (
@@ -586,6 +639,9 @@ export class Queue {
         }
         this.humanClose(job.issue, checkpoint);
         return;
+      }
+      if (current?.hold === "handoff") {
+        next = { stage: "blocked", hold: "handoff", reason: "human handoff" };
       }
       const changed = this.db.prepare(
         `UPDATE jobs SET stage=?,expected=NULL,checkpoint=?,sha=coalesce(?,sha),reason=?,hold=?
