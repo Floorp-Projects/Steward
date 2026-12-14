@@ -1,3 +1,6 @@
+import { collectArtifacts } from "./artifact_import.ts";
+import { inspectArchivedArtifacts } from "./artifact_snapshot.ts";
+import { snapshotDigest } from "./snapshot.ts";
 import { snapshot } from "./controls.ts";
 import { githubCaseFiles } from "./github_case_file.ts";
 import { githubArtifacts } from "./github_artifacts.ts";
@@ -221,56 +224,136 @@ function setup(q = new Queue(), actors?: FormalInputs["actors"]) {
 }
 type Fixture = ReturnType<typeof setup>;
 
+function removeIfPresent(file: string) {
+  try {
+    Deno.removeSync(file);
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+}
+
+function artifactInputs(
+  { q, source, definition }: Fixture,
+  directory: string,
+  expired: () => boolean,
+) {
+  return githubArtifacts({
+    queue: q,
+    directory,
+    maxBytes: 3,
+    bindings: [{
+      ...definition.qa,
+      repo: REPO,
+      issue,
+      pr: target.pr,
+      sha,
+      revision: definition.revision,
+      check: null,
+      workflowId: 17,
+      repositoryId: 7,
+      headRepositoryId: 9,
+    }],
+    approved: source.index,
+    request: (req) => {
+      if (
+        req.url !==
+          "https://api.github.com/repos/" + REPO +
+            "/actions/runs/22/artifacts?per_page=100" ||
+        req.method !== "GET" || req.redirect !== "error"
+      ) throw Error("unexpected transport");
+      return Promise.resolve(Response.json({
+        total_count: 1,
+        artifacts: [{
+          id: 9,
+          digest,
+          size_in_bytes: 3,
+          expired: expired(),
+          name: "ignore",
+          archive_download_url: "https://example.invalid/ignored",
+          workflow_run: {
+            id: 22,
+            head_sha: sha,
+            repository_id: 7,
+            head_repository_id: 9,
+          },
+        }],
+      }));
+    },
+  });
+}
+
+Deno.test("正式判定の目録から共有原本を一度だけ取り込み、失効後も過去の判定を再実測", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const root = Deno.makeTempDirSync({ dir: ".test" }),
+    path = root + "/queue.sqlite",
+    copy = root + "/copy.sqlite",
+    directory = root + "/archives";
+  Deno.mkdirSync(directory);
+  const f = setup(new Queue(path));
+  const { q, source, sync, decide, assess, stop, sources } = f;
+  let expired = false;
+  try {
+    Object.assign(source, artifactInputs(f, directory, () => expired));
+    eq(await sync(), "scheduled");
+    await decide();
+    eq(await assess(), "qa");
+    eq(q.get(issue)?.reason, "missing evidence");
+    const revision = q.revision(issue);
+    // Synthetic queue has exactly one writer and no pending transaction.
+    Deno.copyFileSync(path, copy);
+    let reads = 0;
+    const stored = await collectArtifacts(
+      { path: copy, digest: snapshotDigest(copy) },
+      { repository: 7, run: 22, attempt: 2, maxBytes: 3 },
+      directory,
+      (id) => {
+        reads++;
+        eq(id, 9);
+        return Promise.resolve(new Response("abc").body);
+      },
+      stop.signal,
+    );
+    eq(stored?.stored, 1);
+    eq(stored?.releaseAllowed, false);
+    eq(reads, 1);
+    eq(q.revision(issue), revision);
+    eq(q.get(issue)?.stage, "qa");
+    eq(await assess(), "review");
+    const event = Number(
+      q.history().filter((r) => r.event === "result").at(-1)!.id,
+    );
+    expired = true;
+    eq(await sameFormalReview(q, issue, sources), false);
+    Deno.copyFileSync(path, copy);
+    const result = inspectArchivedArtifacts(
+      { path: copy, digest: snapshotDigest(copy) },
+      issue,
+      event,
+      directory,
+    );
+    eq(result?.measuredCases, 2);
+    eq(result?.files, 1);
+    eq(result?.releaseAllowed, false);
+  } finally {
+    q.close();
+    removeIfPresent(path);
+    removeIfPresent(copy);
+    removeIfPresent(directory + "/9.zip");
+    removeIfPresent(directory + "/.steward-import.lock");
+    Deno.removeSync(directory);
+    Deno.removeSync(root);
+  }
+});
+
 Deno.test("GitHub の目録と隔離原本を正式判定に接続し、同サイズの差し替えや実測後の失効を保留", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const directory = Deno.makeTempDirSync({ dir: ".test" });
   const path = directory + "/9.zip";
-  const { q, source, sync, decide, assess, definition, sources } = setup();
+  const f = setup();
+  const { q, source, sync, decide, assess, sources } = f;
   let reads = 0, expired = false, expireAfterRead = false, staged = false;
   try {
-    const adapter = githubArtifacts({
-      queue: q,
-      directory,
-      maxBytes: 3,
-      bindings: [{
-        ...definition.qa,
-        repo: REPO,
-        issue,
-        pr: target.pr,
-        sha,
-        revision: definition.revision,
-        check: null,
-        workflowId: 17,
-        repositoryId: 7,
-        headRepositoryId: 9,
-      }],
-      approved: source.index,
-      request: (req) => {
-        if (
-          req.url !==
-            "https://api.github.com/repos/" + REPO +
-              "/actions/runs/22/artifacts?per_page=100" ||
-          req.method !== "GET" || req.redirect !== "error"
-        ) throw Error("unexpected transport");
-        return Promise.resolve(Response.json({
-          total_count: 1,
-          artifacts: [{
-            id: 9,
-            digest,
-            size_in_bytes: 3,
-            expired,
-            name: "ignore",
-            archive_download_url: "https://example.invalid/ignored",
-            workflow_run: {
-              id: 22,
-              head_sha: sha,
-              repository_id: 7,
-              head_repository_id: 9,
-            },
-          }],
-        }));
-      },
-    });
+    const adapter = artifactInputs(f, directory, () => expired);
     source.index = adapter.index;
     source.original = async (...args) => {
       reads++;
