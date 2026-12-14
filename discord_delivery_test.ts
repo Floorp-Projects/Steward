@@ -482,3 +482,27 @@ scenario(
     eq(q.outbox.pending("discord").some((op) => op.event === "aging"), false);
   },
 );
+
+scenario(
+  "送信先の確認中に監視を三度停止しても、投稿前なら試行枠を失わない",
+  async ({ q, remote, store }) => {
+    q.receive(opened(issue));
+    const discord = {
+      store,
+      reviewed: () => target,
+      request: (req: Request) => remote.request(req),
+    };
+    for (let i = 0; i < 3; i++) {
+      const stop = new AbortController();
+      remote.duringChannel = () => stop.abort();
+      await deliverServices(q, { discord }, stop.signal);
+      eq(remote.posts.length, 0);
+      eq(q.outbox.pending("discord")[0].tries, 0);
+      eq(q.outbox.pending("discord")[0].uncertain, false);
+    }
+    remote.duringChannel = () => {};
+    await deliverServices(q, { discord }, new AbortController().signal);
+    eq(remote.posts.length, 1);
+    eq(q.outbox.pending("discord").length, 0);
+  },
+);

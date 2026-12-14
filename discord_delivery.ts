@@ -1,5 +1,6 @@
 import {
   type AsyncAdapter,
+  BeforeDispatch,
   type Lookup,
   NotSent,
   type Operation,
@@ -307,7 +308,17 @@ export function discordDelivery(
             channel.thread_metadata?.archived === false &&
             channel.thread_metadata.locked === false && current(),
         );
-      } catch {
+      } catch (error) {
+        // No message claim exists on this path. An operator stop or an
+        // invalidated reservation should not exhaust the publication budget.
+        if (error instanceof BeforeDispatch) throw error;
+        let enabled: boolean;
+        try {
+          enabled = canPublish({ ...op });
+        } catch {
+          throw new NotSent("Discord authorization unavailable");
+        }
+        if (!enabled) throw new BeforeDispatch("Discord dispatch interrupted");
         throw new NotSent("Discord publication withheld");
       }
       // The ownership check and claim share the same SQLite write lock.
