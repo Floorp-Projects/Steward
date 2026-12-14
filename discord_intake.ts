@@ -1,5 +1,6 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import { createHash } from "node:crypto";
-import type { Operation } from "./outbox.ts";
+import { BeforeDispatch, type Operation } from "./outbox.ts";
 import { discord, parse } from "./controls.ts";
 import type { DiscordTarget } from "./discord_delivery_store.ts";
 import { DiscordInbox, type Envelope } from "./discord_inbox.ts";
@@ -169,6 +170,34 @@ async function read(
   return { ...current, roles: member.roles };
 }
 
+// Bound the complete observation, including the local role directory. A
+// synchronous directory may return after the deadline before timers fire.
+async function authorizedRead(
+  n: DiscordNotice,
+  actor: string,
+  inputs: DiscordInputs,
+  target: DiscordTarget | null,
+  signal: AbortSignal,
+  expires: number,
+) {
+  const cleanup = new AbortController();
+  try {
+    return await beforeDeadline(expires, async (stop) => {
+      const value = await read(n, actor, inputs, target, stop);
+      stop.throwIfAborted();
+      const directory = inputs.directory();
+      const user = discord(
+        actor,
+        value.roles,
+        directory.users,
+        directory.groups,
+      );
+      return { ...value, directory, user };
+    }, AbortSignal.any([signal, cleanup.signal]));
+  } finally {
+    cleanup.abort();
+  }
+}
 export async function receiveDiscord(
   q: Queue,
   worker: Worker,
@@ -229,21 +258,17 @@ async function handle(
   const revision = target ? q.revision(target.issue) : undefined,
     mode = q.modeRevision();
   if (!inbox.claim(n, target?.issue)) return { kind: "duplicate" };
-  const deadline = new AbortController();
-  const combined = AbortSignal.any([signal, deadline.signal]);
-  const interrupted = Promise.withResolvers<null>();
-  const stop = () => interrupted.resolve(null);
-  combined.addEventListener("abort", stop, { once: true });
-  const timer = setTimeout(() => deadline.abort(), options.timeoutMs);
+  const expires = performance.now() + options.timeoutMs;
   try {
-    const verified = await Promise.race([
-      read(n, actor, options, target, combined),
-      interrupted.promise,
-    ]);
-    check(verified && !combined.aborted && route());
-    const { roles, text, attachments } = verified;
-    const directory = options.directory();
-    const user = discord(actor, roles, directory.users, directory.groups);
+    const { roles, text, attachments, directory, user } = await authorizedRead(
+      n,
+      actor,
+      options,
+      target,
+      signal,
+      expires,
+    );
+    check(route() && !signal.aborted && performance.now() < expires);
     const command = attachments.length ? null : parse(text);
     if (
       !user || (!target && command?.action !== "emergency") ||
@@ -252,7 +277,10 @@ async function handle(
       inbox.finish(n, "denied");
       return denied;
     }
-    check(!combined.aborted && route() && inbox.begin(n));
+    check(
+      route() && inbox.begin(n) && !signal.aborted &&
+        performance.now() < expires,
+    );
     const result = discordThread(q, worker, inbox.delivery.threads, directory, {
       source: "live",
       messageId: n.messageId,
@@ -314,10 +342,6 @@ async function handle(
   } catch {
     inbox.finish(n, "unconfirmed");
     return unavailable;
-  } finally {
-    clearTimeout(timer);
-    combined.removeEventListener("abort", stop);
-    deadline.abort();
   }
 }
 
@@ -397,42 +421,40 @@ export async function verifyReply(
   const { inputs } = policy;
   const n: ThreadReply = JSON.parse(op.payload).reply;
   if (!replyCurrent(q, op, target, policy)) return false;
-  const controller = new AbortController();
-  const combined = AbortSignal.any([signal, controller.signal]);
-  const interrupted = Promise.withResolvers<null>();
-  const stop = () => interrupted.resolve(null);
-  combined.addEventListener("abort", stop, { once: true });
   check(
     Number.isInteger(inputs.timeoutMs) && inputs.timeoutMs > 0 &&
       inputs.timeoutMs <= 2147483647,
   );
-  const timer = setTimeout(() => controller.abort(), inputs.timeoutMs);
+  const expires = performance.now() + inputs.timeoutMs;
+  const current = () => !signal.aborted && performance.now() < expires;
   try {
-    const value = await Promise.race([
-      read(n, n.actorId, inputs, target, combined),
-      interrupted.promise,
-    ]);
-    check(value && !combined.aborted);
-    const dir = inputs.directory();
-    const user = discord(n.actorId, value.roles, dir.users, dir.groups);
-    if (
-      !user?.grants.includes("view") ||
-      sourceDigest(value.text, value.attachments) !== n.digest
-    ) {
+    const value = await authorizedRead(
+      n,
+      n.actorId,
+      inputs,
+      target,
+      signal,
+      expires,
+    );
+    const { user } = value;
+    check(current());
+    const permitted = user?.grants.includes("view") &&
+      sourceDigest(value.text, value.attachments) === n.digest;
+    check(current());
+    if (!permitted) {
       q.outbox.withdrawReply(op);
       return false;
     }
-    return replyCurrent(q, op, target, policy);
+    const allowed = replyCurrent(q, op, target, policy);
+    check(current());
+    return allowed;
   } catch (error) {
+    if (!current()) throw new BeforeDispatch("Reply observation expired");
     // Only retire a positively identified edit. Missing responses and malformed
     // records cannot establish a change to the original message.
-    if (!(error instanceof EditedMessage) || combined.aborted) throw error;
+    if (!(error instanceof EditedMessage)) throw error;
     policy.inbox.withdraw(n);
     q.outbox.withdrawReply(op);
     return false;
-  } finally {
-    clearTimeout(timer);
-    combined.removeEventListener("abort", stop);
-    controller.abort();
   }
 }

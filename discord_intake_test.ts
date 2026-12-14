@@ -912,3 +912,61 @@ Deno.test("受入06 無応答の担当を専用窓口から停止し、再起動
     Deno.removeSync(path);
   }
 });
+
+function stallDirectory(options: DiscordInputs) {
+  const directory = options.directory;
+  options.timeoutMs = 25;
+  options.directory = () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    return directory();
+  };
+  return () => {
+    options.timeoutMs = 3000;
+    options.directory = directory;
+  };
+}
+Deno.test("同期の権限照合が期限を過ぎた指示は適用せず、新しい指示だけを受け付ける", () =>
+  scenario(async ({ q, options, send }) => {
+    const restore = stallDirectory(options);
+    check((await send("/pause")).kind === "unconfirmed");
+    check(q.mode() === "running");
+    restore();
+    check((await send("/pause", { messageId: "101" })).kind === "duplicate");
+    check((await send("/pause")).kind === "accepted");
+    check(q.mode() === "paused");
+  }));
+Deno.test("同期の権限照合が期限を過ぎた返信は投稿も撤回もせず次の照合で一度だけ投稿", () =>
+  scenario(async ({ q, options, send, inbox }) => {
+    const remote = new DiscordFixture();
+    options.respond = true;
+    const deliver = () =>
+      deliverServices(
+        q,
+        {
+          discord: {
+            store: inbox.delivery,
+            reviewed: () => target,
+            request: (req) => remote.request(req),
+            replies: { inbox, inputs: options },
+          },
+        },
+        new AbortController().signal,
+        "discord",
+      );
+    await deliver();
+    check((await send("/status")).kind === "status");
+    const restore = stallDirectory(options);
+    const replies = () =>
+      remote.posts.filter((p) => p.message_reference?.message_id === "101");
+    for (let i = 0; i < 3; i++) await deliver();
+    check(replies().length === 0);
+    check(
+      q.outbox.pending("discord").some((o) =>
+        o.event === "reply" && o.tries === 0 && !o.uncertain
+      ),
+    );
+    restore();
+    await deliver();
+    await deliver();
+    check(replies().length === 1);
+  }));
