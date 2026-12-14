@@ -1156,3 +1156,61 @@ scenario(
     eq(s.writes.length, 1);
   },
 );
+
+scenario(
+  "終了確認待ちの GitHub 操作は配信先選択後でも試行を消費しない",
+  async (s) => {
+    let calls = 0;
+    await s.q.outbox.drainRoutes(
+      () => {
+        earlyClose(s);
+        return {
+          lookup: () => ({ kind: "unknown" }),
+          apply: () => {
+            calls++;
+            return "unexpected";
+          },
+        };
+      },
+      false,
+      "github",
+    );
+    eq(calls, 0);
+    eq(s.pending()[0].tries, 0);
+  },
+);
+scenario(
+  "配信の予約後に終了後通知が届けば直前確認で失効し未到達の確証後も再送しない",
+  async (s) => {
+    const mode = s.q.modeRevision();
+    let before = false, after = true, applies = 0, reads = 0;
+    const run = () =>
+      s.q.outbox.drainRoutes(
+        () => ({
+          lookup: () => {
+            reads++;
+            return { kind: "absent" };
+          },
+          apply: (_, op) => {
+            applies++;
+            before = s.q.outbox.canDispatch(op, mode);
+            earlyClose(s);
+            after = s.q.outbox.canDispatch(op, mode);
+            throw Error("interrupted");
+          },
+        }),
+        false,
+        "github",
+      );
+    await run();
+    eq(before, true);
+    eq(after, false);
+    s.restart();
+    await run();
+    eq(reads, 1);
+    eq(s.pending()[0].uncertain, false);
+    await run();
+    eq(applies, 1);
+    eq(s.pending()[0].tries, 1);
+  },
+);

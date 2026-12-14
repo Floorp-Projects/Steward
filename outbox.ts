@@ -1,3 +1,4 @@
+import { unconfirmedClosures } from "./github_followups.ts";
 import { DatabaseSync } from "node:sqlite";
 import { LegacyStore } from "./legacy_store.ts";
 import { questionText } from "./public_reply.ts";
@@ -433,6 +434,8 @@ export class Outbox {
       `UPDATE operations SET tries=tries+1,error='delivery uncertain'
        WHERE id=? AND tries=? AND generation=? AND tries<3 AND receipt IS NULL AND withdrawn=0
        AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=operations.issue AND pending=1)
+       AND (target!='github' OR NOT EXISTS(
+         SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=operations.issue))
        AND (tries=0 OR error='not sent')
        AND (SELECT mode FROM settings)!='emergency'`,
     ).run(op.id, op.tries, op.generation).changes;
@@ -448,6 +451,8 @@ export class Outbox {
         AND o.tries=? AND o.tries>0 AND o.generation=? AND o.withdrawn=0
         AND o.receipt IS NULL AND o.error='delivery uncertain'
         AND j.hold IS NOT 'security' AND g.pending IS NOT 1
+        AND (o.target!='github' OR NOT EXISTS(
+          SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=o.issue))
         AND (SELECT mode FROM settings)!='emergency'
         AND (SELECT revision FROM mode_revision WHERE id=1)=?
     `).get(

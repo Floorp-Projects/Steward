@@ -57,6 +57,14 @@ export async function exerciseEarly(path: string, crash: boolean) {
       eq(q.github.followups.list().length, 0);
       Deno.exit(earlyLost);
     }
+    // Observe the durable gate before replaying any notice in the parent.
+    eq(q.get(issue)?.stage, "queued");
+    eq(q.github.approvedVersion(issue), null);
+    eq(q.github.restricted(issue), true);
+    eq(q.claim(), null);
+    eq(q.dashboardJobs(true)[0].earlyFollowups?.awaitingClosure, 1);
+    eq(q.dashboardJobs()[0].closurePending, true);
+    eq(q.github.followups.needsAttention(), true);
     eq((await deliver(q, "early")).status, 204);
     eq((await deliver(q, "retry")).status, 204);
     const close = await signedDelivery("issues", {
@@ -77,6 +85,7 @@ export async function exerciseEarly(path: string, crash: boolean) {
       }),
       "closed",
     );
+    eq(q.dashboardJobs()[0].closurePending, false);
     const list = q.github.followups.list();
     eq(list.length, 1);
     eq(list[0].version, 1);
