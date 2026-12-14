@@ -454,6 +454,110 @@ Deno.test("毎回再起動しても一覧は失敗したページから再試行
     Deno.removeSync(path);
   }
 });
+Deno.test("新着が途切れず毎回再起動しても滞留の再確認と後続案件の両方が進む", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const aging = {
+    intervalMs: 500,
+    config: { limit: 1, thresholdSeconds: 86400 },
+  };
+  const expire = (issue: number) => {
+    const db = new DatabaseSync(path);
+    try {
+      eq(
+        db.prepare(
+          "UPDATE history SET ts='2025-01-01 00:00:00',detail='' WHERE event='opened' AND issue=?",
+        ).run(issue).changes,
+        1,
+      );
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    for (let id = 102; id <= 110; id++) {
+      const q = new Queue(path);
+      try {
+        if (id === 102) eq(q.receive(opened(101)), true);
+        eq(q.receive(opened(id)), true);
+        if (id === 103) expire(101);
+        if (id === 104) expire(104);
+        await once(q, { aging });
+        const notifications = q.outbox.pending("discord").filter((o) =>
+          o.event === "aging"
+        ).map((o) => o.issue);
+        if (id === 104) eq(notifications.join(), "101");
+        if (id === 110) eq(notifications.join(), "101,104");
+      } finally {
+        q.close();
+      }
+    }
+  } finally {
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("先頭の新着照会が失敗しても追加受付の途中で再確認し、分類済み案件を再登録しない", async () => {
+  const q = new Queue();
+  const visited: number[] = [];
+  const add = (issue: number) =>
+    q.github.observe({
+      issue,
+      updatedAt,
+      assigned: false,
+      state: "open",
+      action: "opened",
+      delivery: "notice-" + issue,
+    });
+  const schedule: Parameters<typeof monitorServices>[1] = {
+    openings: {
+      intervalMs: 300,
+      config: {
+        timeoutMs: 1000,
+        limit: 1,
+        authority: "fixture",
+        request: (input) => {
+          const issue = Number(
+            new URL(input instanceof Request ? input.url : String(input))
+              .pathname.split("/").at(-1),
+          );
+          visited.push(issue);
+          if (visited.length === 1) return Promise.reject(Error("offline"));
+          return Promise.resolve(Response.json(item(issue)));
+        },
+        classify: (s) =>
+          Promise.resolve({
+            ...s,
+            verdict: "normal",
+            authority: "fixture",
+            record: s.issue,
+            contentDigest: "sha256:" + "a".repeat(64),
+          }),
+      },
+    },
+  };
+  try {
+    add(80);
+    add(81);
+    eq(await once(q, schedule), "waiting");
+    for (const id of [82, 83, 84, 85]) {
+      add(id);
+      eq(await once(q, schedule), "processed");
+    }
+    eq(visited.indexOf(80, 1) > 0, true);
+    eq(q.get(80)?.stage, "queued");
+    eq(q.get(83)?.stage, "queued");
+    eq(
+      q.outbox.pending("discord").filter((o) =>
+        o.issue === 80 && o.event === "opened"
+      ).length,
+      1,
+    );
+  } finally {
+    q.close();
+  }
+});
+
 Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号でも旧接続の再開位置は保存しない", () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });

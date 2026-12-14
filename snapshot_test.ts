@@ -339,12 +339,26 @@ Deno.test("隔離コピーの巡回位置は件数だけを返し、未導入と
       }
     };
     change(
+      "UPDATE service_progress SET through=871233 WHERE service='answers'",
+    );
+    check(inspect() === null);
+    change(
+      "UPDATE service_progress SET through=NULL WHERE service='answers'; UPDATE service_progress SET through=5 WHERE service='backlog'",
+    );
+    check(inspect() === null);
+    change("ALTER TABLE service_progress DROP COLUMN through");
+    check(inspect()?.partialSweeps === 2);
+    change(
       "DELETE FROM service_progress WHERE service IN ('transitions','reassessments')",
     );
     check(inspect() === null);
     const upgraded = new Queue(path);
     try {
       check(upgraded.progress.read("answers")?.position === 871234);
+      const older = upgraded.progress.page("answers")!;
+      check(older.through === null && older.position === 871234);
+      check(upgraded.progress.advance(older, 871235));
+      check(upgraded.progress.read("answers")?.through === 871235);
       for (const service of ["transitions", "reassessments"] as const) {
         const initial = upgraded.progress.read(service)!;
         check(initial.position === 0 && initial.revision === 0);
