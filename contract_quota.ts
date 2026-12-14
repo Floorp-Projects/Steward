@@ -87,16 +87,22 @@ export class ContractObservations {
           .run(scope, at, Number(available)).changes === 1;
       if (accepted) {
         this.db.prepare(
-          "INSERT OR REPLACE INTO contract_reports VALUES(?,?,?,?)",
+          `INSERT INTO contract_reports VALUES(?,?,?,?)
+          ON CONFLICT(scope) DO UPDATE SET observed=excluded.observed,outcome=excluded.outcome,
+          expires=CASE WHEN observed=excluded.observed THEN min(expires,excluded.expires)
+          ELSE excluded.expires END`,
         ).run(scope, at, outcome, expires);
       }
       return accepted;
     });
   }
-  current(scope: string, at: number) {
-    return !!this.db.prepare(
-      "SELECT 1 FROM contract_observations WHERE scope=? AND observed=? AND available=1",
+  // Shared evidence can only shorten an existing live grant.
+  bound(scope: string, at: number) {
+    const row = this.db.prepare(
+      `SELECT expires FROM contract_observations JOIN contract_reports USING(scope, observed)
+      WHERE scope=? AND observed=? AND available=1 AND outcome='positive'`,
     ).get(scope, at);
+    return Number.isSafeInteger(row?.expires) ? Number(row!.expires) : 0;
   }
 }
 export class ContractQuota {
@@ -123,10 +129,17 @@ export class ContractQuota {
   remainingMs() {
     const now = Date.now();
     try {
-      if (
-        this.deadline === 0 ||
-        (this.observations && !this.observations.current(this.scope, this.asOf))
-      ) return 0;
+      if (this.deadline === 0) return 0;
+      if (this.observations) {
+        this.expires = Math.min(
+          this.expires,
+          this.observations.bound(this.scope, this.asOf),
+        );
+        this.deadline = Math.min(
+          this.deadline,
+          performance.now() + Math.max(0, this.expires - now),
+        );
+      }
     } catch {
       return 0;
     }
@@ -147,6 +160,7 @@ export class ContractQuota {
       if (!signal.aborted) entry = structuredClone(await read(nonce, signal));
     } catch { /* Missing evidence cannot renew an allowance. */ }
     if (nonce !== this.latest) return false;
+    const previousDeadline = this.deadline;
     this.deadline = 0;
     const now = Date.now();
     if (
@@ -156,6 +170,7 @@ export class ContractQuota {
       !Number.isSafeInteger(entry.asOf) || entry.asOf < this.asOf ||
       entry.asOf > now || entry.asOf <= this.unavailableAt
     ) return false;
+    const same = entry.asOf === this.asOf && this.expires > 0;
     this.asOf = entry.asOf;
     const outcome = assess(entry, now), permitted = outcome === "positive";
     const until = Number.isSafeInteger(entry.expires)
@@ -169,9 +184,10 @@ export class ContractQuota {
       this.unavailableAt = entry.asOf;
       return false;
     }
-    this.expires = until;
+    this.expires = same ? Math.min(this.expires, until) : until;
     // A backwards wall-clock jump cannot lengthen a grant.
     this.deadline = Math.min(
+      same && previousDeadline > 0 ? previousDeadline : Infinity,
       start + maxAgeMs,
       performance.now() + (this.expires - now),
     );

@@ -473,3 +473,35 @@ Deno.test("別担当が契約枠失効を記録したら準備中でも監視の
     q.close();
   }
 });
+Deno.test("同じ観測時刻の短い契約期限を別接続の長い応答や再起動で延長しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const a = new Queue(path), b = new Queue(path);
+  const scope = { contract: "approved", unit: "included" };
+  const asOf = Date.now() - 1000;
+  const gate = (q: Queue, age: number) =>
+    new Supervisor(q, new MockGVisor()).contractQuota({
+      ...scope,
+      maxAgeMs: age,
+      read: (nonce) => Promise.resolve({ ...entitlement(nonce, 30000), asOf }),
+    });
+  const signal = new AbortController().signal;
+  try {
+    const first = gate(a, 10000);
+    eq(await first.refresh(signal), true);
+    eq(await gate(b, 500).refresh(signal), false);
+    eq(first.available(), false);
+    eq(await first.refresh(signal), false);
+    eq(a.contracts.report(scope)?.expires, asOf + 500);
+    const restarted = new Queue(path);
+    try {
+      eq(await gate(restarted, 20000).refresh(signal), false);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    a.close();
+    b.close();
+    Deno.removeSync(path);
+  }
+});
