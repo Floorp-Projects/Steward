@@ -40,7 +40,22 @@ export function discordGateway(
     return stopped;
   };
   // Reserve independent capacity for the approved emergency channel.
-  const normal = { active: 0, max: 8 }, emergency = { active: 0, max: 2 };
+  type Lookup = { channelId: string; messageId: string; stop: AbortController };
+  const pool = (max: number) => ({ active: new Set<Lookup>(), max });
+  const normal = pool(8), emergency = pool(2);
+  // Release synchronously. Dispatch never waits for a preceding REST lookup,
+  // including a request whose transport ignores cancellation.
+  function cancel(channelId: string, messageId: string) {
+    for (const { active } of [normal, emergency]) {
+      for (const lookup of active) {
+        if (lookup.channelId !== channelId || lookup.messageId !== messageId) {
+          continue;
+        }
+        active.delete(lookup);
+        lookup.stop.abort();
+      }
+    }
+  }
   let last: number | undefined;
   async function dispatch(
     source: "live" | "history" | "replay",
@@ -80,8 +95,14 @@ export function discordGateway(
       generation,
       source: "live" as const,
     };
-    const receive = (notice: DiscordNotice) =>
-      receiveDiscord(q, worker, inbox, inputs, notice, signal);
+    const withdraw = (messageId: string, event: "delete" | "update") => {
+      cancel(channelId, messageId);
+      return receiveDiscord(q, worker, inbox, inputs, {
+        ...route,
+        messageId,
+        event,
+      }, signal);
+    };
     if (t === "MESSAGE_DELETE_BULK") {
       const ids = d.ids;
       if (
@@ -89,9 +110,7 @@ export function discordGateway(
         !ids.every(discordId) || new Set(ids).size !== ids.length
       ) return close();
       const results = await Promise.all(
-        ids.map((messageId) =>
-          receive({ ...route, event: "delete", messageId })
-        ),
+        ids.map((messageId) => withdraw(messageId, "delete")),
       );
       return results.every((r) => r.kind === "withdrawn")
         ? { kind: "withdrawn" } as const
@@ -100,11 +119,10 @@ export function discordGateway(
     if (!discordId(d.id)) return ignored;
     const messageId = d.id;
     if (t === "MESSAGE_UPDATE" || t === "MESSAGE_DELETE") {
-      return await receive({
-        ...route,
+      return await withdraw(
         messageId,
-        event: t === "MESSAGE_UPDATE" ? "update" : "delete",
-      });
+        t === "MESSAGE_UPDATE" ? "update" : "delete",
+      );
     }
     if (
       t !== "MESSAGE_CREATE" || !object(d.author) || !discordId(d.author.id) ||
@@ -122,7 +140,7 @@ export function discordGateway(
       actorId: d.author.id,
     };
     const lane = channelId === inputs.emergency?.channelId ? emergency : normal;
-    if (lane.active >= lane.max) {
+    if (lane.active.size >= lane.max) {
       // Fence the message as unconfirmed without waiting or replaying it.
       return await receiveDiscord(
         q,
@@ -134,11 +152,19 @@ export function discordGateway(
         "overloaded",
       );
     }
-    lane.active++;
+    const lookup = { channelId, messageId, stop: new AbortController() };
+    lane.active.add(lookup);
     try {
-      return await receive(notice);
+      return await receiveDiscord(
+        q,
+        worker,
+        inbox,
+        inputs,
+        notice,
+        AbortSignal.any([signal, lookup.stop.signal]),
+      );
     } finally {
-      lane.active--;
+      lane.active.delete(lookup);
     }
   }
   return { dispatch, close };

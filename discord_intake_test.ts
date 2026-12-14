@@ -1392,3 +1392,61 @@ Deno.test("緊急停止直後にホストから応答を得られなくても受
     );
     check((await s.send("/resume", n)).kind === "duplicate");
   }));
+for (
+  const event of ["MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_DELETE_BULK"]
+) {
+  Deno.test(
+    "緊急窓口の照合中に取り下げた投稿の枠を直ちに解放 " + event,
+    () =>
+      scenario(async (s) => {
+        const g = gateway(s);
+        await g.dispatch("live", ready);
+        const send = s.options.request,
+          delay = Promise.withResolvers<Response>();
+        const started = Promise.withResolvers<void>();
+        const lookups: AbortSignal[] = [];
+        s.options.request = (req) => {
+          if (!req.url.endsWith("/channels/77")) return send(req);
+          lookups.push(req.signal);
+          if (lookups.length === 2) started.resolve();
+          return delay.promise;
+        };
+        s.fake.text = "/emergency";
+        const create = (seq: number, id: string) =>
+          g.dispatch(
+            "live",
+            frame(seq, undefined, { channel_id: room.channelId, id }),
+          );
+        const first = create(2, "701"), second = create(3, "702");
+        try {
+          await started.promise;
+          const withdrawn = g.dispatch(
+            "live",
+            frame(4, event, {
+              channel_id: room.channelId,
+              id: "701",
+              ids: ["701", "702"],
+            }),
+          );
+          check(
+            lookups.filter((s) => s.aborted).length ===
+              (event === "MESSAGE_DELETE_BULK" ? 2 : 1),
+          );
+          s.options.request = send;
+          const fresh = create(5, "703");
+          check((await fresh).kind === "accepted");
+          check((await withdrawn).kind === "withdrawn");
+          check(s.q.mode() === "emergency");
+          check(
+            s.inbox.outcome({ ...initial, ...room, messageId: "701" }) ===
+              "withdrawn",
+          );
+          check((await first).kind === "unconfirmed");
+        } finally {
+          g.close();
+          delay.resolve(new Response(null, { status: 503 }));
+          await Promise.all([first, second]);
+        }
+      }),
+  );
+}
