@@ -32,7 +32,7 @@ export async function prepareDiscordRecovery(
   let partial: string | undefined;
   try {
     const state = await reviewDiscord(queue, delivery, source, expected);
-    if (!state) return null;
+    if (!state?.summary.registrationsVerified) return null;
     const inbox = state.summary.inbox;
     if (
       !inbox || inbox.legacyReplies || !inbox.applying ||

@@ -12,7 +12,11 @@ import {
 } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Copy, inspectPair, snapshotDigest } from "./snapshot.ts";
-import { readHandoff, registrationsMatch } from "./legacy_store.ts";
+import {
+  readHandoff,
+  registrationSchema,
+  registrationsMatch,
+} from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
 
@@ -264,6 +268,7 @@ async function compare(
   const result = {
     inheritedCompleted: Number(progress.recorded),
     inheritedBaseline: Number(progress.baseline),
+    registrationsVerified: registrationSchema(d),
     releaseAllowed: false as const,
     inbox: inboxSummary(q, d, changes),
     creations,

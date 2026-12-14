@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { registrationSchema } from "./legacy_store.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 // Fixed table names and unique ordering keys. Scope the comparison to the
@@ -38,8 +39,14 @@ export function discordCheckpoint(
   >,
 ) {
   const hash = createHash("sha256");
+  // Registration rows are already checked against the hashed handoffs.
+  // Preserve existing anchors for complete ledgers, but distinguish loss
+  // of both the registration table and its trigger from that verified state.
+  const scope = registrationSchema(d)
+    ? "steward-discord-v1"
+    : "steward-discord-pre-registration-v1";
   hash.update(
-    JSON.stringify(["steward-discord-v1", inventoryDigest ?? null]) + "\n",
+    JSON.stringify([scope, inventoryDigest ?? null]) + "\n",
   );
   let candidate: ReturnType<typeof createHash> | undefined;
   const add = (value: unknown, after?: unknown) => {

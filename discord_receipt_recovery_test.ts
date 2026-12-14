@@ -19,6 +19,7 @@ for (
     "withdrawn",
     "uncertain",
     "missing-claim",
+    "pre-registration",
     "trigger",
     "review",
     "suppressed",
@@ -110,6 +111,11 @@ for (
           check(q.outbox.pending("discord")[0].uncertain);
           check(remote.posts.length === (variant === "suppressed" ? 0 : 1));
           check(store.threads.switchOwner(issue, "steward", 1));
+          if (variant === "pre-registration") {
+            db.exec(
+              "DROP TRIGGER record_handoff; DROP TABLE handoff_registrations",
+            );
+          }
         } finally {
           db.close();
           q.close();
@@ -142,6 +148,9 @@ for (
           source = copy(inventory);
         const before = await inspectDiscord(queue, delivery, source);
         check(before?.checkpoint);
+        if (variant === "pre-registration") {
+          check(!before.registrationsVerified && before.unapplied === 1);
+        }
         const count = () => Array.from(Deno.readDirSync(dir)).length;
         const files = count();
         check(
@@ -170,7 +179,7 @@ for (
         }
         if (
           variant === "uncertain" || variant === "trigger" ||
-          variant === "missing-claim"
+          variant === "missing-claim" || variant === "pre-registration"
         ) {
           check(!result && count() === files);
           return;

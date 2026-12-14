@@ -74,7 +74,7 @@ function initializeProgress(db: DatabaseSync) {
 
 // Keep the immutable registration separate from the operational rows.
 // A missing thread must not look like a first import or a free alias.
-function registrationSchema(db: DatabaseSync) {
+export function registrationSchema(db: DatabaseSync) {
   const n = db.prepare(`SELECT count(*) AS n FROM sqlite_schema WHERE
    (type='table' AND name='handoff_registrations') OR
    (type='trigger' AND name='record_handoff' AND tbl_name='handoffs')`).get()

@@ -84,7 +84,9 @@ export async function prepareDiscordReceipts(
   let partial: string | undefined;
   try {
     const state = await reviewDiscord(queue, delivery, source, expected);
-    if (!state?.summary.checkpointVerified) return null;
+    if (
+      !state?.summary.checkpointVerified || !state.summary.registrationsVerified
+    ) return null;
     const { unapplied, missingClaims, unconfirmed } = state.summary;
     if (!unapplied || missingClaims || unconfirmed) return null;
     const proposal = await inspectPair(queue, delivery, (q, d) => {

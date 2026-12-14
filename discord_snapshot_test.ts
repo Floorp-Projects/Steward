@@ -69,6 +69,22 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     const pinned = (q = queue, d = delivery, key = expected) =>
       inspectDiscord(copy(q), copy(d), approved, key);
     check((await pinned())?.checkpointVerified);
+    const legacySchema = dir + "/pre-registration";
+    Deno.copyFileSync(delivery, legacySchema);
+    const older = new DatabaseSync(legacySchema);
+    try {
+      older.exec(
+        "DROP TRIGGER record_handoff; DROP TABLE handoff_registrations",
+      );
+    } finally {
+      older.close();
+    }
+    const detached = await anchored(legacySchema);
+    check(
+      detached?.verifiedLegacyThreads === 2 &&
+        !detached.registrationsVerified && point.registrationsVerified,
+    );
+    check(await pinned(queue, legacySchema) === null);
     const changedQueue = dir + "/mode";
     Deno.copyFileSync(queue, changedQueue);
     const unrelated = new DatabaseSync(changedQueue);

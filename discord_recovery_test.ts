@@ -19,6 +19,7 @@ for (
     "digest",
     "inventory",
     "legacy-reply",
+    "pre-registration",
   ]
 ) {
   Deno.test(
@@ -74,6 +75,11 @@ for (
               ) === allow,
             );
           }
+          if (variant === "pre-registration") {
+            d.exec(
+              "DROP TRIGGER record_handoff; DROP TABLE handoff_registrations",
+            );
+          }
           if (variant === "trigger") {
             d.exec(`CREATE TABLE side_effect(counter INTEGER);
         CREATE TRIGGER extra AFTER UPDATE ON discord_incoming BEGIN INSERT INTO side_effect VALUES(1);END;`);
@@ -99,6 +105,9 @@ for (
         const queueCopy = { path: queue, digest: before },
           deliveryCopy = { path: delivery, digest: original };
         const state = await inspectDiscord(queueCopy, deliveryCopy, source);
+        if (variant === "pre-registration") {
+          check(state?.checkpoint && !state.registrationsVerified);
+        }
         if (variant === "shared" || variant === "split") {
           check(state?.checkpoint);
           check(
