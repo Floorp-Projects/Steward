@@ -1,3 +1,5 @@
+import { monitorVerified } from "./loop.ts";
+import { Supervisor } from "./supervisor.ts";
 import { exerciseReply, replyLost } from "./testing/reply_recovery.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
@@ -21,6 +23,22 @@ async function child(step: string, id: string) {
   const [local, remote] = paths(id);
   if (step === "reply") {
     return await exerciseReply(local + "-discord", remote + "-discord", true);
+  }
+  if (step === "emergency") {
+    const q = new Queue(local + "-live");
+    try {
+      // The control process has no authority to attest host retirement.
+      const worker = new Worker(q, new MockGVisor());
+      check(
+        control(q, worker, { id: "discord/fixture", grants: ["emergency"] }, {
+          action: "emergency",
+        }, "live-stop"),
+        "Command rejected",
+      );
+      return;
+    } finally {
+      q.close();
+    }
   }
   const q = new Queue(local);
   if (step === "delivery") {
@@ -89,6 +107,54 @@ async function exercise() {
     );
   };
   try {
+    const live = new Queue(local + "-live"), host = new MockGVisor();
+    const owner = new Supervisor(live, host);
+    const stop = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    let cancelled = false, expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      stop.abort();
+    }, 5000);
+    try {
+      live.receive(opened(1));
+      live.receive(opened(2));
+      check(owner.worker.start()?.issue === 1, "Owner did not start");
+      const loop = monitorVerified(owner, {
+        intervalMs: 30000,
+        observationMs: 30000,
+        signal: stop.signal,
+        observe(signal) {
+          signal.addEventListener("abort", () => cancelled = true, {
+            once: true,
+          });
+          ready.resolve();
+          return new Promise<never>(() => {});
+        },
+        quotaAvailable: () => true,
+        request: () => Promise.reject(Error("Unexpected issue read")),
+        record(state) {
+          if (state === "stopped") stop.abort();
+        },
+      });
+      try {
+        await Promise.race([ready.promise, loop]);
+        check(!stop.signal.aborted, "Owner not ready");
+        await run("emergency", 0);
+      } finally {
+        await loop;
+      }
+      check(
+        !expired && cancelled && !host.active && live.mode() === "emergency" &&
+          live.get(1)?.hold === "interrupted" && live.get(2)?.attempt === 0 &&
+          live.audits().at(-1)?.allowed === 1,
+        "Cross-process retirement failed",
+      );
+    } finally {
+      clearTimeout(timer);
+      stop.abort();
+      live.close();
+    }
     await run("reply", replyLost);
     await exerciseReply(local + "-discord", remote + "-discord", false);
     await run("delivery", lost);
@@ -161,13 +227,14 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-live");
     removeExercise(local + "-discord");
     removeExercise(remote + "-discord");
     removeExercise(local);
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: Discord reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: live cross-process stop during stalled observation, Discord reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

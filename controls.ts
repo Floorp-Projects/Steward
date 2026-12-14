@@ -411,7 +411,7 @@ export function control(
           return q.requestMode("running", messageId, observedRevision);
         case "emergency": {
           if (!q.requestMode("emergency", messageId)) return false;
-          const active = q.list().find((j) => j.stage === "working");
+          const active = q.workingJob();
           if (active) generation = key(active);
           return true;
         }

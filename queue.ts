@@ -307,7 +307,7 @@ export class Queue {
       if (
         this.mode() === "emergency" && (mode === "paused" ||
           (mode === "running" &&
-            this.list().some((j) => j.stage === "working")))
+            this.occupied()))
       ) return false;
       this.setMode(mode);
       return true;

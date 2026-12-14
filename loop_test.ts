@@ -191,3 +191,94 @@ for (const change of ["replaced", "resumed", "emergency"]) {
     },
   );
 }
+for (const phase of ["observe", "wait", "preflight", "cleanup"]) {
+  Deno.test(
+    "別接続の停止を通常監視の応答・待機期限と独立に処理する " + phase,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const file = Deno.makeTempFileSync({ dir: ".test" });
+      const q = new Queue(file),
+        peer = new Queue(file),
+        host = new MockGVisor(),
+        s = new Supervisor(q, host);
+      const stop = new AbortController();
+      const reports: string[] = [];
+      let expired = false, readCancelled = false, requested = false;
+      const timer = setTimeout(() => {
+        expired = true;
+        stop.abort();
+      }, 1200);
+      try {
+        q.receive(opened(1));
+        q.receive(opened(2));
+        const job = phase === "preflight" ? null : s.worker.start()!;
+        const requestStop = () => {
+          if (requested) return;
+          requested = true;
+          if (phase === "cleanup") {
+            host.confirm = false;
+            peer.prepareStop(job!, "pinned", {
+              stage: "blocked",
+              hold: "spec",
+              reason: "choice",
+            });
+          } else eq(peer.requestMode("emergency"), true);
+        };
+        const watch = (signal: AbortSignal) => {
+          signal.addEventListener("abort", () => readCancelled = true, {
+            once: true,
+          });
+          requestStop();
+        };
+        const observe = phase === "wait"
+          ? () => Promise.resolve({ quotaAvailable: true })
+          : (signal: AbortSignal) =>
+            phase === "preflight"
+              ? Promise.resolve({ quotaAvailable: true })
+              : new Promise<never>(() => watch(signal));
+        await monitorVerified(s, {
+          signal: stop.signal,
+          intervalMs: 8000,
+          observationMs: 8000,
+          quotaAvailable: () => true,
+          observe,
+          request: (_url, init) =>
+            new Promise<Response>(() => watch(init!.signal!)),
+          record(state) {
+            reports.push(state);
+            if (phase === "wait" && state === "working") requestStop();
+            if (state === "stopping") {
+              if (!q.occupied()) return;
+              host.confirm = true;
+            }
+            if (state === "stopped" || state === "emergency") stop.abort();
+          },
+        });
+        eq(expired, false);
+        eq(requested, true);
+        if (phase !== "wait") eq(readCancelled, true);
+        eq(host.active, undefined);
+        eq(q.occupied(), false);
+        eq(q.get(2)?.attempt, 0);
+        eq(
+          q.get(1)?.hold,
+          phase === "preflight"
+            ? null
+            : phase === "cleanup"
+            ? "spec"
+            : "interrupted",
+        );
+        if (phase === "cleanup") {
+          eq(reports.includes("stopping"), true);
+          eq(q.get(1)?.checkpoint, "pinned");
+        }
+      } finally {
+        clearTimeout(timer);
+        stop.abort();
+        peer.close();
+        q.close();
+        Deno.removeSync(file);
+      }
+    },
+  );
+}

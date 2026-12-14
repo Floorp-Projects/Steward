@@ -73,10 +73,37 @@ export async function monitorVerified(
       warned = true;
     });
   };
-  await repeat(intervalMs, signal, wait, async () => {
+  // A durable stop may come from another process while observe(), a GitHub
+  // read, or the interval wait is stalled. This path can only retire work.
+  let inFlight: AbortController | undefined;
+  let previous: Outcome | undefined;
+  const recoveryTimer = setInterval(() => {
+    if (signal.aborted) return;
+    let state: Outcome | undefined;
+    try {
+      state = supervisor.recoverPending();
+    } catch {
+      state = "supervision-failed";
+    }
+    if (state) {
+      inFlight?.abort();
+      if (state !== previous) report(state);
+    }
+    previous = state;
+  }, 100);
+  try {
+    await repeat(intervalMs, signal, wait, tick);
+  } finally {
+    clearInterval(recoveryTimer);
+    inFlight?.abort();
+  }
+  async function tick() {
     const cancel = new AbortController();
-    const combined = AbortSignal.any([signal, cancel.signal]);
-    const timeout = setTimeout(() => cancel.abort(), observationMs);
+    inFlight = cancel;
+    const pass = AbortSignal.any([signal, cancel.signal]);
+    const deadline = new AbortController();
+    const combined = AbortSignal.any([pass, deadline.signal]);
+    const timeout = setTimeout(() => deadline.abort(), observationMs);
     const stopped = Promise.withResolvers<never>();
     const abort = () => stopped.reject(Error("Observation ended"));
     combined.addEventListener("abort", abort, { once: true });
@@ -92,30 +119,31 @@ export async function monitorVerified(
       try {
         observation = await Promise.race([stopped.promise, observe(combined)]);
       } catch {
-        if (signal.aborted) return;
+        if (pass.aborted) return;
         unavailable = true;
         observation = { quotaAvailable: false };
       }
-      if (signal.aborted) return;
+      if (pass.aborted) return;
       clearTimeout(timeout);
       const state = await supervisor.tickVerified(observation, {
         context,
         readOpening: options.readOpening,
         request,
         quotaAvailable,
-        signal,
+        signal: pass,
         onStarted: options.onStarted,
       });
       if (unavailable) report("observation-unavailable");
-      if (!signal.aborted) report(state);
+      if (!pass.aborted) report(state);
     } catch {
       if (!signal.aborted) report("supervision-failed");
     } finally {
       clearTimeout(timeout);
       combined.removeEventListener("abort", abort);
+      if (inFlight === cancel) inFlight = undefined;
       cancel.abort();
     }
-  });
+  }
 }
 async function repeat(
   intervalMs: number,

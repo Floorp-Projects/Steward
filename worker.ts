@@ -330,7 +330,7 @@ export class Worker {
   // Explicit recovery after a crash before prepareStop. Restarting the
   // supervisor alone does not transfer ownership or authorize termination.
   reconcileOrphan(generation: string) {
-    const j = this.q.list().find((j) => j.stage === "working");
+    const j = this.q.workingJob();
     if (!j || key(j) !== generation) return false;
     if (this.q.stopPlan(j) || this.q.mode() === "emergency") {
       return this.recover(generation);
@@ -361,7 +361,7 @@ export class Worker {
       (inventory.state === "active" && inventory.generation === generation);
   }
   recover(expected?: string) {
-    const j = this.q.list().find((j) => j.stage === "working");
+    const j = this.q.workingJob();
     if (!j || (expected !== undefined && key(j) !== expected)) return false;
     const generation = key(j);
     let plan = this.q.stopPlan(j);
@@ -398,7 +398,7 @@ export class Worker {
     return true;
   }
   interrupt(expected?: string) {
-    const j = this.q.list().find((j) => j.stage === "working");
+    const j = this.q.workingJob();
     if (expected !== undefined && (!j || key(j) !== expected)) return false;
     if (!j) return true;
     this.prepareInterrupt(j);
