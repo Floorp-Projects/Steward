@@ -103,10 +103,16 @@ Deno.test("Jira の進捗受領と遷移結果を分離し、別接続と再起�
   try {
     state.approval = null;
     const intent = writes[0];
-    const received: JiraReceipt = { intent, event: "event-1", version: "v2" };
+    const received: JiraReceipt = {
+      kind: "transitioned",
+      intent,
+      event: "event-1",
+      version: "v2",
+    };
     for (
       const bad of [
         null,
+        { ...received, kind: "ambiguous" } as unknown as JiraReceipt,
         { ...received, version: "v1" },
         { ...received, event: "" },
         { ...received, intent: { ...intent, to: "10" } },
@@ -176,6 +182,97 @@ Deno.test("Jira の手動変更・承認撤回・別案件・別遷移・緊急�
       check(!writes.length && q.jira.waiting() === 0);
     }
     check(q.get(88)?.stage === "working");
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});
+Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な不着が確定したら最新段階だけを扱う", async () => {
+  const { q, ledger, state, run, writes, approval, cloud } = await setup(
+    ":memory:",
+  );
+  try {
+    await run();
+    const first = writes[0];
+    check(first && q.jira.waiting() === 1);
+    q.claim();
+    const op = q.outbox.pending("jira")[0];
+    await run();
+    check(cloud.comments.length === 1);
+    const step = ledger.get("Floorp/jira/88/" + op.id);
+    check(step?.result);
+    state.approval = {
+      ...approval,
+      operation: op.id,
+      stage: "working",
+      receipt: step.result.receipt,
+      revision: q.revision(88),
+      approval: "review-2",
+    };
+    await run();
+    check(writes.length === 1);
+    state.result = {
+      kind: "fenced-absent",
+      intent: first,
+      version: "v1",
+      event: "rejection-1",
+    };
+    q.requestMode("paused");
+    await run();
+    check(q.jira.waiting() === 0 && writes.length === 1);
+    q.requestMode("running");
+    await run();
+    check(writes.at(-1)?.stage === "working" && q.jira.waiting() === 1);
+    await run();
+    check(q.jira.waiting() === 1);
+    state.result = {
+      kind: "transitioned",
+      intent: writes[1],
+      version: "v2",
+      event: "rejection-1",
+    };
+    await run();
+    check(q.jira.waiting() === 1);
+    state.result = { ...state.result, event: "event-2" };
+    await run();
+    check(q.jira.waiting() === 0 && writes.slice().length === 2);
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});
+Deno.test("Jira の事前照合中に中断しても遅着した結果で遷移しない", async () => {
+  const { q, ledger, workflow, writes, cloud } = await setup(":memory:");
+  try {
+    const cancel = new AbortController();
+    const gate = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const pending = deliverServices(
+      q,
+      {
+        tracking: {
+          ...cloud.options(q),
+          ledger,
+          spaceKey: "DEMO",
+          workflow: {
+            ...workflow,
+            read: async (...args) => {
+              reading.resolve();
+              await gate.promise;
+              return workflow.read(...args);
+            },
+          },
+        },
+      },
+      cancel.signal,
+      "jira",
+    );
+    await reading.promise;
+    cancel.abort();
+    await pending;
+    gate.resolve();
+    await Promise.resolve();
+    check(!writes.length && q.jira.waiting() === 0);
   } finally {
     q.close();
     ledger.close();

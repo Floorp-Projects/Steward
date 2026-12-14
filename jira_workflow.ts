@@ -20,6 +20,7 @@ export type JiraApproval =
   }>;
 export type JiraIntent = JiraApproval & Readonly<{ dispatch: string }>;
 export type JiraReceipt = {
+  kind: "transitioned" | "fenced-absent";
   intent: JiraIntent;
   event: string;
   version: string;
@@ -28,6 +29,7 @@ export type JiraReceipt = {
 // The writer must compare the task, workflow transition and reviewed version
 // in the mutation itself. A GET followed by an unconditional POST is insufficient.
 // Lookup verifies the exact transition event, not merely the latest status.
+// fenced-absent requires proof of permanent rejection, including late arrivals.
 export type JiraWorkflow = {
   guarantee: "compare-and-transition";
   reviewed: (issue: number) => JiraApproval | null;
@@ -131,7 +133,8 @@ export async function reconcileWorkflow(
       const r = await bounded(signal, (s) => p.lookup(intent.dispatch, s));
       if (
         !stopped() && r && matches(intent, r.intent) && code(r.event) &&
-        code(r.version) && r.version !== intent.version
+        code(r.version) && (r.kind === "fenced-absent" ||
+          (r.kind === "transitioned" && r.version !== intent.version))
       ) q.jira.confirm(intent, r);
     } catch { /* No authoritative receipt. Remain read-only. */ }
   }

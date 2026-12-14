@@ -31,7 +31,7 @@ export class JiraWorkflowStore {
       (SELECT MAX(id) FROM history WHERE issue=o.issue) AS revision
       FROM operations o JOIN jobs j ON j.issue=o.issue
       WHERE o.target='jira' AND o.event!='tracking-link' AND o.receipt IS NOT NULL AND o.withdrawn=0
-      AND j.hold IS NOT 'security' AND json_extract(o.payload,'$.job.stage')=j.stage
+      AND j.hold IS NOT 'security' AND CASE WHEN json_valid(o.payload) THEN json_extract(o.payload,'$.job.stage')=j.stage ELSE 0 END
       AND NOT EXISTS(SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)
       AND NOT EXISTS(SELECT 1 FROM operations p WHERE p.issue=o.issue AND p.target='jira' AND p.event!='tracking-link' AND p.id>o.id)
       AND NOT EXISTS(SELECT 1 FROM jira_workflow_writes w WHERE w.operation=o.id OR (w.issue=o.issue AND w.receipt IS NULL))
@@ -71,7 +71,11 @@ export class JiraWorkflowStore {
     return !!this.db.prepare(`UPDATE jira_workflow_writes SET receipt=?,event=?
      WHERE operation=? AND intent=? AND receipt IS NULL`)
       .run(
-        JSON.stringify({ event: receipt.event, version: receipt.version }),
+        JSON.stringify({
+          kind: receipt.kind,
+          event: receipt.event,
+          version: receipt.version,
+        }),
         receipt.event,
         intent.operation,
         JSON.stringify(intent),
