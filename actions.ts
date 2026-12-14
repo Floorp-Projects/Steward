@@ -65,6 +65,74 @@ export function schedule(q: Queue, issue: number, p: Plan) {
   if (!positive(p.runId) || !positive(p.attempt)) return false;
   return q.expect(issue, p.sha, token(p), p);
 }
+
+// Bytes and metadata supplied independently by the trusted archive collector.
+export type Archive = Identity & {
+  repo: string;
+  id: number;
+  digest: string;
+  bytes: Uint8Array<ArrayBuffer>;
+};
+type Unmeasured = Omit<Report, "artifacts"> & {
+  artifacts: Omit<Report["artifacts"][number], "actualDigest">[];
+};
+
+export async function assessArchives(
+  q: Queue,
+  issue: number,
+  input: Unmeasured,
+  archives: ReadonlyMap<number, Archive>,
+) {
+  const job = q.get(issue);
+  if (
+    job?.stage !== "qa" || input.repo !== REPO ||
+    job.sha !== input.sha || job.expected !== token(input)
+  ) return "ignored";
+
+  // Snapshot before awaiting crypto. Never persist archive bytes or accept a reported measurement.
+  const r: Report = {
+    ...input,
+    checks: input.checks.map(({ name, sha, status }) => ({
+      name,
+      sha,
+      status,
+    })),
+    artifacts: input.artifacts.map((a) => ({
+      id: a.id,
+      sha: a.sha,
+      runId: a.runId,
+      attempt: a.attempt,
+      os: a.os,
+      name: a.name,
+      version: a.version,
+      build: a.build,
+      status: a.status,
+      digest: a.digest,
+      actualDigest: "",
+    })),
+  };
+  const hashes = new Map<number, Promise<string>>();
+  async function measure(id: number) {
+    const file = archives.get(id);
+    if (
+      !file || file.repo !== REPO || file.id !== id || !same(r, file) ||
+      !file.bytes?.length
+    ) return "";
+    const { digest, bytes } = file;
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    const actual = "sha256:" + new Uint8Array(hash).toHex();
+    return actual === digest ? actual : "";
+  }
+  await Promise.all(r.artifacts.map(async (a) => {
+    if (!positive(a.id) || !same(r, a)) return;
+    if (!hashes.has(a.id)) hashes.set(a.id, measure(a.id));
+    a.actualDigest = await hashes.get(a.id)!;
+  }));
+  // Queue.result checks the current head and run again inside the transaction.
+  return assess(q, issue, r);
+}
+
+// Internal API for reports whose actualDigest values have already been measured.
 export function assess(q: Queue, issue: number, r: Report) {
   const p = q.plan(issue, token(r)) as Plan | undefined;
   if (!p || r.repo !== REPO || !same(p, r)) return "ignored";

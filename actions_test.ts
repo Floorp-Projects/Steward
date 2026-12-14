@@ -1,4 +1,10 @@
-import { assess, type Plan, type Report, schedule } from "./actions.ts";
+import {
+  assess,
+  assessArchives,
+  type Plan,
+  type Report,
+  schedule,
+} from "./actions.ts";
 import { opened } from "./demo.ts";
 import { Queue, REPO } from "./queue.ts";
 
@@ -43,11 +49,15 @@ const [win, linux] = report.artifacts;
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
-function check(stage: string, r: Partial<Report>, p: Partial<Plan> = {}) {
+function start() {
   const q = new Queue();
+  q.receive(opened(1));
+  q.release(q.claim()!, "branch", { stage: "qa", sha: plan.sha });
+  return q;
+}
+function check(stage: string, r: Partial<Report>, p: Partial<Plan> = {}) {
+  const q = start();
   try {
-    q.receive(opened(1));
-    q.release(q.claim()!, "branch", { stage: "qa", sha: plan.sha });
     eq(schedule(q, 1, { ...plan, ...p }), true);
     eq(assess(q, 1, { ...report, ...r }), stage);
     eq(q.get(1)?.stage, stage);
@@ -106,10 +116,8 @@ Deno.test("対象を網羅しても旧証跡・部分結果・独立確認不足
 });
 
 Deno.test("再実行後の旧成功は無視し、追コミット後は必須 CI も再照合", () => {
-  const q = new Queue();
+  const q = start();
   try {
-    q.receive(opened(1));
-    q.release(q.claim()!, "branch", { stage: "qa", sha: plan.sha });
     eq(schedule(q, 1, plan), true);
     eq(assess(q, 1, report), "review");
     eq(schedule(q, 1, { ...plan, attempt: 2 }), true);
@@ -133,5 +141,86 @@ Deno.test("再実行後の旧成功は無視し、追コミット後は必須 CI
     eq(assess(q, 1, { ...latest, checks }), "review");
   } finally {
     q.close();
+  }
+});
+
+// Known SHA-256 of "abc". Only the slice is the archive, not the whole buffer.
+const archive = {
+  ...identity,
+  repo: REPO,
+  id: win.id,
+  bytes: new Uint8Array([0, 97, 98, 99, 0]).subarray(1, 4),
+  digest:
+    "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+};
+const shared = {
+  ...report,
+  artifacts: report.artifacts.map((a) => ({
+    ...a,
+    id: archive.id,
+    digest: archive.digest,
+    actualDigest: archive.digest,
+  })),
+};
+const archives = new Map([[archive.id, archive]]);
+
+Deno.test("自己申告が一致しても対象実行の成果物原本と実測値が揃うまで保留", async () => {
+  const q = start();
+  try {
+    eq(schedule(q, 1, plan), true);
+    eq(await assessArchives(q, 1, shared, new Map()), "qa");
+    for (
+      const patch of [
+        { bytes: new Uint8Array([97, 98, 100]) },
+        { digest: other },
+        { id: 123 },
+        { repo: "other" },
+        { sha: "c".repeat(40) },
+        { runId: 9 },
+        { attempt: 2 },
+      ]
+    ) {
+      await assessArchives(
+        q,
+        1,
+        shared,
+        new Map([[archive.id, { ...archive, ...patch }]]),
+      );
+      eq(q.get(1)?.stage, "qa");
+    }
+    const claimed = shared.artifacts.map((a) => ({
+      ...a,
+      actualDigest: other,
+      bytes: new Uint8Array([0]),
+    }));
+    eq(
+      await assessArchives(q, 1, { ...shared, artifacts: claimed }, archives),
+      "review",
+    );
+    eq(claimed[0].actualDigest, other);
+    eq(q.history().some((h) => String(h.detail).includes('"bytes"')), false);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("ハッシュ実測中の再実行・追コミットでは旧結果を反映しない", async () => {
+  for (const change of ["run", "attempt", "sha"]) {
+    const q = start();
+    try {
+      eq(schedule(q, 1, plan), true);
+      const pending = assessArchives(q, 1, shared, archives);
+      if (change === "sha") {
+        eq(q.changeHead(1, plan.sha, "e".repeat(40)), true);
+      } else {
+        const patch = change === "run" ? { runId: 11 } : { attempt: 2 };
+        eq(schedule(q, 1, { ...plan, ...patch }), true);
+      }
+      eq(await pending, "ignored");
+      eq(await assessArchives(q, 1, shared, archives), "ignored");
+      eq(q.get(1)?.stage, "qa");
+    } finally {
+      q.close();
+    }
   }
 });
