@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { TransitionStore } from "./github_transition_store.ts";
+import { type OpeningProof, OpeningStore } from "./github_opening_store.ts";
 import { PublicationStore } from "./github_publication_store.ts";
 import { type AnswerCandidate, GitHubAnswers } from "./github_answer_store.ts";
 import type { Job } from "./queue.ts";
@@ -39,12 +40,6 @@ export type Opening = {
   updatedAt: string;
   assigned: boolean;
 };
-type OpeningProof = {
-  modeRevision: number;
-  authority: string;
-  record: number;
-  contentDigest: string;
-};
 type Result =
   | "queued"
   | "assigned"
@@ -70,6 +65,7 @@ function validatePage(limit: number, after: number) {
 // The revision is local to this issue. Delivery IDs are only deduplication keys.
 // No network or user callbacks run under the SQLite write lock.
 export class GitHubIntake {
+  readonly openingClaims: OpeningStore;
   readonly stateWrites: TransitionStore;
   readonly publications: PublicationStore;
   readonly answers: GitHubAnswers;
@@ -100,6 +96,7 @@ export class GitHubIntake {
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
     this.answers = new GitHubAnswers(db, tx);
+    this.openingClaims = new OpeningStore(db, tx);
     tx(() => {
       const columns = db.prepare("PRAGMA table_info(inbox)").all();
       if (!columns.some((c) => c.name === "backlog")) {
@@ -415,6 +412,9 @@ export class GitHubIntake {
         "SELECT * FROM github_intake WHERE issue=? AND tracked=1 AND pending=1",
       ).get(issue);
       if (!row || row.revision !== revision) return "stale";
+      if (!this.openingClaims.permits(issue, revision, decision, opening)) {
+        return "stale";
+      }
       const current = this.job(issue);
       const confidential = decision === "security";
       let cancelledClose: number | undefined;
@@ -601,6 +601,7 @@ export class GitHubIntake {
           JSON.stringify({ issue, revision }),
           result,
         );
+      this.openingClaims.finish(issue);
       return result;
     });
   }

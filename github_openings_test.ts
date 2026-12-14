@@ -4,6 +4,7 @@ import {
   type OpeningDecision,
   type OpeningOptions,
   type OpeningSubject,
+  reconcileOpening,
   reviewOpenings,
 } from "./github_openings.ts";
 import { Queue, REPO } from "./queue.ts";
@@ -402,6 +403,7 @@ Deno.test("別接続の同時処理でも一度だけ記録し、監査失敗は
       b.github.get(2)?.revision === 1 && !a.github.privateHandoffs().length,
     );
     db.exec("DROP TRIGGER refuse");
+    options.classify = (s) => Promise.resolve(decide(s, "normal"));
     check(
       (await run(b, options)).isolated === 1 &&
         a.github.privateHandoffs().length === 1,
@@ -446,5 +448,262 @@ Deno.test("停止中や取得元・上限の設定に不備がある場合は自
     check((await run(q, options)).queued === 1);
   } finally {
     q.close();
+  }
+});
+
+Deno.test("別接続で同じ新着を分類せず、手動の通常判定より調査中の機密判定・手動隔離を優先", async () => {
+  const file = path(), a = new Queue(file), b = new Queue(file);
+  try {
+    for (const issue of [1, 2]) {
+      a.github.observe(notice(issue));
+      const options = policy(), other = policy();
+      const ready = Promise.withResolvers<OpeningSubject>();
+      const verdict = Promise.withResolvers<OpeningDecision>();
+      const steps: number[] = [];
+      let reads = 0, calls = 0, reservation = "";
+      options.classify = (subject, _, ref) => {
+        check(
+          Object.isFrozen(ref) &&
+            (!reservation || reservation === ref.reservation),
+        );
+        reservation = ref.reservation;
+        steps.push(ref.step);
+        if (ref.step === 1) return Promise.resolve(decide(subject));
+        ready.resolve(subject);
+        return verdict.promise;
+      };
+      const read = other.request;
+      other.request = (url, options) => {
+        reads++;
+        return read(url, options);
+      };
+      other.classify = (subject) => {
+        calls++;
+        return Promise.resolve(decide(subject));
+      };
+      const first = run(a, options);
+      const subject = await ready.promise;
+      check((await run(b, other)).held === 1 && reads === 0 && calls === 0);
+      check(b.github.confirm(issue, 1, "normal", metadata(issue)) === "stale");
+      check(!b.get(issue) && !b.outbox.pending().length);
+      if (issue === 2) {
+        check(b.github.confirm(issue, 1, "security") === "security");
+      }
+      verdict.resolve(decide(subject, issue === 1 ? "security" : "normal"));
+      const result = await first;
+      check(steps.join() === "1,2" && result.queued === 0);
+      check(b.get(issue)?.hold === "security" && !a.outbox.pending().length);
+      check(!a.github.openingClaims.get(issue));
+    }
+  } finally {
+    a.close();
+    b.close();
+    Deno.removeSync(file);
+  }
+});
+
+Deno.test("タイムアウト後の機密判定は非公開で残し、再起動時に通常の再分類をせず隔離", async () => {
+  const file = path(), a = new Queue(file);
+  let b = new Queue(file);
+  try {
+    a.github.observe(notice(1));
+    const options = policy(), late = Promise.withResolvers<OpeningDecision>();
+    let subject!: OpeningSubject;
+    options.timeoutMs = 60;
+    options.classify = (s, _, ref) => {
+      subject = s;
+      return ref.step === 1 ? Promise.resolve(decide(s)) : late.promise;
+    };
+    check((await run(a, options)).held === 1);
+    const held = b.github.openingClaims.get(1)!;
+    check(held.step === 2 && held.phase === "checking");
+    let calls = 0;
+    const other = policy();
+    other.classify = (s) => {
+      calls++;
+      return Promise.resolve(decide(s));
+    };
+    check((await run(b, other)).held === 1 && calls === 0);
+    check(b.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+    b.requestMode("emergency");
+    late.resolve(decide(subject, "security"));
+    await late.promise;
+    check(b.github.openingClaims.get(1)?.phase === "security");
+    check(!b.get(1) && !b.outbox.pending().length);
+    b.close();
+    b = new Queue(file);
+    b.requestMode("running");
+    check(b.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+    check((await run(b, other)).isolated === 1 && calls === 0);
+    check(b.get(1)?.hold === "security" && !b.outbox.pending().length);
+    check(b.github.privateHandoffs()[0].record === 1001);
+    check(
+      !JSON.stringify(snapshot(b, { id: "viewer", grants: ["view"] })).includes(
+        held.reservation,
+      ),
+    );
+  } finally {
+    a.close();
+    b.close();
+    Deno.removeSync(file);
+  }
+});
+
+Deno.test("分類依頼前の中断は期限後に再予約し、依頼中の中断は同じ照合番号・段階の確証を待つ", async () => {
+  for (const mode of ["reading", "absent", "normal", "security"]) {
+    const file = path(), db = new DatabaseSync(file);
+    let q = new Queue(file);
+    try {
+      q.github.observe(notice(1));
+      const opening = q.github.openings(1)[0];
+      const store = q.github.openingClaims, modeRevision = q.modeRevision();
+      const reservation = store.reserve(
+        opening,
+        authority,
+        modeRevision,
+        Date.now() + 30000,
+      )!;
+      const subject = { ...opening, author: "User" as const };
+      if (mode !== "reading") {
+        check(store.begin(subject, reservation, modeRevision)?.step === 1);
+      }
+      q.close();
+      q = new Queue(file);
+      let lookups = 0, calls = 0;
+      const options = policy();
+      options.classify = (s, _, ref) => {
+        check(ref.reservation !== reservation);
+        calls++;
+        return Promise.resolve(decide(s));
+      };
+      options.lookup = () => {
+        lookups++;
+        return Promise.resolve(null);
+      };
+      check((await run(q, options)).held === 1 && lookups === 0 && calls === 0);
+      db.prepare("UPDATE github_opening_claims SET expires=0 WHERE issue=1")
+        .run();
+      if (mode === "reading") {
+        check((await run(q, options)).queued === 1 && !lookups);
+        continue;
+      }
+      check((await run(q, options)).held === 1 && !calls);
+      for (
+        const mismatch of [{ reservation: crypto.randomUUID() }, { step: 2 }, {
+          authority: "other",
+        }]
+      ) {
+        options.lookup = (_, __, ref) =>
+          Promise.resolve({
+            ...ref,
+            authority,
+            state: "never-started",
+            ...mismatch,
+          });
+        check((await run(q, options)).held === 1 && !calls);
+      }
+      options.lookup = (s, _, ref) =>
+        Promise.resolve({
+          ...ref,
+          authority,
+          state: "decided",
+          decision: { ...decide(s), issue: 2 },
+        });
+      check((await run(q, options)).held === 1 && !calls);
+      check(q.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+      options.lookup = (s, _, ref) => {
+        check(
+          ref.reservation === reservation && ref.step === 1 && s.issue === 1,
+        );
+        return Promise.resolve(
+          mode === "absent" ? { ...ref, authority, state: "never-started" } : {
+            ...ref,
+            authority,
+            state: "decided",
+            decision: decide(s, mode === "normal" ? "normal" : "security"),
+          },
+        );
+      };
+      const result = await run(q, options);
+      if (mode === "security") {
+        check(result.isolated === 1 && !calls && !q.outbox.pending().length);
+      } else {
+        check(
+          result.queued === 1 && Number(calls) === 2 &&
+            q.outbox.pending().length === 3,
+        );
+      }
+      check(!q.github.openingClaims.get(1));
+    } finally {
+      db.close();
+      q.close();
+      Deno.removeSync(file);
+    }
+  }
+});
+
+Deno.test("分類の応答消失後に編集が届いても、同じ旧版を照合するまで通常の受付を保留", async () => {
+  for (const security of [true, false]) {
+    const q = new Queue(), options = policy();
+    try {
+      q.github.observe(notice(1));
+      options.classify = () => Promise.reject(Error("lost response"));
+      check((await run(q, options)).held === 1);
+      q.github.observe({ ...notice(1), action: "edited", delivery: "edit" });
+      check(q.github.confirm(1, 2, "normal", metadata(1)) === "stale");
+      options.lookup = (s, _, ref) => {
+        check(s.revision === 1);
+        return Promise.resolve({
+          ...ref,
+          authority,
+          state: "decided",
+          decision: decide(s, security ? "security" : "normal"),
+        });
+      };
+      check(
+        await reconcileOpening(q, 1, options, new AbortController().signal),
+      );
+      check(!q.get(1) && !q.outbox.pending().length);
+      if (security) {
+        check(q.github.confirm(1, 2, "normal", metadata(1)) === "stale");
+        check(q.github.confirm(1, 2, "security") === "security");
+        const [handoff] = q.github.privateHandoffs();
+        check(
+          handoff.issue === 1 && handoff.revision === 1 &&
+            handoff.record === 1001,
+        );
+        check(!q.outbox.pending().length);
+      } else check(q.github.confirm(1, 2, "normal", metadata(1)) === "queued");
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("空の返答・不一致・照合停止では未確定の分類を破棄せず、確証なしに次の分類を開始しない", async () => {
+  for (
+    const result of [null, {
+      ...decide({ ...metadata(1), repo: REPO, revision: 1 }),
+      authority: "other",
+    }]
+  ) {
+    const q = new Queue(), options = policy();
+    try {
+      q.github.observe(notice(1));
+      options.classify = () => Promise.resolve(result);
+      check((await run(q, options)).held === 1);
+      check((await run(q, policy())).held === 1);
+      check(q.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+      const stop = new AbortController();
+      options.lookup = () => {
+        stop.abort();
+        return new Promise(() => {});
+      };
+      check(!await reconcileOpening(q, 1, options, stop.signal));
+      check(q.github.openingClaims.get(1)?.phase === "checking");
+      check(!q.get(1) && !q.outbox.pending().length);
+    } finally {
+      q.close();
+    }
   }
 });

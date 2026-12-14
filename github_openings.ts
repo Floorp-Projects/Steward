@@ -1,4 +1,5 @@
 import type { Opening } from "./github_intake.ts";
+import type { ClassificationRef } from "./github_opening_store.ts";
 import { type IssueState, readIssue } from "./github_reader.ts";
 import { type Queue, REPO } from "./queue.ts";
 
@@ -24,7 +25,25 @@ export type OpeningOptions = {
   classify: (
     subject: Readonly<OpeningSubject>,
     signal: AbortSignal,
+    ref: Readonly<ClassificationRef>,
   ) => Promise<OpeningDecision | null>;
+  // Read-only, definitive outcome of the original immutable request.
+  // "never-started" requires proof that the request cannot run later.
+  // Unavailable or missing results must return null.
+  lookup?: (
+    subject: Readonly<OpeningSubject>,
+    signal: AbortSignal,
+    ref: Readonly<ClassificationRef>,
+  ) => Promise<
+    (
+      & ClassificationRef
+      & { authority: string }
+      & (
+        | { state: "decided"; decision: OpeningDecision }
+        | { state: "never-started" }
+      )
+    ) | null
+  >;
   limit: number;
   after?: number;
   timeoutMs: number;
@@ -36,14 +55,13 @@ function sameTarget(opening: Opening, latest: IssueState) {
     opening.updatedAt === latest.updatedAt;
 }
 
-async function decision(
+function decision(
   subject: Readonly<OpeningSubject>,
-  options: OpeningOptions,
-  signal: AbortSignal,
+  authority: string,
+  result: OpeningDecision | null,
 ) {
-  const result = await options.classify(subject, signal);
   if (
-    !result || result.authority !== options.authority ||
+    !result || result.authority !== authority ||
     result.repo !== subject.repo || result.issue !== subject.issue ||
     result.revision !== subject.revision ||
     result.updatedAt !== subject.updatedAt ||
@@ -52,8 +70,10 @@ async function decision(
     result.record <= 0 ||
     typeof result.contentDigest !== "string" ||
     !/^sha256:[a-f0-9]{64}$/.test(result.contentDigest) ||
-    (result.verdict !== "security" && result.verdict !== "normal")
+    (result.verdict !== "security" && result.verdict !== "normal" &&
+      result.verdict !== "unknown")
   ) return null;
+  if (result.verdict === "unknown") return "unknown" as const;
   return {
     authority: result.authority,
     record: result.record,
@@ -66,26 +86,99 @@ function current(q: Queue, mode: number, signal: AbortSignal) {
   return !signal.aborted && q.mode() === "running" && q.modeRevision() === mode;
 }
 
-// No writes can be performed by a late result after the caller's deadline.
-// Recheck the local reservation between reads so an edit, assignment or
-// operator decision stops further collection for that opening.
+// Only the original receipt can resolve a crash while waiting for the
+// classifier. This is also callable by private review after a later edit.
+// A successful lookup cannot approve anything by itself.
+export async function reconcileOpening(
+  q: Queue,
+  issue: number,
+  options: Pick<OpeningOptions, "authority" | "lookup">,
+  signal: AbortSignal,
+) {
+  const store = q.github.openingClaims, prior = store.get(issue);
+  if (
+    !prior || prior.phase !== "checking" || prior.expires > Date.now() ||
+    prior.authority !== options.authority || !options.lookup ||
+    signal.aborted ||
+    q.mode() !== "running"
+  ) return false;
+  const subject = Object.freeze({
+    issue,
+    revision: prior.revision,
+    updatedAt: prior.updatedAt,
+    assigned: prior.assigned,
+    author: prior.author,
+    repo: REPO,
+    state: "open" as const,
+  });
+  const ref = Object.freeze({
+    reservation: prior.reservation,
+    step: prior.step,
+  });
+  const cancelled = Promise.withResolvers<null>();
+  const abort = () => cancelled.resolve(null);
+  signal.addEventListener("abort", abort, { once: true });
+  let result;
+  try {
+    result = await Promise.race([
+      options.lookup(subject, signal, ref),
+      cancelled.promise,
+    ]);
+  } catch {
+    return false;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+  if (
+    !result || result.reservation !== ref.reservation ||
+    result.step !== ref.step ||
+    result.authority !== prior.authority
+  ) return false;
+  if (result.state === "never-started") return store.settle(ref, null);
+  if (result.state !== "decided") return false;
+  const proof = decision(subject, prior.authority, result.decision);
+  return !!proof && proof !== "unknown" && store.settle(ref, proof);
+}
+
+// After the deadline only the private classification barrier can be
+// resolved. Recheck the reservation between reads so an edit, assignment
+// or operator decision stops further collection for that opening.
 async function inspect(
   q: Queue,
   opening: Opening,
   mode: number,
   options: OpeningOptions,
   signal: AbortSignal,
+  reservation: string,
 ) {
-  const active = () =>
-    current(q, mode, signal) &&
-    q.github.get(opening.issue)?.revision === opening.revision;
+  const store = q.github.openingClaims;
+  const active = () => {
+    if (!current(q, mode, signal)) return false;
+    const row = store.get(opening.issue);
+    return row?.reservation === reservation && row.expires > Date.now() &&
+      q.github.get(opening.issue)?.revision === opening.revision;
+  };
   if (!active()) return null;
   const first = await readIssue(opening.issue, signal, options.request);
   if (!active() || !sameTarget(opening, first)) return null;
   const subject = Object.freeze(
     { ...opening, repo: REPO, state: "open", author: first.author } as const,
   );
-  const initial = await decision(subject, options, signal);
+  async function classify() {
+    const ref = store.begin(subject, reservation, mode);
+    if (!ref) return null;
+    const result = await options.classify(subject, signal, ref);
+    const proof = decision(subject, options.authority, result);
+    // A complete, explicitly undecided record can be reviewed by an
+    // operator. A missing or malformed reply still needs reconciliation.
+    if (!proof) return null;
+    if (proof === "unknown") {
+      store.settle(ref, null);
+      return null;
+    }
+    return store.settle(ref, proof) ? proof : null;
+  }
+  const initial = await classify();
   if (!active() || !initial) return null;
   if (initial.verdict === "security") {
     return { snapshot: first, proof: initial };
@@ -94,7 +187,7 @@ async function inspect(
   if (
     !active() || !sameTarget(opening, latest) || first.author !== latest.author
   ) return null;
-  const final = await decision(subject, options, signal);
+  const final = await classify();
   if (!active() || !final) return null;
   if (
     final.verdict === "normal" && (final.record !== initial.record ||
@@ -115,13 +208,52 @@ async function review(
   const stopped = Promise.withResolvers<null>();
   const interrupt = () => stopped.resolve(null);
   combined.addEventListener("abort", interrupt, { once: true });
+  const expires = Date.now() + options.timeoutMs;
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  const store = q.github.openingClaims;
+  let reservation: string | undefined;
   try {
+    const { issue, revision } = opening;
+    let prior = store.get(issue);
+    if (prior?.phase === "reading" && prior.expires > Date.now()) return "held";
+    if (prior?.phase === "checking") {
+      if (
+        !await Promise.race([
+          reconcileOpening(q, issue, options, combined),
+          stopped.promise,
+        ])
+      ) return "held";
+      prior = store.get(issue);
+    }
+    if (!current(q, mode, combined) || Date.now() >= expires) return "held";
+    if (prior?.phase === "security") {
+      if (
+        prior.authority !== options.authority || !prior.record ||
+        !prior.contentDigest || prior.revision !== revision
+      ) return "held";
+      return q.github.confirm(issue, revision, "security", {
+        issue,
+        state: "open",
+        assigned: opening.assigned,
+        updatedAt: opening.updatedAt,
+        author: prior.author,
+      }, {
+        authority: prior.authority,
+        record: prior.record,
+        contentDigest: prior.contentDigest,
+        modeRevision: mode,
+        reservation: prior.reservation,
+      });
+    }
+    reservation = store.reserve(opening, options.authority, mode, expires);
+    if (!reservation) return "held";
     const result = await Promise.race([
-      inspect(q, opening, mode, options, combined),
+      inspect(q, opening, mode, options, combined, reservation),
       stopped.promise,
     ]);
-    if (!result || !current(q, mode, combined)) return "held";
+    if (!result || !current(q, mode, combined) || Date.now() >= expires) {
+      return "held";
+    }
     const { snapshot, proof } = result;
     return q.github.confirm(
       opening.issue,
@@ -133,6 +265,7 @@ async function review(
         record: proof.record,
         contentDigest: proof.contentDigest,
         modeRevision: mode,
+        reservation,
       },
     );
   } catch {
@@ -140,6 +273,7 @@ async function review(
   } finally {
     clearTimeout(timer);
     combined.removeEventListener("abort", interrupt);
+    if (reservation) store.release(reservation);
   }
 }
 
