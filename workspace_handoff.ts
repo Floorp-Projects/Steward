@@ -69,15 +69,19 @@ const sha = (v: unknown): v is string =>
 const note = (v: unknown): v is string =>
   typeof v === "string" && v.length <= 4096 && !!v.trim();
 
-function implementation(q: Queue, job: Job, lineage: string) {
+function implementation(
+  q: Queue,
+  job: Job,
+  lineage: string,
+  publication?: { attempt: number; session: string },
+) {
   const { issue, attempt } = job;
   const observation = q.roles.observations(job).find((p) =>
     p.role === "implement"
   );
   const decision = q.roles.latestQuestion(issue);
-  const session = q.sessions().find((s) =>
-    s.issue === issue && s.role === "implement"
-  );
+  const session = publication ??
+    q.sessions().find((s) => s.issue === issue && s.role === "implement");
   check(
     observation?.outcome === "changed" && sha(observation.sha) &&
       session?.attempt === attempt && session.session === observation.session &&
@@ -135,18 +139,28 @@ export function workspaceHandoff(
   const { issue, attempt } = job;
   const { store, lineage, maxBytes } = config;
   const generation = key(job);
-  let source: Job | undefined;
+  let source: NonNullable<ReturnType<Queue["latestChange"]>> | undefined;
   const revision = q.revision(issue), mode = q.modeRevision();
   function current() {
     signal.throwIfAborted();
     guard();
+    if (source) {
+      const latest = q.latestChange(issue);
+      check(
+        latest && matches(source, latest) &&
+          q.managedWorkspace(
+            { issue, attempt: source.attempt },
+            lineage,
+            "exited",
+          ),
+      );
+    }
     check(
       validGeneration(generation) && /^[a-f0-9-]{36}$/.test(lineage) &&
         Number.isSafeInteger(maxBytes) && maxBytes > 0 &&
         config.lineage === lineage && config.store === store &&
         config.maxBytes === maxBytes &&
         q.managedWorkspace(job, lineage, "active") &&
-        (!source || q.managedWorkspace(source, lineage, "exited")) &&
         q.roles.active(job) && q.mode() === "running" &&
         q.modeRevision() === mode && q.revision(issue) === revision &&
         q.get(issue)?.checkpoint === job.checkpoint &&
@@ -209,17 +223,25 @@ export function workspaceHandoff(
         s.issue === issue && s.role === "implement"
       );
       if (!session) {
-        check(!job.sha && !job.checkpoint?.startsWith("checkpoint/"));
+        check(
+          q.latestChange(issue) === undefined && !job.sha &&
+            !job.checkpoint?.startsWith("checkpoint/"),
+        );
         return null;
       }
       check(
         session.ref === job.checkpoint && typeof session.attempt === "number" &&
           session.attempt < attempt,
       );
-      const prior = { ...job, attempt: session.attempt };
-      source = prior;
+      const published = q.latestChange(issue);
+      check(
+        published && published.ref === session.ref &&
+          published.attempt <= session.attempt,
+      );
+      const prior = { ...job, attempt: published.attempt };
+      source = published;
       current();
-      const { origin } = implementation(q, prior, lineage);
+      const { origin } = implementation(q, prior, lineage, published);
       const saved = await store.restore(q, job, "implement");
       current();
       const { change, plan, bytes } = decode(saved, maxBytes);

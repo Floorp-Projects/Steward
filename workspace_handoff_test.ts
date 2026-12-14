@@ -24,8 +24,12 @@ function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Workspace handoff assertion failed");
 }
 
-function setup(manager: string | null = lineage, path = ":memory:") {
-  const q = new Queue(path), store = new Checkpoints();
+function setup(
+  manager: string | null = lineage,
+  path = ":memory:",
+  data = ":memory:",
+) {
+  const q = new Queue(path), store = new Checkpoints(data);
   const host = Object.assign(
       new MockGVisor(),
       manager ? { lineage: manager } : {},
@@ -287,6 +291,9 @@ Deno.test("保存済みでも復元元の起動・終了証拠が欠けたコピ
   Deno.mkdirSync(".test", { recursive: true });
   for (
     const change of [
+      "DELETE FROM published_changes WHERE issue=7",
+      "UPDATE published_changes SET session='unrelated' WHERE issue=7",
+      "UPDATE published_changes SET ref='other' WHERE issue=7",
       "DELETE FROM workspace_starts WHERE issue=7 AND attempt=1",
       "DELETE FROM managed_claims WHERE generation='7/1'",
       "UPDATE managed_claims SET outcome='never-started' WHERE generation='7/1'",
@@ -317,5 +324,78 @@ Deno.test("保存済みでも復元元の起動・終了証拠が欠けたコピ
       s.close();
       Deno.removeSync(path);
     }
+  }
+});
+
+Deno.test("再試行中に実装担当の会話だけが更新されても、次の世代で承認済みの保存元を復元", async () => {
+  const s = setup();
+  const { q, worker, driver, installs } = s;
+  try {
+    await saved(s);
+    const checkpoint = q.get(7)?.checkpoint;
+    retry(q);
+    const second = worker.start()!;
+    const inspect = driver.inspect;
+    driver.inspect = (r, signal) => {
+      if (r.role === "implement") throw Error("inspection interrupted");
+      return inspect(r, signal);
+    };
+    check(await runRoleFlow(q, worker, second, driver) === "blocked");
+    check(q.sessions().find((r) => r.role === "implement")?.attempt === 2);
+    check(q.get(7)?.checkpoint === checkpoint);
+    check(q.resume(7, "inspection-back", "restored inspection"));
+    driver.inspect = inspect;
+    const restarted = new Worker(q, s.host);
+    const third = restarted.start()!;
+    check(await runRoleFlow(q, restarted, third, driver) === "qa");
+    check(
+      installs.map((i) => i.source + ">" + i.generation).join() ===
+        "7/1>7/2,7/1>7/3",
+    );
+    check(q.get(7)?.checkpoint?.startsWith("checkpoint/7/3/implement/"));
+  } finally {
+    s.close();
+  }
+});
+
+Deno.test("保存直後の監視停止で古い作業参照に巻き戻さず、再起動後も保存済み成果から再開", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" }),
+    data = Deno.makeTempFileSync({ dir: ".test" });
+  const s = setup(lineage, path, data);
+  const { q, worker, first, driver, installs } = s;
+  try {
+    try {
+      const save = s.store.save.bind(s.store);
+      s.store.save = async (...args) => {
+        const ref = await save(...args);
+        q.requestMode("emergency");
+        check(worker.interrupt("7/1"));
+        return ref;
+      };
+      await runRoleFlow(q, worker, first, driver);
+      check(q.get(7)?.stage === "blocked");
+      check(q.get(7)?.checkpoint?.startsWith("checkpoint/7/1/implement/"));
+    } finally {
+      s.close();
+    }
+    const reopened = new Queue(path), artifacts = new Checkpoints(data);
+    try {
+      s.handoff.store = artifacts;
+      reopened.setMode("running");
+      check(reopened.resume(7, "restart", "reviewed restart"));
+      const restarted = new Worker(reopened, s.host);
+      check(
+        await runRoleFlow(reopened, restarted, restarted.start()!, driver) ===
+          "qa",
+      );
+      check(installs.length === 1 && installs[0].source === "7/1");
+    } finally {
+      reopened.close();
+      artifacts.close();
+    }
+  } finally {
+    Deno.removeSync(path);
+    Deno.removeSync(data);
   }
 });

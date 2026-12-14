@@ -142,6 +142,9 @@ export class Queue {
       retry_at INTEGER NOT NULL, generation INTEGER NOT NULL, yielded INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
+    CREATE TABLE IF NOT EXISTS published_changes(
+      issue INTEGER NOT NULL,attempt INTEGER NOT NULL,ref TEXT NOT NULL UNIQUE,
+      session TEXT NOT NULL,PRIMARY KEY(issue,attempt));
     CREATE TABLE IF NOT EXISTS single_use_sessions(session TEXT PRIMARY KEY);
     CREATE INDEX IF NOT EXISTS current_roles ON sessions(issue,attempt,role);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -360,6 +363,26 @@ export class Queue {
       return true;
     });
   }
+  // The session pointer moves on every prompt. Keep the exact writer of
+  // each reviewed change even after another implementation session opens.
+  latestChange(issue: number) {
+    const row = this.db.prepare(
+      "SELECT attempt,ref,session FROM published_changes WHERE issue=? ORDER BY attempt DESC LIMIT 1",
+    ).get(issue);
+    if (!row) return;
+    const { attempt, ref, session } = row;
+    const prefix = "checkpoint/" + issue + "/" + String(attempt) +
+      "/implement/sha256:";
+    if (
+      typeof attempt !== "number" || !Number.isSafeInteger(attempt) ||
+      attempt < 1 ||
+      typeof ref !== "string" ||
+      !ref.startsWith(prefix) ||
+      typeof session !== "string" || !session.trim() ||
+      !/^[a-f0-9]{64}$/.test(ref.slice(prefix.length))
+    ) return null;
+    return { attempt, ref, session };
+  }
   singleUseSession(session: string) {
     return !!this.db.prepare(
       "SELECT 1 FROM single_use_sessions WHERE session=?",
@@ -409,6 +432,16 @@ export class Queue {
       this.db.prepare(
         "INSERT INTO sessions VALUES(?,?,?,?,?) ON CONFLICT(issue,role) DO UPDATE SET session=excluded.session,ref=excluded.ref,attempt=excluded.attempt",
       ).run(job.issue, role, session, ref, job.attempt);
+      if (
+        checkpoint && role === "implement" && this.db.prepare(
+          "SELECT 1 FROM managed_claims WHERE generation=? AND outcome IS NULL",
+        ).get(job.issue + "/" + job.attempt)
+      ) {
+        this.db.prepare(
+          "INSERT INTO published_changes(issue,attempt,ref,session) VALUES(?,?,?,?)",
+        )
+          .run(job.issue, job.attempt, ref, session);
+      }
       this.log(job.issue, "session", JSON.stringify({ role, ref }));
     });
   }
@@ -1342,6 +1375,16 @@ export class Queue {
           (saved.next.hold === "spec" || saved.next.hold === "interrupted")
         ) return;
         ref = saved.ref;
+      } else {
+        // The supervisor may stop the job between publishing a checkpoint
+        // and returning its reference to the role driver.
+        const change = this.latestChange(job.issue);
+        if (change?.attempt === job.attempt) {
+          if (next.stage === "qa" && ref !== change.ref) {
+            throw Error("Changed QA checkpoint");
+          }
+          ref = change.ref;
+        }
       }
       this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
         job.issue,
