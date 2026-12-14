@@ -123,6 +123,7 @@ export class Checkpoints {
     recheck();
     if (current.ref !== ref) {
       q.saveSession(claim, role, session, ref, false, {
+        kind: "checkpoint",
         prior: String(prior.ref),
         revision,
         modeRevision,

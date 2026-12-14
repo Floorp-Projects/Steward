@@ -16,6 +16,15 @@ import {
 } from "./public_reply.ts";
 import { DatabaseSync } from "node:sqlite";
 
+type SessionPointer = { session: string; ref: string; attempt: number };
+type SessionWrite =
+  | {
+    kind: "checkpoint";
+    prior: string;
+    revision: number;
+    modeRevision: number;
+  }
+  | { kind: "new" | "load"; prior: SessionPointer | undefined };
 export const REPO = "Floorp-Projects/Floorp";
 const knowledgeStatuses = [
   "hypothesis",
@@ -145,6 +154,14 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS published_changes(
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,ref TEXT NOT NULL UNIQUE,
       session TEXT NOT NULL,PRIMARY KEY(issue,attempt));
+    CREATE TABLE IF NOT EXISTS retired_sessions(session TEXT PRIMARY KEY);
+    CREATE TRIGGER IF NOT EXISTS retire_replaced_session BEFORE UPDATE OF session ON sessions
+      WHEN NEW.session<>OLD.session BEGIN
+      INSERT OR IGNORE INTO retired_sessions VALUES(OLD.session);
+    END;
+    CREATE TRIGGER IF NOT EXISTS retire_removed_session BEFORE DELETE ON sessions BEGIN
+      INSERT OR IGNORE INTO retired_sessions VALUES(OLD.session);
+    END;
     CREATE TABLE IF NOT EXISTS single_use_sessions(session TEXT PRIMARY KEY);
     CREATE INDEX IF NOT EXISTS current_roles ON sessions(issue,attempt,role);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -190,6 +207,9 @@ export class Queue {
       (fn) => this.tx(fn),
     );
     this.roles = new RoleLedger(this, this.db, (fn) => this.tx(fn));
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS observed_sessions ON role_observations(session)",
+    );
     this.outcomes = new OutcomeLedger(this, this.db);
     this.github = new GitHubIntake(
       this.db,
@@ -383,6 +403,27 @@ export class Queue {
     ) return null;
     return { attempt, ref, session };
   }
+  sessionPointer(issue: number, role: string): SessionPointer | undefined {
+    const row = this.db.prepare(
+      "SELECT session,ref,attempt FROM sessions WHERE issue=? AND role=?",
+    ).get(issue, role);
+    if (!row) return;
+    if (
+      typeof row.session !== "string" || typeof row.ref !== "string" ||
+      typeof row.attempt !== "number"
+    ) throw Error("Invalid session");
+    return { session: row.session, ref: row.ref, attempt: row.attempt };
+  }
+  canLoadSession(issue: number, role: string, session: string) {
+    return this.sessionPointer(issue, role)?.session === session &&
+      this.allowedSession(issue, role, session);
+  }
+  private allowedSession(issue: number, role: string, session: string) {
+    return !this.singleUseSession(session) &&
+      !this.db.prepare(`SELECT 1 FROM retired_sessions WHERE session=?
+      UNION ALL SELECT 1 FROM role_observations WHERE session=? AND (issue<>? OR role<>?) LIMIT 1`)
+        .get(session, session, issue, role);
+  }
   singleUseSession(session: string) {
     return !!this.db.prepare(
       "SELECT 1 FROM single_use_sessions WHERE session=?",
@@ -394,7 +435,7 @@ export class Queue {
     session: string,
     ref: string,
     singleUse = false,
-    checkpoint?: { prior: string; revision: number; modeRevision: number },
+    write?: SessionWrite,
   ) {
     return this.tx(() => {
       const j = this.get(job.issue);
@@ -403,6 +444,18 @@ export class Queue {
         this.mode() === "emergency" || this.stopPlan(job) || !session.trim() ||
         !ref.trim()
       ) throw Error("Inactive session");
+      const checkpoint = write?.kind === "checkpoint" ? write : undefined;
+      const pointer = this.sessionPointer(job.issue, role);
+      if (write && write.kind !== "checkpoint") {
+        const prior = write.prior;
+        if (
+          pointer?.session !== prior?.session || pointer?.ref !== prior?.ref ||
+          pointer?.attempt !== prior?.attempt ||
+          (write.kind === "load" &&
+            (prior?.session !== session || singleUse)) ||
+          (write.kind === "new" && pointer?.session === session)
+        ) throw Error("Session changed");
+      }
       // Publication follows a commit to the independent checkpoint DB.
       // Recheck the exact session and revisions inside the queue write lock.
       if (
@@ -418,7 +471,13 @@ export class Queue {
       ) throw Error("Checkpoint publication changed");
       // Mark before the prompt. A missing role receipt or a process crash
       // must never allow a later investigator to reload a restricted session.
-      if (this.singleUseSession(session)) {
+      if (
+        !this.allowedSession(job.issue, role, session) ||
+        (pointer?.session !== session &&
+          this.db.prepare(
+            "SELECT 1 FROM role_observations WHERE session=? LIMIT 1",
+          ).get(session))
+      ) {
         throw Error("Session cannot be reused");
       }
       if (singleUse) {

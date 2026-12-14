@@ -479,15 +479,22 @@ export function connect(
   input: { report: string; criteria: string; diff: string; evidence: string },
 ) {
   requireActive(q, job);
-  const prior = q.sessions().find((s) =>
-    s.issue === job.issue && s.role === role
-  );
-  if (prior && acp.resume(String(prior.session))) {
+  const prior = q.sessionPointer(job.issue, role);
+  if (
+    prior && q.canLoadSession(job.issue, role, prior.session) &&
+    acp.resume(prior.session)
+  ) {
     requireActive(q, job);
     if (prior.attempt !== job.attempt) {
-      q.saveSession(job, role, String(prior.session), String(prior.ref));
+      q.saveSession(job, role, prior.session, prior.ref, false, {
+        kind: "load",
+        prior,
+      });
     }
-    return String(prior.session);
+    if (q.sessionPointer(job.issue, role)?.session !== prior.session) {
+      throw Error("Session changed");
+    }
+    return prior.session;
   }
   requireActive(q, job);
   const ref = String(prior?.ref ?? job.checkpoint ?? key(job));
@@ -498,6 +505,6 @@ export function connect(
     Object.assign(context, { diff, evidence });
   }
   const id = acp.create(role, context);
-  q.saveSession(job, role, id, ref);
+  q.saveSession(job, role, id, ref, false, { kind: "new", prior });
   return id;
 }

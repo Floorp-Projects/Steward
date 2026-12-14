@@ -159,15 +159,14 @@ export async function runACP(
       clientCapabilities: {},
     });
     if (init?.protocolVersion !== 1) throw Error("Unsupported ACP protocol");
-    const prior = q.sessions().find((s) =>
-      s.issue === job.issue && s.role === role
-    );
+    const prior = q.sessionPointer(job.issue, role);
     const ref = String(
       prior?.ref ?? job.checkpoint ?? job.issue + "/" + job.attempt,
     );
     const base = { cwd, mcpServers: [] };
     if (
-      prior && !task.singleUse && !q.singleUseSession(String(prior.session)) &&
+      prior && !task.singleUse &&
+      q.canLoadSession(job.issue, role, prior.session) &&
       (init.agentCapabilities as { loadSession?: boolean })?.loadSession ===
         true
     ) {
@@ -177,6 +176,7 @@ export async function runACP(
       });
       if (loaded) session = String(prior.session);
     }
+    const kind = session ? "load" : "new";
     if (!session) {
       const created = await request("session/new", base);
       if (typeof created?.sessionId !== "string" || !created.sessionId.trim()) {
@@ -184,7 +184,7 @@ export async function runACP(
       }
       session = created.sessionId;
     }
-    q.saveSession(job, role, session, ref, task.singleUse);
+    q.saveSession(job, role, session, ref, task.singleUse, { kind, prior });
     const { report, criteria, diff, evidence } = task;
     const context = {
       role,
@@ -195,6 +195,14 @@ export async function runACP(
     };
     // Loading or creating the session may outlast quota or approval.
     beforePrompt?.();
+    const checkBinding = () => {
+      const bound = q.sessionPointer(job.issue, role);
+      if (
+        bound?.session !== session || bound.attempt !== job.attempt ||
+        bound.ref !== ref
+      ) throw Error("Session changed");
+    };
+    checkBinding();
     const result = await request("session/prompt", {
       sessionId: session,
       prompt: [{
@@ -205,6 +213,7 @@ export async function runACP(
       }],
     });
     if (result?.stopReason !== "end_turn") throw Error("Incomplete ACP turn");
+    checkBinding();
     return { session, text };
   } finally {
     signal.removeEventListener("abort", cancel);

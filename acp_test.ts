@@ -1,13 +1,17 @@
 import { runACP, type Transport } from "./acp.ts";
 import { control, discord, parse } from "./controls.ts";
-import { MockGVisor, Worker } from "./worker.ts";
+import { connect, MockGVisor, Worker } from "./worker.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
 function eq(a: unknown, b: unknown) {
   if (a !== b) throw Error("expected " + b + " got " + a);
 }
 const task = { report: "R", criteria: "C", diff: "DIFF", evidence: "EVIDENCE" };
-function fake(load: boolean, hang = false) {
+function fake(
+  load: boolean,
+  hang = false,
+  onRequest: (method: string) => void = () => {},
+) {
   const received: string[] = [];
   let pipe: ReadableStreamDefaultController<Uint8Array>;
   const output = new ReadableStream<Uint8Array>({
@@ -28,6 +32,7 @@ function fake(load: boolean, hang = false) {
       received.push(line);
       const { id, method, params } = JSON.parse(line);
       if (hang || !method) return;
+      onRequest(method);
       if (method === "initialize") {
         emit({
           id,
@@ -263,3 +268,128 @@ Deno.test("限定要約を受ける調査セッションは新規作成し、応
     Deno.removeSync(path);
   }
 });
+
+Deno.test("交代した会話 ID を再起動後に別の担当や別案件の新規会話として使わない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    const first = q.claim()!;
+    q.saveSession(first, "implement", "fresh", "origin");
+    q.saveSession(first, "implement", "replacement", "newer");
+    q.close();
+    q = new Queue(path);
+    for (const role of ["verify", "implement"] as const) {
+      const job = role === "verify" ? first : q.claim()!;
+      const { transport, received } = fake(false);
+      const sent = await runACP(
+        q,
+        job,
+        role,
+        transport,
+        "/work",
+        task,
+        new AbortController().signal,
+      ).then(() => true, () => false);
+      eq(sent, false);
+      eq(received.join("").includes("session/prompt"), false);
+      if (role === "verify") {
+        q.release(first, "hold", { stage: "reporter", reason: "pending" });
+      }
+    }
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("単発の会話は同期経路でも再接続せず、新しい会話を作る", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const job = q.claim()!;
+    q.saveSession(job, "investigate", "restricted", "ref", true);
+    let loads = 0;
+    const result = connect(q, job, "investigate", {
+      resume: () => {
+        loads++;
+        return true;
+      },
+      create: () => "new",
+    }, task);
+    eq(loads, 0);
+    eq(result, "new");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("送信直前に実装会話が交代した場合は以前の会話へ依頼を送らない", async () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const job = q.claim()!;
+    const { transport, received } = fake(false);
+    const sent = await runACP(
+      q,
+      job,
+      "implement",
+      transport,
+      "/work",
+      task,
+      new AbortController().signal,
+      () => q.saveSession(job, "implement", "peer", "ref"),
+    ).then(() => true, () => false);
+    eq(sent, false);
+    eq(received.join("").includes("session/prompt"), false);
+    eq(q.sessions()[0]?.session, "peer");
+  } finally {
+    q.close();
+  }
+});
+
+for (const phase of ["session/load", "session/new", "session/prompt"]) {
+  Deno.test(
+    "会話の応答待ちに別接続で担当が変われば古い結果を反映しない " + phase,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const q = new Queue(path), peer = new Queue(path);
+      try {
+        q.receive(opened(3));
+        const job = q.claim()!;
+        q.saveSession(job, "review", "prior", "ref");
+        const { transport, received } = fake(
+          phase !== "session/new",
+          false,
+          (method) => {
+            if (method === phase) {
+              peer.saveSession(job, "review", "newer", "other");
+            }
+          },
+        );
+        const outcome = await runACP(
+          q,
+          job,
+          "review",
+          transport,
+          "/work",
+          task,
+          new AbortController().signal,
+        ).then(() => true, () => false);
+        eq(outcome, false);
+        eq(q.sessionPointer(3, "review")?.session, "newer");
+        eq(
+          received.join("").includes("session/prompt"),
+          phase === "session/prompt",
+        );
+      } finally {
+        q.close();
+        peer.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
