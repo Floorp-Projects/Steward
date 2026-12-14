@@ -126,8 +126,13 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
       } finally {
         changed.close();
       }
-      check((await anchored(stale))?.verifiedLegacyThreads === 2);
+      const alternate = await anchored(stale);
+      check(alternate?.verifiedLegacyThreads === 2 && alternate.checkpoint);
       check(await pinned(queue, stale) === null);
+      check(await pinned(queue, delivery, alternate.checkpoint) === null);
+      check(
+        (await pinned(queue, stale, alternate.checkpoint))?.checkpointVerified,
+      );
     }
     const partial = dir + "/partial";
     Deno.copyFileSync(delivery, partial);
