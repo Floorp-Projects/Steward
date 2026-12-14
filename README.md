@@ -107,6 +107,10 @@ deno test --cached-only --allow-read=./.test --allow-write=./.test end_to_end_te
   セッション登録が必要。キューと専用 DB
   は別々に確定する。参照の登録だけが失敗したら、
   同一内容を再登録してから復元する。実際の作業ディレクトリは収集しない。
+  `workspace_handoff.ts`
+  は実装役の変更を独立して審査し、対象と世代に結び付ける。
+  保存・復元先は明示的に渡す。投入時の応答を失ったら新しい作業環境の内容を確認し、再投入しない。
+  実ドライバーは未接続。
 - `recordBaseline` で再現結果と受入条件を記録する。再現できた試行で
   `recordProposal`
   に採否・判断者・修正後の結果と回帰試験を残し、`submitProposal` で保存済み SHA
@@ -158,7 +162,11 @@ deno test --cached-only --allow-read=./.test --allow-write=./.test end_to_end_te
 - `syncFormalPlan` が計画と履歴を照合し、`formalSources`
   が判定に必要な原本と独立した記録を扱う。正式な判定は
   `assessFormalQA`、人間のマージの照合は `confirmHumanMerge`
-  を使う。専用の入力元は未接続。
+  を使う。`reviewFormalPage` は QA とレビュー待ちを Issue 番号順に処理する。
+  受領を確認した PR と変更だけを扱い、同じ SHA の別 PR を認めない。 `next`
+  があれば次回の `after`
+  に渡す。マージ確認は案件ごとの言語と人間の権限を照合できる場合に限る。
+  実行元と原本を取得する専用の入力元は未接続。
 - [サービス別の配信](service_delivery.ts) は指定された経路を 1
   回処理する。認証、運用先、承認台帳、HTTP 通信を自動で補わない。Jira
   と調査ページの進捗、機能別の知識、既存スレッドへの通知、質問、下書き PR
@@ -255,3 +263,7 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./.test --allow-write
 未確認、時刻不明、内訳の不明を 0 秒として扱わない。回帰率は正式 QA
 とマージの確認済み案件から計算し、
 未分類があれば表示を保留する。正式な判断と記録は担当者が行う。
+
+再開理由と回帰は、判断権限を持つ担当者が処理履歴から記録・訂正する。
+訂正には直前の判定番号が必要で、競合時は再読込して確認する。
+過去の月は月末時点の記録を表示し、翌月以降の判定を含む表示にも切り替えられる。
