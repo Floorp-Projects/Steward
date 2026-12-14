@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { opened } from "./demo.ts";
 import { Queue, REPO } from "./queue.ts";
 import { monitorServices } from "./service_monitor.ts";
 import { TrackingFixture } from "./testing/services.ts";
@@ -254,5 +256,52 @@ Deno.test("Jira が待機中でも調査ページが進み、復旧後は双方�
     clearTimeout(guard);
     ledger.close();
     q.close();
+  }
+});
+
+Deno.test("滞留の巡回はページを順に進め、監視再開後にも同じ通知を予約しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" }), q = new Queue(file);
+  const db = new DatabaseSync(file);
+  try {
+    for (const id of [3, 2, 1]) q.receive(opened(id));
+    db.exec(
+      "UPDATE history SET ts='2025-01-01 00:00:00',detail='' WHERE event='opened'",
+    );
+    const pass = async () => {
+      const stop = new AbortController(), states: string[] = [];
+      const timer = setTimeout(() => stop.abort(), 2000);
+      try {
+        await monitorServices(
+          q,
+          {
+            aging: {
+              intervalMs: 1,
+              config: { thresholdSeconds: 600, limit: 2 },
+            },
+          },
+          stop.signal,
+          ({ state }) => {
+            states.push(state);
+            if (states.length === 2) stop.abort();
+          },
+        );
+        return states.join();
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    eq(await pass(), "processed,processed");
+    eq(await pass(), "idle,idle");
+    eq(
+      q.outbox.pending("discord").filter((op) => op.event === "aging").map(
+        (op) => op.issue,
+      ).join(),
+      "1,2,3",
+    );
+  } finally {
+    db.close();
+    q.close();
+    Deno.removeSync(file);
   }
 });

@@ -1,3 +1,4 @@
+import { deliverServices } from "./service_delivery.ts";
 import { DiscordFixture, messages, target } from "./testing/services.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened, sample } from "./demo.ts";
@@ -402,5 +403,82 @@ scenario(
       })
     );
     eq(remote.posts.length, 0);
+  },
+);
+
+scenario(
+  "滞留は指定期間ごとに一度だけ。順位と作業版を変えず、応答消失後も再送しない",
+  async (s) => {
+    const q = s.q;
+    q.receive(opened(issue));
+    const revision = q.revision(issue);
+    const now = new Date(Date.now() + 120000);
+    eq(q.agingAlerts.scan(300, 20, 0, now).added, 0);
+    eq(q.agingAlerts.scan(120, 20, 0, now).added, 1);
+    eq(q.revision(issue), revision);
+    eq(q.get(issue)?.priority, 3);
+    eq(q.agingAlerts.scan(120, 20, 0, now).added, 0);
+    await q.outbox.drainAsync(s.adapter);
+    await q.outbox.drainAsync(s.adapter);
+    eq(s.remote.posts.filter((p) => p.content.includes("未完了")).length, 1);
+    eq(q.agingAlerts.scan(60, 20, 0, now).added, 1);
+    s.remote.loseReply = true;
+    await q.outbox.drainAsync(s.adapter);
+    eq(q.outbox.pending("discord")[0].uncertain, true);
+    s.restart();
+    eq(s.q.agingAlerts.scan(60, 20, 0, now).added, 0);
+    await s.q.outbox.drainAsync(s.adapter);
+    eq(s.remote.posts.filter((p) => p.content.includes("未完了")).length, 2);
+    eq(s.q.outbox.pending("discord").length, 0);
+  },
+);
+
+scenario(
+  "機密・終了・未確認は滞留を通知せず、配信前の完了で撤回する",
+  async (s) => {
+    const q = s.q;
+    q.receive(opened(issue));
+    q.receive(opened(issue + 1), false, "hidden", "security");
+    q.receive(opened(issue + 2));
+    q.observeHumanState(issue + 2, "closed", 2);
+    q.receive(opened(issue + 3));
+    q.github.observe({
+      issue: issue + 3,
+      delivery: "edited",
+      action: "edited",
+      updatedAt: "2026-01-02T00:00:00Z",
+      assigned: false,
+      state: "open",
+    });
+    const now = new Date(Date.now() + 120000);
+    q.requestMode("paused");
+    eq(q.agingAlerts.scan(60, 20, 0, now).added, 0);
+    q.requestMode("running");
+    eq(q.agingAlerts.scan(60, 20, 0, now).added, 1);
+    q.observeHumanState(issue, "closed", 3);
+    eq(q.outbox.pending("discord").some((op) => op.event === "aging"), false);
+  },
+);
+
+scenario(
+  "Discordで滞留の宛先を確認中に完了したら投稿しない",
+  async ({ q, remote, store, adapter }) => {
+    q.receive(opened(issue));
+    await q.outbox.drainAsync(adapter);
+    eq(q.agingAlerts.scan(60, 1, 0, new Date(Date.now() + 90000)).added, 1);
+    let closed = false;
+    remote.duringChannel = () => {
+      closed = q.observeHumanState(issue, "closed", 1);
+    };
+    await deliverServices(q, {
+      discord: {
+        store,
+        reviewed: () => target,
+        request: (req) => remote.request(req),
+      },
+    }, new AbortController().signal);
+    eq(closed, true);
+    eq(remote.posts.some((p) => p.content.includes("未完了")), false);
+    eq(q.outbox.pending("discord").some((op) => op.event === "aging"), false);
   },
 );

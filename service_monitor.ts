@@ -1,3 +1,4 @@
+import { validateAging } from "./aging_alerts.ts";
 import { reviewFormalPage } from "./formal_monitor.ts";
 import { type OpeningOptions, reviewOpenings } from "./github_openings.ts";
 import { importBacklogPage } from "./github_scheduling.ts";
@@ -7,6 +8,7 @@ import type { Queue } from "./queue.ts";
 import type { Target } from "./outbox.ts";
 
 type ServicesByName = {
+  aging: { thresholdSeconds: number; limit: number };
   backlog: { request: typeof fetch };
   openings: Omit<OpeningOptions, "after">;
   answers: Omit<Parameters<typeof reviewAnswer>[2], "signal">;
@@ -32,7 +34,7 @@ export async function monitorServices(
   signal: AbortSignal,
   record: (status: Status) => void,
 ) {
-  const { backlog, openings, answers, formal, delivery } = schedule;
+  const { aging, backlog, openings, answers, formal, delivery } = schedule;
   const tasks: {
     service: Name;
     target?: Target;
@@ -52,6 +54,16 @@ export async function monitorServices(
     tasks.push({ service: name, target, intervalMs, run });
   }
   let page = 1, opening = 0, answer = 0, qa = 0;
+  if (aging) {
+    const { thresholdSeconds, limit } = aging.config;
+    validateAging(thresholdSeconds, limit);
+    let cursor = 0;
+    add("aging", aging.intervalMs, () => {
+      const result = q.agingAlerts.scan(thresholdSeconds, limit, cursor);
+      cursor = result.next ?? 0;
+      return Promise.resolve(result.added ? "processed" : "idle");
+    });
+  }
   if (backlog) {
     add("backlog", backlog.intervalMs, async () => {
       const result = await importBacklogPage(q, page, {

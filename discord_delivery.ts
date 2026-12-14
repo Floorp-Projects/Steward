@@ -37,6 +37,14 @@ function notice(op: Operation) {
     case "opened":
     case "backlog":
       return job.stage === "queued" ? "着手待ちです。" : null;
+    case "aging": {
+      const { ageSeconds, thresholdSeconds } = JSON.parse(op.payload);
+      check(
+        job.stage !== "closed" && positive(thresholdSeconds) &&
+          positive(ageSeconds) && ageSeconds >= thresholdSeconds,
+      );
+      return "受付から所定の期間を過ぎても未完了です。進捗の確認をお願いします。";
+    }
     case "claimed":
       check(job.stage === "working");
       return "作業を開始しました。";
