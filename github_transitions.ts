@@ -215,6 +215,7 @@ export function githubTransitions(
   request: GitHubTransport,
   botId: number,
   canPublish: DispatchCheck,
+  stop?: AbortSignal,
 ): AsyncAdapter {
   const { writer, reviewed } = policy;
   async function intent(key: string, op: Readonly<Operation>) {
@@ -225,7 +226,10 @@ export function githubTransitions(
     return draft;
   }
   async function confirm(d: Intent, id: number) {
-    const proof = await bounded((signal) => writer.inspect(d.key, signal));
+    const proof = await bounded(
+      (signal) => writer.inspect(d.key, signal),
+      stop,
+    );
     check(
       proof && proof.key === d.key && proof.digest === d.digest &&
         positive(proof.event) &&

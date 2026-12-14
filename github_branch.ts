@@ -76,8 +76,9 @@ export async function prepareBranches(
     if (stopped()) return;
     if (intent.botId !== botId) continue;
     try {
-      const receipt = await bounded((s) =>
-        policy.lookup(intent.key, AbortSignal.any([s, signal]))
+      const receipt = await bounded(
+        (s) => policy.lookup(intent.key, s),
+        signal,
       );
       if (stopped() || !receipt) continue;
       if ("kind" in receipt) store.reject(intent, receipt);

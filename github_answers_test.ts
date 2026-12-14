@@ -575,3 +575,50 @@ Deno.test("再起動後も回答の版を復元し、配信予約の記録失敗
     Deno.removeSync(path);
   }
 });
+for (const point of ["read", "classify"]) {
+  disk(
+    "回答取得・判定が中断を無視しても監視終了後に返信を採用しない " + point,
+    async (q) => {
+      const f = await fixture(q);
+      eq(await f.send(q, "shutdown"), 202);
+      const stop = new AbortController();
+      const late = Promise.withResolvers<void>();
+      let expired = false, interrupted = false;
+      const timer = setTimeout(() => {
+        expired = true;
+        late.resolve();
+      }, 400);
+      const stall = async (signal: AbortSignal) => {
+        signal.addEventListener("abort", () => interrupted = true);
+        stop.abort();
+        await late.promise;
+      };
+      try {
+        eq(
+          await reviewAnswer(q, 51, {
+            ...f.policy,
+            signal: stop.signal,
+            request: async (req) => {
+              if (point === "read") await stall(req.signal);
+              return await f.policy.request(req);
+            },
+            classify: async (_, s) => {
+              if (point === "classify") await stall(s);
+              return decision;
+            },
+          }),
+          "stale",
+        );
+        eq(expired, false);
+        eq(interrupted, true);
+      } finally {
+        clearTimeout(timer);
+        late.resolve();
+      }
+      await new Promise((r) => setTimeout(r, 1));
+      eq(q.get(1)?.stage, "reporter");
+      eq(q.github.answers.list().join(), "51");
+      eq(await reviewAnswer(q, 51, f.policy), "resumed");
+    },
+  );
+}

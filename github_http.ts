@@ -6,16 +6,27 @@ function requireMatch(ok: unknown): asserts ok {
   if (!ok) throw Error("Incomplete GitHub response");
 }
 export type GitHubTransport = (req: Request) => Promise<Response>;
-export async function bounded<T>(perform: (signal: AbortSignal) => Promise<T>) {
+export async function bounded<T>(
+  perform: (signal: AbortSignal) => Promise<T>,
+  stop?: AbortSignal,
+) {
+  stop?.throwIfAborted();
   const controller = new AbortController();
   const expired = Promise.withResolvers<never>();
+  const abort = () => expired.reject(Error("GitHub read stopped"));
+  stop?.addEventListener("abort", abort, { once: true });
+  const signal = stop
+    ? AbortSignal.any([stop, controller.signal])
+    : controller.signal;
   const timer = setTimeout(() => {
     controller.abort();
     expired.reject(Error("GitHub response timed out"));
   }, 10000);
   try {
-    return await Promise.race([perform(controller.signal), expired.promise]);
+    const pending = (async () => await perform(signal))();
+    return await Promise.race([pending, expired.promise]);
   } finally {
+    stop?.removeEventListener("abort", abort);
     clearTimeout(timer);
   }
 }

@@ -232,6 +232,7 @@ export async function deliverServices(
               github.request,
               github.botId,
               canPublish,
+              signal,
             )
             : undefined,
         knowledge:

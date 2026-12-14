@@ -1,3 +1,4 @@
+import { deliveryTransport } from "./delivery_transport.ts";
 import type { AnswerCandidate } from "./github_answer_store.ts";
 import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
 import { timestamp } from "./github_intake.ts";
@@ -97,9 +98,12 @@ export async function reviewAnswer(
     (c.created === sent.created && c.comment < sent.comment)
   ) return "unconfirmed";
   const current = () => !policy.signal?.aborted && store.matches(c);
+  const request = policy.signal
+    ? deliveryTransport(policy.request, policy.signal, current)
+    : policy.request;
   const send: GitHubTransport = (req) => {
     check(current() && req.method === "GET");
-    return policy.request(req);
+    return request(req);
   };
   try {
     const before = await readReport(send, c);
@@ -114,11 +118,9 @@ export async function reviewAnswer(
       comment,
       answer,
     });
-    const decision = await bounded(async (signal) =>
-      await policy.classify(
-        input,
-        policy.signal ? AbortSignal.any([signal, policy.signal]) : signal,
-      )
+    const decision = await bounded(
+      async (signal) => await policy.classify(input, signal),
+      policy.signal,
     );
     if (!current()) return "stale";
     if (decision?.classification === "security") {
