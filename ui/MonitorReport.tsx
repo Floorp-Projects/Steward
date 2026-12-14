@@ -1,0 +1,109 @@
+import type { MonitorKey, MonitorResult, MonitorRow } from "./monitor_types.ts";
+
+const labels: Record<MonitorKey, string> = {
+  backlog: "既存案件の取込",
+  openings: "新着の審査",
+  answers: "報告者の回答",
+  formal: "正式 QA",
+  aging: "滞留の確認",
+  github: "GitHub 配信",
+  discord: "Discord 配信",
+  jira: "Jira 配信",
+  confluence: "Confluence 配信",
+};
+const results: Record<MonitorResult, string> = {
+  idle: "今回の処理なし",
+  waiting: "確認待ちあり",
+  processed: "処理あり",
+  unavailable: "巡回エラー",
+  suspended: "運転設定により休止",
+};
+const phases: Record<MonitorRow["phase"], string> = {
+  unobserved: "記録なし",
+  unknown: "判定不能",
+  stopped: "監視終了",
+  unfinished: "終了未確認",
+  overdue: "次回予定超過",
+  scheduled: "次回待ち",
+};
+function stamp(ms: number) {
+  if (ms > 8640000000000000) return "時刻不明";
+  const iso = new Date(ms).toISOString();
+  return <time dateTime={iso}>{iso.slice(0, 19).replace("T", " ")}</time>;
+}
+function problem(row: MonitorRow) {
+  return row.phase === "overdue" || row.phase === "unknown" ||
+    row.phase === "stopped" ||
+    ("result" in row && row.result === "unavailable");
+}
+export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
+  if (!rows) return <p className="notice">巡回記録を取得できません。</p>;
+  const warnings = rows.filter(problem).length;
+  const missing = rows.filter((r) => r.phase === "unobserved").length;
+  const unfinished = rows.filter((r) => r.phase === "unfinished").length;
+  return (
+    <details className="monitor-report">
+      <summary>
+        常駐監視の記録{" "}
+        <span className={warnings ? "attention" : ""}>
+          要確認 {warnings} 件
+        </span>{" "}
+        <span className="monitor-counts">
+          <span>終了未確認 {unfinished} 件</span>
+          <span>記録なし {missing} 件</span>
+        </span>
+      </summary>
+      <p>
+        更新時点の記録です。時刻は UTC
+        です。外部サービスの稼働や送信成功は別途確認してください。
+      </p>
+      <p>
+        終了未確認には実行中の巡回も含みます。記録なしの場合、未設定か未起動かは分かりません。
+      </p>
+      <ul>
+        {rows.map((r) => (
+          <li key={r.key}>
+            <div>
+              <strong>{labels[r.key]}</strong>
+              <b className={problem(r) ? "attention" : ""}>{phases[r.phase]}</b>
+            </div>
+            {"started" in r && (
+              <>
+                <div>
+                  <span>最終結果</span>
+                  <span>{r.result ? results[r.result] : "未確定"}</span>
+                </div>
+                {r.lastAt !== null && (
+                  <div>
+                    <span>結果の記録</span>
+                    {stamp(r.lastAt)}
+                  </div>
+                )}
+                {r.stopped !== null
+                  ? (
+                    <div>
+                      <span>監視終了</span>
+                      {stamp(r.stopped)}
+                    </div>
+                  )
+                  : r.phase === "unfinished"
+                  ? (
+                    <div>
+                      <span>巡回開始</span>
+                      {stamp(r.started)}
+                    </div>
+                  )
+                  : r.lastAt !== null && (
+                    <div>
+                      <span>次回予定</span>
+                      {stamp(r.lastAt + r.intervalMs)}
+                    </div>
+                  )}
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}

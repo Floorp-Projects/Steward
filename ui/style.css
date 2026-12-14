@@ -203,6 +203,45 @@ h2 {
   font-weight: 500;
   line-height: 1.6;
 }
+.monitor-report {
+  margin-top: 14px;
+  padding: 10px 12px;
+  background: #f1f6fa;
+  border-radius: 8px;
+  font-size: 14px;
+}
+.monitor-report summary {
+  cursor: pointer;
+  padding-block: 5px;
+  font-weight: 650;
+}
+.monitor-report .monitor-counts {
+  display: flex;
+  gap: 2px 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 500;
+  margin-top: 4px;
+}
+.monitor-report summary span {
+  white-space: nowrap;
+}
+.monitor-report li {
+  list-style: none;
+  border-top: 1px solid #d1dce6;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.monitor-report li div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+  align-items: baseline;
+}
+.monitor-report time {
+  font-variant-numeric: tabular-nums;
+}
 .flow p,
 .services p {
   margin-top: 10px;

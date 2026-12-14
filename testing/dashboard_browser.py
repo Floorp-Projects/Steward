@@ -70,6 +70,27 @@ def exercise(browser, base, width):
         expect(quota.get_by_text(re.compile("確認期限を過ぎています"))).to_be_visible()
         expect(quota.locator("time")).to_have_count(2)
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        monitors = page.locator("details.monitor-report")
+        toggle = monitors.locator("summary")
+        expect(toggle).to_contain_text("要確認 2 件")
+        expect(toggle).to_contain_text("終了未確認 1 件")
+        expect(toggle).to_contain_text("記録なし 6 件")
+        toggle.focus()
+        toggle.press("Enter")
+        expect(monitors.get_by_role("listitem")).to_have_count(9)
+        for service, phase, result in (
+            ("既存案件の取込", "次回予定超過", "処理あり"),
+            ("Discord 配信", "監視終了", "巡回エラー"),
+            ("Jira 配信", "終了未確認", "確認待ちあり"),
+        ):
+            item = monitors.get_by_role("listitem").filter(has_text=service)
+            expect(item).to_contain_text(phase)
+            expect(item).to_contain_text(result)
+            expect(item.locator("time")).to_have_count(2)
+        expect(monitors.get_by_role("listitem").filter(has_text="正式 QA")).to_contain_text("記録なし")
+        assert monitors.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        toggle.press("Space")
+        expect(monitors.locator("ul")).not_to_be_visible()
         expect(page.get_by_text("クローズ受領待ち", exact=True)).to_be_visible()
         if width == 320:
             refusal = page.locator(".row").filter(has_text="Discord · 一時停止")

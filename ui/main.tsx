@@ -1,3 +1,4 @@
+import type { MonitorRow } from "./monitor_types.ts";
 import { type Denial, denialReasons } from "./audit.ts";
 import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
 import type { DecisionJob } from "./Decisions.tsx";
@@ -10,6 +11,15 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const MonitorReport = lazy(() =>
+  import("./MonitorReport.tsx").catch(() => ({
+    default: () => (
+      <p className="notice">
+        巡回記録の表示を読み込めません。再読み込みしてください。
+      </p>
+    ),
+  }))
+);
 const Decisions = lazy(() =>
   import("./Decisions.tsx").catch(() => ({
     default: () => (
@@ -126,6 +136,7 @@ function ApprovalStatus(
   );
 }
 type State = summary.Summary & {
+  monitors?: MonitorRow[] | null;
   outcomes?: OutcomeReport | null;
   quota?: QuotaObservation | null;
   mode: string;
@@ -686,6 +697,12 @@ function App() {
                   送信予約の合計 <b>{data.pending} 件</b>
                 </div>
                 <p>照合待ちと試行上限に達した分も送信予約に含みます。</p>
+                {!data.demo && !error && data.monitors !== undefined &&
+                  (
+                    <Suspense fallback={<p>巡回記録を読み込み中…</p>}>
+                      <MonitorReport rows={data.monitors} />
+                    </Suspense>
+                  )}
                 {!!data.branchChecks && (
                   <div role="status">
                     <b className="attention">
