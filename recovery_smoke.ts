@@ -260,13 +260,34 @@ async function recoverCommandCopy(queue: string, inbox: string) {
 // permission are available to the historical artifact inspector.
 async function exerciseArchiveInspection() {
   const dir = Deno.makeTempDirSync({ dir: ".test" });
-  const path = dir + "/queue.sqlite", archive = dir + "/9.zip";
+  const input = dir + "/incoming", output = dir + "/stored";
+  Deno.mkdirSync(input);
+  Deno.mkdirSync(output);
+  const path = dir + "/queue.sqlite", archive = output + "/9.zip";
   try {
     const q = new Queue(path);
     let event: string;
     try {
       q.receive(opened(91));
       await mergeRepair(q, 91, "2026-01-01T00:00:00Z");
+      const file = {
+        digest:
+          "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        size: 3,
+      };
+      check(
+        q.bindArtifactOrigins(
+          {
+            repositoryId: 1,
+            headRepositoryId: 2,
+            workflowId: 3,
+            sha: "a".repeat(39) + "1",
+          },
+          { runId: 1001, attempt: 1 },
+          new Map([[8, file], [9, file]]),
+        ),
+        "Origin mismatch",
+      );
       event = String(q.history().find((r) => r.event === "result")!.id);
     } finally {
       q.close();
@@ -285,13 +306,58 @@ async function exerciseArchiveInspection() {
           digest,
           "91",
           event,
-          dir,
+          output,
         ],
         clearEnv: true,
         env: { DENO_NO_UPDATE_CHECK: "1" },
         stdin: "null",
       }).output();
-    Deno.writeTextFileSync(archive, "abc");
+    const collect = (...args: string[]) =>
+      new Deno.Command("deno", {
+        args: [
+          "run",
+          "--no-prompt",
+          "--cached-only",
+          "--deny-net",
+          "--allow-read=" + dir,
+          "--allow-write=" + output,
+          ...args,
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+        stdin: "null",
+      }).output();
+    const crash = await collect(
+      "testing/artifact_crash.ts",
+      path,
+      digest,
+      output,
+    );
+    check(
+      crash.code === 79 &&
+        Deno.statSync(output + "/.steward-import.part").size === 1,
+      "Unexpected archive crash point",
+    );
+    check((await run()).code === 1, "Accepted partial archive");
+    Deno.writeTextFileSync(input + "/9.zip", "abc");
+    const retry = await collect(
+      "artifact_import.ts",
+      path,
+      digest,
+      "1",
+      "1001",
+      "1",
+      "6",
+      input,
+      output,
+    );
+    check(retry.code === 0, "Archive retry failed");
+    const counts = JSON.parse(new TextDecoder().decode(retry.stdout));
+    check(
+      counts.existing === 1 && counts.stored === 1 && !counts.releaseAllowed &&
+        Deno.readTextFileSync(output + "/8.zip") === "abc",
+      "Archive retry lost prior file",
+    );
     const ok = await run();
     check(ok.code === 0, "Historical archive unavailable");
     const summary = JSON.parse(new TextDecoder().decode(ok.stdout));
@@ -311,6 +377,12 @@ async function exerciseArchiveInspection() {
     check(snapshotDigest(path) === digest, "History modified");
   } finally {
     removeExercise(archive);
+    removeExercise(input + "/9.zip");
+    removeExercise(output + "/8.zip");
+    removeExercise(output + "/.steward-import.lock");
+    removeExercise(output + "/.steward-import.part");
+    removeExercise(input);
+    removeExercise(output);
     removeExercise(path);
     removeExercise(dir);
   }
@@ -320,7 +392,7 @@ async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   await exerciseArchiveInspection();
   console.log(
-    "Historical artifact inspection OK: read-only match and replacement rejection",
+    "Artifact recovery OK: interrupted import, retry, read-only match and replacement rejection",
   );
   const id = crypto.randomUUID();
   const [local, remote] = paths(id);

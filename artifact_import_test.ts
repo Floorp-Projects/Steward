@@ -16,6 +16,18 @@ function info(data: Uint8Array) {
     size: data.length,
   };
 }
+function staged(output: string) {
+  const entries = [...Deno.readDirSync(output)];
+  check(entries.some((e) => e.name === ".steward-import.lock" && e.isFile));
+  return entries.filter((e) => e.name !== ".steward-import.lock");
+}
+function remove(path: string) {
+  try {
+    Deno.removeSync(path);
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+}
 async function fixture(
   test: (
     f: {
@@ -53,18 +65,12 @@ async function fixture(
     const copy = { path, digest: snapshotDigest(path) };
     await test({ input, output, copy });
     check(snapshotDigest(path) === copy.digest);
-    check([...Deno.readDirSync(output)].every((e) => e.name.endsWith(".zip")));
+    check(staged(output).every((e) => e.name.endsWith(".zip")));
   } finally {
     for (const sub of [input, output]) {
-      for (const id of [5, 6, 7]) {
-        try {
-          Deno.removeSync(sub + "/" + id + ".zip");
-        } catch (e) {
-          if (!(e instanceof Deno.errors.NotFound)) {
-            console.error("fixture cleanup failed");
-          }
-        }
-      }
+      for (const id of [5, 6, 7]) remove(sub + "/" + id + ".zip");
+      remove(sub + "/.steward-import.lock");
+      remove(sub + "/.steward-import.part");
       Deno.removeSync(sub);
     }
     Deno.removeSync(path);
@@ -83,7 +89,7 @@ Deno.test("原本を台帳から選択し、一部欠落・再起動・既存フ
       partial?.stored === 1 && partial.unavailable === 1 &&
         !partial.releaseAllowed,
     );
-    check([...Deno.readDirSync(output)].length === 1);
+    check(staged(output).length === 1);
     Deno.removeSync(input + "/6.zip");
     Deno.writeFileSync(input + "/5.zip", first);
     const retry = await collect();
@@ -147,7 +153,7 @@ Deno.test("台帳と試行、合計容量を先に照合し、短い原本・超
         signal,
       );
       check(r?.unavailable === 2 && r.stored === 0);
-      check(![...Deno.readDirSync(output)].length);
+      check(!staged(output).length);
     }
   }));
 
@@ -176,10 +182,10 @@ Deno.test("本文待ちの中断で仮ファイルを閉じ、同じ試行で再
       stop.signal,
     );
     await waiting.promise;
-    check([...Deno.readDirSync(output)].every((e) => e.name.endsWith(".part")));
+    check(staged(output).every((e) => e.name.endsWith(".part")));
     stop.abort();
     check(!await pending && cancelled);
-    check(![...Deno.readDirSync(output)].length);
+    check(!staged(output).length);
     Deno.writeFileSync(input + "/5.zip", first);
     Deno.writeFileSync(input + "/6.zip", second);
     check(
@@ -191,6 +197,69 @@ Deno.test("本文待ちの中断で仮ファイルを閉じ、同じ試行で再
         signal,
       ))?.stored === 2,
     );
+  }));
+
+Deno.test("初回応答待ちの排他を中断で解放し、遅れて届いた本文は破棄する", () =>
+  fixture(async ({ input, output, copy }) => {
+    const stop = new AbortController(),
+      started = Promise.withResolvers<void>(),
+      late = Promise.withResolvers<ReadableStream<Uint8Array>>();
+    const pending = collectArtifacts(copy, target, output, () => {
+      started.resolve();
+      return late.promise;
+    }, stop.signal);
+    await started.promise;
+    check(staged(output).some((e) => e.name.endsWith(".part")));
+    check(
+      !await collectArtifacts(
+        copy,
+        target,
+        output,
+        incomingFiles(input),
+        signal,
+      ),
+    );
+    check(staged(output).some((e) => e.name.endsWith(".part")));
+    stop.abort();
+    check(!await pending);
+    check(!staged(output).length);
+    let cancelled = false;
+    late.resolve(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    );
+    await Promise.resolve();
+    check(cancelled);
+    Deno.writeFileSync(input + "/5.zip", first);
+    check(
+      (await collectArtifacts(
+        copy,
+        target,
+        output,
+        incomingFiles(input),
+        signal,
+      ))?.stored === 1,
+    );
+  }));
+
+Deno.test("確定直後の停止で仮名が原本へのリンクでも、再開時に確定済み内容を変更しない", () =>
+  fixture(async ({ input, output, copy }) => {
+    const final = output + "/5.zip";
+    Deno.writeFileSync(final, first);
+    Deno.linkSync(final, output + "/.steward-import.part");
+    Deno.writeFileSync(input + "/6.zip", second);
+    const result = await collectArtifacts(
+      copy,
+      target,
+      output,
+      incomingFiles(input),
+      signal,
+    );
+    check(result?.existing === 1 && result.stored === 1);
+    check(info(Deno.readFileSync(final)).digest === info(first).digest);
   }));
 
 Deno.test("並行取得時に先行する確定原本を保持し、競合内容が異なる場合も置換しない", () =>

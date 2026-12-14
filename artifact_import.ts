@@ -1,5 +1,4 @@
 import { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
 import {
   type Copy,
   regularFileDigest,
@@ -85,7 +84,6 @@ async function stage(
   signal.addEventListener("abort", cancel, { once: true });
   let complete = false;
   try {
-    const hash = createHash("sha256");
     let left = entry.bytes;
     while (true) {
       signal.throwIfAborted();
@@ -98,8 +96,7 @@ async function stage(
       left -= value.length;
       for (let offset = 0; offset < value.length;) {
         signal.throwIfAborted();
-        const piece = value.slice(offset, offset + 65536);
-        hash.update(piece);
+        const piece = value.subarray(offset, offset + 65536);
         let at = 0;
         while (at < piece.length) {
           const n = await output.write(piece.subarray(at));
@@ -110,15 +107,32 @@ async function stage(
       }
     }
     complete = true;
-    if (left !== 0 || "sha256:" + hash.digest("hex") !== entry.digest) {
-      return false;
-    }
+    if (left !== 0) return false;
     await output.sync();
     return !signal.aborted;
   } finally {
     signal.removeEventListener("abort", cancel);
     if (!complete) cancel();
     reader.releaseLock();
+  }
+}
+
+// A provider may ignore cancellation before returning its first byte. Do
+// not retain the writer lock or expose the temporary file to a late result.
+async function openSource(read: Source, id: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers<null>();
+  const abort = () => stopped.resolve(null);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    const pending = read(id, signal).then((stream) => {
+      if (!signal.aborted) return stream;
+      if (stream) void stream.cancel().catch(() => {});
+      return null;
+    });
+    return await Promise.race([pending, stopped.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
   }
 }
 
@@ -131,7 +145,7 @@ async function collectOne(
   const final = directory + "/" + entry.id + ".zip";
   const prior = existing(final, entry);
   if (prior) return prior;
-  const temp = directory + "/.steward-" + crypto.randomUUID() + ".part";
+  const temp = directory + "/.steward-import.part";
   let created = false;
   try {
     {
@@ -142,11 +156,13 @@ async function collectOne(
       });
       created = true;
       signal.throwIfAborted();
-      const stream = await read(entry.id, signal);
+      const stream = await openSource(read, entry.id, signal);
       if (!stream || !await stage(stream, output, entry, signal)) {
         return "unavailable";
       }
     }
+    // Verify the bytes on disk after closing the writer.
+    if (existing(temp, entry) !== "existing") return "unavailable";
     // A link publishes the completed file without replacing a concurrent
     // winner. A filesystem without this guarantee cannot publish an archive.
     signal.throwIfAborted();
@@ -176,6 +192,22 @@ export async function collectArtifacts(
     ) return null;
     const entries = selected(copy, target);
     if (!entries) return null;
+    // A dedicated directory has exactly one writer. Process death releases
+    // the OS lock. Unlink the reserved staging name before starting over:
+    // a crash just after publication can leave it linked to a final file.
+    using lock = Deno.openSync(directory + "/.steward-import.lock", {
+      write: true,
+      create: true,
+      mode: 0o600,
+    });
+    if (!lock.tryLockSync(true)) return null;
+    const stale = directory + "/.steward-import.part";
+    try {
+      if (!Deno.lstatSync(stale).isFile) return null;
+      Deno.removeSync(stale);
+    } catch (e) {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    }
     const counts = {
       stored: 0,
       existing: 0,
