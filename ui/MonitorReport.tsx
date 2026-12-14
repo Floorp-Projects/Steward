@@ -13,11 +13,14 @@ const labels: Record<MonitorKey, string> = {
   github: "GitHub 配信",
   discord: "Discord 配信",
   discordInbox: "Discord 受信台帳",
+  discordPosts: "Discord 投稿台帳",
   discordThreads: "Discord スレッド作成",
   jira: "Jira 配信",
   confluence: "Confluence 配信",
 };
 const results: Record<MonitorResult, string> = {
+  dispatching: "送信中の記録あり",
+  lookupOnly: "投稿の照合待ち",
   capacityOk: "残量に余裕あり",
   capacityLow: "残量わずか",
   capacityFull: "保存余力なし",
@@ -48,9 +51,11 @@ function phaseProblem(row: MonitorRow) {
 function resultProblem(row: MonitorRow) {
   return "result" in row &&
     (row.result === "unavailable" || row.result === "unconfirmed" ||
+      row.result === "dispatching" || row.result === "lookupOnly" ||
       row.result === "capacityLow" || row.result === "capacityFull");
 }
 function resultLabel(key: MonitorKey, result: MonitorResult | null) {
+  if (key === "discordPosts" && result === "idle") return "未確定の予約なし";
   if (!result) return "未確定";
   if (key === "archive" && result === "unavailable") return "測定不能";
   if (key === "discordThreads" && result === "unconfirmed") {
@@ -76,6 +81,7 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
     r.key === "discordThreads" && "result" in r && r.result === "unconfirmed"
   );
   const archive = rows.find((r) => r.key === "archive" && resultProblem(r));
+  const posts = rows.find((r) => r.key === "discordPosts" && resultProblem(r));
   const missing = rows.filter((r) => r.phase === "unobserved").length;
   const unfinished = rows.filter((r) => r.phase === "unfinished").length;
   return (
@@ -96,6 +102,11 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           )}
           {pendingThread && (
             <span className="attention">スレッド作成結果が未確認</span>
+          )}
+          {posts && "result" in posts && (
+            <span className="attention">
+              Discord 投稿 · {resultLabel(posts.key, posts.result)}
+            </span>
           )}
           <span>終了未確認 {unfinished} 件</span>
           <span>記録なし {missing} 件</span>
@@ -128,6 +139,19 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 {r.key === "archive" && r.result && guidance[r.result] && (
                   <p className="attention">
                     <span>{guidance[r.result]}</span>
+                  </p>
+                )}
+                {r.key === "discordPosts" && r.result === "dispatching" && (
+                  <p className="attention">
+                    <span>
+                      担当を切り替える前に、送信処理が続いているか確認してください。
+                    </span>
+                    <span>再送せず、投稿先と受領記録を照合してください。</span>
+                  </p>
+                )}
+                {r.key === "discordPosts" && r.result === "lookupOnly" && (
+                  <p className="attention">
+                    再送せず、元のスレッドの投稿と受領記録を照合してください。
                   </p>
                 )}
                 {r.key === "discordInbox" && r.result === "unconfirmed" && (

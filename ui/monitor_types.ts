@@ -11,11 +11,14 @@ export const monitorKeys = [
   "reassessments",
   "discord",
   "discordInbox",
+  "discordPosts",
   "discordThreads",
   "jira",
   "confluence",
 ] as const;
 export const monitorResults = [
+  "dispatching",
+  "lookupOnly",
   "capacityOk",
   "capacityLow",
   "capacityFull",

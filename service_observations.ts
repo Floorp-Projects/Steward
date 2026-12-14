@@ -11,6 +11,11 @@ type Cycle = Readonly<{ key: MonitorKey; id: string }>;
 function validResult(key: MonitorKey, result: Result) {
   if (!monitorResults.includes(result)) return false;
   if (result === "unavailable") return true;
+  if (key === "discordPosts") {
+    return result === "idle" || result === "dispatching" ||
+      result === "lookupOnly";
+  }
+  if (result === "dispatching" || result === "lookupOnly") return false;
   return (key === "archive") === result.startsWith("capacity");
 }
 const instant = (n: unknown): n is number =>

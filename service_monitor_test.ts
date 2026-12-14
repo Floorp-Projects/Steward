@@ -923,6 +923,67 @@ Deno.test("監視記録は他接続の書込終了を待たず、同じ接続の
     Deno.removeSync(path);
   }
 });
+Deno.test("停止中も投稿台帳を読み取り、再起動前の送信中と照合待ちを区別し受領後に解除", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue();
+  let db = new DatabaseSync(path);
+  let store = new DiscordInbox(db).delivery;
+  let calls = 0;
+  const observe = async () => {
+    await once(q, {
+      delivery: {
+        intervalMs: 200,
+        config: {
+          discord: {
+            store,
+            reviewed: () => null,
+            request: () => {
+              calls++;
+              throw Error("Unexpected request");
+            },
+          },
+        },
+      },
+    });
+    const rows = q.observations.report()!;
+    eq(observed(rows.find((r) => r.key === "discord")!).result, "suspended");
+    return observed(rows.find((r) => r.key === "discordPosts")!).result;
+  };
+  try {
+    q.requestMode("emergency");
+    eq(await observe(), "idle");
+    eq(
+      store.threads.importInventory(fixture.legacy, fixture.candidate).ok,
+      true,
+    );
+    eq(store.threads.switchOwner(target.issue, "legacy", 0), true);
+    const intent = {
+      key: "Floorp/discord/900001/1",
+      serial: 1,
+      target,
+      fingerprint: "a".repeat(64),
+    };
+    eq(store.begin(intent), true);
+    db.close();
+    db = new DatabaseSync(path);
+    store = new DiscordInbox(db).delivery;
+    eq(await observe(), "dispatching");
+    store.uncertain(intent);
+    eq(await observe(), "lookupOnly");
+    eq(store.confirm(intent, "discord/44/101"), true);
+    eq(await observe(), "idle");
+    db.exec("ALTER TABLE discord_posts RENAME TO offline_posts");
+    eq(await observe(), "unavailable");
+    eq(calls, 0);
+    eq(q.mode(), "emergency");
+  } finally {
+    db.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("緊急停止中も受信台帳の確認中と結果不明を区別し、再起動後に操作や通信を再生しない", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });

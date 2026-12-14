@@ -304,6 +304,9 @@ export async function monitorServices(
       const intake = inboxStore
         ? q.observations.watch("discordInbox", intervalMs)
         : undefined;
+      const posts = inboxStore
+        ? q.observations.watch("discordPosts", intervalMs)
+        : undefined;
       // A disabled creator can still have a pending claim from a prior run.
       const offline = inboxStore && !creation
         ? q.observations.watch("discordThreads", intervalMs)
@@ -356,6 +359,14 @@ export async function monitorServices(
             state = "unavailable";
           }
           if (signal.aborted) return;
+          if (posts && inboxStore) {
+            const report = posts.start();
+            try {
+              report(inboxStore.postState());
+            } catch {
+              report("unavailable");
+            }
+          }
           finish(suspended ? "suspended" : state);
           if (!reporting) {
             reporting = true;
@@ -379,6 +390,7 @@ export async function monitorServices(
       } finally {
         offline?.stop();
         intake?.stop();
+        posts?.stop();
         watch.stop();
       }
     }),

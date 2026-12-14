@@ -55,6 +55,20 @@ export class DiscordDeliveryStore {
   // Read-only, including during emergency mode. No command or reply is
   // retried here. A send-only registry has no intake observations.
   private replies = new ReplyAudit();
+  // Inspect only open post claims. A dispatch marker may outlive its sender.
+  postState() {
+    const row = this.db.prepare(`SELECT
+      EXISTS(SELECT 1 FROM discord_posts WHERE receipt IS NULL AND dispatching=1) AS sending,
+      EXISTS(SELECT 1 FROM discord_posts WHERE receipt IS NULL AND dispatching=0) AS uncertain,
+      EXISTS(SELECT 1 FROM discord_posts WHERE receipt IS NULL AND dispatching NOT IN (0,1)) AS invalid`)
+      .get()!;
+    if (row.invalid) return "unavailable" as const;
+    return row.sending
+      ? "dispatching" as const
+      : row.uncertain
+      ? "lookupOnly" as const
+      : "idle" as const;
+  }
   inboxState(outbox: Outbox) {
     if (
       !this.db.prepare(
