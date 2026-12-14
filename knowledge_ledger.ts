@@ -15,6 +15,19 @@ export type KnowledgeIntent = {
 };
 type Step = { intent: KnowledgeIntent; result?: RemoteVersion };
 
+export function knowledgeStep(row: Record<string, unknown>): Step {
+  const intent: KnowledgeIntent = JSON.parse(String(row.intent));
+  if (
+    intent.key !== row.operation || intent.serial !== row.serial ||
+    intent.issue !== row.issue ||
+    intent.featureHash !== row.feature || intent.knowledgeId !== row.note
+  ) throw Error("Knowledge identity mismatch");
+  return {
+    intent,
+    result: row.result === null ? undefined : JSON.parse(String(row.result)),
+  };
+}
+
 // This ledger can share the queue file. Keep only identifiers, hashes and
 // confirmed versions here. The queue owns the original note and its status.
 export class KnowledgeLedger {
@@ -39,25 +52,43 @@ export class KnowledgeLedger {
     this.db.close();
   }
   private step(row: Record<string, unknown> | undefined): Step | undefined {
-    if (!row) return;
-    return {
-      intent: JSON.parse(String(row.intent)),
-      result: row.result === null ? undefined : JSON.parse(String(row.result)),
-    };
+    return row && knowledgeStep(row);
   }
   get(key: string) {
     return this.step(
       this.db.prepare(
-        "SELECT intent,result FROM knowledge_steps WHERE operation=?",
+        "SELECT * FROM knowledge_steps WHERE operation=?",
       ).get(key),
     );
   }
   head(featureHash: string) {
     return this.step(
       this.db.prepare(
-        "SELECT intent,result FROM knowledge_steps WHERE feature=? ORDER BY serial DESC LIMIT 1",
+        "SELECT * FROM knowledge_steps WHERE feature=? ORDER BY serial DESC LIMIT 1",
       ).get(featureHash),
     );
+  }
+  preceding(intent: KnowledgeIntent) {
+    const prior = this.step(
+      this.db.prepare(
+        "SELECT * FROM knowledge_steps WHERE feature=? AND serial<? ORDER BY serial DESC LIMIT 1",
+      ).get(intent.featureHash, intent.serial),
+    );
+    if (
+      prior &&
+      (!prior.result || prior.intent.scope !== intent.scope ||
+        prior.intent.knowledgeId >= intent.knowledgeId)
+    ) throw Error("Knowledge predecessor unavailable");
+    return prior?.result;
+  }
+  *entries(featureHash: string) {
+    for (
+      const row of this.db.prepare(
+        "SELECT * FROM knowledge_steps WHERE feature=? ORDER BY serial",
+      ).iterate(featureHash)
+    ) {
+      yield knowledgeStep(row);
+    }
   }
   issues(featureHash: string) {
     return this.db.prepare(

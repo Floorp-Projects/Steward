@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { opened } from "./demo.ts";
 import { knowledgeFor } from "./knowledge.ts";
 import { KnowledgeLedger } from "./knowledge_delivery.ts";
@@ -10,6 +11,74 @@ function eq(a: unknown, b: unknown) {
   if (a !== b) throw Error("Expected " + b + " got " + a);
 }
 const signal = new AbortController().signal;
+Deno.test("機能ページの再掲は全掲載分の承認と原典を再確認し、撤回・内容不一致なら送信枠を保持", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path),
+    ledger = new KnowledgeLedger(path),
+    db = new DatabaseSync(path);
+  const wiki = new KnowledgeFixture();
+  const run = () =>
+    deliverServices(q, { knowledge: { ...wiki.options(), ledger } }, signal);
+  const pending = () =>
+    q.outbox.pending().filter((o) => o.event === "knowledge");
+  try {
+    for (const issue of [1, 2]) {
+      q.receive(opened(issue));
+      eq(
+        q.note(issue, "tabs", "verified", "doc/" + issue, "actor", "private"),
+        true,
+      );
+    }
+    const [first, next] = pending();
+    await wiki.review(first);
+    await run();
+    eq(wiki.writes.length, 1);
+    await wiki.review(next);
+    const approval = wiki.approvals.get(first.id)!;
+    wiki.approvals.delete(first.id);
+    const reads = wiki.reads;
+    await run();
+    eq(wiki.reads, reads);
+    eq(pending()[0].tries, 0);
+    wiki.approvals.set(first.id, approval);
+    const missing = new KnowledgeLedger(":memory:");
+    try {
+      wiki.hidden = true;
+      await deliverServices(q, {
+        knowledge: { ...wiki.options(), ledger: missing },
+      }, signal);
+      eq(wiki.reads, reads);
+      eq(pending()[0].tries, 0);
+    } finally {
+      missing.close();
+      wiki.hidden = false;
+    }
+    for (const issue of [1, 2]) {
+      const update = db.prepare("UPDATE knowledge SET source=? WHERE issue=?");
+      update.run("different", issue);
+      await run();
+      eq(wiki.reads, reads);
+      eq(pending()[0].tries, 0);
+      update.run("doc/" + issue, issue);
+    }
+    wiki.duringRead = () =>
+      wiki.approvals.set(first.id, { ...approval, summary: "changed" });
+    await run();
+    eq(wiki.writes.length, 1);
+    eq(pending()[0].tries, 0);
+    wiki.duringRead = () => {};
+    wiki.approvals.set(first.id, approval);
+    await run();
+    eq(wiki.writes.length, 2);
+    eq(pending().length, 0);
+  } finally {
+    q.close();
+    ledger.close();
+    db.close();
+    Deno.removeSync(path);
+  }
+});
 Deno.test("機能毎の知識は案件ページから独立し、同じ機能は別案件でも承認と受領を追い越さない", async () => {
   const q = new Queue(),
     tracking = new TrackingLedger(":memory:"),

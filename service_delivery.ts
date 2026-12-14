@@ -23,7 +23,9 @@ import {
   knowledgeDelivery,
   type KnowledgeLedger,
   type KnowledgeOptions,
+  knowledgePrefix,
   knowledgeReady,
+  retainedChecks,
 } from "./knowledge_delivery.ts";
 import { githubPullRequests, type Publication } from "./github_pull_request.ts";
 import type { Operation, Target } from "./outbox.ts";
@@ -197,8 +199,17 @@ async function deliverPass(
     }
     if (op.target !== "github") {
       if (op.event === "knowledge") {
-        return !!knowledge &&
-          knowledgeReady(knowledge.ledger, op, { ...knowledge, canRetain });
+        if (
+          !knowledge ||
+          !knowledgeReady(knowledge.ledger, op, { ...knowledge, canRetain })
+        ) return false;
+        try {
+          return knowledgePrefix(q, knowledge.ledger, op, knowledge).every((
+            { proof },
+          ) => !proof || !!services.readOpening);
+        } catch {
+          return false;
+        }
       }
       if (!tracking || !investigationReady(op, tracking)) return false;
       approvedPriority(op, tracking);
@@ -266,14 +277,26 @@ async function deliverPass(
             : undefined,
         knowledge:
           (target === undefined || target === "confluence") && knowledge
-            ? knowledgeDelivery(knowledge.ledger, {
-              ...knowledge,
-              send: wrap(knowledge.send),
-              canWrite: (op, creating) =>
-                knowledge.canWrite({ ...op }, creating) === true &&
-                canPublish(op),
-              canRetain,
-            })
+            ? knowledgeDelivery(
+              knowledge.ledger,
+              {
+                ...knowledge,
+                send: wrap(knowledge.send),
+                canWrite: (op, creating) =>
+                  knowledge.canWrite({ ...op }, creating) === true &&
+                  canPublish(op),
+                canRetain,
+              },
+              (op) =>
+                retainedChecks(
+                  q,
+                  knowledge.ledger,
+                  { ...knowledge, canRetain },
+                  op,
+                  services.readOpening,
+                  signal,
+                ),
+            )
             : undefined,
         tracking: target !== "github" && tracking
           ? trackingAdapter(tracking.ledger, {

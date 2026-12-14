@@ -1,4 +1,5 @@
 import { ContractObservations } from "./contract_quota.ts";
+import { knowledgeSource } from "./knowledge_source.ts";
 import { AgingAlerts } from "./aging_alerts.ts";
 import { JiraWorkflowStore } from "./jira_workflow_store.ts";
 import { FailureReviews } from "./failure_review.ts";
@@ -150,6 +151,8 @@ export class Queue {
       status INTEGER NOT NULL CHECK(status IN (404,410)),
       retry_at INTEGER NOT NULL, generation INTEGER NOT NULL, yielded INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
+    CREATE INDEX IF NOT EXISTS knowledge_order ON knowledge(feature,id);
+    CREATE INDEX IF NOT EXISTS knowledge_audit ON history(issue,detail) WHERE event='knowledge';
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
     CREATE TABLE IF NOT EXISTS published_changes(
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,ref TEXT NOT NULL UNIQUE,
@@ -1404,6 +1407,19 @@ export class Queue {
       );
       return true;
     });
+  }
+  knowledgeSource(serial: number) {
+    const source = knowledgeSource(this.db, serial);
+    if (!source) return;
+    const job = this.get(source.op.issue);
+    if (job && job.hold !== "security" && !this.github.get(source.op.issue)) {
+      return source;
+    }
+  }
+  priorNoteCount(feature: string, id: number) {
+    return this.db.prepare(
+      "SELECT count(*) AS n FROM knowledge WHERE feature=? AND id<?",
+    ).get(feature, id)?.n;
   }
   knowledge(feature: string) {
     return this.db.prepare(

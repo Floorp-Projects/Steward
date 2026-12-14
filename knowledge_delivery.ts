@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   type AsyncAdapter,
+  BeforeDispatch,
   type Lookup,
   NotSent,
   type Operation,
@@ -13,6 +14,8 @@ import {
   type Transport,
 } from "./tracking_cloud.ts";
 import { type KnowledgeIntent, KnowledgeLedger } from "./knowledge_ledger.ts";
+import { type RemoteVersion, sameVersion } from "./tracking_ledger.ts";
+import { type OpeningReader, verifyOpening } from "./github_content.ts";
 
 export { KnowledgeLedger };
 export type KnowledgeProjection = {
@@ -112,6 +115,113 @@ export function previewKnowledge(
 
 type ReviewContext = Pick<KnowledgeOptions, "site" | "reviewed" | "canRetain">;
 
+export function verifyKnowledgeStep(
+  op: Readonly<Operation>,
+  intent: KnowledgeIntent,
+  prior: RemoteVersion | undefined,
+  result?: RemoteVersion,
+) {
+  const note = describe(op);
+  ensure(
+    intent.key === note.key && intent.serial === op.id &&
+      intent.issue === op.issue &&
+      intent.knowledgeId === note.knowledgeId &&
+      intent.featureHash === digestOf(note.feature) &&
+      intent.fingerprint ===
+        digestOf(JSON.stringify([intent.scope, note.key, op.payload])) &&
+      /^sha256:[a-f0-9]{64}$/.test(intent.approvedDigest) &&
+      /^[a-f0-9]{64}$/.test(intent.expectedBodyHash) &&
+      (prior
+        ? intent.prior && sameVersion(prior, intent.prior)
+        : !intent.prior),
+  );
+  if (result) {
+    ensure(
+      result.id === result.key && /^[1-9]\d*$/.test(result.id) &&
+        (!prior || result.id === prior.id) &&
+        result.version === (prior?.version ?? 0) + 1 &&
+        result.bodyHash === intent.expectedBodyHash &&
+        result.receipt === "confluence/" + result.id + "/" + result.version,
+    );
+  }
+}
+
+// A Confluence PUT republishes every previous entry. Reconstruct the
+// reviewed prefix and reject a missing, edited or no longer approved source.
+export function knowledgePrefix(
+  q: Queue,
+  ledger: KnowledgeLedger,
+  op: Readonly<Operation>,
+  options: Pick<KnowledgeOptions, "site" | "reviewed">,
+) {
+  const source = q.knowledgeSource(op.id);
+  ensure(
+    source && source.withdrawn === 0 && source.receipt === null &&
+      source.op.payload === op.payload && source.op.issue === op.issue,
+  );
+  const scope = wikiScope(options.site),
+    { feature, knowledgeId } = describe(op);
+  const issues = new Set<number>();
+  const prefix = createHash("sha256");
+  let prior: RemoteVersion | undefined;
+  let previous = 0;
+  for (const { intent, result } of ledger.entries(digestOf(feature))) {
+    const original = q.knowledgeSource(intent.serial);
+    ensure(
+      original && original.withdrawn === 0 && result &&
+        intent.knowledgeId > previous && intent.knowledgeId < knowledgeId &&
+        intent.serial < op.id &&
+        original.receipt === result.receipt && intent.scope === scope,
+    );
+    verifyKnowledgeStep(original.op, intent, prior, result);
+    const approval = options.reviewed(intent.serial);
+    ensure(approval);
+    const preview = previewKnowledge(original.op, options.site, approval);
+    ensure(
+      preview.digest === approval.approvedDigest &&
+        preview.digest === intent.approvedDigest,
+    );
+    prefix.update(preview.entry);
+    ensure(prefix.copy().digest("hex") === result.bodyHash);
+    prior = result;
+    previous = intent.knowledgeId;
+    issues.add(intent.issue);
+  }
+  ensure(q.priorNoteCount(feature, knowledgeId) === (prior?.version ?? 0));
+  return [...issues].map((issue) => ({ issue, proof: q.openingProof(issue) }));
+}
+
+export function retainedChecks(
+  q: Queue,
+  ledger: KnowledgeLedger,
+  options: KnowledgeOptions,
+  op: Operation,
+  read: OpeningReader | undefined,
+  signal: AbortSignal,
+) {
+  const mode = q.modeRevision();
+  const sources = ledger.issues(digestOf(describe(op).feature)).filter(
+    (issue) => issue !== op.issue,
+  ).map((issue) => ({ issue, proof: q.openingProof(issue) }));
+  const active = () =>
+    !signal.aborted && q.modeRevision() === mode && q.mode() !== "emergency";
+  const current = () =>
+    active() &&
+    sources.every(({ issue, proof }) =>
+      options.canRetain(issue) && q.openingProof(issue)?.id === proof?.id
+    );
+  const verify = async () => {
+    for (const { issue, proof } of sources) {
+      if (
+        !active() || !options.canRetain(issue) ||
+        (proof && !await verifyOpening(q, proof, read, signal))
+      ) return false;
+    }
+    return current();
+  };
+  return { verify, current };
+}
+
 function approved(
   ledger: KnowledgeLedger,
   op: Readonly<Operation>,
@@ -164,6 +274,7 @@ export function knowledgeReady(
 export function knowledgeDelivery(
   ledger: KnowledgeLedger,
   options: KnowledgeOptions,
+  retention?: (op: Operation) => ReturnType<typeof retainedChecks>,
 ): AsyncAdapter {
   const site = structuredClone(options.site);
   const { reviewed, canWrite, canRetain } = options;
@@ -194,6 +305,12 @@ export function knowledgeDelivery(
       ensure(expected === key);
       const step = ledger.get(key);
       ensure(step?.intent.fingerprint === fingerprint(key, input));
+      verifyKnowledgeStep(
+        input,
+        step.intent,
+        ledger.preceding(step.intent),
+        step.result,
+      );
       return {
         kind: "confirmed",
         receipt: step.result?.receipt ?? await confirm(step.intent, title),
@@ -216,6 +333,8 @@ export function knowledgeDelivery(
         const preview = approved(ledger, op, context);
         const { featureHash, knowledgeId, scope, prior } = preview;
         ensure(preview.key === key && canWrite({ ...op }, !prior) === true);
+        const guard = retention?.(op);
+        if (guard && !await guard.verify()) throw new BeforeDispatch();
         title = preview.title;
         write = await cloud.preparePage(title, preview.entry, prior);
         intent = {
@@ -230,14 +349,16 @@ export function knowledgeDelivery(
           prior,
           expectedBodyHash: digestOf(write.expected),
         };
+        if (guard && !await guard.verify()) throw new BeforeDispatch();
         if (recheck) await recheck();
-        ensure(
-          approved(ledger, op, context).digest === preview.digest &&
-            canWrite({ ...op }, !prior) === true,
-        );
+        ensure(approved(ledger, op, context).digest === preview.digest);
+        if (
+          canWrite({ ...op }, !prior) !== true || (guard && !guard.current())
+        ) throw new BeforeDispatch();
         ensure(ledger.begin(intent));
-      } catch {
+      } catch (error) {
         if (ledger.get(key)) throw Error("Knowledge reconciliation required");
+        if (error instanceof BeforeDispatch) throw error;
         throw new NotSent("Knowledge withheld");
       }
       // Once recorded, even a transport throwing NotSent can mean the body

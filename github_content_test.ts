@@ -1,3 +1,6 @@
+import { opened } from "./demo.ts";
+import { KnowledgeLedger } from "./knowledge_delivery.ts";
+import { KnowledgeFixture } from "./testing/knowledge.ts";
 import { type OpeningDecision, reviewOpenings } from "./github_openings.ts";
 import { Queue, REPO } from "./queue.ts";
 import { startVerified } from "./github_scheduling.ts";
@@ -60,6 +63,45 @@ async function classify(q: Queue) {
   eq(q.openingProof(issue)?.record, 12);
 }
 const options = { request, signal, quotaAvailable: () => true };
+Deno.test("別案件の追記でも既掲載の自動受付が同秒編集されていれば、原文の再掲を保留する", async () => {
+  const q = new Queue(),
+    ledger = new KnowledgeLedger(":memory:"),
+    wiki = new KnowledgeFixture();
+  try {
+    await classify(q);
+    const knowledge = { ...wiki.options(), ledger };
+    const pending = () =>
+      q.outbox.pending().filter((o) => o.event === "knowledge");
+    eq(q.note(issue, "tabs", "verified", "doc/1", "actor", "summary"), true);
+    await wiki.review(pending()[0]);
+    await deliverServices(q, {
+      knowledge,
+      readOpening: () => Promise.resolve(approved),
+    }, signal);
+    eq(wiki.writes.length, 1);
+    q.receive(opened(89));
+    eq(q.note(89, "tabs", "approved", "doc/2", "actor", "summary"), true);
+    await wiki.review(pending()[0]);
+    await deliverServices(q, { knowledge }, signal);
+    eq(wiki.writes.length, 1);
+    eq(pending()[0].tries, 0);
+    let calls = 0;
+    await deliverServices(q, {
+      knowledge,
+      readOpening: (n) => {
+        eq(n, issue);
+        return Promise.resolve(++calls === 1 ? approved : changed);
+      },
+    }, signal);
+    eq(calls, 2);
+    eq(wiki.writes.length, 1);
+    eq(pending()[0].tries, 0);
+    eq(!!q.github.get(issue), true);
+  } finally {
+    ledger.close();
+    q.close();
+  }
+});
 Deno.test("自動受付の着手直前は独立した内容確認が必要。同秒編集・保留・担当変更や別の分類を拒否", async () => {
   for (
     const value of [
