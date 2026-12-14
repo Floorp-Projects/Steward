@@ -23,7 +23,14 @@ type Delivery = {
   exhausted: number;
 };
 
+type Usage = {
+  cpu: number;
+  memoryMiB: number;
+  diskMiB: number;
+  seconds: number;
+};
 export type Summary = {
+  resources: { issue: number; usage: Usage; limits: Usage } | null;
   pending: number;
   delivery: Delivery[];
   metrics: Metrics;
@@ -35,6 +42,26 @@ const units = [
   ["分", 60],
   ["秒", 1],
 ] as const;
+
+export function resourceRows(sample: Summary["resources"]) {
+  if (!sample) return [];
+  const { usage, limits } = sample;
+  return [
+    { label: "CPU", value: usage.cpu + " / " + limits.cpu + " コア" },
+    {
+      label: "メモリ",
+      value: usage.memoryMiB + " / " + limits.memoryMiB + " MiB",
+    },
+    {
+      label: "ディスク",
+      value: usage.diskMiB + " / " + limits.diskMiB + " MiB",
+    },
+    {
+      label: "実行時間",
+      value: duration(usage.seconds) + " / " + duration(limits.seconds),
+    },
+  ];
+}
 
 export function duration(seconds: number | null) {
   if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {

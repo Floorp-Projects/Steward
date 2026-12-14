@@ -149,6 +149,16 @@ h2 {
   color: #913d00;
   background: #fff5e7;
 }
+.resources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(190px,1fr));
+  gap: 16px;
+  font-size: 14px;
+}
+.resources dd {
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
 .activity {
   grid-column: 1/-1;
   display: grid;

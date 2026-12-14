@@ -1,5 +1,5 @@
 import { Queue } from "./queue.ts";
-import { MockGVisor, Worker } from "./worker.ts";
+import { defaults, key, MockGVisor, Worker } from "./worker.ts";
 import { control, google, parse, snapshot } from "./controls.ts";
 import { opened, sample } from "./demo.ts";
 
@@ -45,9 +45,16 @@ export function demoServer() {
         const command = parse(await req.text());
         if (!command || !control(q, worker, user, command)) return fail(403);
       } else if (req.method !== "GET") return fail(405);
-      return Response.json(snapshot(q, user), {
-        headers: { "Cache-Control": "no-store" },
-      });
+      return Response.json(
+        snapshot(q, user, {
+          generation: key(active),
+          usage: { cpu: 0.75, memoryMiB: 1080, diskMiB: 2140, seconds: 345 },
+          limits: defaults,
+        }),
+        {
+          headers: { "Cache-Control": "no-store" },
+        },
+      );
     }
     const path = url.pathname === "/" ? "/index.html" : url.pathname;
     if (path !== "/index.html" && !/^\/assets\/[\w-]+\.(css|js)$/.test(path)) {

@@ -1,7 +1,13 @@
 import { snapshot } from "./controls.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
-import { duration, flowSummary, serviceRows } from "./ui/summary.ts";
+import { defaults } from "./worker.ts";
+import {
+  duration,
+  flowSummary,
+  resourceRows,
+  serviceRows,
+} from "./ui/summary.ts";
 
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
@@ -63,6 +69,46 @@ Deno.test("管理 API の滞留と累積件数を読み、計測対象のない�
     eq(sample.queues[1].oldest, "1分");
     eq(sample.queues[1].unknownAge, 1);
     eq(sample.activity.map((x) => x.value).join(), "3回,2回,1回");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("現在の作業枠の資源だけを表示し、不明値をゼロに置き換えない", () => {
+  const q = new Queue(), user = { id: "viewer", grants: ["view"] } as const;
+  const sample = {
+    generation: "1/1",
+    limits: defaults,
+    usage: {
+      cpu: 0.5,
+      memoryMiB: 0,
+      diskMiB: 80,
+      seconds: 60,
+      extra: "private",
+    },
+  };
+  try {
+    q.receive(opened(1));
+    eq(snapshot(q, user, sample).resources, null);
+    const job = q.claim()!;
+    eq(snapshot(q, user).resources, null);
+    eq(snapshot(q, user, { ...sample, generation: "1/2" }).resources, null);
+    eq(
+      snapshot(q, user, { ...sample, usage: { ...sample.usage, cpu: NaN } })
+        .resources,
+      null,
+    );
+    const data = snapshot(q, user, sample);
+    eq(JSON.stringify(data).includes("private"), false);
+    eq(data.resources?.issue, 1);
+    eq(resourceRows(data.resources).length, 4);
+    eq(resourceRows(data.resources)[1].value, "0 / 4096 MiB");
+    eq(resourceRows(data.resources)[3].value, "1分 / 30分");
+    q.prepareStop(job, "stop", { stage: "blocked", reason: "pause" });
+    eq(snapshot(q, user, sample).jobs[0].stopping, true);
+    q.release(job, "stop", { stage: "blocked", reason: "pause" });
+    eq(snapshot(q, user, sample).resources, null);
+    eq(resourceRows(null).length, 0);
   } finally {
     q.close();
   }

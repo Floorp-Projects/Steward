@@ -1,6 +1,6 @@
 import type { Job, Queue } from "./queue.ts";
 import { metrics } from "./metrics.ts";
-import type { Worker } from "./worker.ts";
+import type { Limits, Worker } from "./worker.ts";
 type Action =
   | "pause"
   | "resume"
@@ -79,12 +79,35 @@ export function parse(text: string): Command | null {
       return null;
   }
 }
-export function snapshot(q: Queue, user: Principal) {
+type Sample = { generation: string; usage: Limits; limits: Limits };
+function measure(
+  active: { issue: number; attempt: number } | undefined,
+  sample?: Sample,
+) {
+  if (
+    !active || !sample ||
+    sample.generation !== active.issue + "/" + active.attempt
+  ) return null;
+  const select = ({ cpu, memoryMiB, diskMiB, seconds }: Limits) => ({
+    cpu,
+    memoryMiB,
+    diskMiB,
+    seconds,
+  });
+  const usage = select(sample.usage), limits = select(sample.limits);
+  if (
+    !Object.values(usage).every((n) => Number.isFinite(n) && n >= 0) ||
+    !Object.values(limits).every((n) => Number.isFinite(n) && n > 0)
+  ) return null;
+  return { issue: active.issue, usage, limits };
+}
+export function snapshot(q: Queue, user: Principal, sample?: Sample) {
   if (!user.grants.includes("view")) throw Error("Forbidden");
   const sessions = q.sessions();
   const jobs = q.list().filter((j) => j.hold !== "security").map((j) => ({
     issue: j.issue,
     stage: j.stage,
+    stopping: j.stage === "working" && !!q.stopPlan(j),
     priority: j.manual ?? j.priority,
     attempt: j.attempt,
     failures: j.failures,
@@ -104,6 +127,7 @@ export function snapshot(q: Queue, user: Principal) {
   const delivery = q.outbox.deliverySummary();
   return {
     mode: q.mode(),
+    resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
     metrics: metrics(q),
     pending: delivery.reduce((n, service) => n + service.pending, 0),

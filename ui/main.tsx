@@ -1,8 +1,8 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
-// deno-lint-ignore no-sloppy-imports -- UI tsconfig uses bundler resolution without .ts suffixes.
-import { flowSummary, serviceRows, type Summary } from "./summary";
+// deno-lint-ignore no-sloppy-imports -- Vite resolves the extension under the UI tsconfig.
+import * as summary from "./summary";
 import "./style.css";
 const labels: Record<string, string> = {
   running: "稼働中",
@@ -17,6 +17,12 @@ const labels: Record<string, string> = {
   closed: "完了",
   opened: "新規受付",
   claimed: "作業開始",
+  baseline: "再現条件と受入条件を記録",
+  proposal: "変更根拠を記録",
+  "check-rerun": "必須 CI を再実行",
+  reinvestigate: "再調査を依頼",
+  handoff: "人間への引き継ぎ",
+  stopping: "終了確認中",
   session: "セッション保存",
   priority: "優先度変更",
   spec: "仕様判断待ち",
@@ -47,7 +53,7 @@ const labels: Record<string, string> = {
   verify: "検証判定",
 };
 const name = (s: string) => labels[s] ?? s;
-type State = Summary & {
+type State = summary.Summary & {
   mode: string;
   limit: number;
   grants: string[];
@@ -59,12 +65,13 @@ type State = Summary & {
     hold: string | null;
     failures: number;
     roles: string[];
+    stopping: boolean;
   }[];
   history: { ts: string; issue: number; event: string }[];
   audit: { ts: string; action: string; allowed: boolean }[];
 };
-function Flow({ metrics }: Pick<Summary, "metrics">) {
-  const { queues, review, activity } = flowSummary(metrics);
+function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
+  const { queues, review, activity } = summary.flowSummary(metrics);
   return (
     <section className="flow">
       <div>
@@ -234,9 +241,7 @@ function App() {
                           : "orange"}
                       >
                         {name(
-                          j.stage === "working" && j.hold === "human-closed"
-                            ? "closing"
-                            : j.hold ?? j.stage,
+                          j.stopping ? "stopping" : j.hold ?? j.stage,
                         )}
                       </Badge>
                     </td>
@@ -263,6 +268,28 @@ function App() {
           </div>
         </section>
         <Flow metrics={data.metrics} />
+        <section>
+          <h2>
+            作業環境の使用量と上限{" "}
+            <small>
+              模擬値{data.resources && "・#" + data.resources.issue}
+            </small>
+          </h2>
+          {data.resources
+            ? (
+              <dl className="resources">
+                {summary.resourceRows(data.resources).map((
+                  { label, value },
+                ) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd>{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            )
+            : <p>現在の作業枠の計測値はありません。</p>}
+        </section>
         <div className="bottom">
           <section>
             <h2>
@@ -298,7 +325,7 @@ function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {serviceRows(data.delivery).map((s) => (
+                  {summary.serviceRows(data.delivery).map((s) => (
                     <tr key={s.name}>
                       <th scope="row">{s.name}</th>
                       <td>{s.pending}</td>
