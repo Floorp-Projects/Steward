@@ -1,0 +1,157 @@
+import type { DatabaseSync } from "node:sqlite";
+import {
+  DiscordDeliveryStore,
+  type DiscordTarget,
+} from "./discord_delivery_store.ts";
+import type { Queue } from "./queue.ts";
+
+export type Envelope = {
+  accountId: string;
+  guildId: string;
+  channelId: string;
+  messageId: string;
+  generation: number;
+};
+type Outcome = "accepted" | "status" | "denied" | "clarify" | "unconfirmed";
+
+// Share the Discord migration database, not a second copy of its ownership.
+// IDs only: no message text, URLs, file names or downloaded attachments.
+export class DiscordInbox {
+  readonly delivery: DiscordDeliveryStore;
+  constructor(private db: DatabaseSync) {
+    this.delivery = new DiscordDeliveryStore(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS discord_incoming(
+        message TEXT PRIMARY KEY, account TEXT NOT NULL,guild TEXT NOT NULL,
+        channel TEXT NOT NULL,generation INTEGER NOT NULL, issue INTEGER,
+        outcome TEXT NOT NULL,attachments TEXT
+      );
+      CREATE INDEX IF NOT EXISTS discord_questions ON discord_incoming(issue,generation)
+        WHERE outcome='clarify';
+    `);
+  }
+  matches(t: DiscordTarget) {
+    if (!this.delivery.matches(t, true)) return false;
+    // Before the first confirmed outbound operation the operator-supplied
+    // binding is authoritative. Once pinned, both directions must agree.
+    return !this.db.prepare(`SELECT 1 FROM discord_routes
+      WHERE account<>? OR (issue=? AND (guild<>? OR channel<>? OR thread<>?))
+         OR (thread=? AND issue<>?) LIMIT 1`).get(
+      t.accountId,
+      t.issue,
+      t.guildId,
+      t.channelId,
+      t.threadId,
+      t.threadId,
+      t.issue,
+    );
+  }
+  claim(n: Envelope, issue?: number) {
+    return !!this.db.prepare(`
+      INSERT OR IGNORE INTO discord_incoming(message,account,guild,channel,generation,issue,outcome)
+      VALUES(?,?,?,?,?,?,'checking')
+    `).run(
+      n.messageId,
+      n.accountId,
+      n.guildId,
+      n.channelId,
+      n.generation,
+      issue ?? null,
+    ).changes;
+  }
+  // Edits and deletions never create a command or undo an accepted operation.
+  withdraw(n: Envelope) {
+    this.db.prepare(
+      `INSERT INTO discord_incoming(message,account,guild,channel,generation,outcome)
+      VALUES(?,?,?,?,?,'withdrawn')
+      ON CONFLICT(message) DO UPDATE SET outcome='withdrawn',attachments=NULL
+      WHERE account=excluded.account AND guild=excluded.guild AND channel=excluded.channel
+        AND outcome IN ('checking','clarify','unconfirmed')
+    `,
+    ).run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation);
+  }
+  // A crash during verification or a command never permits automatic replay.
+  // This is an internal reconciliation result, never an instruction to retry.
+  outcome(n: Envelope): Outcome | "withdrawn" | "reviewed" | undefined {
+    const row = this.db.prepare(`SELECT outcome FROM discord_incoming
+      WHERE message=? AND account=? AND guild=? AND channel=? AND generation=?`)
+      .get(n.messageId, n.accountId, n.guildId, n.channelId, n.generation);
+    if (!row) return;
+    switch (row.outcome) {
+      case "accepted":
+      case "status":
+      case "clarify":
+      case "denied":
+      case "withdrawn":
+      case "reviewed":
+        return row.outcome;
+      default:
+        return "unconfirmed";
+    }
+  }
+  begin(n: Envelope) {
+    return !!this.db.prepare(`UPDATE discord_incoming SET outcome='applying'
+      WHERE message=? AND account=? AND guild=? AND channel=? AND generation=? AND outcome='checking'`)
+      .run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation)
+      .changes;
+  }
+  finish(n: Envelope, result: Outcome, attachments: string[] = []) {
+    return !!this.db.prepare(
+      `UPDATE discord_incoming SET outcome=?,attachments=?
+      WHERE message=? AND account=? AND guild=? AND channel=? AND generation=?
+      AND outcome IN ('checking','applying')`,
+    )
+      .run(
+        result,
+        result === "clarify" ? JSON.stringify(attachments) : null,
+        n.messageId,
+        n.accountId,
+        n.guildId,
+        n.channelId,
+        n.generation,
+      ).changes;
+  }
+  // Internal review queue. Re-read the current message before reviewing a
+  // candidate. These IDs alone never authorize an operation or a reply.
+  private visible(q: Queue, target: DiscordTarget) {
+    const job = q.get(target.issue);
+    return !!job && job.hold !== "security" && !q.github.get(target.issue) &&
+      this.matches(target);
+  }
+  candidates(q: Queue, target: DiscordTarget, limit = 50) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw Error("Invalid page");
+    }
+    if (!this.visible(q, target)) return [];
+    return this.db.prepare(`SELECT message,attachments FROM discord_incoming
+      WHERE issue=? AND generation=? AND account=? AND guild=? AND channel=?
+      AND outcome='clarify' ORDER BY length(message),message LIMIT ?`)
+      .all(
+        target.issue,
+        target.generation,
+        target.accountId,
+        target.guildId,
+        target.threadId,
+        limit,
+      )
+      .map((row) => ({
+        messageId: String(row.message),
+        attachments: JSON.parse(String(row.attachments)) as string[],
+      }));
+  }
+  completeCandidate(q: Queue, target: DiscordTarget, messageId: string) {
+    if (!this.visible(q, target)) return false;
+    return !!this.db.prepare(
+      `UPDATE discord_incoming SET outcome='reviewed',attachments=NULL
+      WHERE issue=? AND generation=? AND account=? AND guild=? AND channel=?
+        AND message=? AND outcome='clarify'`,
+    ).run(
+      target.issue,
+      target.generation,
+      target.accountId,
+      target.guildId,
+      target.threadId,
+      messageId,
+    ).changes;
+  }
+}

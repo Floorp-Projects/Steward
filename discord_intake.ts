@@ -1,0 +1,283 @@
+import { discord, parse } from "./controls.ts";
+import type { DiscordTarget } from "./discord_delivery_store.ts";
+import { DiscordInbox, type Envelope } from "./discord_inbox.ts";
+import { discordThread } from "./discord_thread.ts";
+import type { Queue } from "./queue.ts";
+import { readWebhookBody } from "./webhook_body.ts";
+import type { Worker } from "./worker.ts";
+
+export { DiscordInbox };
+// Supplied by the trusted live gateway, never parsed from message text or
+// replayed from history. generation and reviewedRevision belong to the local
+// operator binding and an explicitly reviewed case version, respectively.
+export type DiscordNotice = Envelope & {
+  source: "live" | "history";
+  event: "create" | "update" | "delete";
+  actorId?: string;
+  reviewedRevision?: number;
+};
+type EmergencyRoom = Pick<
+  Envelope,
+  "accountId" | "guildId" | "channelId" | "generation"
+>;
+export type DiscordInputs = {
+  request: (req: Request) => Promise<Response>;
+  directory: () => Parameters<typeof discordThread>[3];
+  target: (threadId: string) => DiscordTarget | null;
+  // Independently approved control room. Only emergency stop is available
+  // there; it does not require a functioning case-thread inventory.
+  emergency?: EmergencyRoom;
+  timeoutMs: number;
+};
+type Result = ReturnType<typeof discordThread> | {
+  kind: "clarify";
+  text: string;
+} | {
+  kind: "duplicate" | "withdrawn" | "unconfirmed";
+};
+const api = "https://discord.com/api/v10";
+const id = (value: unknown): value is string =>
+  typeof value === "string" &&
+  /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Discord intake unavailable");
+}
+function object(value: unknown) {
+  check(value && typeof value === "object" && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+
+async function get(path: string, input: DiscordInputs, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const req = new Request(api + path, {
+    signal,
+    headers: { accept: "application/json" },
+    redirect: "error",
+    cache: "no-store",
+    credentials: "omit",
+  });
+  const res = await input.request(req);
+  try {
+    check(
+      !signal.aborted && !res.redirected && (!res.url || res.url === req.url) &&
+        res.status === 200 && res.body &&
+        /^application\/json(?:;|$)/i.test(
+          res.headers.get("content-type") ?? "",
+        ),
+    );
+    // Local body reader only. The injected transport receives GETs exclusively.
+    const bytes = await readWebhookBody(
+      new Request(req.url, { method: "POST", signal, body: res.body }),
+      input.timeoutMs,
+    );
+    check(typeof bytes !== "number");
+    return object(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+    );
+  } finally {
+    if (!res.bodyUsed) void res.body?.cancel().catch(() => {});
+  }
+}
+function person(value: unknown, actor: string) {
+  const user = object(value);
+  check(
+    user.id === actor && (user.bot === undefined || user.bot === false) &&
+      (user.system === undefined || user.system === false),
+  );
+}
+function message(
+  row: Record<string, unknown>,
+  n: DiscordNotice,
+  actor: string,
+) {
+  person(row.author, actor);
+  check(
+    row.id === n.messageId && row.channel_id === n.channelId &&
+      (row.guild_id === undefined || row.guild_id === n.guildId) &&
+      (row.type === 0 || row.type === 19) && row.edited_timestamp === null &&
+      row.webhook_id == null && typeof row.content === "string" &&
+      Array.isArray(row.attachments),
+  );
+  const attachments = row.attachments.map((a) => {
+    const ref = object(a).id;
+    check(id(ref));
+    return ref;
+  });
+  check(new Set(attachments).size === attachments.length);
+  return { text: row.content, attachments };
+}
+function sameRoute(a: DiscordTarget, b: DiscordTarget | null) {
+  return !!b && a.issue === b.issue && a.account === b.account &&
+    a.channel === b.channel && a.thread === b.thread &&
+    a.accountId === b.accountId &&
+    a.guildId === b.guildId && a.channelId === b.channelId &&
+    a.threadId === b.threadId &&
+    a.generation === b.generation;
+}
+
+async function read(
+  n: DiscordNotice,
+  actor: string,
+  input: DiscordInputs,
+  target: DiscordTarget | null,
+  signal: AbortSignal,
+) {
+  const channel = "/channels/" + n.channelId;
+  const path = channel + "/messages/" + n.messageId;
+  const [bot, first] = await Promise.all([
+    get("/users/@me", input, signal),
+    get(path, input, signal),
+  ]);
+  check(bot.id === n.accountId && bot.bot === true);
+  const original = message(first, n, actor);
+  // Re-read alongside the current role and channel, after the initial message.
+  const [room, member, latest] = await Promise.all([
+    get(channel, input, signal),
+    get("/guilds/" + n.guildId + "/members/" + actor, input, signal),
+    get(path, input, signal),
+  ]);
+  check(room.id === n.channelId && room.guild_id === n.guildId);
+  if (target) {
+    const metadata = object(room.thread_metadata);
+    check(
+      room.parent_id === target.channelId &&
+        typeof room.type === "number" && [10, 11, 12].includes(room.type) &&
+        metadata.archived === false && metadata.locked === false,
+    );
+  } else check(room.type === 0);
+  person(member.user, actor);
+  check(
+    Array.isArray(member.roles) && member.roles.every(id) &&
+      new Set(member.roles).size === member.roles.length &&
+      member.pending !== true,
+  );
+  const current = message(latest, n, actor);
+  check(
+    current.text === original.text &&
+      JSON.stringify(current.attachments) ===
+        JSON.stringify(original.attachments),
+  );
+  return { ...current, roles: member.roles };
+}
+
+export async function receiveDiscord(
+  q: Queue,
+  worker: Worker,
+  inbox: DiscordInbox,
+  options: DiscordInputs,
+  notice: DiscordNotice,
+  signal: AbortSignal,
+): Promise<Result> {
+  try {
+    return await handle(q, worker, inbox, options, notice, signal);
+  } catch {
+    return { kind: "unconfirmed" };
+  }
+}
+async function handle(
+  q: Queue,
+  worker: Worker,
+  inbox: DiscordInbox,
+  options: DiscordInputs,
+  notice: DiscordNotice,
+  signal: AbortSignal,
+): Promise<Result> {
+  const n = { ...notice };
+  const denied = { kind: "denied" } as const;
+  const unavailable = { kind: "unconfirmed" } as const;
+  if (
+    n.source !== "live" ||
+    ![n.messageId, n.accountId, n.guildId, n.channelId].every(id) ||
+    !Number.isSafeInteger(n.generation) || n.generation < 0 || signal.aborted
+  ) return denied;
+  const emergency = () =>
+    options.emergency?.accountId === n.accountId &&
+    options.emergency.guildId === n.guildId &&
+    options.emergency.channelId === n.channelId &&
+    options.emergency.generation === n.generation;
+  const target = emergency()
+    ? null
+    : structuredClone(options.target(n.channelId));
+  const route = () =>
+    target
+      ? target.accountId === n.accountId && target.guildId === n.guildId &&
+        target.threadId === n.channelId && target.generation === n.generation &&
+        id(target.channelId) && Number.isSafeInteger(target.issue) &&
+        target.issue > 0 &&
+        sameRoute(target, options.target(n.channelId)) && inbox.matches(target)
+      : emergency();
+  if (!route()) return denied;
+  if (n.event === "update" || n.event === "delete") {
+    inbox.withdraw(n);
+    return { kind: "withdrawn" };
+  }
+  const actor = n.actorId;
+  if (
+    n.event !== "create" || !id(actor) || actor === n.accountId ||
+    !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 ||
+    options.timeoutMs > 2147483647
+  ) return denied;
+  const revision = target ? q.revision(target.issue) : undefined,
+    mode = q.modeRevision();
+  if (!inbox.claim(n, target?.issue)) return { kind: "duplicate" };
+  const deadline = new AbortController();
+  const combined = AbortSignal.any([signal, deadline.signal]);
+  const interrupted = Promise.withResolvers<null>();
+  const stop = () => interrupted.resolve(null);
+  combined.addEventListener("abort", stop, { once: true });
+  const timer = setTimeout(() => deadline.abort(), options.timeoutMs);
+  try {
+    const verified = await Promise.race([
+      read(n, actor, options, target, combined),
+      interrupted.promise,
+    ]);
+    check(verified && !combined.aborted && route());
+    const { roles, text, attachments } = verified;
+    const directory = options.directory();
+    const user = discord(actor, roles, directory.users, directory.groups);
+    const command = attachments.length ? null : parse(text);
+    if (
+      !user || (!target && command?.action !== "emergency") ||
+      (attachments.length && !user.grants.includes("view"))
+    ) {
+      inbox.finish(n, "denied");
+      return denied;
+    }
+    check(!combined.aborted && route() && inbox.begin(n));
+    const result = discordThread(q, worker, inbox.delivery.threads, directory, {
+      source: "live",
+      messageId: n.messageId,
+      id: actor,
+      roles,
+      // A command in a caption is never permission to act on an attachment.
+      text: attachments.length ? "" : text,
+      observedRevision: command?.action === "priority" ? revision : mode,
+      context: target
+        ? {
+          account: target.account,
+          issue: target.issue,
+          channel: target.channel,
+          thread: target.thread,
+          generation: target.generation,
+          revision: n.reviewedRevision,
+        }
+        : undefined,
+    });
+    if (!inbox.finish(n, result.kind, attachments)) return unavailable;
+    if (result.kind === "clarify" && attachments.length) {
+      return {
+        kind: "clarify",
+        text:
+          "添付を含む依頼です。どの内容を調査するか教えてください。操作は実行していません。",
+      };
+    }
+    return result;
+  } catch {
+    inbox.finish(n, "unconfirmed");
+    return unavailable;
+  } finally {
+    clearTimeout(timer);
+    combined.removeEventListener("abort", stop);
+    deadline.abort();
+  }
+}

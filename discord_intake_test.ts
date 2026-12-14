@@ -1,0 +1,441 @@
+import { DatabaseSync } from "node:sqlite";
+import { opened, sample } from "./demo.ts";
+import {
+  DiscordInbox,
+  type DiscordInputs,
+  type DiscordNotice,
+  receiveDiscord,
+} from "./discord_intake.ts";
+import fixture from "./legacy.synthetic.json" with { type: "json" };
+import { Queue } from "./queue.ts";
+import { target } from "./testing/services.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+
+const grants = [
+  "view",
+  "pause",
+  "resume",
+  "priority",
+  "handoff",
+  "reinvestigate",
+  "emergency",
+] as const;
+const { issue } = target;
+const initial: DiscordNotice = {
+  source: "live",
+  event: "create",
+  messageId: "100",
+  actorId: "55",
+  accountId: target.accountId,
+  guildId: target.guildId,
+  channelId: target.threadId,
+  generation: target.generation,
+};
+const room = {
+  accountId: target.accountId,
+  guildId: target.guildId,
+  channelId: "77",
+  generation: 1,
+};
+const priority = "優先度 #" + issue + " 1";
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Discord intake contract mismatch");
+}
+function setup(path = ":memory:") {
+  const db = new DatabaseSync(path), inbox = new DiscordInbox(db);
+  const q = new Queue(path),
+    host = new MockGVisor(),
+    worker = new Worker(q, host);
+  if (!inbox.delivery.threads.get(issue)) {
+    check(inbox.delivery.threads.import(fixture.legacy, fixture.candidate).ok);
+    check(inbox.delivery.threads.switchOwner(issue, "legacy", 0));
+    check(q.receive(opened(issue)));
+  }
+  let serial = 100;
+  const user = { id: "55", bot: false };
+  const directory = {
+    users: new Map([[user.id, grants]]),
+    groups: new Map([["66", grants]]),
+  };
+  const fake = {
+    channel: {
+      id: target.threadId,
+      parent_id: target.channelId,
+      guild_id: target.guildId,
+      type: 11,
+      thread_metadata: { archived: false, locked: false },
+    },
+    member: { user, roles: ["66"] },
+    bot: { id: target.accountId, bot: true },
+    message: {
+      author: user,
+      type: 0,
+      edited_timestamp: null,
+      attachments: [],
+    } as Record<string, unknown>,
+    text: "",
+    calls: 0,
+    reads: 0,
+    beforeMember: () => {},
+    beforeLatest: () => {},
+  };
+  const options: DiscordInputs = {
+    timeoutMs: 3000,
+    target: () => target,
+    emergency: room,
+    directory: () => directory,
+    request(req) {
+      check(
+        req.method === "GET" && req.credentials === "omit" &&
+          req.redirect === "error" && !req.headers.has("authorization"),
+      );
+      const url = new URL(req.url);
+      check(
+        url.origin === "https://discord.com" &&
+          url.pathname.startsWith("/api/v10/"),
+      );
+      fake.calls++;
+      const p = url.pathname.slice(8);
+      if (p === "/users/@me") return Promise.resolve(Response.json(fake.bot));
+      if (p === "/guilds/22/members/55") {
+        fake.beforeMember();
+        return Promise.resolve(Response.json(fake.member));
+      }
+      if (p === "/channels/44") {
+        return Promise.resolve(Response.json(fake.channel));
+      }
+      if (p === "/channels/77") {
+        return Promise.resolve(
+          Response.json({ id: "77", guild_id: "22", type: 0 }),
+        );
+      }
+      const parts = /^\/channels\/(44|77)\/messages\/(\d+)$/.exec(p);
+      check(parts);
+      if (++fake.reads === 2) fake.beforeLatest();
+      return Promise.resolve(
+        Response.json({
+          id: parts[2],
+          channel_id: parts[1],
+          content: fake.text,
+          ...fake.message,
+        }),
+      );
+    },
+  };
+  const send = (
+    text: string,
+    change: Partial<DiscordNotice> = {},
+    signal = new AbortController().signal,
+  ) => {
+    fake.text = text;
+    fake.reads = 0;
+    return receiveDiscord(q, worker, inbox, options, {
+      ...initial,
+      messageId: String(++serial),
+      ...change,
+    }, signal);
+  };
+  return {
+    db,
+    q,
+    host,
+    worker,
+    inbox,
+    options,
+    send,
+    directory,
+    fake,
+    close: () => {
+      q.close();
+      db.close();
+    },
+  };
+}
+async function scenario(fn: (s: ReturnType<typeof setup>) => Promise<void>) {
+  const s = setup();
+  try {
+    await fn(s);
+  } finally {
+    s.close();
+  }
+}
+
+Deno.test("Discord の新着だけを読み直して状況・優先度・運転を共通権限で処理する", () =>
+  scenario(async ({ send, q, worker, host, fake }) => {
+    check(
+      (await send("/pause", { source: "history" })).kind === "denied" &&
+        fake.calls === 0,
+    );
+    const status = await send("この件の状況は？");
+    check(status.kind === "status" && status.text.includes("添付 2 件"));
+    check(
+      (await send(priority)).kind === "accepted" && q.get(issue)?.manual === 1,
+    );
+    check(
+      (await send("一時停止して")).kind === "accepted" && q.mode() === "paused",
+    );
+    check(
+      (await send("/resume")).kind === "accepted" && q.mode() === "running",
+    );
+    check(
+      (await send("人間に引き継いで", { reviewedRevision: status.revision }))
+        .kind === "denied",
+    );
+    check(worker.start()?.issue === issue);
+    host.confirm = false;
+    check(
+      (await send("人間に引き継いで", { reviewedRevision: q.revision(issue) }))
+        .kind === "accepted",
+    );
+    check(q.get(issue)?.stage === "working" && !q.claimCandidate());
+    host.confirm = true;
+    check(worker.recover() && q.get(issue)?.hold === "handoff");
+    check(
+      q.audits().some((a) =>
+        a.actor === "discord/55" && a.action === "handoff" && a.allowed === 1
+      ),
+    );
+  }));
+
+Deno.test("再調査は確認済みの案件版を要求し、添付の有無で操作と確認を区別する", () =>
+  scenario(async ({ q, send, inbox, fake, db }) => {
+    const job = q.claim()!;
+    q.release(job, "checkpoint", { stage: "qa", sha: sample.sha });
+    q.expect(issue, sample.sha, sample.run);
+    const cmd = "この件を再調査して";
+    check((await send(cmd)).kind === "clarify");
+    check(
+      (await send("もう少し調べて", { messageId: "202" })).kind === "clarify",
+    );
+    fake.message.attachments = [{ id: "888", filename: "synthetic-report" }, {
+      id: "889",
+    }];
+    check((await send("/emergency", { messageId: "203" })).kind === "clarify");
+    check(
+      (await send(cmd, {
+        messageId: "204",
+        reviewedRevision: q.revision(issue),
+      })).kind === "clarify",
+    );
+    const rows = inbox.candidates(q, target);
+    check(rows.length === 4 && rows[2].attachments.join() === "888,889");
+    check(q.mode() === "running" && q.get(issue)?.stage === "qa");
+    const data = JSON.stringify(
+      db.prepare("SELECT * FROM discord_incoming").all(),
+    );
+    check(
+      !data.includes("synthetic-report") && !data.includes(cmd) &&
+        !data.includes("もう少し"),
+    );
+    check(
+      inbox.completeCandidate(q, target, "203") &&
+        !inbox.completeCandidate(q, target, "203"),
+    );
+    check(
+      (await send("", { messageId: "202", event: "delete" })).kind ===
+        "withdrawn",
+    );
+    check(inbox.candidates(q, target).length === 2);
+    fake.message.attachments = [];
+    check(
+      (await send(cmd, { reviewedRevision: q.revision(issue) })).kind ===
+          "accepted" && q.get(issue)?.stage === "queued",
+    );
+    check(
+      q.github.observe({
+        issue,
+        action: "edited",
+        delivery: "edit",
+        state: "open",
+        assigned: false,
+        updatedAt: "2026-12-01T08:00:01Z",
+      }),
+    );
+    check(
+      !inbox.candidates(q, target).length &&
+        !inbox.completeCandidate(q, target, "204"),
+    );
+    q.github.confirm(issue, 1, "security");
+    check(
+      !inbox.candidates(q, target).length &&
+        (await send("/status")).kind === "denied",
+    );
+  }));
+
+Deno.test("スレッド台帳が応答しなくても専用窓口の緊急停止を実行し、AIを待たず世代を終了する", () =>
+  scenario(async ({ q, worker, host, options, send }) => {
+    options.target = () => {
+      throw Error("inventory unavailable");
+    };
+    check(worker.start()?.issue === issue);
+    host.confirm = false;
+    check((await send("/pause", room)).kind === "denied");
+    check((await send("/emergency", room)).kind === "accepted");
+    check(q.mode() === "emergency" && q.get(issue)?.stage === "working");
+    host.confirm = true;
+    check(worker.recover());
+    check(q.get(issue)?.hold === "interrupted");
+  }));
+
+Deno.test("本人・ロール・Bot・スレッド・添付・再読取のどれかが不確定なら操作しない", async () => {
+  const edits: ((s: ReturnType<typeof setup>) => void)[] = [
+    (s) => s.directory.users.clear(),
+    (s) => s.fake.beforeMember = () => s.directory.groups.clear(),
+    (s) => s.fake.member.roles = [],
+    (s) => s.fake.member.user = { id: "99", bot: false },
+    (s) => s.fake.message.author = { id: "99" },
+    (s) => s.fake.message.webhook_id = "333",
+    (s) => s.fake.message.attachments = [{ id: "999" }, { id: "999" }],
+    (s) => s.fake.bot.id = "15",
+    (s) => s.fake.channel.guild_id = "99",
+    (s) => s.fake.channel.parent_id = "99",
+    (s) => s.fake.channel.thread_metadata.archived = true,
+    (s) => s.fake.channel.thread_metadata.locked = true,
+    (s) =>
+      s.fake.beforeLatest = () => {
+        s.fake.message.edited_timestamp = "2026-12-01T08:00:00Z";
+      },
+    (s) =>
+      s.fake.beforeLatest = () => {
+        s.fake.text = "/resume";
+      },
+    (s) =>
+      s.fake.beforeLatest = () => {
+        s.options.target = () => null;
+      },
+    (s) =>
+      s.fake.beforeMember = () => {
+        s.inbox.delivery.threads.switchOwner(issue, "steward", 1);
+      },
+    (s) =>
+      s.options.request = () =>
+        Promise.resolve(new Response(null, { status: 404 })),
+  ];
+  for (const edit of edits) {
+    await scenario(async (s) => {
+      edit(s);
+      check((await s.send("/pause")).kind !== "accepted");
+      check(s.q.mode() === "running");
+    });
+  }
+});
+
+Deno.test("受信時の版を越えて古い再開や優先度を反映せず、処理中の更新と削除も撤回", async () => {
+  await scenario(async ({ q, send, fake }) => {
+    q.requestMode("paused");
+    fake.beforeMember = () => {
+      q.requestMode("emergency");
+    };
+    check(
+      (await send("/resume")).kind === "denied" && q.mode() === "emergency",
+    );
+    q.requestMode("running");
+    fake.beforeMember = () => {
+      q.rank(issue, 4, "operator", "human");
+    };
+    check(
+      (await send(priority)).kind === "denied" && q.get(issue)?.manual === 4,
+    );
+  });
+  for (const event of ["update", "delete"] as const) {
+    await scenario(async ({ q, send, fake, inbox }) => {
+      fake.beforeLatest = () =>
+        inbox.withdraw({ ...initial, messageId: "201" });
+      check((await send("/pause", { messageId: "201" })).kind !== "accepted");
+      check((await send("", { messageId: "202", event })).kind === "withdrawn");
+      check((await send("/pause", { messageId: "202" })).kind === "duplicate");
+      check(q.mode() === "running");
+    });
+  }
+});
+
+Deno.test("受信の期限・中止後は遅い応答を適用せず、次の明示操作を受け付ける", async () => {
+  for (const timeout of [true, false]) {
+    await scenario(async ({ q, send, options }) => {
+      const prior = options.request;
+      const controller = new AbortController();
+      options.timeoutMs = timeout ? 25 : 2000;
+      options.request = () => {
+        if (!timeout) controller.abort();
+        return new Promise(() => {});
+      };
+      check(
+        (await send("/pause", { messageId: "333" }, controller.signal)).kind ===
+          "unconfirmed",
+      );
+      options.request = prior;
+      options.timeoutMs = 3000;
+      check((await send("/pause", { messageId: "333" })).kind === "duplicate");
+      check(
+        q.mode() === "running" &&
+          (await send("/pause", { messageId: "334" })).kind === "accepted",
+      );
+    });
+  }
+});
+
+Deno.test("同じ新着の同時受信・再起動・担当切替後も一度だけ処理し、履歴を再実行しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  let s = setup(file);
+  try {
+    const other = setup(file);
+    try {
+      const attempts = await Promise.all([
+        s.send("/pause"),
+        other.send("/pause"),
+      ]);
+      check(attempts.map((r) => r.kind).sort().join() === "accepted,duplicate");
+      check(other.q.mode() === "paused");
+    } finally {
+      other.close();
+    }
+    s.close();
+    s = setup(file);
+    check((await s.send("/pause")).kind === "duplicate" && s.fake.calls === 0);
+    check(s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+    check(s.inbox.delivery.threads.switchOwner(issue, "legacy", 2));
+    check((await s.send("/resume")).kind === "denied");
+    s.options.target = () => ({ ...target, generation: 3 });
+    check(
+      (await s.send("/pause", { generation: 3, messageId: "101" })).kind ===
+        "duplicate",
+    );
+    check((await s.send("/resume", { generation: 3 })).kind === "accepted");
+    check(
+      s.q.audits().filter((a) => a.action === "pause" && a.allowed === 1)
+        .length === 1,
+    );
+  } finally {
+    s.close();
+    Deno.removeSync(file);
+  }
+});
+
+Deno.test("照合や実行の途中で停止しても未確認の指示を再起動後に再生せず、結果と宛先を区別する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let s = setup(path);
+  try {
+    const first = { ...initial, messageId: "401" },
+      second = { ...initial, messageId: "402" },
+      third = { ...initial, messageId: "403" };
+    check(s.inbox.claim(first, issue));
+    check(s.inbox.claim(second, issue) && s.inbox.begin(second));
+    check((await s.send("/status", third)).kind === "status");
+    s.close();
+    s = setup(path);
+    for (const n of [first, second]) {
+      check((await s.send("/pause", n)).kind === "duplicate");
+      check(s.inbox.outcome(n) === "unconfirmed");
+    }
+    check(
+      s.inbox.outcome(third) === "status" &&
+        s.inbox.outcome({ ...third, channelId: "99" }) === undefined,
+    );
+    check(!s.fake.calls && s.q.mode() === "running");
+  } finally {
+    s.close();
+    Deno.removeSync(path);
+  }
+});

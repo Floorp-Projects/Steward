@@ -3,13 +3,15 @@ import type { LegacyStore } from "./legacy_store.ts";
 import type { Queue, Stage } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 
-// The simulated adapter supplies verified metadata separately from message text.
+// Trusted adapters supply verified metadata separately from message text.
 export type DiscordMessage = {
   source: "live" | "history";
   messageId: string;
   id: string;
   roles: string[];
   text: string;
+  // Queue issue revision for priority, or operating mode revision for pause/resume.
+  observedRevision?: number;
   context?: {
     account: string;
     issue: number;
@@ -100,7 +102,16 @@ export function discordThread(
     } as const;
   }
   if ("issue" in command && command.issue !== c.issue) return denied;
-  if (!control(q, worker, user, command, message.messageId)) return denied;
+  if (
+    !control(
+      q,
+      worker,
+      user,
+      command,
+      message.messageId,
+      message.observedRevision,
+    )
+  ) return denied;
   if (command.action !== "view") return accepted;
   const requests = thread.requests.filter((r) => r.state === "pending").length;
   const replies = thread.replies.filter((r) => r.state === "pending").length;
