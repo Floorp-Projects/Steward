@@ -238,6 +238,7 @@ Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片
     const pins = [[22, 2], [31, 3], [49, 1]];
     const seen = new Set<number>();
     source.runs = githubWorkflowRuns(
+      q,
       (req) => {
         const i = bindings.findIndex((b) =>
           req.url ===

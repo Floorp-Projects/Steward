@@ -5,7 +5,7 @@ import {
   type Selector,
 } from "./formal_sources.ts";
 import { githubJson, type GitHubTransport } from "./github_http.ts";
-import { REPO } from "./queue.ts";
+import { type Queue, REPO } from "./queue.ts";
 
 // Approved outside the candidate PR. Actions does not attest to the policy
 // revision, case semantics or enforce mode. Retain that independent history.
@@ -21,16 +21,18 @@ function record(value: unknown): value is Record<string, unknown> {
 function positive(value: number) {
   return Number.isSafeInteger(value) && value > 0;
 }
-function agrees(
+function observed(
   run: unknown,
   p: WorkflowBinding,
-  history: Map<number, Execution>,
+  attempts: Map<number, number>,
 ) {
-  if (!record(run) || typeof run.id !== "number") return false;
-  const expected = history.get(run.id);
   if (
-    !expected || run.workflow_id !== p.workflowId ||
-    run.run_attempt !== expected.attempt ||
+    !record(run) || typeof run.id !== "number" || !positive(run.id) ||
+    attempts.has(run.id) ||
+    typeof run.run_attempt !== "number" || !positive(run.run_attempt)
+  ) return false;
+  if (
+    run.workflow_id !== p.workflowId ||
     run.event !== "pull_request" || run.head_sha !== p.sha ||
     !record(run.repository) || run.repository.id !== p.repositoryId ||
     run.repository.full_name !== REPO ||
@@ -46,7 +48,13 @@ function agrees(
     !record(pr.base) || !record(pr.base.repo) ||
     pr.base.repo.id !== p.repositoryId
   ) return false;
-  history.delete(run.id);
+  attempts.set(run.id, run.run_attempt);
+  return true;
+}
+function agrees(run: unknown, history: Map<number, Execution>) {
+  if (!record(run) || typeof run.id !== "number") return false;
+  const expected = history.get(run.id);
+  if (!expected || run.run_attempt !== expected.attempt) return false;
   if (run.status === "completed") {
     if (run.conclusion === "success") return expected.status === "passed";
     return (run.conclusion === "failure" || run.conclusion === "timed_out") &&
@@ -61,6 +69,7 @@ function agrees(
 // One complete bounded page per workflow and head. No success filter, no
 // following Link URLs and no fallback to the last passing attempt.
 export function githubWorkflowRuns(
+  q: Queue,
   request: GitHubTransport,
   bindings: readonly WorkflowBinding[],
   approved: SchedulingInputs["runs"],
@@ -98,6 +107,10 @@ export function githubWorkflowRuns(
         if (!prev || run.attempt > prev.attempt) latest.set(run.runId, run);
       }
       if (latest.size > 100) return incomplete();
+      const approvedCurrent = q.observeWorkflowAttempts(
+        p,
+        new Map(Array.from(latest, ([id, r]) => [id, r.attempt])),
+      );
       const response = await githubJson(
         (req) => {
           signal.throwIfAborted();
@@ -108,13 +121,18 @@ export function githubWorkflowRuns(
         "/actions/workflows/" + p.workflowId + "/runs?head_sha=" + p.sha +
           "&event=pull_request&per_page=100",
       );
+      const observedAttempts = new Map<number, number>();
       if (
         signal.aborted || !record(response) ||
-        response.total_count !== latest.size ||
         !Array.isArray(response.workflow_runs) ||
-        response.workflow_runs.length !== latest.size ||
-        !response.workflow_runs.every((run) => agrees(run, p, latest)) ||
-        latest.size !== 0
+        response.workflow_runs.length > 100 ||
+        response.workflow_runs.length !== response.total_count ||
+        !response.workflow_runs.every((run) =>
+          observed(run, p, observedAttempts)
+        ) ||
+        !q.observeWorkflowAttempts(p, observedAttempts) ||
+        !approvedCurrent || observedAttempts.size !== latest.size ||
+        !response.workflow_runs.every((run) => agrees(run, latest))
       ) return incomplete();
       return history;
     } catch {

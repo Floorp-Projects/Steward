@@ -180,6 +180,11 @@ export class Queue {
       attempt INTEGER NOT NULL DEFAULT 0, sha TEXT, expected TEXT, checkpoint TEXT, reason TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS one_worker ON jobs(stage) WHERE stage='working';
+    CREATE TABLE IF NOT EXISTS workflow_attempts(
+      repository INTEGER, workflow INTEGER, pr INTEGER, sha TEXT, run INTEGER,
+      attempt INTEGER NOT NULL CHECK(attempt>0),
+      PRIMARY KEY(repository,workflow,pr,sha,run)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS history(
       id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL,
       ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -2159,6 +2164,31 @@ export class Queue {
       "SELECT plan FROM plans WHERE issue=? AND run=?",
     ).get(issue, run);
     return row ? JSON.parse(String(row.plan)) : undefined;
+  }
+  // Keep positive rerun evidence even when the two independent reads disagree.
+  // No approval or execution status can be inferred from these counters.
+  observeWorkflowAttempts(
+    target: {
+      repositoryId: number;
+      workflowId: number;
+      pr: number;
+      sha: string;
+    },
+    attempts: ReadonlyMap<number, number>,
+  ) {
+    const key = [target.repositoryId, target.workflowId, target.pr, target.sha];
+    return this.tx(() => {
+      const save = this.db.prepare(
+        `INSERT INTO workflow_attempts VALUES(?,?,?,?,?,?)
+        ON CONFLICT(repository,workflow,pr,sha,run) DO UPDATE SET attempt=excluded.attempt
+        WHERE excluded.attempt>workflow_attempts.attempt`,
+      );
+      for (const [id, attempt] of attempts) save.run(...key, id, attempt);
+      const rows = this.db.prepare(`SELECT run,attempt FROM workflow_attempts
+        WHERE repository=? AND workflow=? AND pr=? AND sha=?`).all(...key);
+      return rows.length === attempts.size &&
+        rows.every((r) => attempts.get(Number(r.run)) === r.attempt);
+    });
   }
   // A trusted QA scheduling event can precede its current CI snapshot. Remember
   // the newest observation separately: an incomplete plan must never be usable
