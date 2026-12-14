@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
+import { inventory } from "./legacy_migration.ts";
 import { timestamp } from "./github_intake.ts";
 import { decodeCreation, matchesCreation } from "./discord_creation.ts";
 import { readDecision, storedReceipt } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
-import { type Copy, inspectPair } from "./snapshot.ts";
+import { type Copy, inspectPair, snapshotDigest } from "./snapshot.ts";
 import { readHandoff } from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
@@ -108,7 +110,11 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
   };
 }
 
-function creationSummary(q: DatabaseSync, d: DatabaseSync) {
+function creationSummary(
+  q: DatabaseSync,
+  d: DatabaseSync,
+  created: Set<number>,
+) {
   const count = { pending: 0, confirmed: 0 };
   if (
     !d.prepare(
@@ -150,6 +156,7 @@ function creationSummary(q: DatabaseSync, d: DatabaseSync) {
       if (!matchesCreation(d, p, row.thread)) {
         throw Error("Conflicting Discord receipt");
       }
+      created.add(p.issue);
       count.confirmed++;
     }
   }
@@ -166,9 +173,42 @@ function creationSummary(q: DatabaseSync, d: DatabaseSync) {
   return count;
 }
 
-// Read detached databases only. A consistent pair may still omit newer
-// traffic, or a whole thread absent from both inventories.
-async function compare(q: DatabaseSync, d: DatabaseSync) {
+// Compare immutable import rows, before overlaying ownership or progress.
+// Exclude only creations whose opening and receipt have both been checked.
+function verifyInventory(d: DatabaseSync, created: Set<number>, source: Copy) {
+  if (snapshotDigest(source.path) !== source.digest) {
+    throw Error("Inventory changed");
+  }
+  const bytes = Deno.readFileSync(source.path);
+  if (
+    "sha256:" + createHash("sha256").update(bytes).digest("hex") !==
+      source.digest
+  ) throw Error("Unexpected inventory");
+  const original = inventory(
+    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+    "legacy",
+  );
+  if (!original.ok) throw Error("Invalid inventory");
+  const total = original.threads.size;
+  for (
+    const row of d.prepare("SELECT issue,account,original FROM handoffs")
+      .iterate()
+  ) {
+    const issue = Number(row.issue);
+    if (created.has(issue)) continue;
+    if (
+      row.account !== original.account ||
+      row.original !== JSON.stringify(original.threads.get(issue)) ||
+      !original.threads.delete(issue)
+    ) throw Error("Unexpected imported thread");
+  }
+  if (original.threads.size) throw Error("Missing imported thread");
+  return total;
+}
+
+async function compare(q: DatabaseSync, d: DatabaseSync, source?: Copy) {
+  const created = new Set<number>();
+  const creations = creationSummary(q, d, created);
   // Separate post-import acknowledgements from old progress whose
   // original owner is unknown. Neither count confirms a Discord post.
   const progress = d.prepare(`SELECT count(generation) AS recorded,
@@ -179,7 +219,8 @@ async function compare(q: DatabaseSync, d: DatabaseSync) {
     inheritedBaseline: Number(progress.baseline),
     releaseAllowed: false as const,
     inbox: inboxSummary(q, d),
-    creations: creationSummary(q, d),
+    creations,
+    verifiedLegacyThreads: source ? verifyInventory(d, created, source) : null,
     threads: 0,
     steward: 0,
     reports: 0,
@@ -295,13 +336,25 @@ async function compare(q: DatabaseSync, d: DatabaseSync) {
     ? result
     : null;
 }
-export function inspectDiscord(queue: Copy, delivery: Copy) {
-  return inspectPair(queue, delivery, compare);
+export function inspectDiscord(queue: Copy, delivery: Copy, source?: Copy) {
+  return inspectPair(queue, delivery, async (q, d) => {
+    const result = await compare(q, d, source);
+    return source && snapshotDigest(source.path) !== source.digest
+      ? null
+      : result;
+  });
 }
 if (import.meta.main) {
-  const [path, digest, delivery, hash] = Deno.args;
-  const summary = Deno.args.length === 4
-    ? await inspectDiscord({ path, digest }, { path: delivery, digest: hash })
+  const [path, digest, delivery, hash, inventoryPath, inventoryHash] =
+    Deno.args;
+  const summary = [4, 6].includes(Deno.args.length)
+    ? await inspectDiscord(
+      { path, digest },
+      { path: delivery, digest: hash },
+      Deno.args.length === 6
+        ? { path: inventoryPath, digest: inventoryHash }
+        : undefined,
+    )
     : null;
   if (summary) console.log(JSON.stringify(summary));
   else {

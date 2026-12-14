@@ -9,7 +9,16 @@ function check(value: unknown): asserts value {
   if (!value) throw Error("Unverified Discord recovery");
 }
 
-for (const variant of ["shared", "split", "missing", "trigger", "digest"]) {
+for (
+  const variant of [
+    "shared",
+    "split",
+    "missing",
+    "trigger",
+    "digest",
+    "inventory",
+  ]
+) {
   Deno.test(
     "隔離コピーで確定した指示の結果だけを反映し入力と監査を保持 " + variant,
     async () => {
@@ -56,14 +65,30 @@ for (const variant of ["shared", "split", "missing", "trigger", "digest"]) {
         const before = snapshotDigest(queue),
           original = snapshotDigest(delivery);
         const count = () => Array.from(Deno.readDirSync(dir)).length;
+        const manifest = dir + "/inventory.json";
+        Deno.writeTextFileSync(
+          manifest,
+          JSON.stringify(
+            variant === "inventory"
+              ? { ...data.legacy, threads: data.legacy.threads.slice(1) }
+              : data.legacy,
+          ),
+        );
         const inputs = count();
-        const result = await prepareDiscordRecovery({
-          path: queue,
-          digest: before,
-        }, {
-          path: delivery,
-          digest: variant === "digest" ? "sha256:" + "0".repeat(64) : original,
-        }, dir);
+        const result = await prepareDiscordRecovery(
+          {
+            path: queue,
+            digest: before,
+          },
+          {
+            path: delivery,
+            digest: variant === "digest"
+              ? "sha256:" + "0".repeat(64)
+              : original,
+          },
+          dir,
+          { path: manifest, digest: snapshotDigest(manifest) },
+        );
         check(
           before === snapshotDigest(queue) &&
             original === snapshotDigest(delivery),
@@ -73,7 +98,8 @@ for (const variant of ["shared", "split", "missing", "trigger", "digest"]) {
           return;
         }
         check(
-          result && !result.releaseAllowed &&
+          result && result.verifiedLegacyThreads === 2 &&
+            !result.releaseAllowed &&
             result.combined === (variant === "shared") &&
             result.accepted === 1 && result.denied === 1 && result.held === 0,
         );

@@ -56,7 +56,7 @@ function references<T extends string>(
   return refs;
 }
 
-function inventory(value: unknown, side: Side) {
+export function inventory(value: unknown, side: Side) {
   if (
     !exact(value, [
       "version",

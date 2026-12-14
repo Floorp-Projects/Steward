@@ -26,10 +26,11 @@ export async function prepareDiscordRecovery(
   queue: Copy,
   delivery: Copy,
   directory: string,
+  source?: Copy,
 ) {
   let partial: string | undefined;
   try {
-    const state = await inspectDiscord(queue, delivery);
+    const state = await inspectDiscord(queue, delivery, source);
     const inbox = state?.inbox;
     if (
       !inbox || !inbox.applying || inbox.applying !== inbox.commands.recoverable
@@ -70,6 +71,7 @@ export async function prepareDiscordRecovery(
     const result = await inspectDiscord(
       combined ? candidate : queue,
       candidate,
+      source,
     );
     if (
       !result?.inbox || result.inbox.applying !== 0 ||
@@ -83,6 +85,7 @@ export async function prepareDiscordRecovery(
       digest: candidate.digest,
       combined,
       ...counts,
+      verifiedLegacyThreads: result.verifiedLegacyThreads,
       releaseAllowed: false as const,
     };
   } catch {
@@ -96,12 +99,27 @@ export async function prepareDiscordRecovery(
   }
 }
 if (import.meta.main) {
-  const [path, digest, delivery, hash, directory] = Deno.args;
-  const report = Deno.args.length === 5
-    ? await prepareDiscordRecovery({ path, digest }, {
-      path: delivery,
-      digest: hash,
-    }, directory)
+  const [
+    path,
+    digest,
+    delivery,
+    hash,
+    directory,
+    inventoryPath,
+    inventoryHash,
+  ] = Deno.args;
+  const report = [5, 7].includes(Deno.args.length)
+    ? await prepareDiscordRecovery(
+      { path, digest },
+      {
+        path: delivery,
+        digest: hash,
+      },
+      directory,
+      Deno.args.length === 7
+        ? { path: inventoryPath, digest: inventoryHash }
+        : undefined,
+    )
     : null;
   if (report) console.log(JSON.stringify(report));
   else {

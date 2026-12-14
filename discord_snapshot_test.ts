@@ -56,6 +56,44 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     Deno.copyFileSync(delivery, dir + "/waiting");
     await run(false);
     check((await inspect())?.confirmed === 1);
+    const manifest = dir + "/legacy.json";
+    Deno.writeTextFileSync(manifest, JSON.stringify(data.legacy));
+    const anchored = (d = delivery, anchor = copy(manifest)) =>
+      inspectDiscord(copy(queue), copy(d), anchor);
+    const approved = copy(manifest);
+    const partial = dir + "/partial";
+    Deno.copyFileSync(delivery, partial);
+    const incomplete = new DatabaseSync(partial);
+    try {
+      incomplete.exec(
+        "DELETE FROM legacy WHERE issue=900002; DELETE FROM handoffs WHERE issue=900002",
+      );
+    } finally {
+      incomplete.close();
+    }
+    check((await inspect(queue, partial))?.threads === 1);
+    check(await anchored(partial) === null);
+    check((await anchored())?.verifiedLegacyThreads === 2);
+    check(lost.verifiedLegacyThreads === null);
+    for (
+      const altered of [
+        { ...data.legacy, account: "bot-2" },
+        { ...data.legacy, threads: data.legacy.threads.slice(0, 1) },
+        { ...data.legacy, delivery: "unknown" },
+        {
+          ...data.legacy,
+          threads: data.legacy.threads.map((t) => ({
+            ...t,
+            replies: [...t.replies].reverse(),
+          })),
+        },
+      ]
+    ) {
+      Deno.writeTextFileSync(manifest, JSON.stringify(altered));
+      check(await anchored() === null);
+    }
+    Deno.writeTextFileSync(manifest, JSON.stringify(data.legacy) + " ");
+    check(await anchored(delivery, approved) === null);
     check((await inspect(dir + "/before"))?.unapplied === 1);
     check(await inspect(queue, dir + "/waiting") === null);
     for (

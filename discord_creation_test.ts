@@ -495,6 +495,29 @@ Deno.test("スレッド作成予約より古い受付のコピー、宛先や試
       db.close();
     }
     eq((await inspect())?.creations.confirmed, 1);
+    const manifest = path + ".json";
+    try {
+      const legacy = { ...data.legacy, threads: data.legacy.threads.slice(1) };
+      Deno.writeTextFileSync(manifest, JSON.stringify(legacy));
+      const db = new DatabaseSync(path);
+      try {
+        eq(
+          new DiscordDeliveryStore(db).threads.import(legacy, legacy).ok,
+          true,
+        );
+      } finally {
+        db.close();
+      }
+      eq(
+        (await inspectDiscord(copy(queue), copy(path), copy(manifest)))
+          ?.verifiedLegacyThreads,
+        1,
+      );
+      Deno.writeTextFileSync(manifest, JSON.stringify(data.legacy));
+      eq(await inspectDiscord(copy(queue), copy(path), copy(manifest)), null);
+    } finally {
+      Deno.removeSync(manifest);
+    }
     update(queue, "UPDATE github_intake SET revision=0");
     eq(await inspect(), null);
     update(
