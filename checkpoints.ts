@@ -1,0 +1,120 @@
+import { DatabaseSync } from "node:sqlite";
+import type { Job, Queue } from "./queue.ts";
+
+type Role = Parameters<Queue["saveSession"]>[1];
+
+function active(q: Queue, job: Job, role: Role) {
+  const current = q.get(job.issue);
+  if (
+    !["triage", "investigate", "implement", "verify", "review"].includes(
+      role,
+    ) ||
+    current?.stage !== "working" || current.attempt !== job.attempt ||
+    current.hold || q.mode() !== "running" || q.stopPlan(job)
+  ) throw Error("Inactive checkpoint");
+  const entry = q.sessions().find((s) =>
+    s.issue === job.issue && s.role === role
+  );
+  if (!entry || Number(entry.attempt) > job.attempt) {
+    throw Error("Missing role session");
+  }
+  return entry;
+}
+
+async function reference(
+  issue: number,
+  attempt: number,
+  role: Role,
+  bytes: Uint8Array<ArrayBuffer>,
+) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return `checkpoint/${issue}/${attempt}/${role}/sha256:${
+    new Uint8Array(digest).toHex()
+  }`;
+}
+
+// Trusted, reviewed fixture bytes only. Never store raw ACP output in this DB.
+export class Checkpoints {
+  private db: DatabaseSync;
+  constructor(path = ":memory:") {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS checkpoints(
+      issue INTEGER NOT NULL, attempt INTEGER NOT NULL, role TEXT NOT NULL,
+      ref TEXT UNIQUE NOT NULL, bytes BLOB NOT NULL,
+      PRIMARY KEY(issue,attempt,role))`);
+  }
+  close() {
+    this.db.close();
+  }
+  async save(
+    q: Queue,
+    job: Job,
+    role: Role,
+    session: string,
+    bytes: Uint8Array,
+  ) {
+    const claim = { ...job };
+    const { issue, attempt } = claim;
+    const prior = active(q, claim, role);
+    if (
+      prior.attempt !== attempt || prior.session !== session ||
+      !(bytes instanceof Uint8Array) ||
+      !bytes.length
+    ) {
+      throw Error("Invalid checkpoint");
+    }
+    const copy = new Uint8Array(bytes);
+    const ref = await reference(issue, attempt, role, copy);
+    const current = active(q, claim, role);
+    if (
+      current.session !== session ||
+      (current.ref !== prior.ref && current.ref !== ref)
+    ) {
+      throw Error("Changed session");
+    }
+    // Commit bytes before publishing the reference in the independent queue DB.
+    // A failed publication can leave an orphan. Only an identical retry can link it.
+    this.db.prepare(`INSERT INTO checkpoints VALUES(?,?,?,?,?)
+      ON CONFLICT(issue,attempt,role) DO NOTHING`).run(
+      issue,
+      attempt,
+      role,
+      ref,
+      copy,
+    );
+    if (
+      !this.db.prepare("SELECT 1 FROM checkpoints WHERE ref=? AND bytes=?").get(
+        ref,
+        copy,
+      )
+    ) {
+      throw Error("Checkpoint conflict");
+    }
+    if (current.ref !== ref) q.saveSession(claim, role, session, ref);
+    return ref;
+  }
+  async restore(q: Queue, job: Job, role: Role) {
+    const claim = { ...job };
+    const entry = active(q, claim, role);
+    const row = this.db.prepare(`SELECT attempt,ref,bytes FROM checkpoints
+      WHERE issue=? AND role=? ORDER BY attempt DESC LIMIT 1`).get(
+      claim.issue,
+      role,
+    );
+    if (
+      !row || row.ref !== entry.ref ||
+      Number(row.attempt) > Number(entry.attempt) ||
+      !(row.bytes instanceof Uint8Array)
+    ) throw Error("Missing checkpoint");
+    const bytes = new Uint8Array(row.bytes);
+    const ref = await reference(claim.issue, Number(row.attempt), role, bytes);
+    const current = active(q, claim, role);
+    if (
+      ref !== entry.ref || current.ref !== ref ||
+      current.session !== entry.session
+    ) {
+      throw Error("Checkpoint mismatch");
+    }
+    return bytes;
+  }
+}

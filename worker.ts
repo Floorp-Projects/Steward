@@ -166,7 +166,14 @@ export function connect(
   const prior = q.sessions().find((s) =>
     s.issue === job.issue && s.role === role
   );
-  if (prior && acp.resume(String(prior.session))) return String(prior.session);
+  if (prior && acp.resume(String(prior.session))) {
+    requireActive(q, job);
+    if (prior.attempt !== job.attempt) {
+      q.saveSession(job, role, String(prior.session), String(prior.ref));
+    }
+    return String(prior.session);
+  }
+  requireActive(q, job);
   const ref = String(prior?.ref ?? job.checkpoint ?? key(job));
   const { report, criteria, diff, evidence } = input;
   const context: Record<string, string> = { report, ref };
