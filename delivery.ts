@@ -6,6 +6,8 @@ export type Routes = {
   // Missing local evidence must not spend an attempt. An operation already
   // dispatched still needs read-only reconciliation after losing approval.
   ready?: DispatchCheck;
+  // Enable only when knowledge uses its own page per feature, shared across cases.
+  featurePages?: boolean;
   tracking?: AsyncAdapter;
   knowledge?: AsyncAdapter;
   proposal?: AsyncAdapter;
@@ -51,5 +53,5 @@ export async function deliverConfigured(
       case "discord":
         return routes.discord;
     }
-  });
+  }, routes.featurePages);
 }

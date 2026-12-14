@@ -1,0 +1,94 @@
+import { opened } from "./demo.ts";
+import { knowledgeFor } from "./knowledge.ts";
+import { KnowledgeLedger } from "./knowledge_delivery.ts";
+import { Queue } from "./queue.ts";
+import { deliverServices } from "./service_delivery.ts";
+import { KnowledgeFixture } from "./testing/knowledge.ts";
+import { TrackingFixture } from "./testing/services.ts";
+import { TrackingLedger } from "./tracking_ledger.ts";
+function eq(a: unknown, b: unknown) {
+  if (a !== b) throw Error("Expected " + b + " got " + a);
+}
+const signal = new AbortController().signal;
+Deno.test("機能毎の知識は案件ページから独立し、同じ機能は別案件でも承認と受領を追い越さない", async () => {
+  const q = new Queue(),
+    tracking = new TrackingLedger(":memory:"),
+    notes = new KnowledgeLedger(":memory:");
+  const cloud = new TrackingFixture(), wiki = new KnowledgeFixture();
+  try {
+    q.receive(opened(88));
+    eq(q.note(88, "tabs", "hypothesis", "doc/1", "actor", "private"), true);
+    const route = {
+      tracking: { ...cloud.options(q), ledger: tracking, spaceKey: "DEMO" },
+    };
+    await deliverServices(q, route, signal);
+    await deliverServices(q, route, signal);
+    eq(
+      q.outbox.pending().filter((o) => o.target !== "discord").map((o) =>
+        o.event
+      ).join(),
+      "knowledge",
+    );
+    eq(cloud.page.includes("/browse/DEMO-1"), true);
+    q.receive(opened(89));
+    eq(q.note(89, "tabs", "verified", "doc/2", "actor", "private"), true);
+    eq(q.note(89, "side", "approved", "doc/3", "actor", "private"), true);
+    const pending = () =>
+      q.outbox.pending().filter((o) => o.event === "knowledge");
+    const [a, b, c] = pending();
+    const run = () =>
+      deliverServices(
+        q,
+        { knowledge: { ...wiki.options(), ledger: notes } },
+        signal,
+      );
+    await wiki.review(b);
+    await wiki.review(c);
+    await run();
+    eq(wiki.writes.length, 1);
+    eq(pending().map((o) => o.id).join(), [a.id, b.id].join());
+    eq(pending().every((o) => o.tries === 0), true);
+    await wiki.review(a);
+    wiki.lose = true;
+    await run();
+    eq(pending()[0].uncertain, true);
+    eq(pending()[1].tries, 0);
+    wiki.lose = false;
+    wiki.hidden = true;
+    await run();
+    eq(wiki.writes.length, 2);
+    wiki.hidden = false;
+    await run();
+    eq(wiki.writes.length, 3);
+    eq(pending().length, 0);
+    const tabs = [...wiki.pages.values()].find((p) =>
+      p.title.endsWith("tabs")
+    )!;
+    eq(tabs.version, 2);
+    eq(tabs.value.includes("private"), false);
+    eq(tabs.value.indexOf("doc/1") < tabs.value.indexOf("doc/2"), true);
+    eq(
+      q.github.observe({
+        issue: 88,
+        action: "edited",
+        updatedAt: "2026-12-01T12:00:00Z",
+        assigned: false,
+        state: "open",
+        delivery: "new",
+      }),
+      true,
+    );
+    eq(knowledgeFor(q, "tabs").hypothesis.length, 0);
+    eq(knowledgeFor(q, "tabs").verified.length, 1);
+    eq(q.note(89, "tabs", "approved", "doc/4", "actor", "private"), true);
+    await wiki.review(pending()[0]);
+    for (let i = 0; i < 4; i++) await run();
+    eq(wiki.writes.length, 3);
+    eq(pending().length, 1);
+    eq(pending()[0].tries, 0);
+  } finally {
+    notes.close();
+    tracking.close();
+    q.close();
+  }
+});

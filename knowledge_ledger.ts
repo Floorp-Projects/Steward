@@ -1,0 +1,116 @@
+import { DatabaseSync } from "node:sqlite";
+import type { RemoteVersion } from "./tracking_ledger.ts";
+
+export type KnowledgeIntent = {
+  key: string;
+  serial: number;
+  issue: number;
+  knowledgeId: number;
+  featureHash: string;
+  scope: string;
+  fingerprint: string;
+  approvedDigest: string;
+  prior?: RemoteVersion;
+  expectedBodyHash: string;
+};
+type Step = { intent: KnowledgeIntent; result?: RemoteVersion };
+
+// This ledger can share the queue file. Keep only identifiers, hashes and
+// confirmed versions here. The queue owns the original note and its status.
+export class KnowledgeLedger {
+  private db: DatabaseSync;
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS knowledge_steps(
+        operation TEXT PRIMARY KEY, serial INTEGER NOT NULL UNIQUE,
+        note INTEGER NOT NULL UNIQUE, issue INTEGER NOT NULL,
+        feature TEXT NOT NULL, intent TEXT NOT NULL, result TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pending
+        ON knowledge_steps(feature) WHERE result IS NULL;
+      CREATE INDEX IF NOT EXISTS knowledge_latest ON knowledge_steps(feature,serial);
+      CREATE INDEX IF NOT EXISTS knowledge_remote
+        ON knowledge_steps(json_extract(result,'$.id'),feature);
+      CREATE INDEX IF NOT EXISTS knowledge_sources ON knowledge_steps(feature,issue);
+    `);
+  }
+  close() {
+    this.db.close();
+  }
+  private step(row: Record<string, unknown> | undefined): Step | undefined {
+    if (!row) return;
+    return {
+      intent: JSON.parse(String(row.intent)),
+      result: row.result === null ? undefined : JSON.parse(String(row.result)),
+    };
+  }
+  get(key: string) {
+    return this.step(
+      this.db.prepare(
+        "SELECT intent,result FROM knowledge_steps WHERE operation=?",
+      ).get(key),
+    );
+  }
+  head(featureHash: string) {
+    return this.step(
+      this.db.prepare(
+        "SELECT intent,result FROM knowledge_steps WHERE feature=? ORDER BY serial DESC LIMIT 1",
+      ).get(featureHash),
+    );
+  }
+  issues(featureHash: string) {
+    return this.db.prepare(
+      "SELECT DISTINCT issue FROM knowledge_steps WHERE feature=? AND result IS NOT NULL",
+    ).all(featureHash).map((row) => Number(row.issue));
+  }
+  // One SQLite statement is the compare-and-swap on the feature head, even
+  // across workers. A pending append or a changed prefix prevents a second PUT.
+  begin(intent: KnowledgeIntent) {
+    const { key, serial, issue, knowledgeId, featureHash, scope, prior } =
+      intent;
+    return !!this.db.prepare(`
+      INSERT INTO knowledge_steps(operation,serial,note,issue,feature,intent)
+        SELECT ?,?,?,?,?,? WHERE NOT EXISTS(
+          SELECT 1 FROM knowledge_steps WHERE feature=?
+          AND (serial>=? OR note>=? OR result IS NULL OR json_extract(intent,'$.scope') IS NOT ?)
+        ) AND (SELECT result FROM knowledge_steps WHERE feature=? ORDER BY serial DESC LIMIT 1) IS ?
+    `).run(
+      key,
+      serial,
+      knowledgeId,
+      issue,
+      featureHash,
+      JSON.stringify(intent),
+      featureHash,
+      serial,
+      knowledgeId,
+      scope,
+      featureHash,
+      prior ? JSON.stringify(prior) : null,
+    ).changes;
+  }
+  confirm(intent: KnowledgeIntent, result: RemoteVersion) {
+    if (
+      (intent.prior && intent.prior.id !== result.id) ||
+      result.version !== (intent.prior?.version ?? 0) + 1 ||
+      result.bodyHash !== intent.expectedBodyHash ||
+      result.receipt !== "confluence/" + result.id + "/" + result.version
+    ) return false;
+    const remote = JSON.stringify(result);
+    return !!this.db.prepare(`
+      UPDATE knowledge_steps SET result=?
+        WHERE operation=? AND intent=? AND (result IS NULL OR result=?)
+        AND NOT EXISTS(
+          SELECT 1 FROM knowledge_steps WHERE json_extract(result,'$.id')=? AND feature<>?
+        )
+    `).run(
+      remote,
+      intent.key,
+      JSON.stringify(intent),
+      remote,
+      result.id,
+      intent.featureHash,
+    ).changes;
+  }
+}

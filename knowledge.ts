@@ -24,7 +24,10 @@ export function knowledgeFor(q: Queue, feature: string) {
   for (const row of q.knowledge(feature)) {
     const issue = Number(row.issue), status = String(row.status);
     const job = q.get(issue);
-    if (!job || job.hold === "security" || !Object.hasOwn(groups, status)) {
+    if (
+      !job || job.hold === "security" || q.github.get(issue) ||
+      !Object.hasOwn(groups, status)
+    ) {
       continue;
     }
     groups[status as Status].push({

@@ -34,6 +34,18 @@ function operationKey(op: Operation) {
   return "Floorp/" + op.target + "/" + op.issue + "/" + op.id;
 }
 
+function streamKey(op: Operation, featurePages: boolean) {
+  if (featurePages && op.target === "confluence" && op.event === "knowledge") {
+    try {
+      const feature = JSON.parse(op.payload)?.feature;
+      if (typeof feature === "string" && feature.trim()) {
+        return JSON.stringify(["confluence", "knowledge", feature]);
+      }
+    } catch { /* A malformed reservation stays in its case stream. */ }
+  }
+  return op.target + "/" + op.issue;
+}
+
 // An obsolete post may still need a receipt check. Never retry it.
 const outstanding = `receipt IS NULL AND
  (withdrawn=0 OR (tries>0 AND error IS NOT 'not sent'))`;
@@ -243,10 +255,10 @@ export class Outbox {
   }
   // Both drivers use the same ordered pass. Each statement finishes before
   // yielding to the adapter. An unresolved row blocks only its service and issue.
-  private *deliveries(route?: Route) {
+  private *deliveries(route?: Route, featurePages = false) {
     const blocked = new Set<string>();
     for (const candidate of this.pending()) {
-      const stream = candidate.target + "/" + candidate.issue;
+      const stream = streamKey(candidate, featurePages);
       if (blocked.has(stream)) continue;
       if (
         this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
@@ -293,8 +305,8 @@ export class Outbox {
   drainAsync(adapter: AsyncAdapter) {
     return this.drainRoutes(() => adapter);
   }
-  async drainRoutes(route: Route) {
-    for (const call of this.deliveries(route)) {
+  async drainRoutes(route: Route, featurePages = false) {
+    for (const call of this.deliveries(route, featurePages)) {
       try {
         call.complete(await call.adapter![call.method](call.key, call.op));
       } catch (error) {

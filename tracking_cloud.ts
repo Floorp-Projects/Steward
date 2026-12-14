@@ -76,10 +76,15 @@ function adfText(value: unknown): string {
 }
 
 export class CloudTracking {
-  constructor(private site: CloudSite, private send: Transport) {
+  constructor(
+    private site: CloudSite,
+    private send: Transport,
+    private timeoutMs = 15000,
+  ) {
     const url = new URL(site.origin);
     ensure(
-      url.protocol === "https:" && url.origin === site.origin &&
+      Number.isSafeInteger(timeoutMs) && timeoutMs > 0 &&
+        url.protocol === "https:" && url.origin === site.origin &&
         site.accountId.trim() &&
         [site.projectId, site.issueTypeId, site.spaceId, site.parentId].every(
           numeric,
@@ -89,6 +94,28 @@ export class CloudTracking {
 
   // Authentication is owned by the injected transport. Never follow service links.
   private async json(path: string, method = "GET", body?: object) {
+    const controller = new AbortController();
+    const expiry = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      controller.abort();
+      expiry.reject(Error("Tracking deadline exceeded"));
+    }, this.timeoutMs);
+    try {
+      return await Promise.race([
+        this.read(path, method, body, controller.signal),
+        expiry.promise,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async read(
+    path: string,
+    method: string,
+    body: object | undefined,
+    signal: AbortSignal,
+  ) {
     const request = new Request(this.site.origin + path, {
       method,
       headers: {
@@ -96,21 +123,22 @@ export class CloudTracking {
         "content-type": "application/json",
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(15000),
+      signal,
       cache: "no-store",
       redirect: "error",
       credentials: "omit",
     });
     const res = await this.send(request);
     if (
-      res.redirected || (res.url && res.url !== request.url) ||
+      signal.aborted || res.redirected ||
+      (res.url && res.url !== request.url) ||
       !(res.status === 200 || (method === "POST" && res.status === 201)) ||
       !/^application\/json(?:;|$)/i.test(
         res.headers.get("content-type") ?? "",
       ) ||
       !res.body
     ) {
-      await res.body?.cancel().catch(() => {});
+      void res.body?.cancel().catch(() => {});
       throw Error("Tracking response rejected");
     }
     let size = 0;
@@ -133,13 +161,14 @@ export class CloudTracking {
   // receipt. Missing search results never prove that a request did not commit.
   private async find(
     service: Service,
-    issue: number,
+    target: number | string,
   ): Promise<string | undefined> {
     let rows;
     if (service === "jira") {
+      ensure(typeof target === "number");
       const query = new URLSearchParams({
         jql: "project = " + this.site.projectId + ' AND labels = "' +
-          label(issue) + '"',
+          label(target) + '"',
         fields: "id",
         maxResults: "2",
       });
@@ -152,7 +181,7 @@ export class CloudTracking {
       const query = new URLSearchParams({
         "space-id": this.site.spaceId,
         status: "current",
-        title: title(issue),
+        title: typeof target === "string" ? target : title(target),
         limit: "2",
       });
       const r = await this.json(wiki + "?" + query);
@@ -190,14 +219,14 @@ export class CloudTracking {
     };
   }
 
-  private async page(issue: number, id: string) {
+  private async page(pageTitle: string, id: string) {
     ensure(numeric(id));
     const p = await this.json(wiki + "/" + id + "?body-format=storage");
     const content = p.body?.storage?.value;
     ensure(
       p.id === id && p.spaceId === this.site.spaceId &&
         p.parentId === this.site.parentId && p.status === "current" &&
-        p.title === title(issue) &&
+        p.title === pageTitle &&
         p.version?.authorId === this.site.accountId &&
         Number.isSafeInteger(p.version.number) && p.version.number > 0 &&
         typeof content === "string",
@@ -212,8 +241,8 @@ export class CloudTracking {
     prior?: RemoteVersion,
     peer = "",
   ): Promise<Write> {
-    if (!prior) ensure(!await this.find(service, issue));
     if (service === "jira") {
+      if (!prior) ensure(!await this.find(service, issue));
       if (prior) {
         const current = await this.task(issue, prior.id);
         ensure(
@@ -243,22 +272,35 @@ export class CloudTracking {
         },
       };
     }
+    // Peer URLs are constructed from the validated origin and ledger IDs.
+    const link = peer ? ' · <a href="' + peer + '">' + peer + "</a>" : "";
+    const entry = "<p>" + message.replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
+      link + "</p>";
+    return this.preparePage(title(issue), entry, prior);
+  }
+
+  // Only internal renderers supply storage markup. Keep the previous version
+  // intact and let the remote version check reject edits racing this read.
+  async preparePage(
+    pageTitle: string,
+    entry: string,
+    prior?: RemoteVersion,
+  ): Promise<Write> {
+    if (!prior) ensure(!await this.find("confluence", pageTitle));
     let prefix = "";
     if (prior) {
-      const page = await this.page(issue, prior.id);
+      const page = await this.page(pageTitle, prior.id);
       ensure(
         page.version === prior.version &&
           await hash(page.content) === prior.bodyHash,
       );
       prefix = page.content;
     }
-    // Peer URLs are constructed from the validated origin and ledger IDs.
-    const link = peer ? ' · <a href="' + peer + '">' + peer + "</a>" : "";
-    const expected = prefix + "<p>" + message.replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
-      link + "</p>";
+    const expected = prefix + entry;
+    ensure(new TextEncoder().encode(expected).length < 2 ** 20);
     const body = {
-      title: title(issue),
+      title: pageTitle,
       status: "current",
       body: { representation: "storage", value: expected },
     };
@@ -329,9 +371,9 @@ export class CloudTracking {
 
   async confirm(intent: Intent, hint?: string): Promise<RemoteVersion> {
     const { service, issue, prior, expectedBodyHash } = intent;
-    const id = prior?.id ?? hint ?? await this.find(service, issue);
-    ensure(numeric(id));
     if (service === "jira") {
+      const id = prior?.id ?? hint ?? await this.find(service, issue);
+      ensure(numeric(id));
       const task = await this.task(issue, id);
       ensure(task.bodyHash === (prior?.bodyHash ?? expectedBodyHash));
       const ref = prior ? await this.comment(id, expectedBodyHash, hint) : id;
@@ -340,7 +382,18 @@ export class CloudTracking {
         receipt: "jira/" + id + "/" + (prior ? "comment/" : "issue/") + ref,
       };
     }
-    const page = await this.page(issue, id);
+    return this.confirmPage(title(issue), prior, expectedBodyHash, hint);
+  }
+
+  async confirmPage(
+    pageTitle: string,
+    prior: RemoteVersion | undefined,
+    expectedBodyHash: string,
+    hint?: string,
+  ): Promise<RemoteVersion> {
+    const id = prior?.id ?? hint ?? await this.find("confluence", pageTitle);
+    ensure(numeric(id));
+    const page = await this.page(pageTitle, id);
     ensure(
       (!hint || hint === page.id) &&
         page.version === (prior?.version ?? 0) + 1 &&

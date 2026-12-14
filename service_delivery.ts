@@ -2,6 +2,12 @@ import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
 import { discordDelivery } from "./discord_delivery.ts";
 import type { DiscordDeliveryStore } from "./discord_delivery_store.ts";
 import { githubQuestions } from "./github_questions.ts";
+import {
+  knowledgeDelivery,
+  type KnowledgeLedger,
+  type KnowledgeOptions,
+  knowledgeReady,
+} from "./knowledge_delivery.ts";
 import { githubPullRequests, type Publication } from "./github_pull_request.ts";
 import type { Operation } from "./outbox.ts";
 import type { Queue } from "./queue.ts";
@@ -32,6 +38,7 @@ type Discord = Omit<Parameters<typeof discordDelivery>[1], "canPublish"> & {
 };
 export type Services = {
   tracking?: Tracking;
+  knowledge?: Omit<KnowledgeOptions, "canRetain"> & { ledger: KnowledgeLedger };
   github?: GitHub;
   discord?: Discord;
 };
@@ -65,7 +72,7 @@ export async function deliverServices(
   signal: AbortSignal,
 ) {
   const mode = q.modeRevision();
-  const { github, discord } = services;
+  const { github, discord, knowledge } = services;
   const tracking = services.tracking &&
     {
       ...services.tracking,
@@ -76,6 +83,10 @@ export async function deliverServices(
   if (signal.aborted || mode !== q.modeRevision()) return;
   const version = (op: Readonly<Operation>) =>
     q.github.approvedVersion(op.issue);
+  const canRetain = (issue: number) => {
+    const job = q.get(issue);
+    return !!job && job.hold !== "security" && !q.github.get(issue);
+  };
   const ready: DispatchCheck = (op) => {
     if (op.target === "discord") {
       const t = discord?.reviewed(op.id);
@@ -83,7 +94,11 @@ export async function deliverServices(
         discord.store.matches(t, true));
     }
     if (op.target !== "github") {
-      if (!tracking || op.event === "knowledge") return false;
+      if (op.event === "knowledge") {
+        return !!knowledge &&
+          knowledgeReady(knowledge.ledger, op, { ...knowledge, canRetain });
+      }
+      if (!tracking) return false;
       if (op.event === "tracking-link") return true;
       const stage = JSON.parse(op.payload)?.job?.stage;
       return Object.hasOwn(tracking.stages, stage);
@@ -103,6 +118,13 @@ export async function deliverServices(
     const canPublish: DispatchCheck = (op) => ready(op) && check(op);
     return {
       ready,
+      featurePages: true,
+      knowledge: knowledge && knowledgeDelivery(knowledge.ledger, {
+        ...knowledge,
+        canWrite: (op, creating) =>
+          knowledge.canWrite({ ...op }, creating) === true && canPublish(op),
+        canRetain,
+      }),
       tracking: tracking && trackingAdapter(tracking.ledger, {
         ...tracking,
         outbox: q.outbox,
