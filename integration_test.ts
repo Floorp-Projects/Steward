@@ -229,10 +229,17 @@ Deno.test("未導入、OS不足、証跡不一致、自己判定は検証保留"
 });
 Deno.test("正式QA、人間のマージ確認、Close、再発を追跡", () => {
   const q = qa(), m = new MockServices();
+  // Observe publication before merge, and closure before reporting recurrence.
+  q.outbox.drain(m);
+  const events = () =>
+    m.effects().filter((e) => e.ref === "github/1").map((e) => e.event).join();
+  eq(events(), "qa");
   eq(q.finish(1, p.sha), false);
   eq(assess(q, 1, r), "review");
   eq(q.finish(1, "wrong"), false);
   eq(q.finish(1, p.sha), true);
+  q.outbox.drain(m);
+  eq(events(), "qa,closed");
   eq(q.reopen(1, "regression1", "recurred"), true);
   eq(q.get(1)?.stage, "queued");
   q.note(1, "tabs", "hypothesis", "page/1", "bot", "cause");
@@ -240,6 +247,7 @@ Deno.test("正式QA、人間のマージ確認、Close、再発を追跡", () =>
   eq(q.knowledge("tabs").length, 2);
   q.outbox.drain(m);
   eq(m.receipts().filter((x) => x.ref === "github/1").length, 3);
+  eq(events(), "qa,closed,reopened");
   eq(m.objects().length, 6);
   eq(m.objects().filter((o) => o.ref === "confluence/1").length, 1);
   m.close();

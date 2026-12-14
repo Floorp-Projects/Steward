@@ -237,6 +237,7 @@ export async function assessFormalQA(
       },
       p,
       revision,
+      modeRevision,
     );
   }
   try {
@@ -276,7 +277,7 @@ export async function assessFormalQA(
         if (changed()) return null;
         const latest = await collect(sources, issue);
         return !changed() && canonical(latest) === canonical(snapshot)
-          ? { revision, provenance }
+          ? { revision, modeRevision, provenance }
           : null;
       },
     );

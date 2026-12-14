@@ -152,6 +152,14 @@ export class Queue {
       }
     });
     this.outbox = new Outbox(this.db);
+    // Earlier versions retained pending drafts after failed checks or merge.
+    // Preserve uncertain attempts for lookup and leave suspended QA alone.
+    this.db.exec(`UPDATE operations AS o SET withdrawn=1
+      WHERE target='github' AND event='qa' AND withdrawn=0 AND receipt IS NULL
+      AND (EXISTS(SELECT 1 FROM jobs j WHERE j.issue=o.issue AND
+        (j.stage IN ('queued','closed') OR j.hold IN ('limit','unchanged')))
+        OR EXISTS(SELECT 1 FROM operations later WHERE later.issue=o.issue
+          AND later.target='github' AND later.event='qa' AND later.id>o.id))`);
     this.github = new GitHubIntake(
       this.db,
       (fn) => this.tx(fn),
@@ -519,6 +527,7 @@ export class Queue {
           "UPDATE jobs SET stage='closed',reason='merged and verified' WHERE issue=? AND stage='review' AND sha=?",
         ).run(issue, mergedSha).changes
       ) return false;
+      this.outbox.withdrawWork(issue);
       this.log(
         issue,
         "closed",
@@ -1571,11 +1580,13 @@ export class Queue {
     r: Result,
     expectedPlan?: object,
     expectedRevision?: number,
+    expectedMode?: number,
   ) {
     return this.tx(() => {
       const job = this.get(issue);
       if (
         !job || job.stage !== "qa" || job.sha !== r.sha ||
+        (expectedMode !== undefined && this.modeRevision() !== expectedMode) ||
         (expectedRevision !== undefined &&
           (this.revision(issue) !== expectedRevision ||
             this.mode() === "emergency")) ||
@@ -1604,6 +1615,7 @@ export class Queue {
         r.reviewClear === true
       ) stage = "review";
       if (stage === "queued") {
+        this.outbox.withdrawWork(issue);
         stage = this.recordFailure(
           issue,
           r.ci === "failed" ? "required CI" : "formal QA",

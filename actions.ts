@@ -103,6 +103,7 @@ type Unmeasured = Omit<Report, "artifacts"> & {
 };
 type Binding = {
   revision: number;
+  modeRevision: number;
   provenance: Record<string, string | number | readonly (number | string)[]>;
 };
 
@@ -230,5 +231,6 @@ export function assess(q: Queue, issue: number, r: Report, binding?: Binding) {
     },
     p,
     binding?.revision,
+    binding?.modeRevision,
   );
 }
