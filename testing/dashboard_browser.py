@@ -18,11 +18,15 @@ def exercise(browser, base, width):
     faults = []
     missing_month = width == 320
     missing_decisions = width == 390
+    missing_classify = width == 1366
 
     def dispatch(route):
-        nonlocal missing_month, missing_decisions
+        nonlocal missing_month, missing_decisions, missing_classify
         req = route.request
         if not req.url.startswith(base + "/"):
+            return route.abort()
+        if missing_classify and req.url.startswith(base + "/assets/Classify-"):
+            missing_classify = False
             return route.abort()
         if missing_decisions and req.url.startswith(base + "/assets/Decisions-"):
             missing_decisions = False
@@ -137,6 +141,13 @@ def exercise(browser, base, width):
         assert stopped.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         expect(page.get_by_text("再照合待ち", exact=True)).to_be_visible()
         expect(page.get_by_text(re.compile("UTC 以降"))).to_be_visible()
+        if width == 1366:
+            expect(page.get_by_text(re.compile("^判定フォームを読み込めません")).first).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile("一時停止"))).to_be_enabled()
+            expect(page.get_by_role("combobox", name="#900001 再開理由")).to_have_count(0)
+            page.reload()
+            expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
+            assert not commands
         page.get_by_role("button", name="月別集計を開く").click()
         if width == 320:
             expect(page.get_by_text(re.compile("月別集計の表示を読み込めません"))).to_be_visible()
@@ -241,6 +252,9 @@ def exercise(browser, base, width):
             page.reload()
             expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
             expect(panel).to_have_count(0)
+            resumed = page.locator(".jobs tr").filter(has=page.get_by_text("#7", exact=True))
+            expect(resumed).to_contain_text("着手待ち")
+            expect(waiting.locator("b")).to_have_text("1")
             assert len(commands) == before + 1
         retry = page.get_by_role("region", name="#8 再試行の判断")
         expect(retry).to_be_visible()
@@ -266,6 +280,10 @@ def exercise(browser, base, width):
             page.reload()
             expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
             expect(retry).to_have_count(0)
+            retried = page.locator(".jobs tr").filter(has=page.get_by_text("#8", exact=True))
+            expect(retried).to_contain_text("着手待ち")
+            expect(resumed).to_contain_text("着手待ち")
+            expect(waiting.locator("b")).to_have_text("2")
             assert len(commands) == before + 1
         followup = page.locator(".jobs tr").filter(has=page.get_by_text("#9", exact=True))
         pending = followup.get_by_text("終了後の追記を確認してください", exact=True)
