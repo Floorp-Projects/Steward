@@ -318,6 +318,44 @@ queue.observations.finish(creation, "unconfirmed", now - 1000);
 const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
 queue.observations.finish(incoming, "unconfirmed", now - 1000);
 if (retirement) {
+  // Drive the real queue projection with synthetic reservations. No writer.
+  queue.receive(opened(18));
+  const draftJob = queue.claim();
+  if (draftJob?.issue !== 18) throw Error("Missing branch fixture");
+  queue.release(draftJob, "fixture", { stage: "qa", sha: "a".repeat(40) });
+  for (const issue of [11, 18]) {
+    const op = queue.outbox.pending("github").find((row) =>
+      row.issue === issue && row.event === "qa"
+    );
+    if (!op) throw Error("Missing QA reservation");
+    const intent = {
+      issue,
+      operation: op.id,
+      repo: REPO,
+      head: "steward/" + issue,
+      base: "main",
+      botId: 8,
+      sha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      expected: null,
+      previousReceipt: null,
+      issueUpdatedAt: "2026-12-01T00:00:00Z",
+      digest: "sha256:" + "c".repeat(64),
+      key: "Floorp/branch/" + issue + "/" + op.id,
+    } as const;
+    const branches = queue.github.branches;
+    if (!branches.reserve(op, intent, queue.modeRevision())) {
+      throw Error("Missing branch reservation");
+    }
+    if (
+      issue === 18 &&
+      !branches.reject(intent, {
+        kind: "fenced-absent",
+        intent,
+        fence: "private-decision",
+      })
+    ) throw Error("Missing branch rejection");
+  }
   for (
     const [issue, reason] of [[16, "role preparation timed out"], [
       17,

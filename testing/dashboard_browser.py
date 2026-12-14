@@ -349,6 +349,12 @@ def exercise_retirement(browser, root, command):
             expect(page.get_by_text(re.compile("^作業環境の終了を確認中"))).to_be_visible()
             expect(resume).to_be_disabled()
             expect(slots).to_have_text("1 / 1")
+            for label in ["GitHub ブランチの照合待ち 1 件", "GitHub ブランチの未反映確定 1 件"]:
+                summary = page.get_by_text(label, exact=True)
+                expect(summary).to_be_visible()
+                assert summary.evaluate("(e) => e.getBoundingClientRect().right <= innerWidth")
+            expect(page.get_by_text("private-decision", exact=False)).to_have_count(0)
+            expect(page.get_by_text("Floorp/branch/", exact=False)).to_have_count(0)
             expect(job.locator(".workspace-stop")).to_contain_text("終了・削除の証明を確認できませんでした")
             expect(job).not_to_contain_text("private-stop")
             for issue, label in [(16, "担当の準備が時間内に完了しませんでした"),
