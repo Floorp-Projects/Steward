@@ -17,13 +17,32 @@ export class AgingAlerts {
     private outbox: Outbox,
     private tx: <T>(fn: () => T) => T,
   ) {
-    db.exec(`CREATE TRIGGER IF NOT EXISTS retire_aging_notice
+    db.exec(`CREATE INDEX IF NOT EXISTS aging_intake ON history(issue,id)
+ WHERE event IN ('opened','backlog');
+ CREATE TRIGGER IF NOT EXISTS retire_aging_notice
  AFTER UPDATE OF stage,hold ON jobs
  WHEN NEW.stage='closed' OR NEW.hold IN ('security','human-closed')
  BEGIN
  UPDATE operations SET withdrawn=1 WHERE issue=NEW.issue AND target='discord'
  AND event='aging' AND receipt IS NULL;
+ END;
+ CREATE TRIGGER IF NOT EXISTS retire_ambiguous_aging AFTER INSERT ON history
+ WHEN NEW.event IN ('opened','backlog') AND EXISTS(
+ SELECT 1 FROM history WHERE issue=NEW.issue AND event IN ('opened','backlog') AND id<>NEW.id)
+ BEGIN
+ UPDATE operations SET withdrawn=1 WHERE issue=NEW.issue AND target='discord'
+ AND event='aging' AND receipt IS NULL;
  END;`);
+    // Reconcile old queues before any sender starts. Withdrawn operations
+    // with an uncertain result remain visible to receipt lookup.
+    const invalid = `target='discord' AND event='aging' AND receipt IS NULL
+      AND withdrawn=0 AND (SELECT count(*) FROM history
+        WHERE issue=operations.issue AND event IN ('opened','backlog'))<>1`;
+    if (
+      db.prepare("SELECT 1 FROM operations WHERE " + invalid + " LIMIT 1").get()
+    ) {
+      db.exec("UPDATE operations SET withdrawn=1 WHERE " + invalid);
+    }
   }
   scan(thresholdSeconds: number, limit: number, after = 0, now = new Date()) {
     validateAging(thresholdSeconds, limit);
@@ -38,7 +57,7 @@ export class AgingAlerts {
       const rows = this.db.prepare(
         `SELECT j.issue,j.stage,h.ts,h.detail FROM jobs j
  LEFT JOIN github_intake g USING(issue)
- JOIN history h ON h.id=(SELECT id FROM history WHERE issue=j.issue AND event IN ('opened','backlog') ORDER BY id LIMIT 1)
+ JOIN history h ON h.id=(SELECT min(id) FROM history WHERE issue=j.issue AND event IN ('opened','backlog') HAVING count(*)=1)
  WHERE j.issue>? AND j.stage!='closed' AND j.hold IS NOT 'security' AND j.hold IS NOT 'human-closed'
  AND g.pending IS NOT 1 AND g.state IS NOT 'closed'
  ORDER BY j.issue LIMIT ?`,

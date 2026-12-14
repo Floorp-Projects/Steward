@@ -116,6 +116,7 @@ async function withheld(run: () => Promise<string> | string) {
 }
 
 type Context = {
+  local: string;
   q: Queue;
   remote: DiscordFixture;
   registry: MockServices;
@@ -156,6 +157,7 @@ function scenario(name: string, run: (ctx: Context) => void | Promise<void>) {
       ctx.q.close();
     }
     const ctx: Context = {
+      local,
       ...open(),
       remote,
       restart: () => {
@@ -658,3 +660,68 @@ for (const timing of ["before-post", "lost-response"]) {
     },
   );
 }
+scenario(
+  "受付重複は滞留予約を作らず、送信確認中の受付重複でも通知を撤回",
+  async ({ q, local, remote, adapter, store }) => {
+    q.receive(opened(issue));
+    q.receive(opened(issue + 1));
+    const db = new DatabaseSync(local);
+    try {
+      const duplicate = db.prepare(
+        "INSERT INTO history(issue,event,detail) VALUES(?,'backlog','')",
+      );
+      duplicate.run(issue + 1);
+      await q.outbox.drainAsync(adapter);
+      const now = new Date(Date.now() + 120000);
+      eq(q.agingAlerts.scan(60, 20, 0, now).added, 1);
+      let changed = false;
+      remote.duringChannel = () => {
+        if (!changed) {
+          duplicate.run(issue);
+          changed = true;
+        }
+      };
+      await deliverServices(q, {
+        discord: {
+          store,
+          reviewed: () => target,
+          request: (req) => remote.request(req),
+        },
+      }, new AbortController().signal);
+      eq(changed, true);
+      eq(remote.posts.some((p) => p.content.includes("未完了")), false);
+      eq(q.outbox.pending("discord").some((o) => o.event === "aging"), false);
+    } finally {
+      db.close();
+    }
+  },
+);
+scenario(
+  "旧形式から再起動時に受付重複を照合し、未送信だけを止めて受領不明は照合する",
+  async (s) => {
+    s.q.receive(opened(issue));
+    await s.q.outbox.drainAsync(s.adapter);
+    const now = new Date(Date.now() + 120000);
+    eq(s.q.agingAlerts.scan(60, 20, 0, now).added, 1);
+    s.remote.loseReply = true;
+    await s.q.outbox.drainAsync(s.adapter);
+    eq(s.q.outbox.pending("discord")[0].uncertain, true);
+    eq(s.q.agingAlerts.scan(61, 20, 0, now).added, 1);
+    const db = new DatabaseSync(s.local);
+    try {
+      db.exec("DROP TRIGGER retire_ambiguous_aging");
+      db.prepare(
+        "INSERT INTO history(issue,event,detail) VALUES(?,'opened','')",
+      ).run(issue);
+    } finally {
+      db.close();
+    }
+    s.restart();
+    const pending = s.q.outbox.pending("discord");
+    eq(pending.length, 1);
+    eq(pending[0].uncertain, true);
+    await s.q.outbox.drainAsync(s.adapter);
+    eq(s.remote.posts.filter((p) => p.content.includes("未完了")).length, 1);
+    eq(s.q.outbox.pending("discord").length, 0);
+  },
+);
