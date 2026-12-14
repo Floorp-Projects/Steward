@@ -638,3 +638,66 @@ Deno.test("返信の照合元が一時停止しても予約は残し、復旧後
         .length === 1,
     );
   }));
+Deno.test("返信予約の障害は同じ案件だけを保留し、後続ページ・他案件・既送信の照合を妨げない", () =>
+  scenario(async (s) => {
+    const { q, inbox, options } = s;
+    const remote = new DiscordFixture();
+    const deliver = () =>
+      deliverServices(
+        q,
+        {
+          discord: {
+            store: inbox.delivery,
+            reviewed: () => target,
+            request: (req) => remote.request(req),
+            replies: { inbox, inputs: options },
+          },
+        },
+        new AbortController().signal,
+        "discord",
+      );
+    remote.loseReply = true;
+    await deliver();
+    check(
+      remote.posts.length === 1 && q.outbox.pending("discord")[0].uncertain,
+    );
+    options.respond = true;
+    const stage = (id: number, job: number) => {
+      const n = { ...initial, messageId: String(id) };
+      check(inbox.claim(n, job) && inbox.begin(n));
+      check(
+        inbox.finish(n, "status", [], {
+          issue: job,
+          payload: JSON.stringify({
+            job: { issue: job },
+            reply: { messageId: n.messageId },
+          }),
+        }),
+      );
+    };
+    for (let i = 0; i < 101; i++) stage(2000 + i, 3000 + i);
+    stage(4000, 3000);
+    stage(4001, 5000);
+    const reserve = q.outbox.reserveReply.bind(q.outbox);
+    const attempts: string[] = [];
+    q.outbox.reserveReply = (job, id, payload) => {
+      attempts.push(id);
+      if (job !== 5000) throw Error("temporarily offline");
+      reserve(job, id, payload);
+    };
+    await deliver();
+    check(
+      !q.outbox.pending("discord").some((o) => o.uncertain) &&
+        remote.posts.length === 1,
+    );
+    new DiscordInbox(s.db).flushReplies(q);
+    check(attempts.includes("4001") && !attempts.includes("4000"));
+    check(inbox.hasStagedReplies());
+    q.outbox.reserveReply = reserve;
+    for (let i = 0; i < 4; i++) inbox.flushReplies(q);
+    check(!inbox.hasStagedReplies());
+    const ids = q.outbox.pending("discord").filter((o) => o.issue === 3000).map(
+      (o) => JSON.parse(o.payload).reply.messageId,
+    );
+    check(ids.join() === "2000,4000");
+  }));

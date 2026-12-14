@@ -305,6 +305,7 @@ async function handle(
           })
         ) return unavailable;
         inbox.flushReplies(q);
+        if (inbox.hasStagedReplies(n.messageId)) return unavailable;
       } else if (!inbox.finish(n, result.kind, attachments)) return unavailable;
       return response;
     }

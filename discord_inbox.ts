@@ -29,6 +29,10 @@ export class DiscordInbox {
       CREATE TABLE IF NOT EXISTS discord_reply_queue(
         message TEXT PRIMARY KEY,issue INTEGER NOT NULL,payload TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS discord_staged_issue ON discord_reply_queue(issue);
+      CREATE TABLE IF NOT EXISTS discord_staged_cursor(
+        id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL);
+      INSERT OR IGNORE INTO discord_staged_cursor VALUES(1,0);
       CREATE INDEX IF NOT EXISTS discord_questions ON discord_incoming(issue,generation)
         WHERE outcome='clarify';
     `);
@@ -141,20 +145,50 @@ export class DiscordInbox {
         n.generation,
       ).changes;
   }
+  hasStagedReplies(message?: string) {
+    return !!(message === undefined
+      ? this.db.prepare("SELECT 1 FROM discord_reply_queue LIMIT 1").get()
+      : this.db.prepare("SELECT 1 FROM discord_reply_queue WHERE message=?")
+        .get(message));
+  }
   // These may be different SQLite files. Replaying the reservation after
   // either commit never replays a command or an external write.
   flushReplies(q: Queue) {
-    const page = this.db.prepare(
-      `SELECT r.*,i.outcome FROM discord_reply_queue r
-      JOIN discord_incoming i USING(message) ORDER BY r.rowid LIMIT 100`,
-    ).all();
+    // Only the oldest outstanding reply per issue can advance. Rotate past
+    // failing heads so a full page of conflicts cannot starve other cases.
+    const scan = this.db.prepare(
+      `SELECT r.rowid AS position,r.*,i.outcome FROM discord_reply_queue r
+      JOIN discord_incoming i USING(message)
+      WHERE r.rowid>? AND r.rowid<=? AND NOT EXISTS(SELECT 1 FROM discord_reply_queue earlier
+        WHERE earlier.issue=r.issue AND earlier.rowid<r.rowid)
+      ORDER BY r.rowid LIMIT ?`,
+    );
+    const after = Number(
+      this.db.prepare("SELECT position FROM discord_staged_cursor WHERE id=1")
+        .get()!.position,
+    );
+    const page = scan.all(after, Number.MAX_SAFE_INTEGER, 100);
+    if (page.length < 100 && after > 0) {
+      page.push(...scan.all(0, after, 100 - page.length));
+    }
+    const last = page.at(-1)?.position ?? 0;
+    if (last !== after) {
+      this.db.prepare(
+        "UPDATE discord_staged_cursor SET position=? WHERE id=1 AND position=?",
+      ).run(last, after);
+    }
     for (const row of page) {
       if (row.outcome === "status" || row.outcome === "clarify") {
-        q.outbox.reserveReply(
-          Number(row.issue),
-          String(row.message),
-          String(row.payload),
-        );
+        try {
+          q.outbox.reserveReply(
+            Number(row.issue),
+            String(row.message),
+            String(row.payload),
+          );
+        } catch {
+          // Keep the original message and payload for reconciliation.
+          continue;
+        }
       }
       this.db.prepare(
         "DELETE FROM discord_reply_queue WHERE message=? AND payload=?",

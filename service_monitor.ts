@@ -135,7 +135,9 @@ export async function monitorServices(
           signal,
           target,
         );
-        return (target === "github" && q.github.branches.waiting() > 0) ||
+        return (target === "discord" && discord?.replies?.inputs.respond &&
+            discord.replies.inbox.hasStagedReplies()) ||
+            (target === "github" && q.github.branches.waiting() > 0) ||
             q.outbox.deliverySummary(target).some((r) => r.pending)
           ? "waiting"
           : "idle";
