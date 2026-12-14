@@ -8,6 +8,70 @@ import {
 type Owner = "legacy" | "steward";
 class Conflict extends Error {}
 
+// Callers may already have an open transaction. Roll back this unit even
+// when the caller catches an error and later commits other work.
+function atomic<T>(db: DatabaseSync, write: () => T): T {
+  const own = !db.isTransaction;
+  db.exec(own ? "BEGIN IMMEDIATE" : "SAVEPOINT inherited_write");
+  try {
+    const result = write();
+    db.exec(own ? "COMMIT" : "RELEASE inherited_write");
+    return result;
+  } catch (error) {
+    if (db.isTransaction) {
+      db.exec(
+        own
+          ? "ROLLBACK"
+          : "ROLLBACK TO inherited_write; RELEASE inherited_write",
+      );
+    }
+    throw error;
+  }
+}
+
+// Older databases only recorded a mutable pending bit. Preserve the last
+// locally recorded state once, without inventing an owner for historical work.
+function initializeProgress(db: DatabaseSync) {
+  atomic(db, () => {
+    const marker = db.prepare("PRAGMA table_info(handoffs)").all().some((c) =>
+      c.name === "completed"
+    );
+    const receipts = !!db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='inherited_completions'",
+    ).get();
+    if (marker !== receipts) {
+      throw Error("Incomplete inherited progress ledger");
+    }
+    if (!marker) {
+      db.exec(
+        `ALTER TABLE handoffs ADD COLUMN completed INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE inherited_completions(
+          ref TEXT PRIMARY KEY NOT NULL, issue INTEGER NOT NULL, generation INTEGER);
+        CREATE INDEX completions_by_issue ON inherited_completions(issue);`,
+      );
+      const backfill = db.prepare(`INSERT INTO inherited_completions(ref,issue)
+        SELECT ref,issue FROM inherited WHERE ref=? AND issue=? AND pending=0`);
+      for (
+        const row of db.prepare("SELECT issue,account,original FROM handoffs")
+          .all()
+      ) {
+        const thread = restoredThread(
+          Number(row.issue),
+          row.account,
+          row.original,
+        );
+        if (!thread) continue; // checkedThread will reject the invalid inventory.
+        for (const item of [...thread.requests, ...thread.replies]) {
+          if (item.state === "pending") backfill.run(item.id, row.issue);
+        }
+      }
+      db.exec(
+        `UPDATE handoffs SET completed=(SELECT count(*) FROM inherited_completions WHERE issue=handoffs.issue)`,
+      );
+    }
+  });
+}
+
 // Own the inventory schema even on an empty delivery database. Older local
 // inventories use objects and the two single-item columns for collision checks.
 export class LegacyStore {
@@ -28,6 +92,7 @@ export class LegacyStore {
       UPDATE handoffs SET generation=generation+1 WHERE issue=NEW.issue;
     END;`,
     );
+    initializeProgress(db);
   }
 
   import(legacy: unknown, candidate: unknown) {
@@ -112,28 +177,35 @@ export class LegacyStore {
   }
 
   private guarded(issue: number, update: () => boolean) {
-    const own = !this.db.isTransaction;
-    if (own) this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const changed = !!this.get(issue) && update();
-      if (own) this.db.exec("COMMIT");
-      return changed;
-    } finally {
-      if (own && this.db.isTransaction) this.db.exec("ROLLBACK");
-    }
+    return atomic(this.db, () => !!this.get(issue) && update());
   }
 
   // Acknowledgement after processing, never a command to send a message.
   complete(issue: number, owner: Owner, generation: number, ref: string) {
-    return this.guarded(issue, () =>
-      !!this.db.prepare(
+    return this.guarded(issue, () => {
+      const changed = this.db.prepare(
         `UPDATE inherited SET pending=0 WHERE issue=? AND ref=? AND pending=1
        AND EXISTS (SELECT 1 FROM legacy JOIN handoffs USING(issue)
                    WHERE issue=inherited.issue AND owner=? AND generation=?)
        AND (kind='request' OR (kind='reply' AND NOT EXISTS (
          SELECT 1 FROM inherited earlier WHERE earlier.issue=inherited.issue
          AND earlier.kind='reply' AND earlier.pending=1 AND earlier.position<inherited.position)))`,
-      ).run(issue, ref, owner, generation).changes);
+      ).run(issue, ref, owner, generation).changes;
+      if (changed) {
+        if (
+          !this.db.prepare(
+            "INSERT INTO inherited_completions(ref,issue,generation) VALUES(?,?,?)",
+          )
+            .run(ref, issue, generation).changes ||
+          !this.db.prepare(
+            "UPDATE handoffs SET completed=completed+1 WHERE issue=?",
+          ).run(issue).changes
+        ) {
+          throw Error("Missing inherited completion");
+        }
+      }
+      return !!changed;
+    });
   }
 
   switchOwner(issue: number, from: Owner, generation?: number) {
@@ -169,8 +241,10 @@ export function readHandoff(db: DatabaseSync, issue: number) {
   }
 }
 function checkedThread(db: DatabaseSync, issue: number) {
-  const row = db.prepare(`SELECT account,original,generation,owner,thread
-    FROM handoffs JOIN legacy USING(issue) WHERE issue=?`).get(issue);
+  const row = db.prepare(
+    `SELECT account,original,generation,owner,thread,completed
+    FROM handoffs JOIN legacy USING(issue) WHERE issue=?`,
+  ).get(issue);
   if (!row) return null;
   const generation = Number(row.generation);
   const thread = restoredThread(issue, row.account, row.original);
@@ -179,6 +253,12 @@ function checkedThread(db: DatabaseSync, issue: number) {
     !Number.isSafeInteger(generation) || generation < 0 ||
     row.owner !== (generation % 2 ? "steward" : "legacy")
   ) return null;
+  const receipts = new Map(
+    db.prepare(
+      "SELECT ref,generation FROM inherited_completions WHERE issue=?",
+    ).all(issue).map((r) => [r.ref, r.generation]),
+  );
+  if (receipts.size !== row.completed) return null;
   const items = new Map(
     db.prepare("SELECT ref,kind,position,pending FROM inherited WHERE issue=?")
       .all(issue).map((r) => [r.ref, r]),
@@ -195,6 +275,7 @@ function checkedThread(db: DatabaseSync, issue: number) {
   }
   for (const kind of ["request", "reply"] as const) {
     let waiting = false;
+    let lastGeneration = -1;
     for (
       const [index, item]
         of (kind === "request" ? thread.requests : thread.replies).entries()
@@ -205,13 +286,27 @@ function checkedThread(db: DatabaseSync, issue: number) {
         if (item.state !== "pending") return null;
         waiting = true;
       } else if (r.pending === 0) {
-        if (kind === "reply" && waiting && item.state === "pending") {
-          return null;
+        if (item.state === "pending") {
+          if (kind === "reply" && waiting) return null;
+          const when = receipts.get(item.id);
+          if (when === undefined) return null;
+          // A legacy baseline precedes every recorded acknowledgement.
+          if (
+            when !== null &&
+            (typeof when !== "number" || !Number.isSafeInteger(when) ||
+              when < 0 || when > generation)
+          ) return null;
+          if (kind === "reply") {
+            if ((when ?? -1) < lastGeneration) return null;
+            lastGeneration = when ?? -1;
+          }
+          receipts.delete(item.id);
         }
         item.state = kind === "request" ? "done" : "handled";
       } else return null;
     }
   }
+  if (receipts.size) return null;
   return {
     ...thread,
     account: String(row.account),

@@ -381,3 +381,118 @@ Deno.test("復旧時に継承行の欠落・入替・余分な行・世代矛盾
     }
   }
 });
+
+Deno.test("切り戻し後の返信や依頼の進捗だけが巻き戻る、または未処理分が消える場合は移管を止める", () => {
+  for (
+    const mutation of [
+      "UPDATE inherited SET pending=1 WHERE ref='reply-2'",
+      "UPDATE inherited SET pending=0 WHERE ref='reply-3'",
+      "UPDATE inherited SET pending=0 WHERE ref='request-1'",
+      "DELETE FROM inherited_completions",
+      "UPDATE inherited_completions SET generation=3",
+      "UPDATE inherited_completions SET ref='reply-3'",
+      "UPDATE inherited SET pending=1 WHERE ref='reply-2'; DELETE FROM inherited_completions",
+    ]
+  ) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const threads = new LegacyStore(db);
+      const id = first.issue;
+      eq(threads.import(legacy, candidate).ok, true);
+      eq(threads.switchOwner(id, "legacy", 0), true);
+      eq(threads.complete(id, "steward", 1, "reply-2"), true);
+      eq(threads.switchOwner(id, "steward", 1), true);
+      db.exec(mutation);
+      const restart = new LegacyStore(db);
+      eq(restart.get(id), null);
+      eq(restart.complete(id, "legacy", 2, "reply-2"), false);
+      eq(restart.switchOwner(id, "legacy", 2), false);
+      eq(restart.import(legacy, candidate).ok, false);
+      eq(restart.get(second.issue)?.generation, 0);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+Deno.test("旧台帳の完了を世代不明のまま一度だけ移行し、その後の完了と混同しない", () => {
+  const db = new DatabaseSync(":memory:");
+  const issue = first.issue;
+  try {
+    const old = new LegacyStore(db);
+    eq(old.import(legacy, candidate).ok, true);
+    eq(old.switchOwner(issue, "legacy", 0), true);
+    eq(old.complete(issue, "steward", 1, "request-1"), true);
+    eq(old.complete(issue, "steward", 1, "reply-2"), true);
+    db.exec(
+      "DROP TABLE inherited_completions; ALTER TABLE handoffs DROP COLUMN completed",
+    );
+    const upgraded = new LegacyStore(db);
+    eq(upgraded.import(legacy, candidate).ok, true);
+    eq(upgraded.complete(issue, "steward", 1, "reply-2"), false);
+    eq(upgraded.switchOwner(issue, "steward", 1), true);
+    eq(upgraded.complete(issue, "legacy", 2, "reply-3"), true);
+    eq(
+      db.prepare(
+        "SELECT count(*) AS n FROM inherited_completions WHERE generation IS NULL",
+      ).get()?.n,
+      2,
+    );
+    eq(
+      db.prepare(
+        "SELECT generation FROM inherited_completions WHERE ref='reply-3'",
+      ).get()?.generation,
+      2,
+    );
+    eq(
+      new LegacyStore(db).get(issue)?.replies.every((r) =>
+        r.state === "handled"
+      ),
+      true,
+    );
+    db.exec("UPDATE inherited SET pending=1 WHERE ref='request-1'");
+    eq(new LegacyStore(db).get(issue), null);
+    db.exec("DROP TABLE inherited_completions");
+    let held = false;
+    try {
+      new LegacyStore(db);
+    } catch {
+      held = true;
+    }
+    eq(held, true);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("完了証拠の保存失敗は呼び出し側がコミットしても状態と件数を一括で戻す", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const t = new LegacyStore(db);
+    eq(t.import(legacy, candidate).ok, true);
+    db.exec(
+      "CREATE TRIGGER fail_ack BEFORE UPDATE OF completed ON handoffs BEGIN SELECT RAISE(ABORT,'fixture'); END; BEGIN IMMEDIATE",
+    );
+    let failed = false;
+    try {
+      t.complete(first.issue, "legacy", 0, "reply-2");
+    } catch {
+      failed = true;
+    }
+    eq(failed, true);
+    eq(db.isTransaction, true);
+    db.exec("COMMIT; DROP TRIGGER fail_ack");
+    eq(
+      db.prepare("SELECT count(*) AS n FROM inherited_completions").get()?.n,
+      0,
+    );
+    eq(t.get(first.issue)?.replies[1].state, "pending");
+    eq(t.complete(first.issue, "legacy", 0, "reply-2"), true);
+    eq(t.switchOwner(first.issue, "legacy", 0), true);
+    eq(t.complete(first.issue, "steward", 1, "reply-3"), true);
+    db.exec("UPDATE inherited_completions SET generation=1-generation");
+    eq(t.get(first.issue), null);
+  } finally {
+    db.close();
+  }
+});
