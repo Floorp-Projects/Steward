@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { opened } from "./demo.ts";
 import { metrics } from "./metrics.ts";
 import { MockServices, NotSent } from "./outbox.ts";
@@ -17,7 +18,9 @@ const state = {
 const edit = { ...state, action: "edited", delivery: "edit" } as const;
 const earlier = "2026-12-10T12:00:00Z";
 
-for (const delivery of ["pending", "rejected", "unknown", "confirmed"]) {
+for (
+  const delivery of ["pending", "rejected", "absent", "unknown", "confirmed"]
+) {
   Deno.test(`人間の再開後、旧 Close は照合だけ行い再起動後も送信しない (${delivery})`, () => {
     Deno.mkdirSync(".test", { recursive: true });
     const path = Deno.makeTempFileSync({ dir: ".test" });
@@ -36,10 +39,11 @@ for (const delivery of ["pending", "rejected", "unknown", "confirmed"]) {
       );
       const close = q.outbox.pending().find((op) => op.target === "github")!;
       eq(close.event, "closed");
-      if (delivery === "rejected") {
+      if (delivery === "rejected" || delivery === "absent") {
         q.outbox.drain({
           lookup: () => ({ kind: "unknown" }),
           apply: () => {
+            if (delivery === "absent") throw Error("timeout");
             throw new NotSent();
           },
         });
@@ -67,6 +71,7 @@ for (const delivery of ["pending", "rejected", "unknown", "confirmed"]) {
         q.outbox.drain({
           lookup(key, op) {
             if (op.id === close.id) lookups++;
+            if (delivery === "absent") return { kind: "absent" };
             return services.lookup(key, op);
           },
           apply(key, op) {
@@ -78,7 +83,7 @@ for (const delivery of ["pending", "rejected", "unknown", "confirmed"]) {
         });
       drain();
       eq(sends, 0);
-      eq(lookups, delivery === "unknown" || delivery === "confirmed" ? 1 : 0);
+      eq(lookups, delivery === "pending" || delivery === "rejected" ? 0 : 1);
       eq(
         q.outbox.pending().some((op) => op.id === close.id),
         delivery === "unknown",
@@ -100,6 +105,43 @@ for (const delivery of ["pending", "rejected", "unknown", "confirmed"]) {
     }
   });
 }
+
+Deno.test("旧 inbox に残った未分類の新規案件を維持し、再起動後も既存案件だけを区別する", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const old = new DatabaseSync(path);
+  old.exec(
+    `CREATE TABLE inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
+    INSERT INTO inbox(issue,assigned) VALUES(2,0);`,
+  );
+  old.close();
+  let q = new Queue(path);
+  try {
+    eq(q.github.get(2)?.action, "legacy");
+    eq(q.github.observe(edit), true);
+    eq(q.receive(opened(1), true), true);
+    eq(q.github.observe({ ...edit, delivery: "edit-again" }), true);
+    q.close();
+    q = new Queue(path);
+    eq(
+      q.github.confirm(1, q.github.get(1)!.revision, "normal", state),
+      "queued",
+    );
+    eq(
+      q.github.confirm(2, q.github.get(2)!.revision, "normal", {
+        ...state,
+        issue: 2,
+      }),
+      "queued",
+    );
+    eq(q.get(1)?.backlog, 1);
+    eq(q.get(2)?.backlog, 0);
+    eq(q.claim()?.issue, 2);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
 
 Deno.test("既存案件より先に編集を受信しても、最新の現況を確認後に既存順位で処理する", () => {
   Deno.mkdirSync(".test", { recursive: true });
