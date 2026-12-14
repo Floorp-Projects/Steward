@@ -31,6 +31,26 @@ export async function githubJson(
   data?: object,
   stop?: AbortSignal,
 ) {
+  return (await exchange(request, path, method, data, stop, false)).value;
+}
+
+// Pagination is limited to read-only calls; consumers must validate the
+// relation metadata and build subsequent paths from their own parameters.
+export function readGithubPage(
+  request: GitHubTransport,
+  path: string,
+  stop: AbortSignal,
+) {
+  return exchange(request, path, "GET", undefined, stop, true);
+}
+async function exchange(
+  request: GitHubTransport,
+  path: string,
+  method: "GET" | "POST",
+  data: object | undefined,
+  stop: AbortSignal | undefined,
+  paged: boolean,
+) {
   const url = api + path;
   requireMatch(path.startsWith("/") && new URL(url).href === url);
   return await bounded(async (signal) => {
@@ -54,7 +74,7 @@ export async function githubJson(
       requireMatch(
         response.status === (method === "POST" ? 201 : 200) &&
           !response.redirected && (!response.url || response.url === url) &&
-          !response.headers.has("link") && response.body &&
+          (paged || !response.headers.has("link")) && response.body &&
           media.test(response.headers.get("content-type") ?? ""),
       );
       // Bound decoded bytes, including responses whose size is not announced.
@@ -65,9 +85,10 @@ export async function githubJson(
       });
       const bytes = await readBoundedBody(input, 2 ** 20, 10000, media);
       requireMatch(typeof bytes !== "number");
-      return JSON.parse(
+      const value = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       ) as unknown;
+      return { value, link: response.headers.get("link") };
     } finally {
       if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});
     }

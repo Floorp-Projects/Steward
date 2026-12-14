@@ -240,3 +240,83 @@ Deno.test("後続の目録照合が失効を検出した後で古い応答を受
     q.close();
   }
 });
+Deno.test("複数ページの末尾の承認済み原本は2回の一覧が完全一致した場合だけ採用", async () => {
+  const base = "https://api.github.com/repos/" + REPO +
+    "/actions/runs/4/artifacts?per_page=100";
+  for (
+    const fault of [
+      "none",
+      "default",
+      "repeated",
+      "moved",
+      "changed",
+      "count",
+      "missing",
+      "wrong",
+      "limit",
+      "aborted",
+    ]
+  ) {
+    const queue = new Queue(), stop = new AbortController();
+    try {
+      let calls = 0;
+      const source = githubArtifacts({
+        queue,
+        directory: ".test",
+        bindings: [binding],
+        maxBytes: 5,
+        maxPages: fault === "default" ? undefined : 2,
+        approved: () => Promise.resolve({ ...ref, entries: [entry] }),
+        request: (req) => {
+          const second = calls % 2 === 1;
+          check(
+            req.url === base + (second ? "&page=2" : "") &&
+              req.method === "GET" && req.redirect === "error",
+          );
+          calls++;
+          if (fault === "aborted" && calls === 2) stop.abort();
+          const list = Array.from({ length: 100 }, (_, i) => ({ id: 100 + i }));
+          if (fault === "repeated") list[0] = { id: 11 };
+          if (fault === "moved" && calls === 3) list.reverse();
+          const link = second
+            ? "<" + base + '&page=1>; rel="prev"'
+            : "<" + base + "&page=" + (fault === "wrong" ? 3 : 2) +
+              '>; rel="next"';
+          return Promise.resolve(Response.json({
+            total_count: fault === "limit"
+              ? 201
+              : fault === "count" && second
+              ? 102
+              : 101,
+            artifacts: second
+              ? [
+                fault === "changed" && calls === 4
+                  ? { ...item, expired: true }
+                  : item,
+              ]
+              : list,
+          }, { headers: fault === "missing" ? {} : { link } }));
+        },
+      });
+      const index = await source.index(ref, stop.signal);
+      check(!!index === (fault === "none"));
+      if (fault === "none") check(calls === 4);
+      else {
+        check(await source.original(ref, 11, signal) === null);
+        check(
+          queue.bindArtifactOrigins(
+            binding,
+            { ...ref, attempt: 3 },
+            new Map([[11, { digest, size: 3 }]]),
+          ),
+        );
+      }
+      if (["default", "missing", "wrong", "limit"].includes(fault)) {
+        check(calls === 1);
+      }
+      if (fault === "aborted") check(calls === 2);
+    } finally {
+      queue.close();
+    }
+  }
+});

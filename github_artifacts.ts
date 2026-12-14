@@ -4,7 +4,8 @@ import {
   type Metadata,
   sameSelector,
 } from "./formal_sources.ts";
-import { type GitHubTransport, readGithubJson } from "./github_http.ts";
+import { actionPages, pageLimit } from "./github_action_pages.ts";
+import type { GitHubTransport } from "./github_http.ts";
 import type { WorkflowBinding } from "./github_workflow_runs.ts";
 import { type Queue, REPO } from "./queue.ts";
 
@@ -54,11 +55,13 @@ export function githubArtifacts(options: {
   approved: FormalInputs["index"];
   directory: string;
   maxBytes: number;
+  maxPages?: number;
 }): Pick<FormalInputs, "index" | "original"> {
   const { queue, request, approved, directory, maxBytes } = options;
   if (!directory.trim() || !positive(maxBytes)) {
     throw Error("Invalid archive source");
   }
+  const limit = pageLimit(options.maxPages);
   const policies = structuredClone(options.bindings);
   // formalSources creates a fresh frozen run per collection. Never reuse an
   // earlier index for a retry, another issue, or the final confirmation.
@@ -88,24 +91,16 @@ export function githubArtifacts(options: {
           !Array.isArray(index.entries) || !index.entries.length ||
           index.entries.length > 100
         ) return null;
-        const response = await readGithubJson(
+        const rows = await actionPages(
           request,
           "/actions/runs/" + ref.runId + "/artifacts?per_page=100",
+          binding.repositoryId,
+          "artifacts",
+          limit,
           signal,
         );
-        if (
-          signal.aborted || !record(response) ||
-          !Array.isArray(response.artifacts) ||
-          response.artifacts.length > 100 ||
-          response.total_count !== response.artifacts.length
-        ) return null;
-        const listed = new Map<number, Record<string, unknown>>();
-        for (const item of response.artifacts) {
-          if (!record(item) || !positive(item.id) || listed.has(item.id)) {
-            return null;
-          }
-          listed.set(item.id, item);
-        }
+        if (signal.aborted || catalogs.get(run) !== catalog) return null;
+        const listed = new Map(rows.map((row) => [Number(row.id), row]));
         const files = new Map<number, File>();
         let remaining = maxBytes;
         for (const entry of index.entries) {
