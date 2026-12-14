@@ -22,6 +22,27 @@ function active(q: Queue, job: Job, role: Role) {
   return entry;
 }
 
+// A pause followed by resume can leave the same visible state. Pin both
+// revisions and the session in one queue snapshot for the entire digest.
+function checkpointView(q: Queue, claim: Job, role: Role) {
+  const initial = q.readView(() => ({
+    prior: active(q, claim, role),
+    revision: q.revision(claim.issue),
+    modeRevision: q.modeRevision(),
+  }));
+  return {
+    ...initial,
+    recheck: () =>
+      q.readView(() => {
+        if (
+          initial.revision !== q.revision(claim.issue) ||
+          initial.modeRevision !== q.modeRevision()
+        ) throw Error("Checkpoint authorization changed");
+        return active(q, claim, role);
+      }),
+  };
+}
+
 async function reference(
   issue: number,
   attempt: number,
@@ -57,7 +78,11 @@ export class Checkpoints {
   ) {
     const claim = { ...job };
     const { issue, attempt } = claim;
-    const prior = active(q, claim, role);
+    const { prior, modeRevision, revision, recheck } = checkpointView(
+      q,
+      claim,
+      role,
+    );
     if (
       prior.attempt !== attempt || prior.session !== session ||
       !(bytes instanceof Uint8Array) ||
@@ -69,7 +94,7 @@ export class Checkpoints {
     const ref = await reference(issue, attempt, role, copy);
     // The digest calculation may have outlived a workspace or approval.
     beforeCommit?.();
-    const current = active(q, claim, role);
+    const current = recheck();
     if (
       current.session !== session ||
       (current.ref !== prior.ref && current.ref !== ref)
@@ -94,12 +119,20 @@ export class Checkpoints {
     ) {
       throw Error("Checkpoint conflict");
     }
-    if (current.ref !== ref) q.saveSession(claim, role, session, ref);
+    beforeCommit?.();
+    recheck();
+    if (current.ref !== ref) {
+      q.saveSession(claim, role, session, ref, false, {
+        prior: String(prior.ref),
+        revision,
+        modeRevision,
+      });
+    }
     return ref;
   }
   async restore(q: Queue, job: Job, role: Role) {
     const claim = { ...job };
-    const entry = active(q, claim, role);
+    const { prior: entry, recheck } = checkpointView(q, claim, role);
     const row = this.db.prepare(`SELECT attempt,ref,bytes FROM checkpoints
       WHERE issue=? AND role=? ORDER BY attempt DESC LIMIT 1`).get(
       claim.issue,
@@ -112,7 +145,7 @@ export class Checkpoints {
     ) throw Error("Missing checkpoint");
     const bytes = new Uint8Array(row.bytes);
     const ref = await reference(claim.issue, Number(row.attempt), role, bytes);
-    const current = active(q, claim, role);
+    const current = recheck();
     if (
       ref !== entry.ref || current.ref !== ref ||
       current.session !== entry.session

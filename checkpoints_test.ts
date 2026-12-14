@@ -180,3 +180,64 @@ Deno.test("ハッシュ計算中に入れ替わった役割セッションを古
     q.close();
   }
 });
+
+Deno.test("成果確定からキュー反映までの間の別接続の変更を上書きしない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  for (const edit of ["session", "ref", "pause", "resume", "priority"]) {
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const q = new Queue(path),
+      peer = new Queue(path),
+      store = new Checkpoints();
+    try {
+      q.receive(opened(1));
+      const job = q.claim()!;
+      q.saveSession(job, "implement", "first", "initial");
+      const publish = q.saveSession.bind(q);
+      q.saveSession = (...args) => {
+        if (edit === "session") {
+          peer.saveSession(job, "implement", "replacement", "initial");
+        }
+        if (edit === "ref") {
+          peer.saveSession(job, "implement", "first", "changed");
+        }
+        if (edit === "pause" || edit === "resume") peer.setMode("paused");
+        if (edit === "resume") peer.setMode("running");
+        if (edit === "priority") peer.rank(1, 1, "change", "human");
+        return publish(...args);
+      };
+      await rejects(store.save(q, job, "implement", "first", fixture));
+      const row = peer.sessions()[0];
+      check(
+        row.session === (edit === "session" ? "replacement" : "first") &&
+          row.ref === (edit === "ref" ? "changed" : "initial"),
+      );
+      await rejects(store.restore(peer, job, "implement"));
+    } finally {
+      store.close();
+      peer.close();
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});
+
+Deno.test("保存と復元の照合中に一時停止と再開を挟めば以前の確認を使わない", async () => {
+  const q = new Queue(), store = new Checkpoints();
+  try {
+    q.receive(opened(1));
+    const job = q.claim()!;
+    q.saveSession(job, "implement", "s", "initial");
+    await store.save(q, job, "implement", "s", fixture);
+    const read = store.restore(q, job, "implement");
+    const write = store.save(q, job, "implement", "s", fixture);
+    q.setMode("paused");
+    q.setMode("running");
+    await Promise.all([rejects(read), rejects(write)]);
+    check(
+      (await store.restore(q, job, "implement")).toHex() === fixture.toHex(),
+    );
+  } finally {
+    store.close();
+    q.close();
+  }
+});

@@ -371,6 +371,7 @@ export class Queue {
     session: string,
     ref: string,
     singleUse = false,
+    checkpoint?: { prior: string; revision: number; modeRevision: number },
   ) {
     return this.tx(() => {
       const j = this.get(job.issue);
@@ -379,6 +380,19 @@ export class Queue {
         this.mode() === "emergency" || this.stopPlan(job) || !session.trim() ||
         !ref.trim()
       ) throw Error("Inactive session");
+      // Publication follows a commit to the independent checkpoint DB.
+      // Recheck the exact session and revisions inside the queue write lock.
+      if (
+        checkpoint && (
+          singleUse || this.mode() !== "running" || j.hold ||
+          this.github.restricted(job.issue) ||
+          this.modeRevision() !== checkpoint.modeRevision ||
+          this.revision(job.issue) !== checkpoint.revision ||
+          !this.db.prepare(
+            "SELECT 1 FROM sessions WHERE issue=? AND attempt=? AND role=? AND session=? AND ref=?",
+          ).get(job.issue, job.attempt, role, session, checkpoint.prior)
+        )
+      ) throw Error("Checkpoint publication changed");
       // Mark before the prompt. A missing role receipt or a process crash
       // must never allow a later investigator to reload a restricted session.
       if (this.singleUseSession(session)) {
