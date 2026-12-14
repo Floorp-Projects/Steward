@@ -819,6 +819,52 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     };
     const old = writes[0];
     eq(snapshot()?.branchChecks, 1);
+    db.exec("DELETE FROM github_branch_writes");
+    const lostReservation = new Queue(path);
+    try {
+      await run(lostReservation);
+      eq(writes.length, 1);
+      eq(lostReservation.github.branches.waiting(), 1);
+      db.exec(`UPDATE operations SET withdrawn=1 WHERE id=10;
+        INSERT INTO operations(id,issue,target,event,payload) SELECT 11,issue,target,event,payload FROM operations WHERE id=10`);
+      const newer = lostReservation.outbox.pending("github").find((o) =>
+        o.id === 11
+      )!;
+      eq(lostReservation.github.branches.authorized(newer, 8), false);
+      eq(
+        lostReservation.github.branches.reserve(newer, {
+          ...old,
+          operation: 11,
+          key: "Floorp/branch/1/11",
+        }, lostReservation.modeRevision()),
+        false,
+      );
+      db.exec(
+        "DELETE FROM operations WHERE id=11;UPDATE operations SET withdrawn=0 WHERE id=10",
+      );
+      eq(lostReservation.github.branches.dashboardCounts().branchChecks, 1);
+      eq(lostReservation.github.branches.ready(pending, doc, 8), false);
+      eq(snapshot(), null);
+    } finally {
+      lostReservation.close();
+    }
+    db.prepare("INSERT INTO github_branch_writes VALUES(10,1,?,0)").run(
+      JSON.stringify(old),
+    );
+    db.exec("UPDATE github_branch_writes SET confirmed=1");
+    eq(q.github.branches.waiting(), 1);
+    eq(q.github.branches.ready(pending, doc, 8, policy), false);
+    eq(snapshot(), null);
+    db.exec("UPDATE github_branch_writes SET confirmed=0");
+    db.exec(
+      "CREATE TRIGGER omit_history BEFORE UPDATE ON github_branch_history BEGIN SELECT RAISE(IGNORE);END",
+    );
+    result = old;
+    await run(peer);
+    eq(q.github.branches.waiting(), 1);
+    eq(snapshot()?.branchChecks, 1);
+    result = null;
+    db.exec("DROP TRIGGER omit_history");
     db.exec(
       "UPDATE github_branch_writes SET intent=json_remove(intent,'$.head')",
     );
@@ -913,6 +959,16 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     }
     db.prepare("UPDATE github_branch_writes SET intent=? WHERE operation=10")
       .run(JSON.stringify(writes[1]));
+    eq(ready(), true);
+    db.exec("DELETE FROM github_branch_writes");
+    eq(counts().branchChecks, 1);
+    eq(counts().branchRejected, 0);
+    eq(snapshot(), null);
+    await run(peer);
+    eq(writes.length, 2);
+    db.prepare("INSERT INTO github_branch_writes VALUES(10,1,?,1)").run(
+      JSON.stringify(writes[1]),
+    );
     eq(ready(), true);
     db.exec("DELETE FROM github_branch_rejections");
     eq(snapshot(), null);

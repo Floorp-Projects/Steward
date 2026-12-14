@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BranchIntent } from "./github_branch.ts";
 import type { Publication } from "./github_pull_request.ts";
@@ -51,7 +52,7 @@ export function validFence(value: unknown): value is string {
 }
 
 // Inspect the original operation, not today's job, which may already have advanced.
-export function branchHistory(db: DatabaseSync, operation: number) {
+function readHistory(db: DatabaseSync, operation: number) {
   const op = db.prepare(
     "SELECT issue,payload,receipt FROM operations WHERE target='github' AND event='qa' AND id=?",
   ).get(operation);
@@ -61,6 +62,9 @@ export function branchHistory(db: DatabaseSync, operation: number) {
   const issue = Number(op.issue);
   const prefix = "Floorp/branch/" + issue + "/" + operation;
   const sha = JSON.parse(String(op.payload)).job.sha;
+  const hash = createHash("sha256").update(
+    JSON.stringify([operation, issue, op.payload]),
+  );
   const seen = new Set<string>();
   let bot: number | undefined;
   function decode(row: Record<string, unknown>) {
@@ -97,6 +101,7 @@ export function branchHistory(db: DatabaseSync, operation: number) {
     if (r.dispatch !== i.key || !validFence(r.fence)) {
       throw Error("Unverified branch rejection");
     }
+    hash.update(JSON.stringify([r.seq, r.fence, r.intent]));
     seen.add(i.key);
   }
   const row = db.prepare("SELECT * FROM github_branch_writes WHERE operation=?")
@@ -108,17 +113,73 @@ export function branchHistory(db: DatabaseSync, operation: number) {
     throw Error("Missing branch confirmation");
   }
   return {
+    issue,
+    state: row ? row.confirmed === 1 ? "confirmed" : "pending" : "rejected",
+    digest: hash.update(JSON.stringify([row?.intent, row?.confirmed])).digest(
+      "hex",
+    ),
     rejections: seen.size,
     confirmed: row?.confirmed === 1,
     intent: row ? decode(row) : undefined,
   };
 }
 
+export function branchHistory(db: DatabaseSync, operation: number) {
+  const history = readHistory(db, operation);
+  const saved = db.prepare(
+    "SELECT issue,digest,state FROM github_branch_history WHERE operation=?",
+  ).get(operation);
+  if (
+    saved
+      ? (history.issue !== saved.issue || history.digest !== saved.digest ||
+        history.state !== saved.state)
+      : (history.intent || history.rejections)
+  ) {
+    throw Error("Incomplete branch history");
+  }
+  return history;
+}
+
+// Never reconstruct evidence from a partially restored ledger. Each change
+// must start at a verified history and commit its new digest with the write.
+export function recordBranch(
+  db: DatabaseSync,
+  operation: number,
+  write: () => boolean,
+) {
+  let committed = false;
+  db.exec("SAVEPOINT branch_change");
+  try {
+    branchHistory(db, operation);
+    if (!write()) return false;
+    const next = readHistory(db, operation);
+    if (!next.intent && !next.rejections) throw Error("Empty branch history");
+    db.prepare(`INSERT INTO github_branch_history VALUES(?,?,?,?)
+    ON CONFLICT(operation) DO UPDATE SET digest=excluded.digest,state=excluded.state`)
+      .run(
+        operation,
+        next.issue,
+        next.digest,
+        next.state,
+      );
+    branchHistory(db, operation);
+    db.exec("RELEASE branch_change");
+    committed = true;
+    return true;
+  } finally {
+    if (!committed && db.isTransaction) {
+      db.exec("ROLLBACK TO branch_change; RELEASE branch_change");
+    }
+  }
+}
+const branchOperations =
+  "SELECT operation FROM github_branch_writes UNION SELECT operation FROM github_branch_rejections UNION SELECT operation FROM github_branch_history";
+
 export function inspectBranches(db: DatabaseSync) {
   const counts = { pending: 0, confirmed: 0, rejected: 0 };
   for (
     const row of db.prepare(
-      "SELECT operation FROM github_branch_writes UNION SELECT operation FROM github_branch_rejections",
+      branchOperations,
     ).iterate()
   ) {
     const history = branchHistory(db, Number(row.operation));
