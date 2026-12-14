@@ -18,6 +18,7 @@ function check(v: unknown): asserts v {
 const { issue } = target;
 const requestId = "999";
 export const replyLost = 75;
+export const receiptLost = 82;
 export const commandLost = 79;
 export const queryLost = 80;
 const notice = {
@@ -140,6 +141,7 @@ export async function exerciseReply(
   local: string,
   external: string,
   child: boolean,
+  afterReceipt = false,
 ) {
   const q = new Queue(local),
     db = new DatabaseSync(local),
@@ -166,7 +168,9 @@ export async function exerciseReply(
                 row.id,
                 JSON.stringify(row),
               );
-              if (row.message_reference?.message_id === requestId) {
+              if (
+                !afterReceipt && row.message_reference?.message_id === requestId
+              ) {
                 Deno.exit(replyLost);
               }
             }
@@ -195,6 +199,13 @@ export async function exerciseReply(
         signal,
       );
       check(result.kind === "status");
+      if (afterReceipt) {
+        const confirm = store.confirm.bind(store);
+        store.confirm = (intent, receipt) => {
+          check(confirm(intent, receipt));
+          Deno.exit(receiptLost);
+        };
+      }
       await deliver();
       throw Error("Expected interruption after reply");
     }

@@ -28,6 +28,7 @@ import {
   exerciseCreation,
   exerciseReply,
   queryLost,
+  receiptLost,
   replyLost,
 } from "./testing/reply_recovery.ts";
 import { Queue } from "./queue.ts";
@@ -85,6 +86,14 @@ async function child(step: string, id: string) {
   }
   if (step === "reply") {
     return await exerciseReply(local + "-discord", remote + "-discord", true);
+  }
+  if (step === "receipt") {
+    return await exerciseReply(
+      local + "-receipt",
+      remote + "-receipt",
+      true,
+      true,
+    );
   }
   if (step === "emergency") {
     const q = new Queue(local + "-live");
@@ -269,6 +278,90 @@ async function recoverCommandCopy(queue: string, inbox: string) {
 
 // Run after the producer has closed. No network, credentials or write
 // permission are available to the historical artifact inspector.
+async function exerciseReceiptCopy(path: string) {
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const source = Deno.makeTempFileSync({ dir: ".test" });
+  try {
+    Deno.writeTextFileSync(source, JSON.stringify(synthetic.legacy));
+    const queue = { path, digest: snapshotDigest(path) };
+    const inventory = { path: source, digest: snapshotDigest(source) };
+    const state = await inspectDiscord(queue, queue, inventory);
+    check(
+      state?.checkpoint && state.unapplied === 1 && state.confirmed === 2,
+      "Lost receipt boundary",
+    );
+    const run = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "--cached-only",
+        "--no-prompt",
+        "--deny-net",
+        "--allow-read=./.test",
+        "--allow-write=" + dir,
+        "discord_receipt_recovery.ts",
+        path,
+        queue.digest,
+        path,
+        queue.digest,
+        dir,
+        source,
+        inventory.digest,
+        state.checkpoint,
+      ],
+      clearEnv: true,
+      env: { DENO_NO_UPDATE_CHECK: "1" },
+      stdin: "null",
+    }).output();
+    check(run.success, "Receipt candidate failed");
+    const result = JSON.parse(new TextDecoder().decode(run.stdout));
+    check(
+      /^receipts-[0-9a-f-]{36}\.sqlite$/.test(result.file) &&
+        result.receipts === 1 && result.combined === true &&
+        result.releaseAllowed === false,
+      "Unexpected receipt candidate",
+    );
+    const copy = { path: dir + "/" + result.file, digest: result.digest };
+    const after = await inspectDiscord(
+      copy,
+      copy,
+      inventory,
+      result.candidateCheckpoint,
+    );
+    check(
+      after?.checkpointVerified && after.confirmed === 2 &&
+        after.unapplied === 0 && after.inbox?.reserved === 1,
+      "Unverified receipt copy",
+    );
+    const q = new Queue(copy.path);
+    try {
+      let attempts = 0;
+      await q.outbox.drainRoutes(
+        () => {
+          attempts++;
+          return undefined;
+        },
+        false,
+        "discord",
+      );
+      check(
+        !attempts && !q.outbox.pending("discord").length,
+        "Receipt replayed after restart",
+      );
+    } finally {
+      q.close();
+    }
+    check(snapshotDigest(path) === queue.digest, "Original queue changed");
+    console.log(
+      "Discord receipt recovery OK: child exit after confirmation, offline candidate, no replay",
+    );
+  } finally {
+    removeExercise(source);
+    for (const f of Deno.readDirSync(dir)) {
+      if (f.isFile) Deno.removeSync(dir + "/" + f.name);
+    }
+    Deno.removeSync(dir);
+  }
+}
 async function exerciseArchiveInspection() {
   const dir = Deno.makeTempDirSync({ dir: ".test" });
   const input = dir + "/incoming", output = dir + "/stored";
@@ -550,6 +643,8 @@ async function exercise() {
       live.close();
     }
     await exerciseManager();
+    await run("receipt", receiptLost);
+    await exerciseReceiptCopy(local + "-receipt");
     await run("reply", replyLost);
     await exerciseReply(local + "-discord", remote + "-discord", false);
     const path = local + "-discord";
@@ -647,6 +742,8 @@ async function exercise() {
     removeExercise(local + "-live");
     removeExercise(local + "-discord");
     removeExercise(remote + "-discord");
+    removeExercise(local + "-receipt");
+    removeExercise(remote + "-receipt");
     removeExercise(local);
     removeExercise(remote);
   }
