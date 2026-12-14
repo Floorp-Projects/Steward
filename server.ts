@@ -1,3 +1,4 @@
+import { dashboardAsset } from "./dashboard_server.ts";
 import { Queue } from "./queue.ts";
 import { defaults, key, MockGVisor, Worker } from "./worker.ts";
 import { google } from "./controls.ts";
@@ -50,23 +51,7 @@ export function demoServer() {
     const fail = (status: number) => new Response(null, { status });
     if (url.host !== "127.0.0.1:8787") return fail(403);
     if (url.pathname === "/api") return await api(req);
-    const path = url.pathname === "/" ? "/index.html" : url.pathname;
-    if (path !== "/index.html" && !/^\/assets\/[\w-]+\.(css|js)$/.test(path)) {
-      return fail(404);
-    }
-    try {
-      return new Response(await Deno.readFile("ui/dist" + path), {
-        headers: {
-          "Content-Type": path.endsWith(".js")
-            ? "text/javascript"
-            : path.endsWith(".css")
-            ? "text/css"
-            : "text/html; charset=utf-8",
-        },
-      });
-    } catch {
-      return fail(404);
-    }
+    return await dashboardAsset(req);
   };
   return { handler, q };
 }

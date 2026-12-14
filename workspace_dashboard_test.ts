@@ -1,3 +1,5 @@
+import { dashboardAsset, dashboardServer } from "./dashboard_server.ts";
+import { opened } from "./demo.ts";
 import { type Principal } from "./controls.ts";
 import { Queue } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
@@ -11,12 +13,11 @@ function check(value: unknown): asserts value {
   if (!value) throw Error("Workspace flow did not meet the expected condition");
 }
 const fake = await issuer("local");
-function setup() {
+function setup(q = new Queue()) {
   const directory = new Map<string, Principal["grants"]>([[subject, [
     "view",
     "pause",
   ]]]);
-  const q = new Queue();
   const claims: Record<string, unknown> = {};
   let calls = 0, nonce = "", challenge = "";
   const provider: WorkspaceProvider = {
@@ -330,5 +331,147 @@ Deno.test("本人確認の途中でも権限台帳を再確認し、別タブか
       release.resolve();
       s.q.close();
     }
+  }
+});
+Deno.test("管理画面専用のプロセスは停止の受理と終了確認を分け、再起動と再ログイン後も同じ操作を照合する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const owner = new Queue(path),
+    host = new MockGVisor(),
+    worker = new Worker(owner, host);
+  let admin = new Queue(path);
+  try {
+    const s = setup(admin);
+    s.directory.set(subject, ["view", "emergency", "resume"]);
+    const server = () =>
+      dashboardServer({
+        origin,
+        queue: admin,
+        provider: s.provider,
+        loginSeconds: 60,
+        sessionSeconds: 120,
+        timeoutMs: 2000,
+      });
+    let serve = server();
+    const login = async () => {
+      const res = await (await s.start(serve))();
+      check(res.status === 303);
+      return res.headers.getSetCookie().find((c) =>
+        c.startsWith("__Host-steward-session=")
+      )!.split(";")[0];
+    };
+    const id = crypto.randomUUID();
+    let cookie = await login();
+    const call = (body?: string, rev?: number, command = id) =>
+      serve(
+        new Request(origin + "/api", {
+          method: body ? "POST" : "GET",
+          body,
+          headers: {
+            cookie,
+            origin,
+            "Content-Type": "text/plain",
+            "X-Steward-Command": command,
+            ...rev === undefined ? {} : { "X-Steward-Revision": String(rev) },
+          },
+        }),
+      );
+    owner.receive(opened(1));
+    owner.receive(opened(2));
+    const job = worker.start()!;
+    const response = await call("/emergency");
+    check(response.status === 200);
+    const state = await response.json();
+    check(
+      state.mode === "emergency" && state.occupied && !state.demo &&
+        host.active?.id === "1/1",
+    );
+    check(
+      (await call("/resume", state.modeRevision, crypto.randomUUID()))
+        .status === 409,
+    );
+    admin.close();
+    admin = new Queue(path);
+    serve = server();
+    check((await call()).status === 401);
+    cookie = await login();
+    const current = await (await call()).json();
+    check(
+      current.commandResult?.allowed && current.occupied &&
+        current.mode === "emergency",
+    );
+    host.confirm = false;
+    check(!worker.recover("1/1") && owner.occupied());
+    host.confirm = true;
+    check(
+      worker.recover("1/1") && owner.get(job.issue)?.hold === "interrupted",
+    );
+    check(
+      (await call("/resume", current.modeRevision, crypto.randomUUID()))
+        .status === 200,
+    );
+    check(worker.start()?.issue === 2);
+    check((await call("/emergency")).status === 200);
+    check(owner.mode() === "running" && owner.workingJob()?.issue === 2);
+    check((await serve(new Request("https://wrong.invalid/"))).status === 403);
+  } finally {
+    admin.close();
+    owner.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("管理画面の配布は HTML とビルド済み JS・CSS に限定し API と分離する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const root = Deno.makeTempDirSync({ dir: ".test" });
+  const asset = (path: string, method = "GET") =>
+    dashboardAsset(new Request(origin + path, { method }), root);
+  try {
+    Deno.mkdirSync(root + "/assets");
+    for (
+      const [path, type] of [["/index.html", "text/html"], [
+        "/assets/chunk-1.js",
+        "text/javascript",
+      ], ["/assets/app_3.css", "text/css"]]
+    ) {
+      Deno.writeTextFileSync(root + path, "合成");
+      const res = await asset(path);
+      check(
+        res.status === 200 &&
+          res.headers.get("Content-Type")?.startsWith(type) &&
+          await res.text() === "合成",
+      );
+      const head = await asset(path, "HEAD");
+      check(
+        head.status === 200 && head.headers.get("Content-Length") === "6" &&
+          await head.text() === "",
+      );
+    }
+    const shell = await asset("/");
+    check(
+      shell.status === 200 &&
+        shell.headers.get("Referrer-Policy") === "same-origin",
+    );
+    check((await asset("/", "POST")).status === 405);
+    check((await asset("/?test")).status === 400);
+    for (
+      const path of [
+        "/api",
+        "/auth/login",
+        "/assets/missing.js",
+        "/assets/app.js.map",
+        "/assets/file.ts",
+        "/main.tsx",
+      ]
+    ) check((await asset(path)).status === 404);
+  } finally {
+    for (
+      const path of [
+        "/index.html",
+        "/assets/chunk-1.js",
+        "/assets/app_3.css",
+        "/assets",
+        "",
+      ]
+    ) Deno.removeSync(root + path);
   }
 });

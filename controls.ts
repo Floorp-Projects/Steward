@@ -386,7 +386,7 @@ function readSnapshot(
 }
 export function control(
   q: Queue,
-  worker: Worker,
+  worker: Worker | "supervised",
   user: Principal,
   c: Command,
   messageId?: string,
@@ -448,7 +448,9 @@ export function control(
     request && { ...request, forbidden: !user.grants.includes(c.action) },
   );
   // Replayed receipts and idle commands have no generation to stop.
-  if (accepted && generation) {
+  // A separate control process never touches host resources. The durable
+  // mode or handoff plan is enough for the owning supervisor to retire work.
+  if (accepted && generation && worker !== "supervised") {
     if (c.action === "emergency") worker.interrupt(generation);
     if (c.action === "handoff") worker.recover(generation);
   }

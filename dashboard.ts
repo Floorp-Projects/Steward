@@ -85,7 +85,7 @@ type Options = {
   failureReview?: import("./failure_review.ts").FailureReview;
   origin: string;
   queue: Queue;
-  worker: Worker;
+  worker: Worker | "supervised";
   // Resolve the current server-side session and directory on every request.
   identify: (req: Request) => Principal | null | Promise<Principal | null>;
   sample?: () => Sample | undefined;

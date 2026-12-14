@@ -28,9 +28,11 @@ async function child(step: string, id: string) {
     const q = new Queue(local + "-live");
     try {
       // The control process has no authority to attest host retirement.
-      const worker = new Worker(q, new MockGVisor());
       check(
-        control(q, worker, { id: "discord/fixture", grants: ["emergency"] }, {
+        control(q, "supervised", {
+          id: "discord/fixture",
+          grants: ["emergency"],
+        }, {
           action: "emergency",
         }, "live-stop"),
         "Command rejected",

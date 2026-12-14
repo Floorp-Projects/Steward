@@ -2,7 +2,7 @@ import { runRoleFlow } from "../role_flow.ts";
 import { driverFixture } from "./role_fixture.ts";
 // Browser tests only. Localhost simulates the HTTPS entry point and replaces
 // the provider redirect with a signed, in-memory identity. Never deploy this.
-import { workspaceDashboard } from "../workspace_dashboard.ts";
+import { dashboardServer } from "../dashboard_server.ts";
 import { issuer } from "./workspace.ts";
 import { Queue } from "../queue.ts";
 import { MockGVisor, Worker } from "../worker.ts";
@@ -75,10 +75,9 @@ if (!queue.deferIssueRead(queue.claimCandidate()!, 404, Date.now() + 3600000)) {
   throw Error("Expected recheck");
 }
 let nonce = "";
-const handle = workspaceDashboard({
+const handle = dashboardServer({
   origin,
   queue,
-  worker,
   failureReview: {
     authority: "fixture",
     read: (issue) => issue === 8 ? change : null,
@@ -122,19 +121,6 @@ Deno.serve({
 }, async (req) => {
   const u = new URL(req.url);
   if (u.origin !== local) return new Response(null, { status: 400 });
-  if (u.pathname === "/" || /^\/assets\/[\w-]+\.(css|js)$/.test(u.pathname)) {
-    const type = u.pathname === "/"
-      ? "text/html"
-      : u.pathname.endsWith(".js")
-      ? "text/javascript"
-      : "text/css";
-    return new Response(
-      await Deno.readFile(
-        "ui/dist" + (u.pathname === "/" ? "/index.html" : u.pathname),
-      ),
-      { headers: { "Content-Type": type + ";charset=UTF-8" } },
-    );
-  }
   const headers = new Headers(req.headers);
   if (req.method === "POST") {
     if (headers.get("Origin") !== local) {
