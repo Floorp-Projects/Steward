@@ -1,3 +1,4 @@
+import { followupProof } from "./github_reassessment.ts";
 import { monitorServices } from "./service_monitor.ts";
 import {
   reassessClosed,
@@ -850,3 +851,118 @@ scenario(
     eq(s.pending().length, 0);
   },
 );
+for (
+  const race of [
+    "none",
+    "edited",
+    "deleted",
+    "different-approval",
+    "lost-after-write",
+  ]
+) {
+  scenario(
+    "終了後の追加情報を審査した版に限り再開を送信 " + race,
+    async (s) => {
+      await s.approve();
+      await s.pass();
+      await echo(s);
+      eq(await certify(s, 31), true);
+      const notice = {
+        issue: 1,
+        comment: 51,
+        reporter: 23,
+        created: third,
+        updated: third,
+        seen: third,
+        delivery: "post",
+        action: "created" as const,
+        eligible: true,
+      };
+      eq(s.q.github.followups.observe(notice, true), true);
+      const { source, review } = sourceFor(s);
+      const request = (req: Request) => {
+        eq(req.method, "GET");
+        if (req.url === api + "/issues/1") {
+          return Promise.resolve(
+            Response.json({
+              number: 1,
+              repository_url: api,
+              state: "closed",
+              updated_at: third,
+              user: { type: "User", id: 23 },
+              assignees: [],
+              closed_by: bot,
+              title: "synthetic",
+              body: null,
+            }),
+          );
+        }
+        eq(req.url, api + "/issues/comments/51");
+        return Promise.resolve(
+          Response.json({
+            id: 51,
+            issue_url: api + "/issues/1",
+            created_at: third,
+            updated_at: third,
+            user: { type: "User", id: 23 },
+            body: "synthetic followup",
+          }),
+        );
+      };
+      const proof = await followupProof(s.q, review, 51, request);
+      if (!proof) throw Error("Missing proof");
+      eq(
+        await reassessClosed(s.q, 1, 17, {
+          ...source,
+          request,
+          reviewed: () => ({ ...review, followup: proof }),
+        }),
+        "queued",
+      );
+      s.restart();
+      s.at = race === "different-approval" ? second : third;
+      await s.approve();
+      s.lose = race === "lost-after-write";
+      let changed = false;
+      if (race === "deleted" || race === "edited") {
+        s.onRead = () => {
+          changed = s.q.github.followups.observe({
+            ...notice,
+            delivery: "changed",
+            action: race,
+            eligible: race === "edited",
+          }, true) === true;
+        };
+      }
+      await s.pass();
+      eq(changed, race === "edited" || race === "deleted");
+      if (race === "lost-after-write") {
+        eq(s.pending()[0].uncertain, true);
+        eq(
+          s.q.github.followups.observe({
+            ...notice,
+            delivery: "late-delete",
+            action: "deleted",
+            eligible: false,
+          }, true),
+          true,
+        );
+        s.approvals.clear();
+        s.restart();
+        await s.pass();
+        eq(s.pending().length, 0);
+      }
+      const sent = race === "none" || race === "lost-after-write";
+      eq(s.writes.length, sent ? 2 : 1);
+      eq(s.q.claimCandidate(), null);
+      if (sent) {
+        await echo(s);
+        eq(await certify(s, 32), true);
+        eq(s.q.claimCandidate()?.issue, 1);
+      } else {
+        eq(s.pending().length, 1);
+        eq(s.pending()[0].uncertain, false);
+      }
+    },
+  );
+}

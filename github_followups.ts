@@ -87,6 +87,14 @@ export class Followups {
       | Followup
       | undefined;
   }
+  unchanged(issue: number, intake: number, version: number) {
+    return Number.isSafeInteger(intake) && intake > 0 &&
+      Number.isSafeInteger(version) && version >= 0 &&
+      !!this.db.prepare(
+        "SELECT 1 FROM github_intake WHERE issue=? AND revision=? AND pending=0 AND state='closed' AND assigned=0 AND tracked=1",
+      ).get(issue, intake) &&
+      this.revision(issue, intake) === version;
+  }
   revision(issue: number, intake: number) {
     return Number(
       this.db.prepare(

@@ -192,7 +192,9 @@ export async function reassessClosed(
       confirmed.reason !== review.reason ||
       !sameProof(proof, confirmed.followup)
     ) return "held";
-    if (!q.applyReassessment(target, record, review.reason)) return "held";
+    if (!q.applyReassessment(target, record, review.reason, state.updatedAt)) {
+      return "held";
+    }
     return human ? "proposed" : "queued";
   } catch {
     return "held";

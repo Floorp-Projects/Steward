@@ -855,9 +855,15 @@ export class Queue {
       ),
     };
   }
-  applyReassessment(target: ClosedTarget, record: number, reason: string) {
+  applyReassessment(
+    target: ClosedTarget,
+    record: number,
+    reason: string,
+    reviewedAt: string,
+  ) {
     if (
-      !Number.isSafeInteger(record) || record < 1 ||
+      !Number.isSafeInteger(record) || record < 1 || !timestamp(reviewedAt) ||
+      reviewedAt < target.updatedAt ||
       !["recurrence", "additional-info", "misclassification", "regression"]
         .includes(reason)
     ) return false;
@@ -867,7 +873,7 @@ export class Queue {
       reason,
       "closed",
       undefined,
-      { target },
+      { target, reviewedAt },
     );
   }
   reopen(issue: number, id: string, reason: string) {
@@ -1919,7 +1925,9 @@ export class Queue {
     expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
       modeRevision?: number;
     },
-    evidence?: { target: ClosedTarget } | { revision: number } | {
+    evidence?: { target: ClosedTarget; reviewedAt: string } | {
+      revision: number;
+    } | {
       question: number;
       proof?: AnswerProof;
     },
@@ -2014,7 +2022,17 @@ export class Queue {
       this.log(
         issue,
         from === "closed" ? "reopened" : "resumed",
-        JSON.stringify({ changeId, reason }),
+        JSON.stringify({
+          changeId,
+          reason,
+          reassessment: reviewed
+            ? {
+              intake: evidence.target.intake,
+              followupRevision: evidence.target.followupRevision,
+              updatedAt: evidence.reviewedAt,
+            }
+            : undefined,
+        }),
       );
       return true;
     });

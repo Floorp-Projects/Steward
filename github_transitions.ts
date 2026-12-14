@@ -205,7 +205,19 @@ export function transitionReady(
   }
   const owned = q.github.stateWrites.ownedClose(op.issue);
   if (job.stage !== "queued" || (!owned && !current)) return false;
-  const prior = JSON.parse(op.payload).priorClose;
+  // Recheck inside the dispatch guard as well as before the Issue read.
+  // Withdrawal of evidence cannot establish that an earlier send failed.
+  const { priorClose: prior, detail } = JSON.parse(op.payload);
+  const { changeId, reassessment } = JSON.parse(detail);
+  if (
+    changeId.startsWith("reassessment/") &&
+    (!reassessment || reassessment.updatedAt !== doc.issueUpdatedAt ||
+      !q.github.followups.unchanged(
+        op.issue,
+        reassessment.intake,
+        reassessment.followupRevision,
+      ))
+  ) return false;
   const receipt = q.outbox.priorClose(op.issue, prior);
   if (typeof receipt !== "string") return false;
   const r = JSON.parse(receipt);
