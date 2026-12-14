@@ -1,4 +1,5 @@
 import { Outbox, type Target } from "./outbox.ts";
+import { RoleLedger } from "./role_ledger.ts";
 import { GitHubIntake } from "./github_intake.ts";
 import type { IssueState } from "./github_reader.ts";
 import {
@@ -79,6 +80,7 @@ export class Queue {
   private db: DatabaseSync;
   readonly outbox: Outbox;
   readonly github: GitHubIntake;
+  readonly roles: RoleLedger;
   constructor(path = ":memory:", readonly limit = 3) {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw Error("Invalid failure limit");
@@ -160,6 +162,7 @@ export class Queue {
         (j.stage IN ('queued','closed') OR j.hold IN ('limit','unchanged')))
         OR EXISTS(SELECT 1 FROM operations later WHERE later.issue=o.issue
           AND later.target='github' AND later.event='qa' AND later.id>o.id))`);
+    this.roles = new RoleLedger(this, this.db, (fn) => this.tx(fn));
     this.github = new GitHubIntake(
       this.db,
       (fn) => this.tx(fn),
