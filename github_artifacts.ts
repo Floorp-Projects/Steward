@@ -6,7 +6,7 @@ import {
 } from "./formal_sources.ts";
 import { githubJson, type GitHubTransport } from "./github_http.ts";
 import type { WorkflowBinding } from "./github_workflow_runs.ts";
-import { REPO } from "./queue.ts";
+import { type Queue, REPO } from "./queue.ts";
 
 type File = Metadata & { size: number };
 type Catalog = { ref: ExecutionRef; files: Map<number, File> };
@@ -48,13 +48,14 @@ async function readOriginal(path: string, size: number, signal: AbortSignal) {
 }
 
 export function githubArtifacts(options: {
+  queue: Queue;
   request: GitHubTransport;
   bindings: readonly WorkflowBinding[];
   approved: FormalInputs["index"];
   directory: string;
   maxBytes: number;
 }): Pick<FormalInputs, "index" | "original"> {
-  const { request, approved, directory, maxBytes } = options;
+  const { queue, request, approved, directory, maxBytes } = options;
   if (!directory.trim() || !positive(maxBytes)) {
     throw Error("Invalid archive source");
   }
@@ -136,6 +137,9 @@ export function githubArtifacts(options: {
           remaining -= item.size_in_bytes;
         }
         if (catalogs.get(run) !== catalog || !matches(ref, run)) return null;
+        if (!queue.bindArtifactOrigins(binding, ref, files) || signal.aborted) {
+          return null;
+        }
         catalog.files = files;
         return index;
       } catch {

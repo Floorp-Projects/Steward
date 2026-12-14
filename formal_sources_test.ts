@@ -229,6 +229,7 @@ Deno.test("GitHub の目録と隔離原本を正式判定に接続し、同サ�
   let reads = 0, expired = false, expireAfterRead = false, staged = false;
   try {
     const adapter = githubArtifacts({
+      queue: q,
       directory,
       maxBytes: 3,
       bindings: [{

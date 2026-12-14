@@ -186,6 +186,12 @@ export class Queue {
       PRIMARY KEY(repository,workflow,pr,sha,run)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS workflow_pin ON workflow_attempts(pr,sha,run);
+    CREATE TABLE IF NOT EXISTS github_artifact_origins(
+      repository INTEGER, artifact INTEGER, workflow INTEGER NOT NULL,
+      head_repository INTEGER NOT NULL, sha TEXT NOT NULL, run INTEGER NOT NULL,
+      attempt INTEGER NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL,
+      PRIMARY KEY(repository,artifact)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS history(
       id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL,
       ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -2187,6 +2193,54 @@ export class Queue {
     return [plan, ...Object.values(plan.checkRuns ?? {})].some((p) =>
       p && newer.get(pr, sha, p.runId, p.attempt)
     );
+  }
+  // GitHub's run-level list can include earlier attempts. A previously
+  // corroborated ID must not migrate to another attempt, even after restart.
+  bindArtifactOrigins(
+    target: {
+      repositoryId: number;
+      headRepositoryId: number;
+      workflowId: number;
+      sha: string;
+    },
+    run: { runId: number; attempt: number },
+    files: ReadonlyMap<number, { digest: string; size: number }>,
+  ) {
+    return this.tx(() => {
+      const lookup = this.db.prepare(
+        "SELECT * FROM github_artifact_origins WHERE repository=? AND artifact=?",
+      );
+      const pending: number[] = [];
+      for (const [id, file] of files) {
+        const prior = lookup.get(target.repositoryId, id);
+        if (!prior) pending.push(id);
+        else if (
+          prior.workflow !== target.workflowId ||
+          prior.head_repository !== target.headRepositoryId ||
+          prior.sha !== target.sha || prior.run !== run.runId ||
+          prior.attempt !== run.attempt ||
+          prior.digest !== file.digest || prior.bytes !== file.size
+        ) return false;
+      }
+      const save = this.db.prepare(
+        "INSERT INTO github_artifact_origins VALUES(?,?,?,?,?,?,?,?,?)",
+      );
+      for (const id of pending) {
+        const file = files.get(id)!;
+        save.run(
+          target.repositoryId,
+          id,
+          target.workflowId,
+          target.headRepositoryId,
+          target.sha,
+          run.runId,
+          run.attempt,
+          file.digest,
+          file.size,
+        );
+      }
+      return true;
+    });
   }
   // Keep positive rerun evidence even when the two independent reads disagree.
   // No approval or execution status can be inferred from these counters.
