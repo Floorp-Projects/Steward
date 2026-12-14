@@ -1,4 +1,9 @@
 import { assessArchives, type Plan, schedule } from "./actions.ts";
+import {
+  recordBaseline,
+  recordProposal,
+  submitProposal,
+} from "./case_record.ts";
 import { opened } from "./demo.ts";
 import { receiver } from "./github.ts";
 import { MockServices } from "./outbox.ts";
@@ -83,13 +88,39 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(q.classify(issue, "normal"), true);
     eq(supervisor.tick({ quotaAvailable: true }), "started");
     eq(host.active?.id, issue + "/1");
+    const job = q.get(issue)!;
     eq(
-      supervisor.worker.stop(q.get(issue)!, "branch", {
-        stage: "qa",
-        sha: run.sha,
+      recordBaseline(q, job, {
+        os: "windows",
+        version: "12",
+        steps: ["open synthetic tab", "restore"],
+        actual: "selection lost",
+        expected: "preserve selection",
+        impact: "tab restore",
+        reproduced: true,
+        before: "selection lost before change",
+        criteria: ["restored tab is selected"],
       }),
       true,
     );
+    eq(
+      recordProposal(q, job, {
+        cause: "selection reset on restore",
+        approaches: [{
+          plan: "defer selection",
+          accepted: true,
+          reason: "internal rationale",
+          decidedBy: "internal decision maker",
+        }],
+        fix: "restore selection last",
+        after: "selection preserved",
+        risks: "restore order on restart",
+        sha: run.sha,
+        regression: "_qa/tabs.yaml",
+      }),
+      true,
+    );
+    eq(submitProposal(q, supervisor.worker, job, "branch"), true);
     eq(host.active, undefined);
     eq(schedule(q, issue, plan), true);
     mock.loseReply = "github";
@@ -130,13 +161,30 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     q.outbox.drain(mock);
     eq(q.outbox.pending().length, 0);
 
-    const events = "opened,claimed,qa,expect,result,closed,reopened,claimed";
+    const events =
+      "opened,claimed,baseline,proposal,qa,expect,result,closed,reopened,claimed";
     eq(q.history().map((h) => h.event).join(), events);
     const effects = mock.effects();
     const posts = (target: string) =>
       effects.filter((e) => e.ref === target + "/" + issue);
     for (const target of ["jira", "confluence", "discord"]) {
-      eq(posts(target).map((e) => e.event).join(), events);
+      eq(
+        posts(target).map((e) => e.event).join(),
+        target === "discord"
+          ? events.replace(",baseline,proposal", "")
+          : events,
+      );
+    }
+    const pr = JSON.parse(String(posts("github")[0].body));
+    eq(pr.summary.before, "selection lost before change");
+    eq(pr.summary.after, "selection preserved");
+    eq(pr.summary.risks, "restore order on restart");
+    eq(pr.sha, run.sha);
+    eq(JSON.stringify(pr).includes("internal"), false);
+    for (const target of ["jira", "confluence"]) {
+      const records = posts(target).filter((e) => e.event === "proposal");
+      eq(records.length, 1);
+      eq(String(records[0].body).includes("internal rationale"), true);
     }
     eq(
       posts("github").map((e) => JSON.parse(String(e.body)).action).join(),

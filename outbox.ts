@@ -256,6 +256,7 @@ export class MockServices implements Adapter {
         issue: op.issue,
         branch: "steward/" + op.issue,
         sha: payload.job.sha,
+        summary: op.event === "qa" ? payload.summary : undefined,
       })
       : op.payload;
     return { ref, body, owned: !legacy || legacy.owner === "steward" };

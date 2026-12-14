@@ -96,6 +96,9 @@ export class Queue {
     INSERT OR IGNORE INTO settings VALUES(1,'running');
     CREATE TABLE IF NOT EXISTS failure_signals(issue INTEGER,condition TEXT,PRIMARY KEY(issue,condition));
     CREATE TABLE IF NOT EXISTS plans(issue INTEGER,run TEXT,plan TEXT,PRIMARY KEY(issue,run));
+    CREATE TABLE IF NOT EXISTS case_records(
+      issue INTEGER NOT NULL,attempt INTEGER NOT NULL,kind TEXT NOT NULL,record TEXT NOT NULL,
+      PRIMARY KEY(issue,attempt,kind));
     CREATE TABLE IF NOT EXISTS stops(issue INTEGER PRIMARY KEY,attempt INTEGER,plan TEXT);
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
@@ -144,7 +147,33 @@ export class Queue {
     const j = this.get(issue)!;
     if (j.hold === "security") return;
     const targets: Target[] = ["jira", "confluence", "discord"];
-    if (["reporter", "qa", "closed", "reopened"].includes(event)) {
+    const proposal = event === "qa"
+      ? this.caseRecord(j, "proposal")
+      : undefined;
+    const baseline = proposal && this.caseRecord(j, "baseline");
+    if (baseline && proposal && proposal.sha === j.sha) {
+      // Only reviewed, public summaries. Never copy decision notes or actors into a PR.
+      const summary = {
+        os: baseline.os,
+        version: baseline.version,
+        steps: baseline.steps,
+        actual: baseline.actual,
+        expected: baseline.expected,
+        before: baseline.before,
+        criteria: baseline.criteria,
+        cause: proposal.cause,
+        fix: proposal.fix,
+        after: proposal.after,
+        risks: proposal.risks,
+        regression: proposal.regression,
+      };
+      this.outbox.reserve(
+        issue,
+        event,
+        ["github"],
+        JSON.stringify({ job: { sha: j.sha }, summary }),
+      );
+    } else if (["reporter", "qa", "closed", "reopened"].includes(event)) {
       targets.push("github");
     }
     this.outbox.reserve(
@@ -181,6 +210,46 @@ export class Queue {
   }
   sessions() {
     return this.db.prepare("SELECT * FROM sessions").all();
+  }
+  caseRecord(
+    job: Job,
+    kind: "baseline" | "proposal",
+  ): Record<string, unknown> | undefined {
+    const row = this.db.prepare(
+      "SELECT record FROM case_records WHERE issue=? AND attempt=? AND kind=?",
+    )
+      .get(job.issue, job.attempt, kind);
+    return row ? JSON.parse(String(row.record)) : undefined;
+  }
+  // Internal only. case_record.ts selects and validates the fields before persistence.
+  recordCase(
+    job: Job,
+    kind: "baseline" | "proposal",
+    record: Record<string, unknown>,
+  ): boolean {
+    return this.tx(() => {
+      const current = this.get(job.issue);
+      if (
+        current?.stage !== "working" || current.hold ||
+        current.attempt !== job.attempt ||
+        this.stopPlan(job) || this.mode() === "emergency" ||
+        (kind !== "baseline" &&
+          (kind !== "proposal" || !this.caseRecord(job, "baseline")))
+      ) return false;
+      const detail = JSON.stringify({ attempt: job.attempt, record });
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO case_records VALUES(?,?,?,?)")
+          .run(job.issue, job.attempt, kind, JSON.stringify(record)).changes
+      ) return false;
+      this.recordHistory(job.issue, kind, detail);
+      this.outbox.reserve(
+        job.issue,
+        kind,
+        ["jira", "confluence"],
+        JSON.stringify({ job: current, detail }),
+      );
+      return true;
+    });
   }
   saveSession(
     job: Job,
