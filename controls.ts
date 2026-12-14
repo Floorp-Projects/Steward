@@ -403,14 +403,15 @@ export function control(
   worker: Worker | "supervised",
   user: Principal,
   c: Command,
-  messageId?: string,
+  message?: string | import("./discord_command_receipts.ts").CommandReceipt,
   observedRevision?: number,
   request?: { id: string; intent: string },
-  discordReceipt?: import("./discord_command_receipts.ts").CommandReceipt,
 ) {
-  if (discordReceipt && discordReceipt.message !== messageId) {
-    throw Error("Mismatched command");
-  }
+  const discordReceipt = typeof message === "object" ? message : undefined;
+  const messageId = typeof message === "string"
+    ? message
+    : discordReceipt?.message;
+  if (message !== undefined && request) throw Error("Ambiguous command source");
   // Pin host work in the same transaction as the decision. Another worker
   // may finish recovery and start a new generation as soon as it commits.
   let generation: string | undefined;

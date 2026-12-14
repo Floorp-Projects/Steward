@@ -41,9 +41,6 @@ for (const variant of ["shared", "split", "missing", "trigger", "digest"]) {
                 "supervised",
                 { id: "discord/55", grants: allow ? ["emergency"] : [] },
                 { action: "emergency" },
-                messageId,
-                undefined,
-                undefined,
                 receipt,
               ) === allow,
             );

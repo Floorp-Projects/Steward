@@ -90,6 +90,8 @@ export function discordThread(
 ) {
   if (
     message.source !== "live" || typeof message.messageId !== "string" ||
+    (message.receipt !== undefined &&
+      message.receipt.message !== message.messageId) ||
     !/^[1-9][0-9]{0,19}$/.test(message.messageId)
   ) return denied;
   const user = discord(
@@ -111,10 +113,8 @@ export function discordThread(
       worker,
       user,
       command,
-      message.messageId,
+      message.receipt ?? message.messageId,
       message.observedRevision,
-      undefined,
-      message.receipt,
     );
   // Emergency handling must also work when the thread registry is unavailable.
   if (command?.action === "emergency") {

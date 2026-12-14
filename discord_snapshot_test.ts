@@ -193,9 +193,6 @@ Deno.test("命令の復旧コピーは受領前後を区別し、別世代・監
           "supervised",
           { id: "discord/55", grants: ["pause"] },
           { action: "pause" },
-          n.messageId,
-          undefined,
-          undefined,
           receipt,
         ),
       );
