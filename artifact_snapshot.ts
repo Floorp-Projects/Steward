@@ -61,7 +61,44 @@ export function inspectArchivedArtifacts(
         ) return null;
         files.set(a.id, a.digest);
       }
+      // Older queues retain measurements but may predate origin binding.
+      // Never label such measurements as corroborated by the origin ledger.
+      const origins = new Map<number, number>();
+      if (
+        db.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_artifact_origins'",
+        ).get()
+      ) {
+        const rows = db.prepare(
+          `SELECT * FROM github_artifact_origins WHERE artifact IN
+          (SELECT value FROM json_each(?))`,
+        ).all(JSON.stringify([...files.keys()]));
+        let scope: string | undefined;
+        for (const row of rows) {
+          const id = Number(row.artifact);
+          const key = JSON.stringify([
+            row.repository,
+            row.workflow,
+            row.head_repository,
+          ]);
+          if (
+            ![row.repository, row.workflow, row.head_repository, row.bytes]
+              .every((n) => typeof n === "number" && positive(n)) ||
+            origins.has(id) || (scope !== undefined && scope !== key) ||
+            row.sha !== plan.sha ||
+            row.run !== plan.runId || row.attempt !== plan.attempt ||
+            row.digest !== files.get(id)
+          ) return null;
+          scope = key;
+          origins.set(id, Number(row.bytes));
+        }
+        if (origins.size && origins.size !== files.size) return null;
+      }
       for (const [id, digest] of files) {
+        if (
+          origins.has(id) &&
+          Deno.lstatSync(directory + "/" + id + ".zip").size !== origins.get(id)
+        ) return null;
         if (regularFileDigest(directory + "/" + id + ".zip") !== digest) {
           return null;
         }
@@ -70,6 +107,7 @@ export function inspectArchivedArtifacts(
       return {
         source: "local-history" as const,
         files: files.size,
+        originFiles: origins.size,
         measuredCases: artifacts.length,
         releaseAllowed: false as const,
       };

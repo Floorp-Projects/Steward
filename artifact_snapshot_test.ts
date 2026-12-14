@@ -38,7 +38,8 @@ Deno.test("履歴の原本を停止コピーで再実測し、別案件、内容
     Deno.writeTextFileSync(archive, "abc");
     const result = inspect();
     check(
-      result?.files === 1 && result.measuredCases === 1 &&
+      result?.files === 1 && result.originFiles === 0 &&
+        result.measuredCases === 1 &&
         result.releaseAllowed === false,
     );
     check(!JSON.stringify(result).includes(String(issue)));
@@ -61,6 +62,19 @@ Deno.test("履歴の原本を停止コピーで再実測し、別案件、内容
     check(!inspect());
     change("UPDATE jobs SET hold=NULL");
     check(inspect());
+    change(
+      `INSERT INTO github_artifact_origins VALUES(1,9,3,2,'${
+        "a".repeat(39)
+      }1',1001,2,
+      'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',3)`,
+    );
+    check(!inspect());
+    change("UPDATE github_artifact_origins SET attempt=1,bytes=4");
+    check(!inspect());
+    change("UPDATE github_artifact_origins SET bytes=3");
+    check(inspect()?.originFiles === 1);
+    change("DROP TABLE github_artifact_origins");
+    check(inspect()?.originFiles === 0);
     change(
       "UPDATE history SET detail=json_set(detail,'$.evidence.artifacts[0].attempt',3) WHERE event='result'",
     );

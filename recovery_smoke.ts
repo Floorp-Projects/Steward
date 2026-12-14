@@ -363,7 +363,8 @@ async function exerciseArchiveInspection() {
     const summary = JSON.parse(new TextDecoder().decode(ok.stdout));
     check(
       summary.releaseAllowed === false && summary.source === "local-history" &&
-        summary.files === 1 && summary.measuredCases === 1,
+        summary.files === 1 && summary.originFiles === 1 &&
+        summary.measuredCases === 1,
       "Unexpected archive summary",
     );
     Deno.writeTextFileSync(archive, "abd");

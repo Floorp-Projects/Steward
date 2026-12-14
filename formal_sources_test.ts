@@ -332,6 +332,7 @@ Deno.test("正式判定の目録から共有原本を一度だけ取り込み、
       directory,
     );
     eq(result?.measuredCases, 2);
+    eq(result?.originFiles, 1);
     eq(result?.files, 1);
     eq(result?.releaseAllowed, false);
   } finally {
