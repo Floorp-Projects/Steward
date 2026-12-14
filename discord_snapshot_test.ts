@@ -1,3 +1,4 @@
+import { DiscordInbox } from "./discord_inbox.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
@@ -114,6 +115,47 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
       counts?.suppressed === 1 && counts.confirmed === 1 &&
         counts.missingClaims === 0,
     );
+    const db = new DatabaseSync(delivery);
+    const n = {
+      messageId: "777",
+      accountId: target.accountId,
+      guildId: target.guildId,
+      channelId: target.threadId,
+      generation: 3,
+    };
+    const reply = { ...n, kind: "status" };
+    const payload = JSON.stringify({ job: { issue: target.issue }, reply });
+    try {
+      const inbox = new DiscordInbox(db);
+      check(inbox.delivery.threads.switchOwner(target.issue, "legacy", 2));
+      check(inbox.claim(n, target.issue) && inbox.begin(n));
+      check(inbox.finish(n, "status", [], { issue: target.issue, payload }));
+      const interrupted = { ...n, messageId: "778" };
+      check(inbox.claim(interrupted, target.issue) && inbox.begin(interrupted));
+    } finally {
+      db.close();
+    }
+    const state = await inspect();
+    check(
+      state?.inbox?.applying === 1 && state.inbox.staged === 1 &&
+        state.inbox.reserved === 0,
+    );
+    const q = new Queue(queue);
+    try {
+      q.outbox.reserveReply(target.issue, n.messageId, payload);
+    } finally {
+      q.close();
+    }
+    check((await inspect())?.inbox?.reserved === 1);
+    const mismatch = new DatabaseSync(delivery);
+    try {
+      mismatch.exec(
+        "UPDATE discord_incoming SET channel='77' WHERE message='777'",
+      );
+    } finally {
+      mismatch.close();
+    }
+    check(await inspect() === null);
     check(remote.posts.length === 1);
   } finally {
     for (const entry of Deno.readDirSync(dir)) {

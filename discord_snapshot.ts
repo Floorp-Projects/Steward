@@ -4,11 +4,78 @@ import { readHandoff } from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
 
+// A send-only installation may have no inbox. A reply always requires its
+// original incoming record, even if the user subsequently withdrew it.
+function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
+  const present = d.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_incoming'",
+  ).get();
+  if (!present) {
+    if (
+      q.prepare(
+        "SELECT 1 FROM operations WHERE target='discord' AND event='reply'",
+      ).get() ||
+      d.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_reply_queue'",
+      ).get()
+    ) throw Error("Missing inbox");
+    return null;
+  }
+  const source = d.prepare("SELECT * FROM discord_incoming WHERE message=?");
+  function validate(issue: unknown, payload: unknown) {
+    const { job, reply } = JSON.parse(String(payload));
+    const incoming = source.get(reply.messageId);
+    if (
+      !incoming || job.issue !== issue || incoming.issue !== issue ||
+      incoming.channel !== reply.channelId ||
+      incoming.account !== reply.accountId ||
+      incoming.guild !== reply.guildId ||
+      incoming.generation !== reply.generation ||
+      !["status", "clarify"].includes(reply.kind) ||
+      ![reply.kind, "withdrawn", "reviewed"].includes(incoming.outcome)
+    ) throw Error("Unverified reply");
+    return reply.messageId;
+  }
+  const reservation = q.prepare(
+    `SELECT issue,payload FROM operations WHERE target='discord' AND event='reply'
+ AND json_extract(payload,'$.reply.messageId')=?`,
+  );
+  let staged = 0, reserved = 0;
+  for (const row of d.prepare("SELECT * FROM discord_reply_queue").iterate()) {
+    const saved = reservation.get(row.message);
+    if (
+      validate(row.issue, row.payload) !== row.message ||
+      (saved && (saved.issue !== row.issue || saved.payload !== row.payload))
+    ) throw Error("Conflicting reply");
+    staged++;
+  }
+  for (
+    const row of q.prepare(
+      "SELECT issue,payload FROM operations WHERE target='discord' AND event='reply'",
+    ).iterate()
+  ) {
+    validate(row.issue, row.payload);
+    reserved++;
+  }
+  const totals = d.prepare(
+    `SELECT count(*) FILTER(WHERE outcome='applying') AS applying,
+ count(*) FILTER(WHERE outcome IN ('checking','unconfirmed')) AS unresolved
+ FROM discord_incoming`,
+  ).get()!;
+  return {
+    applying: Number(totals.applying),
+    unresolved: Number(totals.unresolved),
+    staged,
+    reserved,
+  };
+}
+
 // Read detached databases only. A consistent pair may still omit newer
 // traffic, or a whole thread absent from both inventories.
 async function compare(q: DatabaseSync, d: DatabaseSync) {
   const result = {
     releaseAllowed: false as const,
+    inbox: inboxSummary(q, d),
     threads: 0,
     steward: 0,
     reports: 0,

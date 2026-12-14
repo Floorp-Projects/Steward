@@ -1,3 +1,5 @@
+import { snapshotDigest } from "./snapshot.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
 import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
@@ -161,6 +163,14 @@ async function exercise() {
     await exerciseManager();
     await run("reply", replyLost);
     await exerciseReply(local + "-discord", remote + "-discord", false);
+    const path = local + "-discord";
+    const copy = { path, digest: snapshotDigest(path) };
+    const recovered = await inspectDiscord(copy, copy);
+    if (
+      recovered?.inbox?.reserved !== 1 || recovered.confirmed !== 2 ||
+      recovered.unconfirmed !== 0 || recovered.inbox.applying !== 0 ||
+      recovered.releaseAllowed
+    ) throw Error("Discord backup mismatch");
     await run("delivery", lost);
     const first = new Queue(local), receiver = new MockServices(remote);
     try {
