@@ -1360,6 +1360,24 @@ export class Queue {
       return true;
     });
   }
+  // Checkpoint transfer requires positive evidence of a managed start.
+  // Sessions alone cannot identify the manager that owns the bytes.
+  managedWorkspace(
+    job: Pick<Job, "issue" | "attempt">,
+    lineage: string,
+    phase: "active" | "exited",
+  ) {
+    return !!this.db.prepare(`SELECT 1 FROM workspace_manager_binding b
+      JOIN managed_claims c ON c.generation=?
+      JOIN workspace_starts s ON s.issue=? AND s.attempt=?
+      WHERE b.id=1 AND b.lineage=? AND c.outcome IS ?`).get(
+      job.issue + "/" + job.attempt,
+      job.issue,
+      job.attempt,
+      lineage,
+      phase === "active" ? null : "exited",
+    );
+  }
   private workspaceStarted(job: Job) {
     // Older databases may only have ACP or investigation records.
     const { issue, attempt } = job;

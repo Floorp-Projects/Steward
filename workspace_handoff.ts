@@ -31,6 +31,7 @@ type Snapshot =
 // destination. It is neither a model response nor formal QA.
 export interface WorkspaceHandoff {
   store: Checkpoints;
+  // Must be the same manager identity used at claim and retirement.
   lineage: string;
   maxBytes: number;
   capture(origin: Readonly<Origin>, signal: AbortSignal): Promise<
@@ -134,6 +135,7 @@ export function workspaceHandoff(
   const { issue, attempt } = job;
   const { store, lineage, maxBytes } = config;
   const generation = key(job);
+  let source: Job | undefined;
   const revision = q.revision(issue), mode = q.modeRevision();
   function current() {
     signal.throwIfAborted();
@@ -141,6 +143,10 @@ export function workspaceHandoff(
     check(
       validGeneration(generation) && /^[a-f0-9-]{36}$/.test(lineage) &&
         Number.isSafeInteger(maxBytes) && maxBytes > 0 &&
+        config.lineage === lineage && config.store === store &&
+        config.maxBytes === maxBytes &&
+        q.managedWorkspace(job, lineage, "active") &&
+        (!source || q.managedWorkspace(source, lineage, "exited")) &&
         q.roles.active(job) && q.mode() === "running" &&
         q.modeRevision() === mode && q.revision(issue) === revision &&
         q.get(issue)?.checkpoint === job.checkpoint &&
@@ -211,6 +217,8 @@ export function workspaceHandoff(
           session.attempt < attempt,
       );
       const prior = { ...job, attempt: session.attempt };
+      source = prior;
+      current();
       const { origin } = implementation(q, prior, lineage);
       const saved = await store.restore(q, job, "implement");
       current();

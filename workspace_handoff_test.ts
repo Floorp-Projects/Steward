@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { Checkpoints } from "./checkpoints.ts";
 import { opened, sample } from "./demo.ts";
 import { Queue } from "./queue.ts";
@@ -23,9 +24,13 @@ function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Workspace handoff assertion failed");
 }
 
-function setup() {
-  const q = new Queue(), store = new Checkpoints();
-  const host = new MockGVisor(), worker = new Worker(q, host);
+function setup(manager: string | null = lineage, path = ":memory:") {
+  const q = new Queue(path), store = new Checkpoints();
+  const host = Object.assign(
+      new MockGVisor(),
+      manager ? { lineage: manager } : {},
+    ),
+    worker = new Worker(q, host);
   const { driver, prompts, loaded } = driverFixture();
   const installs: Parameters<WorkspaceHandoff["install"]>[0][] = [];
   const observed: string[] = [], calls: string[] = [];
@@ -234,5 +239,83 @@ Deno.test("保存後に利用枠切れとなっても、枠が復活して承認
     check(installs.length === 1 && installs[0].source === "7/1");
   } finally {
     s.close();
+  }
+});
+
+Deno.test("作業管理先の不一致・未登録では保存元の読み出しも担当起動も行わない", async () => {
+  for (const manager of [crypto.randomUUID(), null]) {
+    const s = setup(manager);
+    try {
+      let captured = false;
+      const capture = s.handoff.capture;
+      s.handoff.capture = (...args) => {
+        captured = true;
+        return capture(...args);
+      };
+      await runRoleFlow(s.q, s.worker, s.first, s.driver);
+      check(!captured && !s.calls.length && !s.installs.length);
+      check(s.q.get(7)?.stage === "blocked");
+    } finally {
+      s.close();
+    }
+  }
+});
+
+Deno.test("審査中に設定が別の管理先に変われば成果を投入せず前回の保存を維持", async () => {
+  const s = setup();
+  try {
+    await saved(s);
+    const prior = s.q.get(7)?.checkpoint;
+    retry(s.q);
+    const next = s.worker.start()!;
+    const review = s.handoff.review;
+    s.handoff.review = async (...args) => {
+      const result = await review(...args);
+      s.handoff.lineage = crypto.randomUUID();
+      return result;
+    };
+    const count = s.calls.length;
+    await runRoleFlow(s.q, s.worker, next, s.driver);
+    check(!s.installs.length && s.calls.length === count);
+    check(s.q.get(7)?.stage === "blocked" && s.q.get(7)?.checkpoint === prior);
+  } finally {
+    s.close();
+  }
+});
+
+Deno.test("保存済みでも復元元の起動・終了証拠が欠けたコピーから読み出さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  for (
+    const change of [
+      "DELETE FROM workspace_starts WHERE issue=7 AND attempt=1",
+      "DELETE FROM managed_claims WHERE generation='7/1'",
+      "UPDATE managed_claims SET outcome='never-started' WHERE generation='7/1'",
+      "DELETE FROM workspace_starts WHERE issue=7 AND attempt=2",
+    ]
+  ) {
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const s = setup(lineage, path), peer = new DatabaseSync(path);
+    try {
+      await saved(s);
+      const prior = s.q.get(7)?.checkpoint;
+      retry(s.q);
+      const next = s.worker.start()!;
+      peer.exec(change);
+      let reads = 0;
+      const restore = s.store.restore.bind(s.store);
+      s.store.restore = (...args) => {
+        reads++;
+        return restore(...args);
+      };
+      await runRoleFlow(s.q, s.worker, next, s.driver);
+      check(
+        !reads && !s.installs.length && s.q.get(7)?.stage === "blocked" &&
+          s.q.get(7)?.checkpoint === prior,
+      );
+    } finally {
+      peer.close();
+      s.close();
+      Deno.removeSync(path);
+    }
   }
 });
