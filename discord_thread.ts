@@ -53,6 +53,8 @@ export function statusText(
   const requests = thread.requests.filter((r) => r.state === "pending").length;
   const replies = thread.replies.filter((r) => r.state === "pending").length;
   const pending = q.pendingGitHubTransition(issue);
+  const closure = q.github.followups.closurePending(issue);
+  const waitingForClosure = closure && !pending && job.stage === "queued";
   const stage = pending === "closed"
     ? "GitHub のクローズ受領待ち"
     : pending === "reopened"
@@ -61,11 +63,19 @@ export function statusText(
     ? "担当者がクローズ済み"
     : job.stage === "working" && q.stopPlan(job)
     ? "終了確認中"
+    : waitingForClosure
+    ? "開閉の確認待ち"
     : stageNames[job.stage];
-  return stage + "。添付 " + thread.reports.length + " 件、未処理の依頼 " +
+  const extra = closure && !waitingForClosure
+    ? "GitHub の開閉状態を確認中です。"
+    : "";
+  return stage + "。" + extra + "添付 " + thread.reports.length +
+    " 件、未処理の依頼 " +
     requests + " 件、未処理の返信 " + replies + " 件。" +
     (consult
-      ? (pending
+      ? (closure
+        ? "GitHub の履歴で開閉状態を確認してください。"
+        : pending
         ? "管理画面で配信状況を確認してください。"
         : stage === "終了確認中"
         ? "作業環境の終了確認を待ってください。"
@@ -161,10 +171,8 @@ export function discordThread(
     !apply(command)
   ) return denied;
   if (command.action !== "view") return accepted;
-  return {
-    kind: "status",
-    revision: q.revision(c.issue),
-    consult,
-    text: statusText(q, threads, c.issue, consult)!,
-  } as const;
+  const revision = q.revision(c.issue);
+  const answer = statusText(q, threads, c.issue, consult);
+  if (!answer || q.revision(c.issue) !== revision) return denied;
+  return { kind: "status", revision, consult, text: answer } as const;
 }

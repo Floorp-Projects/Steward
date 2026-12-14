@@ -1591,3 +1591,76 @@ for (const ref of ["reply-2", "request-1"]) {
     },
   );
 }
+
+Deno.test("終了後の追記が先着したら古い状況返信を撤回し、削除後も開閉確認を案内する", () =>
+  scenario(async ({ q, inbox, options, send }) => {
+    const updatedAt = "2026-12-01T10:00:00Z";
+    const later = "2026-12-01T10:00:01Z";
+    const state = {
+      issue,
+      assigned: false,
+      state: "open",
+      updatedAt,
+      author: "User",
+    } as const;
+    check(q.github.observe({ ...state, action: "edited", delivery: "track" }));
+    check(
+      q.github.confirm(
+        issue,
+        q.github.get(issue)!.revision,
+        "normal",
+        state,
+      ) === "queued",
+    );
+    options.respond = true;
+    const revision = q.revision(issue);
+    const first = await send("/status");
+    check(first.kind === "status" && first.text.includes("着手待ち"));
+    const op = q.outbox.pending("discord").find((op) => op.event === "reply")!;
+    const notice = {
+      issue,
+      comment: 142,
+      reporter: 22,
+      created: later,
+      updated: later,
+      seen: later,
+      delivery: "early",
+      action: "created",
+      eligible: true,
+    } as const;
+    check(q.github.followups.observe(notice, true, later));
+    check(
+      q.revision(issue) === revision &&
+        replySuperseded(q, op, { inbox, inputs: options }),
+    );
+    check(
+      q.github.followups.observe(
+        { ...notice, delivery: "remove", action: "deleted", eligible: false },
+        true,
+        later,
+      ),
+    );
+    const held = await send("何を確認すればいい？");
+    check(
+      held.kind === "status" && held.text.includes("開閉の確認待ち") &&
+        held.text.includes("GitHub の履歴") && !held.text.includes("着手待ち"),
+    );
+    const fresh = { ...state, updatedAt: "2026-12-01T10:00:02Z" };
+    check(
+      q.github.observe({
+        ...fresh,
+        action: "reopened",
+        delivery: "later-open",
+      }),
+    );
+    check(
+      q.github.confirm(
+        issue,
+        q.github.get(issue)!.revision,
+        "normal",
+        fresh,
+      ) === "queued",
+    );
+    const resumed = await send("/status");
+    check(resumed.kind === "status" && resumed.text.includes("着手待ち"));
+  }));

@@ -146,6 +146,11 @@ export class Followups {
   waiting() {
     return !!this.db.prepare(readyFollowups + " LIMIT 1").get();
   }
+  closurePending(issue: number) {
+    return !!this.db.prepare(
+      `SELECT 1 FROM (${unconfirmedClosures}) WHERE issue=? LIMIT 1`,
+    ).get(issue);
+  }
   needsAttention() {
     return this.waiting() ||
       !!this.db.prepare(visibleEarlyFollowups + " LIMIT 1").get() ||
