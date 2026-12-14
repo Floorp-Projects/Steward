@@ -205,6 +205,25 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection checkpoi
 終了コード 1 で保留し、照合できても `releaseAllowed` は false のままとする。
 承認の現時点での有効性、実際の実行先の状態、両方から漏れた成果は判定できない。
 
+Jira 課題・コメントと Confluence 案件ページの配信台帳も隔離して照合する。
+キューと同じ DB に保存した場合は同じコピーとハッシュを 2 回指定する。
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection tracking_snapshot.ts ./inspection/queue.sqlite "sha256:<キューの取得時ハッシュ>" ./inspection/tracking.sqlite "sha256:<配信台帳の取得時ハッシュ>"
+```
+
+配送予約の内容、対象、前の版、受領とキュー反映を照合し、件数だけを出力する。
+`confirmed` はキュー反映済み、`awaitingAck` は台帳で受領済みでキュー未反映、
+`uncertain` は台帳で送信を予約して受領未確認の件数。後二者は照合対象とし、
+新規送信しない。予約の照合用ハッシュがない旧台帳、片方だけの記録、内容の矛盾は
+終了コード 1 で保留する。送信を試みる直前にキューだけ更新された場合も保留する。
+一致しても `releaseAllowed` は false。両方から欠落した履歴、取得後の変更、
+外部での成否、機能別の知識ページは別途確認する。 Jira
+の状態遷移は当時の履歴、進捗受領、対象課題、変更イベントを照合して `transitions`
+に別集計する。`pending` は受領照合待ち、`transitioned`
+は変更確認済み、`rejected` は恒久的な不着を記録した件数。過去の合計から
+現在の状態や承認の有効性は判断できない。
+
 Discord の受信・配信がある場合は
 [移行台帳と受領の照合](../MIGRATION.md#復元コピーでの確認)
 も行う。実行途中の指示と未確認の送信を分けて確認する。
