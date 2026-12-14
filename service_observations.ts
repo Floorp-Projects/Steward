@@ -12,6 +12,26 @@ const instant = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n >= 0 &&
   n <= 8640000000000000;
 
+// Telemetry must yield immediately to a queue writer. Only this synchronous
+// statement uses the temporary connection-local lock policy.
+export function tryObservation<T>(db: DatabaseSync, fn: () => T) {
+  try {
+    if (db.isTransaction) return;
+    const previous = Number(
+      db.prepare("PRAGMA busy_timeout").get()?.timeout,
+    );
+    if (!Number.isSafeInteger(previous) || previous < 0) return;
+    db.exec("PRAGMA busy_timeout=0");
+    try {
+      return fn();
+    } finally {
+      db.exec("PRAGMA busy_timeout=" + previous);
+    }
+  } catch {
+    return;
+  }
+}
+
 // One bounded observation per loop, independent of delivery and cursor truth.
 // The most recent start owns the row. A late result or shutdown in another
 // process cannot finalize it. No actor, case, exception or provider payload.
@@ -22,38 +42,22 @@ export class ServiceObservations {
       started INTEGER NOT NULL,finished INTEGER,stopped INTEGER,
       last_result TEXT,last_at INTEGER)`);
   }
-  // Telemetry must yield immediately to a queue writer. Only this synchronous
-  // statement uses the temporary connection-local lock policy.
-  private attempt<T>(fn: () => T) {
-    try {
-      if (this.db.isTransaction) return;
-      const previous = Number(
-        this.db.prepare("PRAGMA busy_timeout").get()?.timeout,
-      );
-      if (!Number.isSafeInteger(previous) || previous < 0) return;
-      this.db.exec("PRAGMA busy_timeout=0");
-      try {
-        return fn();
-      } finally {
-        this.db.exec("PRAGMA busy_timeout=" + previous);
-      }
-    } catch {
-      return;
-    }
-  }
   watch(key: MonitorKey, intervalMs: number) {
     let last: Cycle | undefined;
     return {
       start: () => {
-        const cycle = this.attempt(() => this.begin(key, intervalMs));
+        const cycle = tryObservation(
+          this.db,
+          () => this.begin(key, intervalMs),
+        );
         if (cycle) last = cycle;
         return (result: Result) => {
-          if (cycle) this.attempt(() => this.finish(cycle, result));
+          if (cycle) tryObservation(this.db, () => this.finish(cycle, result));
         };
       },
       stop: () => {
         const cycle = last;
-        if (cycle) this.attempt(() => this.stop(cycle));
+        if (cycle) tryObservation(this.db, () => this.stop(cycle));
       },
     };
   }

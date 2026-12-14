@@ -5,7 +5,11 @@ import {
   readPullState,
   syncFormalPlan,
 } from "./formal_sources.ts";
-import { assessFormalQA, formalReviewState } from "./formal_qa.ts";
+import {
+  assessFormalState,
+  formalExpired,
+  formalReviewState,
+} from "./formal_qa.ts";
 import { confirmHumanMerge, type MergePolicy } from "./github_merge.ts";
 import type { Queue } from "./queue.ts";
 import type { Locale } from "./public_reply.ts";
@@ -48,9 +52,17 @@ async function inspect(
   const active = () =>
     q.mode() === "running" && q.modeRevision() === target.modeRevision &&
     !q.github.restricted(issue);
+  const wait = original.stage === "qa"
+    ? q.formalWaits.begin(issue, target.modeRevision, revision)
+    : undefined;
+  let phase: "pull" | "schedule" | "evidence" = "pull";
+  let phaseRevision = revision;
   function revoke(changed = false): Outcome {
     if (!active() || signal.aborted) return "stale";
-    if (original.stage !== "review" || !original.expected) return "unavailable";
+    if (original.stage !== "review" || !original.expected) {
+      wait?.(performance.now() >= expiresAt ? "timeout" : phase, phaseRevision);
+      return "unavailable";
+    }
     if (q.get(issue)?.stage === "qa") return "invalidated";
     return q.invalidateFormalReview(
         issue,
@@ -112,6 +124,7 @@ async function inspect(
       return applied ? "requeued" : revoke(true);
     }
     if (!active() || revision !== q.revision(issue)) return "stale";
+    phase = "schedule";
     const status = await syncFormalPlan(
       q,
       issue,
@@ -123,13 +136,25 @@ async function inspect(
     if (original.stage === "review" && q.get(issue)?.stage === "qa") {
       return "invalidated";
     }
-    if (status === "unavailable" || combined.aborted) return revoke();
+    if (
+      status === "unavailable" || combined.aborted ||
+      performance.now() >= expiresAt
+    ) return revoke();
     if (status === "ignored") return "stale";
     const source = formalSources(q, issue, options.inputs, combined, target);
     if (original.stage === "qa") {
+      phase = "evidence";
       const assessmentRevision = q.revision(issue);
-      const result = await assessFormalQA(q, issue, source);
-      if (combined.aborted || !active()) return "stale";
+      phaseRevision = assessmentRevision;
+      const result = await assessFormalState(q, issue, source);
+      if (signal.aborted || !active()) return "stale";
+      if (
+        (result === "ignored" || result === "changed") &&
+        formalExpired(source)
+      ) {
+        wait?.("timeout", assessmentRevision);
+        return "unavailable";
+      }
       if (result === "review" && target.merged) {
         q.suppressMergedNotice(
           issue,
@@ -141,9 +166,16 @@ async function inspect(
       }
       if (result === "review" || result === "blocked") return result;
       if (result === "queued") return "requeued";
-      if (result === "ignored" && q.revision(issue) !== assessmentRevision) {
+      if (
+        (result === "ignored" || result === "changed") &&
+        q.revision(issue) !== assessmentRevision
+      ) {
         return "stale";
       }
+      wait?.(
+        result === "changed" ? "changed" : null,
+        assessmentRevision,
+      );
       // An identical non-passing result is deduplicated in history, but the
       // operator still needs to see that formal evidence remains outstanding.
       return "pending";
@@ -235,7 +267,12 @@ export async function reviewFormalPage(
           "formal evidence unavailable",
         )
       ) counts.invalidated++;
-      else counts.unavailable++;
+      else {
+        if (job.stage === "qa" && !stopped()) {
+          q.formalWaits.begin(issue, modeRevision, revision)("publication");
+        }
+        counts.unavailable++;
+      }
       continue;
     }
     const result = await inspect(

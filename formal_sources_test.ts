@@ -1551,3 +1551,189 @@ Deno.test("必須CIの失敗で再修正に移った案件を未判定として�
     q.close();
   }
 });
+Deno.test("受付版を変えずにQA待ちの理由を保存し、再起動・取得失敗・復帰を区別する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const f = setup(new Queue(file));
+  let q = f.q;
+  const run = (timeoutMs = 500) =>
+    reviewFormalPage(
+      q,
+      { inputs: f.source, timeoutMs, limit: 1 },
+      f.stop.signal,
+    );
+  const reason = () => q.dashboardJobs().find((j) => j.issue === issue)?.qaWait;
+  try {
+    const revision = q.revision(issue);
+    eq((await run()).unavailable, 1);
+    eq(reason(), "publication");
+    eq(q.revision(issue), revision);
+    q.close();
+    q = new Queue(file);
+    eq(reason(), "publication");
+    acknowledge(q);
+    const pull = f.source.pullState!;
+    f.source.pullState = () => Promise.reject(Error("private-data"));
+    eq((await run()).unavailable, 1);
+    eq(reason(), "pull");
+    eq(JSON.stringify(q.dashboardJobs()).includes("private-data"), false);
+    f.source.pullState = () => new Promise(() => {});
+    eq((await run(30)).unavailable, 1);
+    eq(reason(), "timeout");
+    f.source.pullState = pull;
+    const definition = f.source.definition;
+    f.source.definition = () => Promise.resolve(null);
+    eq((await run()).unavailable, 1);
+    eq(reason(), "schedule");
+    f.source.definition = definition;
+    f.source.review = () => Promise.resolve(null);
+    eq((await run()).pending, 1);
+    eq(reason(), "verification");
+    const source = formalSources(q, issue, f.source, f.stop.signal);
+    const [change, qa, checks] = await Promise.all([
+      source.change(issue),
+      source.latestQA(issue),
+      source.requiredChecks(issue),
+    ]);
+    const context = await formalContext(q, issue, { change, qa, checks });
+    f.review.context = f.verify.context = context!.digest;
+    eq((await run()).pending, 1);
+    eq(reason(), "review");
+    f.source.review = () => Promise.resolve(f.review);
+    eq((await run()).review, 1);
+    eq(reason(), undefined);
+  } finally {
+    q.close();
+    Deno.removeSync(file);
+  }
+});
+Deno.test("別の巡回・停止・更新通知の後に古いQA理由を表示せず、外部の文言を出さない", () => {
+  const { q } = setup();
+  try {
+    const at = () =>
+      q.formalWaits.begin(issue, q.modeRevision(), q.revision(issue));
+    const reason = () => q.dashboardJobs()[0]?.qaWait;
+    const prior = at(), latest = at();
+    eq(latest("pull"), true);
+    eq(prior("timeout"), false);
+    eq(reason(), "pull");
+    const obsolete = at();
+    q.requestMode("paused");
+    q.requestMode("running");
+    eq(obsolete("timeout"), false);
+    const delayed = at();
+    acknowledge(q);
+    q.observePullRequest(issue, target.pr, "updated");
+    eq(delayed("timeout"), false);
+    eq(reason(), "head");
+    q.github.observe({
+      issue,
+      action: "edited",
+      assigned: false,
+      state: "open",
+      updatedAt: "2026-01-01T00:00:00Z",
+      delivery: "fresh",
+    });
+    eq(q.dashboardJobs().length, 0);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("照合中の変更を前回の未承認から区別し、同じ未承認に落ち着いたら元の理由を示す", async () => {
+  const { q, source, stop, sync, decide, review } = setup();
+  try {
+    acknowledge(q);
+    await sync();
+    await decide();
+    const run = () =>
+      reviewFormalPage(
+        q,
+        { inputs: source, timeoutMs: 1000, limit: 1 },
+        stop.signal,
+      );
+    const reason = () => q.dashboardJobs()[0]?.qaWait;
+    source.review = () => Promise.resolve(null);
+    eq((await run()).pending, 1);
+    eq(reason(), "review");
+    const previous = q.revision(issue);
+    let reads = 0;
+    source.review = () => Promise.resolve(++reads === 1 ? review : null);
+    eq((await run()).pending, 1);
+    eq(reason(), "changed");
+    eq(q.revision(issue), previous);
+    eq((await run()).pending, 1);
+    eq(reason(), "review");
+    eq(q.revision(issue), previous);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("QA待ちの観測用書き込みは別接続の操作を待たず、履歴や元の待機設定を変えない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const { q } = setup(new Queue(file)), peer = new DatabaseSync(file);
+  try {
+    const revision = q.revision(issue), mode = q.modeRevision();
+    const save = q.formalWaits.begin(issue, mode, revision);
+    peer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    eq(save("pull"), false);
+    eq(q.formalWaits.begin(issue, mode, revision)("timeout"), false);
+    eq(performance.now() - start < 500, true);
+    peer.exec("ROLLBACK");
+    eq(q.formalWaits.begin(issue, mode, revision)("schedule"), true);
+    eq(q.revision(issue), revision);
+    peer.exec(
+      "UPDATE formal_waits SET reason='private-data'; UPDATE jobs SET reason='private-message'",
+    );
+    eq(q.dashboardJobs()[0].qaWait, undefined);
+    eq(JSON.stringify(q.dashboardJobs()).includes("private-"), false);
+  } finally {
+    peer.close();
+    q.close();
+    Deno.removeSync(file);
+  }
+});
+Deno.test("証拠の取得中に本人対応表が失効したら通常のQA待ちに数えず、再取得で復帰する", async () => {
+  const directory: import("./formal_actors.ts").ActorDirectory = {
+    issue,
+    revision: "a",
+    expiresAt: Date.now() + 60000,
+    bindings: [
+      { role: "implementer", handle: "author", actor: "author" },
+      { role: "verification", handle: "verifier", actor: "verifier" },
+      { role: "review", handle: "reviewer", actor: "reviewer" },
+    ],
+  };
+  const { q, source, stop, sync, decide } = setup(
+    new Queue(),
+    () => Promise.resolve(directory),
+  );
+  try {
+    acknowledge(q);
+    await sync();
+    await decide();
+    const original = source.original;
+    const run = () =>
+      reviewFormalPage(
+        q,
+        { limit: 1, inputs: source, timeoutMs: 2000 },
+        stop.signal,
+      );
+    source.original = async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      return original(...args);
+    };
+    directory.expiresAt = Date.now() + 120;
+    const report = await run();
+    eq(report.unavailable, 1);
+    eq(report.pending, 0);
+    eq(q.dashboardJobs()[0].qaWait, "timeout");
+    eq(q.reviewProof(issue), undefined);
+    source.original = original;
+    directory.expiresAt = Date.now() + 60000;
+    eq((await run()).review, 1);
+  } finally {
+    q.close();
+  }
+});

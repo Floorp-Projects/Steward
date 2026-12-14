@@ -1,3 +1,4 @@
+import { FormalWaits, qaWait } from "./formal_wait.ts";
 import {
   type CommandReceipt,
   readDecision,
@@ -116,6 +117,7 @@ export class Queue {
   readonly outbox: Outbox;
   readonly progress: ServiceProgress;
   readonly observations: ServiceObservations;
+  readonly formalWaits: FormalWaits;
   readonly failureReviews: FailureReviews;
   readonly jira: JiraWorkflowStore;
   readonly github: GitHubIntake;
@@ -225,6 +227,7 @@ export class Queue {
     this.outbox = new Outbox(this.db);
     this.progress = this.tx(() => new ServiceProgress(this.db));
     this.observations = new ServiceObservations(this.db);
+    this.formalWaits = new FormalWaits(this.db);
     this.db.exec(`CREATE INDEX IF NOT EXISTS knowledge_reservation
       ON operations(json_extract(payload,'$.knowledgeId'))
       WHERE target='confluence' AND event='knowledge' AND json_valid(payload)`);
@@ -947,7 +950,7 @@ export class Queue {
     // preserving their original registration order without loading session IDs.
     const rows = this.db.prepare(
       `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue)
-       SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,
+       SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
          CASE WHEN ? AND j.stage='closed' AND j.hold='human-closed'
            THEN (${lastProposal}) IS 'reopen-proposed' END AS proposed,
          CASE WHEN retry.retry_at>? THEN retry.retry_at END AS retryAt,
@@ -958,6 +961,7 @@ export class Queue {
          json_group_array(s.role ORDER BY s.rowid) FILTER (WHERE s.role IS NOT NULL) AS roles
        FROM jobs j LEFT JOIN github_intake i ON i.issue=j.issue
          LEFT JOIN revisions r ON r.issue=j.issue
+         LEFT JOIN formal_waits w ON w.issue=j.issue AND w.revision=r.revision
          LEFT JOIN github_rechecks retry ON retry.issue=j.issue AND j.stage='queued'
             AND retry.github_revision=coalesce(i.revision,0)
          LEFT JOIN stops stop ON stop.issue=j.issue AND stop.attempt=j.attempt
@@ -972,6 +976,9 @@ export class Queue {
     ).all(Number(showProposals), Date.now());
     return rows.map((row) => ({
       issue: Number(row.issue),
+      qaWait: row.stage === "qa"
+        ? qaWait(row.observation, row.reason)
+        : undefined,
       proposed: row.proposed === null ? undefined : Boolean(row.proposed),
       revision: Number(row.revision),
       retryAt: row.retryAt === null ? null : Number(row.retryAt),

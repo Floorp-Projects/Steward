@@ -1,0 +1,83 @@
+import { tryObservation } from "./service_observations.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { type QAWait, qaWaitLabels } from "./ui/qa_wait.ts";
+const reasons = new Map<string, QAWait>([
+  ["formal workflow pins required", "schedule"],
+  ["required CI schedule incomplete", "schedule"],
+  ["formal sources disagree", "mismatch"],
+  ["case records incomplete", "records"],
+  ["formal evidence unavailable", "evidence"],
+  ["missing evidence", "evidence"],
+  ["formal QA unavailable", "schedule"],
+  ["QA policy changed", "policy"],
+  ["formal checks no longer passing", "checks"],
+  ["formal approval changed", "approval"],
+  ["PR changed", "head"],
+  ["verification incomplete", "incomplete"],
+  ["CI, QA or independent review incomplete", "incomplete"],
+  ["required CI pending", "ci"],
+  ["formal QA pending", "results"],
+  ["verification pending", "verification"],
+  ["review pending", "review"],
+]);
+export function qaWait(
+  observation: unknown,
+  reason: unknown,
+): QAWait | undefined {
+  if (
+    typeof observation === "string" && Object.hasOwn(qaWaitLabels, observation)
+  ) return observation as QAWait;
+  return typeof reason === "string" ? reasons.get(reason) : undefined;
+}
+
+// Scheduling and read failures can precede any result. Keep the latest
+// observation outside history so retries cannot invalidate their own evidence.
+export class FormalWaits {
+  constructor(private db: DatabaseSync) {
+    db.exec(`CREATE TABLE IF NOT EXISTS formal_waits(
+    issue INTEGER PRIMARY KEY,cycle TEXT NOT NULL, revision INTEGER,reason TEXT)`);
+  }
+  begin(issue: number, mode: number, revision: number) {
+    const cycle = crypto.randomUUID();
+    const started = tryObservation(
+      this.db,
+      () =>
+        this.db.prepare(`INSERT INTO formal_waits(issue,cycle)
+     SELECT ?,? WHERE (SELECT max(id) FROM history WHERE issue=?)=?
+     AND (SELECT revision FROM mode_revision WHERE id=1)=?
+     ON CONFLICT(issue) DO UPDATE SET cycle=excluded.cycle`).run(
+          issue,
+          cycle,
+          issue,
+          revision,
+          mode,
+        ).changes,
+    );
+    return (reason: QAWait | null, observed = revision) => {
+      if (reason !== null && !Object.hasOwn(qaWaitLabels, reason)) {
+        throw Error("Invalid QA wait");
+      }
+      if (!started) return false;
+      return !!tryObservation(this.db, () =>
+        this.db.prepare(
+          `UPDATE formal_waits SET revision=?,reason=? WHERE issue=? AND cycle=?
+       AND (SELECT revision FROM mode_revision WHERE id=1)=?
+       AND (SELECT mode FROM settings WHERE id=1)='running'
+       AND (SELECT max(id) FROM history WHERE issue=?)=?
+       AND EXISTS(SELECT 1 FROM jobs WHERE issue=? AND stage='qa' AND hold IS NULL)
+       AND NOT EXISTS(SELECT 1 FROM github_intake WHERE issue=? AND (pending=1 OR assigned=1 OR state='closed'))`,
+        )
+          .run(
+            observed,
+            reason,
+            issue,
+            cycle,
+            mode,
+            issue,
+            observed,
+            issue,
+            issue,
+          ).changes);
+    };
+  }
+}

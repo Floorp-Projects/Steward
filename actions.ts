@@ -221,8 +221,18 @@ export function assess(q: Queue, issue: number, r: Report, binding?: Binding) {
       reviewClear: r.clear === true && r.independent === true,
       holdReason: !p.enabled
         ? "formal QA unavailable"
+        : ci === "pending"
+        ? "required CI pending"
         : !complete
         ? "missing evidence"
+        : qa === "partial" || binding?.provenance.conclusion === "pending"
+        ? "formal QA pending"
+        : binding?.provenance.conclusion === "failed" && !failed
+        ? "formal sources disagree"
+        : r.regression !== true || r.resolved !== true
+        ? "verification pending"
+        : r.independent !== true || r.clear !== true
+        ? "review pending"
         : "CI, QA or independent review incomplete",
       evidence: {
         plan: p,

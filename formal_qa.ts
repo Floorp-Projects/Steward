@@ -216,6 +216,16 @@ export async function assessFormalQA(
   issue: number,
   sources: FormalSources,
 ) {
+  const result = await assessFormalState(q, issue, sources);
+  return result === "changed" ? "ignored" : result;
+}
+
+// The monitor distinguishes inconsistent reads from an identical pending result.
+export async function assessFormalState(
+  q: Queue,
+  issue: number,
+  sources: FormalSources,
+) {
   const revision = q.revision(issue);
   const modeRevision = q.modeRevision();
   function changed() {
@@ -267,7 +277,8 @@ export async function assessFormalQA(
       const archive = await sources.archive(id);
       if (archive) archives.set(id, archive);
     }
-    return await assessArchives(
+    let inconsistent = false;
+    const outcome = await assessArchives(
       q,
       issue,
       {
@@ -287,11 +298,13 @@ export async function assessFormalQA(
       async () => {
         if (changed()) return null;
         const latest = await collect(sources, issue);
-        return canonical(latest) === canonical(snapshot) && !changed()
+        inconsistent = canonical(latest) !== canonical(snapshot);
+        return !inconsistent && !changed()
           ? { revision, modeRevision, provenance }
           : null;
       },
     );
+    return inconsistent ? "changed" : outcome;
   } catch {
     return hold("formal evidence unavailable");
   }
