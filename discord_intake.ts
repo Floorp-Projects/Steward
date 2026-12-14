@@ -362,11 +362,14 @@ async function handle(
     }
     const reviewedRevision = n.reviewedRevision ??
       (user.grants.includes("view") ? review?.() : undefined);
-    const changesState = (command && command.action !== "view") ||
-      (!attachments.length && reviewAction(text.trim()) &&
-        reviewedRevision !== undefined);
+    // A permitted action without a reviewed revision prompts for clarification.
+    // A forbidden action still goes through the audited denial path.
+    const action = attachments.length ? null : reviewAction(text.trim());
+    const needsDecision = (command && command.action !== "view") ||
+      (action &&
+        (reviewedRevision !== undefined || !user.grants.includes(action)));
     check(route());
-    if (changesState) {
+    if (needsDecision) {
       receipt = inbox.startCommand(n, target?.issue);
       check(receipt);
     }

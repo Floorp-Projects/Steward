@@ -1491,3 +1491,23 @@ Deno.test("回答保存直前に切り戻して再移管されたら旧世代の
     check(!s.inbox.hasStagedReplies());
     check(s.inbox.outcome(initial) === "unconfirmed");
   }));
+Deno.test("権限のない再調査や引き継ぎは案件版がなくても拒否の監査を一度だけ残す", () =>
+  scenario(async (s) => {
+    s.fake.member.roles = [];
+    for (
+      const [messageId, text, action] of [[
+        "881",
+        "この件を再調査して",
+        "reinvestigate",
+      ], ["882", "人間に引き継いで", "handoff"]]
+    ) {
+      check((await s.send(text, { messageId })).kind === "denied");
+      check((await s.send(text, { messageId })).kind === "duplicate");
+      check(
+        s.q.audits().filter((a) => a.action === action && a.allowed === 0)
+          .length === 1,
+      );
+      check(s.inbox.outcome({ ...initial, messageId }) === "denied");
+    }
+    check(s.q.get(issue)?.stage === "queued");
+  }));
