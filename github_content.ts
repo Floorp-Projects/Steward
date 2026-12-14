@@ -6,10 +6,13 @@ import { type Queue, REPO } from "./queue.ts";
 type Proof = NonNullable<ReturnType<Queue["openingProof"]>>;
 // A read-only authority must fetch the latest complete report before
 // returning its corresponding decision. Do not send the expected hash.
+type Observation = Omit<OpeningDecision, "state"> & {
+  state: "open" | "closed";
+};
 type AutomaticReader = (
   issue: number,
   signal: AbortSignal,
-) => Promise<OpeningDecision | null>;
+) => Promise<Observation | null>;
 
 export type OpeningReader = AutomaticReader | {
   manual: typeof fetch;
@@ -82,7 +85,7 @@ export async function verifyOpening(
       value.revision !== revision || value.verdict === "unknown"
     ) return false;
     if (
-      value.verdict === "normal" && value.state === "open" &&
+      value.verdict === "normal" && value.state === proof.state &&
       value.assigned === assigned &&
       value.updatedAt === updatedAt && value.record === record &&
       value.contentDigest === contentDigest
@@ -94,7 +97,7 @@ export async function verifyOpening(
       action: "edited",
       assigned,
       updatedAt,
-      state: "open",
+      state: proof.state === "closed" ? "closed" : "open",
       delivery: "preflight/" + crypto.randomUUID(),
     }, revision);
     return false;

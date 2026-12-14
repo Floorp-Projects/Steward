@@ -61,7 +61,9 @@ async function classify(q: Queue) {
     classify: () => Promise.resolve(approved),
   }, signal);
   eq(result.queued, 1);
-  eq(q.openingProof(issue)?.record, 12);
+  const proof = q.openingProof(issue);
+  if (proof?.source !== "automatic") throw Error("Expected automatic proof");
+  eq(proof.record, 12);
 }
 const options = { request, signal, quotaAvailable: () => true };
 Deno.test("別案件の追記でも既掲載の自動受付が同秒編集されていれば、原文の再掲を保留する", async () => {

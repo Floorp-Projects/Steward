@@ -1,3 +1,4 @@
+import { type OpeningDecision, reviewOpenings } from "./github_openings.ts";
 import { reviewIntake } from "./review_intake.ts";
 import { DatabaseSync } from "node:sqlite";
 import { deliverConfigured } from "./delivery.ts";
@@ -30,7 +31,11 @@ const current = {
   updatedAt: at,
 } as const;
 
-async function fixture(q: Queue, lost = false, manualReview = false) {
+async function fixture(
+  q: Queue,
+  lost = false,
+  review: "manual" | "automatic" | "legacy" = "legacy",
+) {
   const key = await crypto.subtle.generateKey(
     { name: "HMAC", hash: "SHA-256" },
     false,
@@ -116,6 +121,15 @@ async function fixture(q: Queue, lost = false, manualReview = false) {
   };
   const manual: typeof fetch = (input, init) =>
     request(new Request(input, init));
+  const approved: OpeningDecision = {
+    ...current,
+    repo: REPO,
+    authority: "approval",
+    record: 33,
+    contentDigest: "sha256:" + "c".repeat(64),
+    revision: 1,
+    verdict: "normal",
+  };
   const publish = (db: Queue) =>
     deliverConfigured(
       db,
@@ -128,10 +142,19 @@ async function fixture(q: Queue, lost = false, manualReview = false) {
         }),
       }),
       new AbortController().signal,
-      { manual },
+      { manual, automatic: () => Promise.resolve(approved) },
     );
   eq(await send(q, "opened", {}, "issues"), 202);
-  if (manualReview) {
+  if (review === "automatic") {
+    const result = await reviewOpenings(q, {
+      request: manual,
+      authority: approved.authority,
+      classify: () => Promise.resolve(approved),
+      timeoutMs: 500,
+      limit: 1,
+    }, new AbortController().signal);
+    eq(result.queued, 1);
+  } else if (review === "manual") {
     const seen = await reviewIntake(q, ["inspect", "1"], manual);
     if (!seen.ok || !("ref" in seen)) throw Error("Expected reference");
     eq((await reviewIntake(q, ["accept", seen.ref], manual)).ok, true);
@@ -149,6 +172,7 @@ async function fixture(q: Queue, lost = false, manualReview = false) {
     issue,
     question,
     comment,
+    approved,
     writes: () => writes,
   };
 }
@@ -675,7 +699,7 @@ for (const point of ["read", "classify"]) {
 disk(
   "回答受領で時刻と版が進んでも手動承認の原文と異なる場合は再開前に止まる",
   async (q) => {
-    const f = await fixture(q, false, true);
+    const f = await fixture(q, false, "manual");
     const proof = q.openingProof(1)!;
     eq(await f.send(q, "reply"), 202);
     eq(await reviewAnswer(q, 51, f.policy), "resumed");
@@ -691,3 +715,25 @@ disk(
     eq(result.state, "held");
   },
 );
+for (const outcome of ["missing", "changed", "same"]) {
+  disk("回答後に自動審査の根拠を引き継ぎ原文を照合 " + outcome, async (q) => {
+    const f = await fixture(q, false, "automatic");
+    eq(await f.send(q, "reply"), 202);
+    eq(await reviewAnswer(q, 51, f.policy), "resumed");
+    const result = await startVerified(q, new Worker(q, new MockGVisor()), {
+      signal: new AbortController().signal,
+      quotaAvailable: () => true,
+      request: () => Promise.resolve(Response.json(f.issue)),
+      readOpening: outcome === "missing" ? undefined : () =>
+        Promise.resolve({
+          ...f.approved,
+          updatedAt: replied,
+          revision: 2,
+          contentDigest: outcome === "same"
+            ? f.approved.contentDigest
+            : "sha256:" + "d".repeat(64),
+        }),
+    });
+    eq(result.state, outcome === "same" ? "started" : "held");
+  });
+}
