@@ -341,6 +341,9 @@ export async function formalReviewState(
     const context = await formalContext(q, issue, latest.facts);
     if (changed()) return "stale";
     if (!context) return "unavailable";
+    if (q.workflowAdvanced(issue, proof.run, proof.sha, proof.pr)) {
+      return "changed";
+    }
     const decision = decisions(latest, context);
     return decision.reviewed && decision.verified &&
         canonical(decision.provenance) === canonical(proof.provenance)

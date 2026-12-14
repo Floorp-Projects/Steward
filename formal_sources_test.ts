@@ -1099,6 +1099,7 @@ for (
     "lost",
     "disabled",
     "merged",
+    "observed-ci",
   ]
 ) {
   Deno.test(
@@ -1131,6 +1132,14 @@ for (
           }
           if (kind === "revoked") f.review.unresolvedMajor = 1;
           if (kind === "rerun") f.ci.test.attempt++;
+          if (kind === "observed-ci") {
+            q.observeWorkflowAttempts({
+              pr: target.pr,
+              sha,
+              repositoryId: 7,
+              workflowId: 103,
+            }, new Map([[49, 2]]));
+          }
           if (kind === "unavailable") {
             source.review = () => Promise.reject(Error("offline"));
           }

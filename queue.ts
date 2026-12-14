@@ -2169,7 +2169,7 @@ export class Queue {
   }
   // A peer can observe a rerun after the final HTTP read, without changing
   // the issue revision. Recheck under the same writer lock as the decision.
-  private workflowAdvanced(
+  workflowAdvanced(
     issue: number,
     run: string,
     sha: string,
