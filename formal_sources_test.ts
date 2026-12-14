@@ -4,7 +4,7 @@ import { snapshotDigest } from "./snapshot.ts";
 import { snapshot } from "./controls.ts";
 import { githubCaseFiles } from "./github_case_file.ts";
 import { githubArtifacts } from "./github_artifacts.ts";
-import { githubWorkflowRuns } from "./github_workflow_runs.ts";
+import { githubFormalInputs } from "./github_formal_inputs.ts";
 import { receiver } from "./github.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordFixture, target as destination } from "./testing/services.ts";
@@ -401,7 +401,11 @@ Deno.test("GitHub の目録と隔離原本を正式判定に接続し、同サ�
 });
 
 Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片側遅延や旧承認ではレビューに進めない", async () => {
-  const { q, source, definition, ci, sync, decide, assess, sources } = setup();
+  Deno.mkdirSync(".test", { recursive: true });
+  const directory = Deno.makeTempDirSync({ dir: ".test" });
+  const file = directory + "/9.zip";
+  const { q, source, definition, ci, sync, decide, assess, sources, reads } =
+    setup();
   try {
     const bindings = [definition.qa, ...definition.checks].map((origin, i) => ({
       ...origin,
@@ -417,44 +421,113 @@ Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片
     }));
     const pins = [[22, 2], [31, 3], [49, 1]];
     const seen = new Set<number>();
-    source.runs = githubWorkflowRuns(
-      q,
-      (req) => {
-        const i = bindings.findIndex((b) =>
-          req.url ===
-            "https://api.github.com/repos/" + REPO + "/actions/workflows/" +
-              b.workflowId + "/runs?head_sha=" + sha +
-              "&event=pull_request&per_page=100"
-        );
+    const authority = { ...source, pullState: source.pullState! };
+    let rejected = 0;
+    for (
+      const changed of [
+        { ...bindings[0], workflowId: 104 },
+        { workflowId: 101 },
+        { repositoryId: 8 },
+        {
+          headRepositoryId: 10,
+        },
+      ]
+    ) {
+      try {
+        githubFormalInputs({
+          queue: q,
+          directory,
+          maxBytes: 3,
+          authority,
+          bindings: [bindings[0], { ...bindings[1], ...changed }],
+          request: () => {
+            throw Error("unexpected request");
+          },
+        });
+      } catch (e) {
         if (
-          i < 0 || req.method !== "GET" || req.redirect !== "error" ||
-          req.cache !== "no-store"
-        ) throw Error("unexpected request");
-        seen.add(i);
-        const [id, attempt] = pins[i];
-        const common = {
-          workflow_id: 101 + i,
-          event: "pull_request",
-          head_sha: sha,
-          status: "completed",
-          repository: { id: 7, full_name: REPO },
-          head_repository: { id: 9 },
-          pull_requests: [{
-            number: target.pr,
-            head: { sha, repo: { id: 9 } },
-            base: { repo: { id: 7 } },
-          }],
-        };
-        return Promise.resolve(Response.json({
-          total_count: 2,
-          workflow_runs: [
-            { ...common, id: id - 1, run_attempt: 32, conclusion: "failure" },
-            { ...common, id, run_attempt: attempt, conclusion: "success" },
-          ],
-        }));
-      },
-      bindings,
-      source.runs,
+          e instanceof Error && e.message === "Ambiguous QA workflow bindings"
+        ) rejected++;
+      }
+    }
+    eq(rejected, 4);
+    Deno.writeTextFileSync(file, "abc");
+    let expired = false;
+    const root = "https://api.github.com/repos/" + REPO;
+    Object.assign(
+      source,
+      githubFormalInputs({
+        queue: q,
+        directory,
+        maxBytes: 3,
+        authority,
+        bindings,
+        request: (req) => {
+          if (req.url === root + "/contents/" + regression + "?ref=" + sha) {
+            return Promise.resolve(
+              Response.json({
+                type: "file",
+                name: "fixture.yaml",
+                path: regression,
+                encoding: "base64",
+                content: "YWJj",
+                size: 3,
+              }),
+            );
+          }
+          if (req.url === root + "/actions/runs/22/artifacts?per_page=100") {
+            return Promise.resolve(Response.json({
+              total_count: 1,
+              artifacts: [{
+                id: 9,
+                digest,
+                size_in_bytes: 3,
+                expired,
+                workflow_run: {
+                  id: 22,
+                  head_sha: sha,
+                  repository_id: 7,
+                  head_repository_id: 9,
+                  workflow_id: 101,
+                  run_attempt: 2,
+                },
+              }],
+            }));
+          }
+          const i = bindings.findIndex((b) =>
+            req.url ===
+              "https://api.github.com/repos/" + REPO + "/actions/workflows/" +
+                b.workflowId + "/runs?head_sha=" + sha +
+                "&event=pull_request&per_page=100"
+          );
+          if (
+            i < 0 || req.method !== "GET" || req.redirect !== "error" ||
+            req.cache !== "no-store"
+          ) throw Error("unexpected request");
+          seen.add(i);
+          const [id, attempt] = pins[i];
+          const common = {
+            workflow_id: 101 + i,
+            event: "pull_request",
+            head_sha: sha,
+            status: "completed",
+            repository: { id: 7, full_name: REPO },
+            head_repository: { id: 9 },
+            pull_requests: [{
+              number: target.pr,
+              head: { sha, repo: { id: 9 } },
+              base: { repo: { id: 7 } },
+            }],
+          };
+          return Promise.resolve(Response.json({
+            total_count: 2,
+            workflow_runs: [
+              { ...common, id: id - 1, run_attempt: 32, conclusion: "failure" },
+              { ...common, id, run_attempt: attempt, conclusion: "success" },
+            ],
+          }));
+        },
+      }),
     );
     eq(await sync(), "scheduled");
     eq(seen.size, 3);
@@ -467,10 +540,18 @@ Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片
     eq(await assess(), "qa");
     await decide();
     eq(await assess(), "review");
+    eq(reads.originals, 0);
+    eq(await sameFormalReview(q, issue, sources), true);
+    expired = true;
+    eq(await sameFormalReview(q, issue, sources), false);
+    expired = false;
+    eq(await sameFormalReview(q, issue, sources), true);
     pins[0][1]++;
     eq(await sameFormalReview(q, issue, sources), false);
   } finally {
     q.close();
+    removeIfPresent(file);
+    Deno.removeSync(directory);
   }
 });
 
