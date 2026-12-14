@@ -102,6 +102,12 @@ export async function exerciseCommand(
       await request();
       throw Error("Expected interruption after command");
     }
+    // The receiver exited before acknowledging either request. Even
+    // without any outgoing post, the verified route survived the crash.
+    check(
+      inbox.matches(target) && !inbox.matches({ ...target, threadId: "99" }),
+    );
+    check(!db.prepare("SELECT 1 FROM discord_posts").get());
     if (grant === "view") {
       check(q.mode() === "running" && inbox.outcome(notice) === "unconfirmed");
       const audits = q.audits().length;

@@ -1,3 +1,4 @@
+import synthetic from "./legacy.synthetic.json" with { type: "json" };
 import { earlyLost, exerciseEarly } from "./testing/early_recovery.ts";
 import {
   exerciseReassessment,
@@ -127,15 +128,25 @@ function removeExercise(path: string) {
 // output directory, then independently recheck the resulting pair.
 async function recoverCommandCopy(queue: string, inbox: string) {
   const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const source = Deno.makeTempFileSync({ dir: ".test" });
   try {
     const digest = snapshotDigest(queue), original = snapshotDigest(inbox);
-    const result = await new Deno.Command("deno", {
-      args: [
-        "run",
-        "--cached-only",
-        "--deny-net",
-        "--no-prompt",
-        "--allow-read=./.test",
+    const args = [
+      "run",
+      "--cached-only",
+      "--deny-net",
+      "--no-prompt",
+      "--allow-read=./.test",
+    ];
+    const run = (extra: string[]) =>
+      new Deno.Command("deno", {
+        args: [...args, ...extra],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+        stdin: "null",
+      }).output();
+    const prepare = () =>
+      run([
         "--allow-write=" + dir,
         "discord_recovery.ts",
         queue,
@@ -143,28 +154,63 @@ async function recoverCommandCopy(queue: string, inbox: string) {
         inbox,
         original,
         dir,
-      ],
-      clearEnv: true,
-      env: { DENO_NO_UPDATE_CHECK: "1" },
-      stdin: "null",
-    }).output();
+        source,
+        snapshotDigest(source),
+      ]);
+    Deno.writeTextFileSync(
+      source,
+      JSON.stringify({
+        ...synthetic.legacy,
+        threads: synthetic.legacy.threads.slice(1),
+      }),
+    );
+    const missing = await prepare();
+    check(
+      missing.code === 1 && !missing.stdout.length &&
+        !Array.from(Deno.readDirSync(dir)).length,
+      "Unexpected partial recovery",
+    );
+    Deno.writeTextFileSync(source, JSON.stringify(synthetic.legacy));
+    const anchor = snapshotDigest(source);
+    const result = await prepare();
     check(result.success, "Recovery command failed");
     const report = JSON.parse(new TextDecoder().decode(result.stdout));
     check(
       typeof report.file === "string" &&
         /^candidate-[a-f0-9-]{36}\.sqlite$/.test(report.file) &&
-        report.accepted === 1 && report.denied === 0 &&
+        report.verifiedLegacyThreads === 2 && report.accepted === 1 &&
+        report.denied === 0 &&
         report.releaseAllowed === false,
       "Invalid recovery report",
     );
     const copy = { path: dir + "/" + report.file, digest: report.digest };
-    const state = await inspectDiscord({ path: queue, digest }, copy);
+    const inspected = await run([
+      "discord_snapshot.ts",
+      queue,
+      digest,
+      copy.path,
+      copy.digest,
+      source,
+      anchor,
+    ]);
+    const output = new TextDecoder().decode(inspected.stdout);
+    check(
+      inspected.success && !/900001|thread-1|reply-2|bot-1/.test(output),
+      "Unexpected inspection result",
+    );
+    const state = JSON.parse(output);
+    check(
+      state.verifiedLegacyThreads === 2 && state.releaseAllowed === false &&
+        snapshotDigest(source) === anchor,
+      "Missing legacy coverage",
+    );
     check(
       state?.inbox?.commands.verified === 1 && state.inbox.applying === 0 &&
         state.steward === 1 && snapshotDigest(inbox) === original,
       "Invalid recovered copy",
     );
   } finally {
+    Deno.removeSync(source);
     for (const entry of Deno.readDirSync(dir)) {
       if (
         entry.isFile && /^candidate-[a-f0-9-]{36}\.sqlite$/.test(entry.name)
@@ -373,7 +419,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: early signed comment before closure, reassessment and backlog replay after cursor loss, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: early signed comment before closure, reassessment and backlog replay after cursor loss, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
