@@ -57,6 +57,7 @@ type FollowupProof = Readonly<
   { comment: number; digest: string; updatedAt: string }
 >;
 type Report = {
+  closed_at?: string;
   closed_by?: { id: number; type: string };
   title?: string;
   body?: string | null;
@@ -96,6 +97,7 @@ async function compareFollowup(
     typeof raw.title !== "string" || !raw.title.trim() ||
     !(raw.body === null || typeof raw.body === "string")
   ) return;
+  if (!closureMatches(raw, target)) return;
   const body = await readReply(send, c);
   const now = q.closedTarget(target.issue);
   if (!now || !sameClosedTarget(now, target)) return;
@@ -110,6 +112,7 @@ async function compareFollowup(
     c.created,
     c.updated,
     state.updatedAt,
+    target.closedAt,
     raw.closed_by?.type,
     raw.closed_by?.id,
     raw.title,
@@ -117,6 +120,12 @@ async function compareFollowup(
     body,
   ])).digest("hex");
   return { digest, comment, updatedAt: state.updatedAt };
+}
+// A later comment changes Issue.updated_at, never the close event.
+function closureMatches(raw: Report, target: ClosedTarget) {
+  return raw.closed_at === undefined
+    ? target.updatedAt === target.closedAt
+    : raw.closed_at === target.closedAt;
 }
 function sameProof(a?: FollowupProof, b?: FollowupProof) {
   return a === undefined
@@ -178,7 +187,7 @@ export async function reassessClosed(
       stop?.aborted || !current() || state.state !== "closed" ||
       state.assigned ||
       state.updatedAt !== (proof?.updatedAt ?? target.updatedAt) ||
-      raw.closed_by?.id !== review.actor ||
+      !closureMatches(raw, target) || raw.closed_by?.id !== review.actor ||
       raw.closed_by.type !== (human ? "User" : "Bot")
     ) return "held";
     if (
@@ -200,7 +209,7 @@ export async function reassessClosed(
     const confirmed = source.reviewed(record);
     if (
       stop?.aborted || latest?.repo !== REPO || latest.issue !== issue ||
-      latest.updatedAt !== target.updatedAt ||
+      latest.updatedAt !== target.closedAt ||
       latest.actor !== review.actor || latest.action !== "closed" ||
       latest.event !== review.event ||
       source.botId !== botId ||

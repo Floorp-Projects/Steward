@@ -1157,3 +1157,62 @@ for (
     },
   );
 }
+disk(
+  "追記で Issue 更新時刻が進んでも終了時刻と最新イベントの一致を独立に確認する",
+  async (q) => {
+    const f = await fixture(q);
+    const issue = {
+      ...f.issue,
+      state: "closed",
+      closed_at: replied,
+      updated_at: edited,
+      closed_by: { type: "User", id: 41 },
+    };
+    const comment = { ...f.comment, created_at: edited, updated_at: edited };
+    eq(await f.send(q, "early", { issue, comment }), 202);
+    eq(
+      await f.send(q, "close", {
+        action: "closed",
+        issue: { ...issue, updated_at: replied },
+      }, "issues"),
+      202,
+    );
+    eq(
+      q.github.confirm(1, q.github.get(1)!.revision, "normal", {
+        ...current,
+        state: "closed",
+        updatedAt: edited,
+      }),
+      "closed",
+    );
+    const target = q.closedTarget(1)!;
+    const request = (req: Request) =>
+      Promise.resolve(Response.json(req.url === issueUrl ? issue : comment));
+    const proof = await followupProof(q, target, 51, request);
+    if (!proof) throw Error("Missing review");
+    const review = {
+      ...target,
+      actor: 41,
+      record: 14,
+      event: 19,
+      repo: REPO,
+      reason: "additional-info" as const,
+      followup: proof,
+    };
+    const run = (updatedAt: string) =>
+      reassessClosed(q, 1, 14, {
+        botId: 88,
+        request,
+        reviewed: () => review,
+        latest: () =>
+          Promise.resolve({ ...review, action: "closed", updatedAt }),
+      });
+    eq(await run(edited), "held");
+    issue.closed_at = edited;
+    eq(await run(replied), "held");
+    issue.closed_at = replied;
+    eq(await run(replied), "proposed");
+    eq(q.get(1)?.hold, "human-closed");
+    eq(q.outbox.pending("github").length, 0);
+  },
+);

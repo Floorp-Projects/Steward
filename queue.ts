@@ -33,6 +33,7 @@ export function sameClosedTarget(a: ClosedTarget, b: ClosedTarget) {
   return a.issue === b.issue && a.revision === b.revision &&
     a.modeRevision === b.modeRevision &&
     a.intake === b.intake && a.updatedAt === b.updatedAt &&
+    a.closedAt === b.closedAt &&
     a.ownedEvent === b.ownedEvent && a.followupRevision === b.followupRevision;
 }
 type SessionPointer = { session: string; ref: string; attempt: number };
@@ -831,11 +832,14 @@ export class Queue {
   closedTarget(issue: number) {
     if (this.mode() !== "running") return;
     const row = this.db.prepare(
-      `SELECT j.hold,g.updatedAt,g.revision FROM jobs j
-       JOIN github_intake g USING(issue) WHERE issue=? AND j.stage='closed'
+      `SELECT j.hold,g.updatedAt,g.revision,coalesce(c.closed_at,g.updatedAt) AS closedAt FROM jobs j
+       JOIN github_intake g USING(issue) LEFT JOIN github_followup_closures c ON c.issue=g.issue AND c.intake=g.revision WHERE g.issue=? AND j.stage='closed'
        AND g.tracked=1 AND g.pending=0 AND g.assigned=0 AND g.state='closed'`,
     ).get(issue);
-    if (!row || !timestamp(row.updatedAt)) return;
+    if (
+      !row || !timestamp(row.updatedAt) || !timestamp(row.closedAt) ||
+      row.closedAt > row.updatedAt
+    ) return;
     const owned = this.github.stateWrites.ownedClose(issue);
     if (row.hold === "human-closed") {
       if (owned || this.proposed(issue)) return;
@@ -846,6 +850,7 @@ export class Queue {
       modeRevision: this.modeRevision(),
       intake: Number(row.revision),
       updatedAt: row.updatedAt,
+      closedAt: row.closedAt,
       ownedEvent: owned?.event ?? null,
       followupRevision: this.github.followups.revision(
         issue,
