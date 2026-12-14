@@ -11,6 +11,41 @@ function valid(service: Sweep, n: number) {
     (service !== "backlog" || n < Number.MAX_SAFE_INTEGER);
 }
 
+function saved(service: Sweep, position: unknown, revision: unknown) {
+  if (
+    typeof position !== "number" || !valid(service, position) ||
+    typeof revision !== "number" || !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    (revision === 0 && position !== initial[service])
+  ) throw Error("Invalid saved sweep");
+  return { position, revision };
+}
+
+// Detached copies only. Do not construct a writable ledger or report case
+// and comment identifiers. Missing legacy state cannot attest a sweep.
+export function inspectProgress(db: DatabaseSync) {
+  if (
+    !db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_progress'",
+    ).get()
+  ) return null;
+  const expected = new Set(Object.keys(initial));
+  let inProgress = 0;
+  for (
+    const row of db.prepare(
+      "SELECT service,position,revision FROM service_progress",
+    ).all()
+  ) {
+    const service = row.service as Sweep;
+    if (!expected.delete(service)) throw Error("Unknown service");
+    if (
+      saved(service, row.position, row.revision).position !== initial[service]
+    ) inProgress++;
+  }
+  if (expected.size) throw Error("Incomplete saved sweeps");
+  return inProgress;
+}
+
 // A page may be repeated after a crash. Its own durable receipts, not this
 // scheduling hint, establish whether an operation was performed.
 export class ServiceProgress {
@@ -29,16 +64,13 @@ export class ServiceProgress {
       FROM service_progress p CROSS JOIN mode_revision m JOIN settings s ON s.id=m.id
       WHERE p.service=? AND m.id=1`,
     ).get(service);
-    if (
-      !row || !valid(service, Number(row.position)) ||
-      !Number.isSafeInteger(row.revision) || Number(row.revision) < 0 ||
-      !Number.isSafeInteger(row.mode)
-    ) throw Error("Unknown service progress");
+    if (!row || !Number.isSafeInteger(row.mode)) {
+      throw Error("Unknown service progress");
+    }
     if (row.state !== "running") return null;
     return {
       service,
-      position: Number(row.position),
-      revision: Number(row.revision),
+      ...saved(service, row.position, row.revision),
       mode: Number(row.mode),
     };
   }

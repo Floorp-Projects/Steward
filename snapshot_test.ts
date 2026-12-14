@@ -198,3 +198,45 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     Deno.removeSync(dir);
   }
 });
+
+Deno.test("隔離コピーの巡回位置は件数だけを返し、未導入と部分欠落を区別する", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  try {
+    const q = new Queue(path);
+    try {
+      check(q.progress.advance(q.progress.read("answers")!, 871234));
+      check(q.progress.advance(q.progress.read("backlog")!, 2));
+    } finally {
+      q.close();
+    }
+    const inspect = () => {
+      const before = snapshotDigest(path);
+      const result = inspectSnapshot(path, before);
+      check(snapshotDigest(path) === before);
+      return result;
+    };
+    const state = inspect();
+    check(
+      state?.partialSweeps === 2 && !JSON.stringify(state).includes("871234"),
+    );
+    const change = (sql: string) => {
+      const db = new DatabaseSync(path);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+    };
+    change("UPDATE service_progress SET position=0 WHERE service='backlog'");
+    check(inspect() === null);
+    change(
+      "UPDATE service_progress SET position=2 WHERE service='backlog'; DELETE FROM service_progress WHERE service='answers'",
+    );
+    check(inspect() === null);
+    change("DROP TABLE service_progress");
+    check(inspect()?.partialSweeps === null);
+  } finally {
+    Deno.removeSync(path);
+  }
+});
