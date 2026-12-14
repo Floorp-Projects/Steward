@@ -1,5 +1,57 @@
+import { DatabaseSync } from "node:sqlite";
+import { opened } from "../demo.ts";
 import { Queue, REPO } from "../queue.ts";
 import { monitorServices } from "../service_monitor.ts";
+
+export const tailLost = 81;
+// Crash after recording the full last page. A new arrival must not keep
+// the restarted monitor from checking the earlier issue that just aged in.
+export async function exerciseTail(path: string, crash: boolean) {
+  const q = new Queue(path), stop = new AbortController();
+  const watchdog = setTimeout(() => stop.abort(), 4000);
+  try {
+    if (crash) {
+      q.receive(opened(11));
+      q.receive(opened(12));
+    } else {
+      const last = q.progress.read("aging");
+      if (last?.position !== 12 || last.through !== 12) {
+        throw Error("Lost pass boundary");
+      }
+      q.receive(opened(13));
+    }
+    const peer = new DatabaseSync(path);
+    try {
+      peer.prepare(
+        "UPDATE history SET ts='2025-01-01 00:00:00',detail='' WHERE event='opened' AND issue=?",
+      ).run(crash ? 12 : 11);
+    } finally {
+      peer.close();
+    }
+    let pages = 0;
+    await monitorServices(
+      q,
+      {
+        aging: { intervalMs: 2, config: { limit: 1, thresholdSeconds: 86400 } },
+      },
+      stop.signal,
+      () => {
+        pages++;
+        if (crash && pages === 2) Deno.exit(tailLost);
+        if (!crash) stop.abort();
+      },
+    );
+    const alerts = q.outbox.pending("discord").filter((o) =>
+      o.event === "aging"
+    ).map((o) => o.issue);
+    if (crash || pages !== 1 || alerts.join() !== "12,11") {
+      throw Error("Lost or repeated aging notice");
+    }
+  } finally {
+    clearTimeout(watchdog);
+    q.close();
+  }
+}
 
 export const pageLost = 75;
 export async function exerciseSweep(path: string, crash: boolean) {
