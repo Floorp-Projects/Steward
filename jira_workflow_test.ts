@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { snapshot } from "./controls.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
@@ -256,6 +257,38 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     ledger.close();
   }
 });
+Deno.test("Jira の受領後または状態取得中に元の進捗内容が変われば同じ段階でも遷移しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, workflow, run, state, writes, approval } = await setup(
+    path,
+  );
+  const db = new DatabaseSync(path);
+  try {
+    state.approval = null;
+    await run();
+    state.approval = approval;
+    const change = db.prepare(
+      "UPDATE operations SET payload=payload||' ' WHERE id=?",
+    );
+    await run(q, ledger, {
+      ...workflow,
+      read(...args) {
+        change.run(approval.operation);
+        return workflow.read(...args);
+      },
+    });
+    check(state.reads === 1 && writes.length === 0 && q.jira.waiting() === 0);
+    await run();
+    check(state.reads === 1 && writes.length === 0 && q.jira.waiting() === 0);
+  } finally {
+    db.close();
+    q.close();
+    ledger.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("Jira の事前照合中に中断しても遅着した結果で遷移しない", async () => {
   const { q, ledger, workflow, writes, cloud } = await setup(":memory:");
   try {

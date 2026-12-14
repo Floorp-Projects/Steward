@@ -52,12 +52,13 @@ export class JiraWorkflowStore {
     ).get(issue, id);
     return row ? { ...row, uncertain: false } as unknown as Operation : null;
   }
-  claim(intent: JiraIntent, mode: number) {
+  claim(intent: JiraIntent, mode: number, progress: Readonly<Operation>) {
     return !!this.db.prepare(
       `INSERT OR IGNORE INTO jira_workflow_writes(operation,issue,scope,intent)
       SELECT o.id,o.issue,?,? FROM operations o JOIN jobs j ON j.issue=o.issue
       WHERE o.id=? AND o.issue=? AND o.target='jira' AND o.event!='tracking-link'
       AND o.withdrawn=0 AND o.receipt=? AND j.stage=? AND j.hold IS NOT 'security'
+      AND o.event=? AND o.payload=?
       AND json_extract(o.payload,'$.job.stage')=j.stage
       AND (SELECT MAX(id) FROM history WHERE issue=o.issue)=?
       AND (SELECT mode FROM settings)='running'
@@ -72,6 +73,8 @@ export class JiraWorkflowStore {
         intent.issue,
         intent.receipt,
         intent.stage,
+        progress.event,
+        progress.payload,
         intent.revision,
         mode,
       ).changes;

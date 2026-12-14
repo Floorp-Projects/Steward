@@ -1,6 +1,6 @@
 import type { Queue, Stage } from "./queue.ts";
 import { type OpeningReader, verifyOpening } from "./github_content.ts";
-import type { TrackingLedger } from "./tracking_ledger.ts";
+import { reservationDigest, type TrackingLedger } from "./tracking_ledger.ts";
 import type { Operation } from "./outbox.ts";
 
 type Task = Readonly<{ scope: string; task: string; key: string }>;
@@ -159,7 +159,12 @@ export async function reconcileWorkflow(
         step.result.key !== key || step.result.receipt !== intent.receipt
       ) continue;
       const op = q.jira.progress(issue, operation);
-      if (!op || canWrite({ ...op }, false) !== true) continue;
+      if (
+        !op ||
+        step.intent.reservation !==
+          reservationDigest(step.intent, op.event, op.payload) ||
+        canWrite({ ...op }, false) !== true
+      ) continue;
       const current = await bounded(
         signal,
         (s) => p.read(Object.freeze({ scope, task, key }), s),
@@ -183,7 +188,7 @@ export async function reconcileWorkflow(
         !latest || !matches(intent, latest) ||
         canWrite({ ...op }, false) !== true || stopped()
       ) continue;
-      if (q.jira.claim(intent, mode)) {
+      if (q.jira.claim(intent, mode, op)) {
         await bounded(shutdown, (s) => p.transitionIfUnchanged(intent, s));
       }
     } catch {
