@@ -610,3 +610,24 @@ for (const phase of ["quota", "preparing", "unconfirmed"]) {
     },
   );
 }
+
+Deno.test("共有台帳の同期読取中に短縮期限を過ぎた場合は直後の起動を許可しない", async () => {
+  const { q, supervisor, options } = setup();
+  try {
+    const gate = supervisor.contractQuota(options.contract);
+    eq(await gate.refresh(options.signal), true);
+    const read = q.contracts.bound.bind(q.contracts);
+    q.contracts.bound = (scope, at) => {
+      const until = Date.now() + 40;
+      eq(q.contracts.accept(scope, at, "positive", until), true);
+      const stored = read(scope, at);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70);
+      return stored;
+    };
+    eq(gate.remainingMs(), 0);
+    eq(q.contracts.report(options.contract)?.expired, true);
+    eq(gate.available(), false);
+  } finally {
+    q.close();
+  }
+});

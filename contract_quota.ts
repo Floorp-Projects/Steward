@@ -127,7 +127,9 @@ export class ContractQuota {
     this.scope = fingerprint(this.policy);
   }
   remainingMs() {
-    const now = Date.now();
+    // Anchor a newly shortened deadline before a possibly blocking read.
+    const start = performance.now();
+    const before = Date.now();
     try {
       if (this.deadline === 0) return 0;
       if (this.observations) {
@@ -137,13 +139,14 @@ export class ContractQuota {
         );
         this.deadline = Math.min(
           this.deadline,
-          performance.now() + Math.max(0, this.expires - now),
+          start + Math.max(0, this.expires - before),
         );
       }
     } catch {
       return 0;
     }
-    return now < this.asOf ? 0 : Math.max(
+    const now = Date.now();
+    return now < this.asOf || before < this.asOf ? 0 : Math.max(
       0,
       Math.min(this.deadline - performance.now(), this.expires - now),
     );
