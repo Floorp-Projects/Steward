@@ -1,6 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
-import { previewMigration } from "./legacy_migration.ts";
+import { matchMigration, previewMigration } from "./legacy_migration.ts";
 import { MockServices } from "./outbox.ts";
 import { Queue } from "./queue.ts";
 
@@ -15,17 +14,35 @@ function hold(a: unknown, b: unknown, reason: string) {
   const result = previewMigration(a, b);
   if (result.ok) throw Error("unexpected match");
   eq(result.reason, reason);
+  eq("threads" in result, false);
   eq(JSON.stringify(result).includes("free-text"), false);
 }
 
-Deno.test("移行照合は Issue 順に依存せず、繰り返しても入力を変えない", () => {
+Deno.test("移行照合は添付・依頼の複数件と 0 件に対応し、Issue・添付・依頼の並び替えを許容", () => {
   const before = JSON.stringify(fixture);
-  for (let i = 0; i < 2; i++) {
-    const result = previewMigration(legacy, candidate);
+  for (const [a, b] of [[legacy, candidate], [candidate, legacy]]) {
+    const result = previewMigration(a, b);
     if (!result.ok) throw Error(result.reason);
     eq(result.threads, 2);
-    eq(result.replies, 2);
+    eq(result.reports, 2);
+    eq(result.requests, 2);
     eq(result.pending, 1);
+    eq(result.replies, 3);
+    eq(result.pendingReplies, 2);
+    eq("account" in result, false);
+    const match = matchMigration(a, b);
+    if (!match.ok) throw Error(match.reason);
+    eq(match.account, legacy.account);
+    const row = match.threads.get(first.issue)!;
+    eq(row.reports.join(","), "report-1,report-2");
+    eq(row.requests[0].id, "request-1");
+    eq(row.requests[0].state, "pending");
+    eq(row.replies[0].state, "handled");
+    eq(match.threads.get(second.issue)!.replies.length, 0);
+    // Persistable records must not share references with either input.
+    row.reports.pop();
+    row.requests[0].state = "done";
+    row.replies[0].state = "pending";
   }
   eq(JSON.stringify(fixture), before);
 });
@@ -51,7 +68,7 @@ Deno.test("空の台帳、範囲外の値・自由記述・余分な項目を両
       null,
       [],
       { ...legacy, threads: [] },
-      { ...legacy, version: 2 },
+      { ...legacy, version: 1 },
       { ...legacy, repository: "other" },
       { ...legacy, notes: "free-text" },
       { ...legacy, threads: [null] },
@@ -62,11 +79,18 @@ Deno.test("空の台帳、範囲外の値・自由記述・余分な項目を両
         { issue: "900001" },
         { thread: "thread-01" },
         { channel: " " },
-        { request: "" },
-        { report: ["report-1", "report-2"] },
-        { report: "free-text" },
-        { state: "unknown" },
+        { reports: "report-1" },
+        { reports: ["free-text"] },
+        { reports: ["request-1"] },
+        { requests: null },
+        { requests: [null] },
+        { requests: [{ id: "request-1", state: "handled" }] },
+        { requests: [{ id: "request-1", state: "done", body: "free-text" }] },
+        { requests: [{ id: "reply-1", state: "pending" }] },
         { replies: ["free-text"] },
+        { replies: [{ id: "reply-1", state: "done" }] },
+        { replies: [{ id: "reply-1" }] },
+        { replies: [{ id: "reply-0", state: "pending" }] },
         { replies: null },
         { body: "free-text" },
       ].map((patch) => ({ ...legacy, threads: [{ ...first, ...patch }] })),
@@ -80,14 +104,27 @@ Deno.test("両側に同じ重複があっても Issue と参照は一意", () =>
       first,
       { issue: first.issue },
       { thread: first.thread },
-      { request: first.request },
-      { report: first.report },
-      { replies: ["reply-2"] },
-      { replies: ["reply-3", "reply-3"] },
+      { requests: [{ id: "request-1", state: "done" }] },
+      { reports: ["report-1"] },
+      { replies: [{ id: "reply-2", state: "handled" }] },
+      { reports: ["report-3", "report-3"] },
+      {
+        requests: [{ id: "request-3", state: "pending" }, {
+          id: "request-3",
+          state: "done",
+        }],
+      },
+      {
+        replies: [{ id: "reply-4", state: "pending" }, {
+          id: "reply-4",
+          state: "handled",
+        }],
+      },
     ]
   ) {
     const input = { ...legacy, threads: [first, { ...second, ...patch }] };
     hold(input, input, "duplicate");
+    hold(legacy, input, "duplicate");
   }
 });
 
@@ -105,11 +142,24 @@ Deno.test("件数、Issue 集合、アカウント、各参照と返信の順序
     const patch of [
       { channel: "channel-2" },
       { thread: "thread-3" },
-      { report: "report-3" },
-      { request: "request-3" },
-      { state: "done" },
-      { replies: ["reply-2", "reply-1"] },
-      { replies: ["reply-1"] },
+      { reports: ["report-1", "report-3"] },
+      { reports: [] },
+      { requests: [first.requests[0]] },
+      { requests: [{ id: "request-3", state: "pending" }, first.requests[1]] },
+      {
+        requests: [{ ...first.requests[0], state: "done" }, {
+          ...first.requests[1],
+          state: "pending",
+        }],
+      },
+      { replies: [first.replies[0], first.replies[2], first.replies[1]] },
+      { replies: first.replies.slice(1) },
+      {
+        replies: [
+          { ...first.replies[0], state: "pending" },
+          ...first.replies.slice(1),
+        ],
+      },
     ]
   ) {
     hold(
@@ -121,8 +171,8 @@ Deno.test("件数、Issue 集合、アカウント、各参照と返信の順序
   hold(legacy, {
     ...legacy,
     threads: [
-      { ...first, report: second.report },
-      { ...second, report: first.report },
+      { ...first, reports: second.reports },
+      { ...second, reports: first.reports },
     ],
   }, "mismatch");
 });
@@ -137,10 +187,8 @@ Deno.test("既存スレッドの応答消失、再起動、切り戻し後も同
   try {
     const queue = new Queue(local), mock = new MockServices(remote);
     try {
-      for (const { issue, thread, report, request } of candidate.threads) {
-        eq(mock.importThread(issue, thread, report, request), true);
-      }
-      eq(mock.switchOwner(first.issue, "legacy"), true);
+      eq(mock.threads.import(legacy, candidate).ok, true);
+      eq(mock.switchOwner(first.issue, "legacy", 0), true);
       queue.outbox.reserve(first.issue, "progress", ["discord"], "{}");
       mock.loseReply = "discord";
       queue.outbox.drain(mock);
@@ -152,27 +200,12 @@ Deno.test("既存スレッドの応答消失、再起動、切り戻し後も同
       mock.close();
     }
 
-    const db = new DatabaseSync(remote);
-    try {
-      for (const t of legacy.threads) {
-        const row = db.prepare("SELECT * FROM legacy WHERE issue=?").get(
-          t.issue,
-        )!;
-        eq(row.thread, t.thread);
-        eq(row.report, t.report);
-        eq(row.request, t.request);
-        eq(row.owner, t === first ? "steward" : "legacy");
-      }
-    } finally {
-      db.close();
-    }
-
     const q = new Queue(local), m = new MockServices(remote);
     try {
       const lost = q.outbox.pending()[0];
-      eq(m.switchOwner(first.issue, "steward"), true);
-      eq(m.switchOwner(first.issue, "steward"), false);
-      eq(m.switchOwner(second.issue, "legacy"), true);
+      eq(m.switchOwner(first.issue, "steward", 1), true);
+      eq(m.switchOwner(first.issue, "steward", 1), false);
+      eq(m.switchOwner(second.issue, "legacy", 0), true);
       q.outbox.reserve(first.issue, "follow-up", ["discord"], "{}");
       q.outbox.reserve(second.issue, "progress", ["discord"], "{}");
       q.outbox.drain(m);
@@ -187,7 +220,7 @@ Deno.test("既存スレッドの応答消失、再起動、切り戻し後も同
       // Receipt lookup is safe even while the legacy owner holds the stream.
       const key = "Floorp/discord/" + first.issue + "/" + lost.id;
       eq(m.receipts().find((r) => r.key === key)?.ref, a);
-      eq(m.switchOwner(first.issue, "legacy"), true);
+      eq(m.switchOwner(first.issue, "legacy", 2), true);
       eq(q.outbox.retry(lost.id), 0);
       q.outbox.drain(m);
       q.outbox.drain(m);
@@ -208,5 +241,105 @@ Deno.test("既存スレッドの応答消失、再起動、切り戻し後も同
     Deno.removeSync(local);
     Deno.removeSync(remote);
     Deno.removeSync(dir);
+  }
+});
+
+Deno.test("旧スレッドの添付・依頼・未処理返信を再起動後も順番に引き継ぐ", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const issue = first.issue;
+  let m = new MockServices(path);
+  try {
+    eq(m.threads.import(legacy, candidate).ok, true);
+    const a = m.threads.get(issue)!;
+    eq(a.account, legacy.account);
+    eq(a.thread, first.thread);
+    eq(a.channel, first.channel);
+    eq(a.owner, "legacy");
+    eq(a.reports.join(), first.reports.join());
+    eq(a.requests.length, 2);
+    eq(m.threads.get(second.issue)?.requests.length, 0);
+    eq(m.threads.get(second.issue)?.reports.length, 0);
+    eq(m.threads.get(second.issue)?.replies.length, 0);
+    eq(m.threads.complete(issue, "steward", 0, "reply-2"), false);
+    eq(m.switchOwner(issue, "legacy"), false);
+    eq(m.switchOwner(issue, "legacy", 0), true);
+    eq(m.threads.complete(issue, "steward", 1, "reply-1"), false);
+    eq(m.threads.complete(issue, "steward", 1, "reply-3"), false);
+    eq(m.threads.complete(issue, "steward", 1, "reply-2"), true);
+    eq(m.threads.complete(issue, "steward", 1, "request-2"), false);
+    eq(m.threads.complete(issue, "steward", 1, "request-1"), true);
+    m.close();
+    m = new MockServices(path);
+    const replay = m.threads.import(candidate, legacy);
+    if (!replay.ok) throw Error(replay.reason);
+    eq(replay.inserted, 0);
+    const resumed = m.threads.get(issue)!;
+    eq(resumed.generation, 1);
+    eq(resumed.owner, "steward");
+    eq(resumed.reports.join(), first.reports.join());
+    eq(resumed.requests.map((x) => x.state).join(), "done,done");
+    eq(resumed.replies.map((x) => x.state).join(), "handled,handled,pending");
+    eq(m.threads.complete(issue, "steward", 1, "reply-2"), false);
+    eq(m.switchOwner(issue, "steward", 1), true);
+    eq(m.threads.complete(issue, "steward", 1, "reply-3"), false);
+    eq(m.threads.complete(issue, "legacy", 2, "reply-3"), true);
+    eq(m.switchOwner(issue, "legacy", 0), false);
+    eq(m.switchOwner(issue, "legacy", 2), true);
+    eq(m.switchOwner(issue, "steward", 1), false);
+    eq(m.threads.complete(issue, "steward", 3, "reply-3"), false);
+    eq(m.threads.get(issue)?.replies.every((r) => r.state === "handled"), true);
+    eq(m.effects().length, 0);
+    eq(m.receipts().length, 0);
+  } finally {
+    m.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("別の取込で識別子が衝突したら先行行も取り消し、旧記録を保持", () => {
+  const m = new MockServices();
+  try {
+    const initial = { ...legacy, threads: [first] };
+    eq(m.threads.import(initial, initial).ok, true);
+    const third = { ...second, issue: 900003, thread: "thread-3" };
+    for (
+      const patch of [
+        { thread: first.thread },
+        { reports: ["report-1"] },
+        { requests: [first.requests[0]] },
+        { replies: [first.replies[1]] },
+        { issue: first.issue },
+      ]
+    ) {
+      const input = { ...legacy, threads: [second, { ...third, ...patch }] };
+      eq(m.threads.import(input, input).ok, false);
+      eq(m.threads.get(second.issue), null);
+      eq(m.switchOwner(second.issue, "legacy"), false);
+      eq(m.threads.get(third.issue), null);
+    }
+    const foreign = { ...legacy, account: "bot-2", threads: [second] };
+    eq(m.threads.import(foreign, foreign).ok, false);
+    eq(m.threads.import(legacy, { ...candidate, scope: "unknown" }).ok, false);
+    eq(m.threads.get(second.issue), null);
+    eq(m.threads.get(first.issue)?.thread, first.thread);
+    eq(m.threads.import(legacy, candidate).ok, true);
+  } finally {
+    m.close();
+  }
+});
+
+Deno.test("既に新規 Discord 宛先がある場合は旧台帳の部分登録を残さない", () => {
+  const m = new MockServices(), q = new Queue();
+  try {
+    q.outbox.reserve(second.issue, "progress", ["discord"], "{}");
+    q.outbox.drain(m);
+    eq(m.threads.import(legacy, candidate).ok, false);
+    eq(m.threads.get(first.issue), null);
+    eq(m.threads.get(second.issue), null);
+    eq(m.effects().length, 1);
+  } finally {
+    m.close();
+    q.close();
   }
 });

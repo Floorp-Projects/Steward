@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { LegacyStore } from "./legacy_store.ts";
 export type Target = "jira" | "confluence" | "discord" | "github";
 export interface Operation {
   id: number;
@@ -132,6 +133,7 @@ export class Outbox {
 // Separate database models a remote service, including a lost response after commit.
 export class MockServices implements Adapter {
   private db: DatabaseSync;
+  readonly threads: LegacyStore;
   loseReply?: Target;
   loseReceipt?: Target;
   constructor(path = ":memory:") {
@@ -142,6 +144,7 @@ export class MockServices implements Adapter {
  CREATE TABLE IF NOT EXISTS effects(id INTEGER PRIMARY KEY, key TEXT UNIQUE,ref TEXT,event TEXT,body TEXT);
  CREATE TABLE IF NOT EXISTS receipts(key TEXT PRIMARY KEY,ref TEXT,event TEXT,body TEXT);`,
     );
+    this.threads = new LegacyStore(this.db);
   }
   importThread(issue: number, thread: string, report: string, request: string) {
     if (
@@ -151,13 +154,12 @@ export class MockServices implements Adapter {
       )
     ) return false;
     return !!this.db.prepare(
-      "INSERT OR IGNORE INTO legacy VALUES(?,?,?,?,'legacy')",
-    ).run(issue, thread, report, request).changes;
+      `INSERT OR IGNORE INTO legacy SELECT ?,?,?,?,'legacy'
+       WHERE NOT EXISTS(SELECT 1 FROM inherited WHERE ref IN (?,?))`,
+    ).run(issue, thread, report, request, report, request).changes;
   }
-  switchOwner(issue: number, from: "legacy" | "steward") {
-    return !!this.db.prepare(
-      "UPDATE legacy SET owner=? WHERE issue=? AND owner=?",
-    ).run(from === "legacy" ? "steward" : "legacy", issue, from).changes;
+  switchOwner(issue: number, from: "legacy" | "steward", generation?: number) {
+    return this.threads.switchOwner(issue, from, generation);
   }
   objects() {
     return this.db.prepare("SELECT * FROM objects").all();

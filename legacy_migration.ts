@@ -1,4 +1,4 @@
-import { REPO } from "./queue.ts";
+const REPO = "Floorp-Projects/Floorp";
 
 // Compare two independently prepared, pseudonymous inventories. No import or delivery.
 type Reason =
@@ -9,13 +9,13 @@ type Reason =
   | "account"
   | "mismatch";
 type Side = "legacy" | "candidate";
-type Thread = {
+type Reference<T extends string> = { id: string; state: "pending" | T };
+export type Thread = {
   channel: string;
   thread: string;
-  report: string;
-  request: string;
-  state: "pending" | "done";
-  replies: string[];
+  reports: string[];
+  requests: Reference<"done">[];
+  replies: Reference<"handled">[];
 };
 
 function hold(reason: Reason, side: Side, row?: number) {
@@ -36,6 +36,26 @@ function alias(value: unknown, kind: string): value is string {
     new RegExp("^" + kind + "-[1-9][0-9]{0,5}$").test(value);
 }
 
+function references<T extends string>(
+  value: unknown,
+  kind: string,
+  terminal: T,
+) {
+  if (!Array.isArray(value)) return null;
+  const refs: Reference<T>[] = [];
+  for (const item of value) {
+    if (
+      !exact(item, ["id", "state"]) || !alias(item.id, kind) ||
+      (item.state !== "pending" && item.state !== terminal)
+    ) return null;
+    refs.push({
+      id: item.id,
+      state: item.state === "pending" ? "pending" : terminal,
+    });
+  }
+  return refs;
+}
+
 function inventory(value: unknown, side: Side) {
   if (
     !exact(value, [
@@ -46,7 +66,7 @@ function inventory(value: unknown, side: Side) {
       "delivery",
       "threads",
     ]) ||
-    value.version !== 1 || value.repository !== REPO ||
+    value.version !== 2 || value.repository !== REPO ||
     !alias(value.account, "bot") ||
     !Array.isArray(value.threads) || !value.threads.length
   ) return hold("invalid", side);
@@ -64,36 +84,48 @@ function inventory(value: unknown, side: Side) {
         "channel",
         "thread",
         "owner",
-        "report",
-        "request",
-        "state",
+        "reports",
+        "requests",
         "replies",
       ])
     ) {
       return hold("invalid", side, row);
     }
     if (item.owner !== "legacy") return hold("unsettled", side, row);
-    const { issue, channel, thread, report, request, state, replies } = item;
+    const { issue, channel, thread } = item;
+    const requests = references(item.requests, "request", "done");
+    const replies = references(item.replies, "reply", "handled");
     if (
       typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 ||
       !alias(channel, "channel") || !alias(thread, "thread") ||
-      !alias(report, "report") || !alias(request, "request") ||
-      (state !== "pending" && state !== "done") || !Array.isArray(replies)
+      !Array.isArray(item.reports) || !requests || !replies
     ) return hold("invalid", side, row);
     if (threads.has(issue)) return hold("duplicate", side, row);
-    for (const reply of replies) {
-      if (!alias(reply, "reply")) return hold("invalid", side, row);
+    const reports: string[] = [];
+    for (const report of item.reports) {
+      if (!alias(report, "report")) return hold("invalid", side, row);
+      reports.push(report);
     }
-    for (const ref of [thread, report, request, ...replies]) {
+    for (
+      const ref of [
+        thread,
+        ...reports,
+        ...requests.map((r) => r.id),
+        ...replies.map((r) => r.id),
+      ]
+    ) {
       if (seen.has(ref)) return hold("duplicate", side, row);
       seen.add(ref);
     }
-    threads.set(issue, { channel, thread, report, request, state, replies });
+    // Canonicalize unordered references on copies. Reply order is significant.
+    reports.sort();
+    requests.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    threads.set(issue, { channel, thread, reports, requests, replies });
   }
   return { ok: true, account: value.account, threads } as const;
 }
 
-export function previewMigration(legacy: unknown, candidate: unknown) {
+export function matchMigration(legacy: unknown, candidate: unknown) {
   const source = inventory(legacy, "legacy");
   if (!source.ok) return source;
   const target = inventory(candidate, "candidate");
@@ -103,19 +135,36 @@ export function previewMigration(legacy: unknown, candidate: unknown) {
     return hold("coverage", "candidate");
   }
 
-  let row = 0, replies = 0, pending = 0;
+  let row = 0;
   for (const [issue, a] of source.threads) {
     row++;
     const b = target.threads.get(issue);
     if (!b) return hold("coverage", "legacy", row);
-    if (
-      a.channel !== b.channel || a.thread !== b.thread ||
-      a.report !== b.report || a.request !== b.request || a.state !== b.state ||
-      a.replies.length !== b.replies.length ||
-      a.replies.some((reply, i) => reply !== b.replies[i])
-    ) return hold("mismatch", "legacy", row);
-    replies += a.replies.length;
-    if (a.state === "pending") pending++;
+    if (JSON.stringify(a) !== JSON.stringify(b)) {
+      return hold("mismatch", "legacy", row);
+    }
   }
-  return { ok: true, threads: source.threads.size, replies, pending } as const;
+  return source;
+}
+
+export function previewMigration(legacy: unknown, candidate: unknown) {
+  const result = matchMigration(legacy, candidate);
+  if (!result.ok) return result;
+  let reports = 0, requests = 0, pending = 0, replies = 0, pendingReplies = 0;
+  for (const row of result.threads.values()) {
+    reports += row.reports.length;
+    requests += row.requests.length;
+    pending += row.requests.filter((r) => r.state === "pending").length;
+    replies += row.replies.length;
+    pendingReplies += row.replies.filter((r) => r.state === "pending").length;
+  }
+  return {
+    ok: true,
+    threads: result.threads.size,
+    reports,
+    requests,
+    pending,
+    replies,
+    pendingReplies,
+  } as const;
 }

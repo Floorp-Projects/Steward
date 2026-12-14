@@ -1,6 +1,6 @@
 {
   "legacy": {
-    "version": 1,
+    "version": 2,
     "repository": "Floorp-Projects/Floorp",
     "account": "bot-1",
     "scope": "confirmed",
@@ -11,25 +11,30 @@
         "channel": "channel-1",
         "thread": "thread-1",
         "owner": "legacy",
-        "report": "report-1",
-        "request": "request-1",
-        "state": "pending",
-        "replies": ["reply-1", "reply-2"]
+        "reports": ["report-1", "report-2"],
+        "requests": [
+          { "id": "request-1", "state": "pending" },
+          { "id": "request-2", "state": "done" }
+        ],
+        "replies": [
+          { "id": "reply-1", "state": "handled" },
+          { "id": "reply-2", "state": "pending" },
+          { "id": "reply-3", "state": "pending" }
+        ]
       },
       {
         "issue": 900002,
         "channel": "channel-1",
         "thread": "thread-2",
         "owner": "legacy",
-        "report": "report-2",
-        "request": "request-2",
-        "state": "done",
+        "reports": [],
+        "requests": [],
         "replies": []
       }
     ]
   },
   "candidate": {
-    "version": 1,
+    "version": 2,
     "repository": "Floorp-Projects/Floorp",
     "account": "bot-1",
     "scope": "confirmed",
@@ -40,9 +45,8 @@
         "channel": "channel-1",
         "thread": "thread-2",
         "owner": "legacy",
-        "report": "report-2",
-        "request": "request-2",
-        "state": "done",
+        "reports": [],
+        "requests": [],
         "replies": []
       },
       {
@@ -50,10 +54,16 @@
         "channel": "channel-1",
         "thread": "thread-1",
         "owner": "legacy",
-        "report": "report-1",
-        "request": "request-1",
-        "state": "pending",
-        "replies": ["reply-1", "reply-2"]
+        "reports": ["report-2", "report-1"],
+        "requests": [
+          { "id": "request-2", "state": "done" },
+          { "id": "request-1", "state": "pending" }
+        ],
+        "replies": [
+          { "id": "reply-1", "state": "handled" },
+          { "id": "reply-2", "state": "pending" },
+          { "id": "reply-3", "state": "pending" }
+        ]
       }
     ]
   }
