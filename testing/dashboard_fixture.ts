@@ -1,3 +1,4 @@
+import { control } from "../controls.ts";
 import { ContractQuota } from "../contract_quota.ts";
 import { KnowledgeLedger } from "../knowledge_ledger.ts";
 import { KnowledgeFixture } from "./knowledge.ts";
@@ -142,6 +143,11 @@ if (
 ) throw Error("Missing pending close");
 queue.receive(opened(9));
 queue.observeHumanState(9, "closed", 1);
+if (
+  control(queue, worker, { id: "discord/private-fixture", grants: ["view"] }, {
+    action: "pause",
+  }, "410")
+) throw Error("Unexpected grant");
 const handle = dashboardServer({
   knowledge,
   contractScope,

@@ -257,6 +257,9 @@ h2 {
   border-bottom: 1px solid #e3e9f0;
   padding: 10px 0;
 }
+.audit-denied {
+  color: #9a3412;
+}
 .flow dd {
   white-space: nowrap;
   font-weight: 650;

@@ -61,6 +61,11 @@ def exercise(browser, base, width):
         expect(quota.locator("time")).to_have_count(2)
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         expect(page.get_by_text("クローズ受領待ち", exact=True)).to_be_visible()
+        if width == 320:
+            refusal = page.locator(".row").filter(has_text="Discord · 一時停止")
+            expect(refusal).to_contain_text("拒否 · 権限不足")
+            expect(refusal).not_to_contain_text("private-fixture")
+            assert refusal.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).count():
             page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).click()
         history = page.locator(".row").filter(has=page.get_by_text("#10", exact=True))
@@ -115,6 +120,7 @@ def exercise(browser, base, width):
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
         page.reload()
         expect(page.get_by_text("一時停止中", exact=True)).to_be_visible()
+        expect(page.locator(".row").filter(has_text="管理画面 · 一時停止").first).to_contain_text("実行")
         refresh.click()
         expect(page.get_by_text(re.compile("一時停止は実行済み"))).to_be_visible()
         expect(page.get_by_role("alert")).to_contain_text("未確認 1 件")

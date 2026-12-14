@@ -1,3 +1,4 @@
+import type { Denial } from "./ui/audit.ts";
 import { ContractObservations } from "./contract_quota.ts";
 import { knowledgeSource } from "./knowledge_source.ts";
 import { AgingAlerts } from "./aging_alerts.ts";
@@ -91,6 +92,7 @@ export function parseIssue(payload: unknown) {
   return n;
 }
 
+type Reject = (reason: Denial) => false;
 function pendingTransition(event: "closed" | "reopened") {
   const stage = event === "closed" ? "closed" : "queued";
   return `(j.stage='${stage}' AND j.hold IS NULL AND EXISTS(SELECT 1 FROM operations o
@@ -184,6 +186,14 @@ export class Queue {
     );
     `);
     this.tx(() => {
+      // A legacy refusal alone cannot establish its reason.
+      if (
+        !this.db.prepare("PRAGMA table_info(audit)").all().some((c) =>
+          c.name === "reason"
+        )
+      ) {
+        this.db.exec("ALTER TABLE audit ADD COLUMN reason TEXT");
+      }
       if (this.db.prepare("PRAGMA user_version").get()?.user_version === 0) {
         this.db.exec(`
           ALTER TABLE jobs RENAME TO initial_jobs;
@@ -339,18 +349,19 @@ export class Queue {
     mode: "running" | "paused" | "emergency",
     messageId?: string,
     revision?: number,
+    reject: Reject = () => false,
   ) {
     return this.tx(() => {
       if (
         revision !== undefined && mode !== "emergency" &&
         revision !== this.modeRevision()
-      ) return false;
-      if (!this.firstMessage(messageId)) return false;
+      ) return reject("stale");
+      if (!this.firstMessage(messageId)) return reject("duplicate");
       if (
         this.mode() === "emergency" && (mode === "paused" ||
           (mode === "running" &&
             this.occupied()))
-      ) return false;
+      ) return reject(mode === "running" ? "stopping" : "emergency");
       this.setMode(mode);
       return true;
     });
@@ -542,7 +553,7 @@ export class Queue {
     actor: string,
     action: string,
     issue: number | undefined,
-    apply: () => boolean,
+    apply: (reject: Reject) => boolean,
     request?: { id: string; intent: string; forbidden: boolean },
   ) {
     if (this.inCommand) throw Error("Nested command");
@@ -566,11 +577,16 @@ export class Queue {
       const before = state();
       this.inCommand = true;
       try {
-        const ok = request?.forbidden ? false : apply();
+        let denial: Denial = "conflict";
+        const reject: Reject = (reason) => {
+          denial = reason;
+          return false;
+        };
+        const ok = request?.forbidden ? reject("forbidden") : apply(reject);
         if (typeof ok !== "boolean") {
           throw Error("Expected synchronous command");
         }
-        this.audit(actor, action, before, state(), ok);
+        this.audit(actor, action, before, state(), ok, ok ? "applied" : denial);
         if (request) {
           const reason = ok
             ? "applied"
@@ -593,15 +609,16 @@ export class Queue {
     before: string,
     after: string,
     allowed: boolean,
+    reason: Denial | "applied" | null = null,
   ) {
     this.db.prepare(
-      "INSERT INTO audit(actor,action,before,after,allowed) VALUES(?,?,?,?,?)",
-    ).run(actor, action, before, after, Number(allowed));
+      "INSERT INTO audit(actor,action,before,after,allowed,reason) VALUES(?,?,?,?,?,?)",
+    ).run(actor, action, before, after, Number(allowed), reason);
   }
   audits(limit?: number, before?: number) {
     if (limit !== undefined) {
       return this.db.prepare(
-        "SELECT id,action,allowed,ts,before,after FROM audit WHERE id<? ORDER BY id DESC LIMIT ?",
+        "SELECT id,actor,action,allowed,reason,ts,before,after FROM audit WHERE id<? ORDER BY id DESC LIMIT ?",
       ).all(before ?? Number.MAX_SAFE_INTEGER, limit).reverse();
     }
     return this.db.prepare("SELECT * FROM audit ORDER BY id").all();
@@ -1127,10 +1144,11 @@ export class Queue {
     priority: number,
     reason: string,
     source: "human" | "agent",
-    { messageId, expectedRevision, observedRevision }: {
+    { messageId, expectedRevision, observedRevision, reject = () => false }: {
       messageId?: string;
       expectedRevision?: number;
       observedRevision?: number;
+      reject?: Reject;
     } = {},
   ) {
     if (
@@ -1139,16 +1157,18 @@ export class Queue {
     ) throw Error("Invalid ranking");
     return this.tx(() => {
       const j = this.get(issue);
+      if (!j || j.hold === "security" || this.github.get(issue)) return false;
       if (
-        !j || j.hold === "security" || this.github.get(issue) ||
-        (observedRevision !== undefined &&
-          this.revision(issue) !== observedRevision) ||
+        observedRevision !== undefined &&
+        this.revision(issue) !== observedRevision
+      ) return reject("stale");
+      if (
         (source === "agent" && j.manual !== null) ||
         (expectedRevision !== undefined &&
           (this.revision(issue) !== expectedRevision || j.stage !== "queued" ||
-            j.hold || this.mode() !== "running")) ||
-        !this.firstMessage(messageId)
+            j.hold || this.mode() !== "running"))
       ) return false;
+      if (!this.firstMessage(messageId)) return reject("duplicate");
       const field = source === "human" ? "manual" : "priority";
       this.db.prepare("UPDATE jobs SET " + field + "=? WHERE issue=?").run(
         priority,

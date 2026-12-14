@@ -242,7 +242,7 @@ export function dashboardApi(
           user.id,
           command?.action ?? "view",
           command && "issue" in command ? command.issue : undefined,
-          () => false,
+          (reject) => reject("forbidden"),
           request && { ...request, forbidden: true },
         );
         return fail(403);

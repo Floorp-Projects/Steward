@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
 import { dashboardApi } from "./dashboard.ts";
@@ -34,6 +35,7 @@ Deno.test("管理APIは画面表示後の権限変更と操作競合を区別し
     eq((await api(request("/pause", 0))).status, 403);
     eq(q.audits().at(-1)?.allowed, 0);
     eq(q.audits().at(-1)?.action, "pause");
+    eq(q.audits().at(-1)?.reason, "forbidden");
     user = admin;
     const data = await (await api(request())).json();
     eq(data.demo, false);
@@ -44,9 +46,11 @@ Deno.test("管理APIは画面表示後の権限変更と操作競合を区別し
     eq(control(q, worker, discord, { action: "resume" }, "a"), true);
     eq(control(q, worker, discord, { action: "pause" }, "b"), true);
     eq((await api(request("/resume", paused))).status, 409);
+    eq(q.audits().at(-1)?.reason, "stale");
     eq(q.mode(), "paused");
     user = { ...admin, grants: ["view"] };
     eq((await api(request("/resume", q.modeRevision()))).status, 403);
+    eq(q.audits().at(-1)?.reason, "forbidden");
     eq(q.audits().at(-1)?.allowed, 0);
     user = admin;
     eq((await api(request("/resume", q.modeRevision()))).status, 200);
@@ -78,6 +82,9 @@ Deno.test("管理画面の版、優先度の変更履歴と非表示案件の作
     eq(data.audit[0].change.from, 3);
     eq(data.audit[0].change.to, 0);
     eq(data.audit[1].allowed, false);
+    eq(data.audit[1].reason, "stale");
+    eq(data.audit[0].source, "dashboard");
+    eq(data.audit[0].reason, "applied");
     worker.start();
     q.github.observe({
       issue,
@@ -223,5 +230,48 @@ Deno.test("運転中と着手順を上に表示し、履歴のページ間で新
     eq((await api(invalid)).status, 400);
   } finally {
     q.close();
+  }
+});
+
+Deno.test("監査理由を既存DBで移行し、同じ操作の再送・停止中・権限不足を区別して再起動後も本人IDを非表示", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const legacy = new DatabaseSync(file);
+  legacy.exec(
+    `CREATE TABLE audit(id INTEGER PRIMARY KEY,actor TEXT,action TEXT,before TEXT,after TEXT,allowed INTEGER,ts TEXT DEFAULT CURRENT_TIMESTAMP);
+  INSERT INTO audit(actor,action,allowed) VALUES('discord/private-old','pause',0);`,
+  );
+  legacy.close();
+  let q = new Queue(file);
+  try {
+    const p = { ...admin, id: "discord/private-actor" };
+    q.receive(opened(1));
+    q.claim();
+    eq(control(q, "supervised", p, { action: "emergency" }, "1"), true);
+    eq(control(q, "supervised", p, { action: "emergency" }, "1"), false);
+    eq(control(q, "supervised", p, { action: "pause" }, "2"), false);
+    eq(control(q, "supervised", p, { action: "resume" }, "3"), false);
+    eq(
+      control(
+        q,
+        "supervised",
+        { ...p, grants: ["view"] },
+        { action: "resume" },
+        "4",
+      ),
+      false,
+    );
+    q.close();
+    q = new Queue(file);
+    const { audit } = snapshot(q, admin);
+    eq(
+      audit.map((r) => r.reason).join(),
+      ",applied,duplicate,emergency,stopping,forbidden",
+    );
+    eq(audit.every((r) => r.source === "discord"), true);
+    eq(JSON.stringify(audit).includes("private"), false);
+  } finally {
+    q.close();
+    Deno.removeSync(file);
   }
 });

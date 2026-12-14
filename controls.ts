@@ -1,3 +1,4 @@
+import { auditReason } from "./ui/audit.ts";
 import { type Job, type Queue, REPO } from "./queue.ts";
 import type { Service, TrackingLedger } from "./tracking_ledger.ts";
 import type { Operation } from "./outbox.ts";
@@ -364,6 +365,12 @@ function readSnapshot(
         id: Number(a.id),
         action: String(a.action),
         allowed: Boolean(a.allowed),
+        source: String(a.actor).startsWith("google/")
+          ? "dashboard"
+          : String(a.actor).startsWith("discord/")
+          ? "discord"
+          : undefined,
+        reason: auditReason(a.reason),
         ts: String(a.ts),
       };
       if (a.action !== "priority") return base;
@@ -406,27 +413,29 @@ export function control(
     user.id,
     c.action,
     "issue" in c ? c.issue : undefined,
-    () => {
-      if (!user.grants.includes(c.action)) return false;
+    (reject) => {
+      if (!user.grants.includes(c.action)) return reject("forbidden");
       switch (c.action) {
         case "view":
           return true;
         case "pause":
-          return q.requestMode("paused", messageId, observedRevision);
+          return q.requestMode("paused", messageId, observedRevision, reject);
         case "resume":
-          return q.requestMode("running", messageId, observedRevision);
+          return q.requestMode("running", messageId, observedRevision, reject);
         case "emergency": {
-          if (!q.requestMode("emergency", messageId)) return false;
+          if (!q.requestMode("emergency", messageId, undefined, reject)) {
+            return false;
+          }
           const active = q.workingJob();
           if (active) generation = key(active);
           return true;
         }
         case "priority":
-          return q.get(c.issue)?.hold !== "security" &&
-            q.rank(c.issue, c.priority, user.id, "human", {
-              messageId,
-              observedRevision,
-            });
+          return q.rank(c.issue, c.priority, user.id, "human", {
+            messageId,
+            observedRevision,
+            reject,
+          });
         case "decision":
           return q.resume(
             c.issue,

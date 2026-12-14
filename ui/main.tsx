@@ -1,3 +1,4 @@
+import { type Denial, denialReasons } from "./audit.ts";
 import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
 import { FailureReview, type PendingChange } from "./FailureReview.tsx";
 import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
@@ -165,6 +166,8 @@ type State = summary.Summary & {
     classification?: Classification;
   }[];
   audit: {
+    source?: "discord" | "dashboard";
+    reason?: Denial | "applied";
     id: number;
     ts: string;
     action: string;
@@ -764,12 +767,23 @@ function App() {
                   <div className="row" key={a.id}>
                     <time>{a.ts} UTC</time>
                     <span>
+                      {a.source === "discord"
+                        ? "Discord · "
+                        : a.source === "dashboard"
+                        ? "管理画面 · "
+                        : ""}
                       {name(a.action)} {a.change &&
                         ("#" + a.change.issue + " " +
                           priorities[a.change.from] + " → " +
                           priorities[a.change.to])}
                     </span>
-                    <b>{a.allowed ? "実行" : "拒否"}</b>
+                    <b className={a.allowed ? undefined : "audit-denied"}>
+                      {a.allowed
+                        ? "実行"
+                        : a.reason && a.reason !== "applied"
+                        ? "拒否 · " + denialReasons[a.reason]
+                        : "拒否 · 理由未記録"}
+                    </b>
                   </div>
                 ))}
                 {showAudit && navigation("audit", data.auditNext)}
