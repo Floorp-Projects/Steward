@@ -1,0 +1,163 @@
+import { IssueReadError, type IssueState, readIssue } from "./github_reader.ts";
+import { actions, timestamp } from "./github_intake.ts";
+import { Queue } from "./queue.ts";
+
+type ReviewQueue = {
+  github: Pick<Queue["github"], "list" | "get" | "confirm">;
+};
+const pageSize = 100;
+const invalid = { ok: false, error: "usage" } as const;
+const stale = { ok: false, error: "stale" } as const;
+const database = { ok: false, error: "database" } as const;
+
+function positive(value: string) {
+  return /^[1-9]\d{0,15}$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+// A public comparison value for the operator, not an authorization credential.
+function reference(s: IssueState, revision: number) {
+  return [
+    s.issue,
+    revision,
+    s.state,
+    s.assigned ? "assigned" : "unassigned",
+    s.updatedAt,
+    s.author,
+  ].join("/");
+}
+
+function parse(args: readonly string[]) {
+  const [command, arg, version] = args;
+  if (command === "list" && args.length <= 2) {
+    if (args.length === 2 && arg !== "0" && !positive(arg)) return null;
+    return { command, after: Number(arg ?? 0) } as const;
+  }
+  if (
+    command === "quarantine" && args.length === 3 && positive(arg) &&
+    positive(version)
+  ) {
+    return { command, issue: Number(arg), revision: Number(version) } as const;
+  }
+  if (args.length !== 2) return null;
+  if (command === "inspect" && positive(arg)) {
+    return { command, issue: Number(arg) } as const;
+  }
+  if (command !== "accept" || arg.length > 96) return null;
+  const parts = arg.split("/");
+  const [issue, revision, state, assigned, updatedAt, author] = parts;
+  if (
+    parts.length !== 6 || !positive(issue) || !positive(revision) ||
+    !["open", "closed"].includes(state) ||
+    !["assigned", "unassigned"].includes(assigned) ||
+    !timestamp(updatedAt) || !["User", "Bot", "other"].includes(author)
+  ) return null;
+  return {
+    command,
+    issue: Number(issue),
+    revision: Number(revision),
+    ref: arg,
+  } as const;
+}
+
+function confirmed(result: ReturnType<ReviewQueue["github"]["confirm"]>) {
+  if (result === "stale" || result === "stopping") {
+    return { ok: false, error: result } as const;
+  }
+  return { ok: true, result } as const;
+}
+
+export async function reviewIntake(
+  q: ReviewQueue,
+  args: readonly string[],
+  request: typeof fetch = fetch,
+  signal: AbortSignal = new AbortController().signal,
+) {
+  const op = parse(args);
+  if (!op) return invalid;
+  try {
+    if (op.command === "list") {
+      const pending = q.github.list(pageSize, op.after).slice(0, pageSize).map(
+        ({ issue, revision, action, updatedAt }) => {
+          if (
+            !positive(String(issue)) || !positive(String(revision)) ||
+            (action !== "legacy" && !actions.includes(action)) ||
+            (updatedAt !== null && !timestamp(updatedAt))
+          ) {
+            throw Error("Invalid pending record");
+          }
+          return { issue, revision, action, updatedAt };
+        },
+      );
+      return {
+        ok: true,
+        pending,
+        next: pending.length === pageSize ? pending.at(-1)!.issue : null,
+      } as const;
+    }
+    const { issue } = op;
+    const pending = q.github.get(issue);
+    if (
+      !pending || pending.issue !== issue ||
+      !positive(String(pending.revision)) ||
+      (op.command !== "inspect" && op.revision !== pending.revision)
+    ) return stale;
+    const { revision } = pending;
+    if (op.command === "quarantine") {
+      return confirmed(q.github.confirm(issue, revision, "security"));
+    }
+    const state = await readIssue(issue, signal, request);
+    // A new webhook can arrive while the GET is pending.
+    const latest = q.github.get(issue);
+    if (
+      !latest || latest.issue !== issue || latest.revision !== revision ||
+      (latest.updatedAt !== null &&
+        (!timestamp(latest.updatedAt) || state.updatedAt < latest.updatedAt))
+    ) {
+      return stale;
+    }
+    const ref = reference(state, revision);
+    if (op.command === "inspect") {
+      return { ok: true, revision, ...state, ref } as const;
+    }
+    if (op.ref !== ref) return stale;
+    // confirm checks the revision again inside the queue transaction.
+    return confirmed(q.github.confirm(issue, revision, "normal", state));
+  } catch (error) {
+    if (error instanceof IssueReadError) {
+      if (op.command === "accept" && error.code === "mismatch") return stale;
+      return {
+        ok: false,
+        error: "github",
+        code: error.code,
+        status: error.status,
+      } as const;
+    }
+    return database;
+  }
+}
+
+async function main(args: string[]) {
+  if (!parse(args)) return invalid;
+  const path = "steward.sqlite";
+  try {
+    const file = Deno.lstatSync(path);
+    if (!file.isFile || file.size === 0) return database;
+    const q = new Queue(path);
+    try {
+      return await reviewIntake(q, args);
+    } finally {
+      q.close();
+    }
+  } catch {
+    return database;
+  }
+}
+
+if (import.meta.main) {
+  const result = await main(Deno.args);
+  if (result.ok) console.log(JSON.stringify(result));
+  else {
+    console.error(JSON.stringify(result));
+    Deno.exitCode = 1;
+  }
+}
