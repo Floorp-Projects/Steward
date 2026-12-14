@@ -1,5 +1,6 @@
 import { snapshot } from "./controls.ts";
 import { githubCaseFiles } from "./github_case_file.ts";
+import { githubArtifacts } from "./github_artifacts.ts";
 import { githubWorkflowRuns } from "./github_workflow_runs.ts";
 import { receiver } from "./github.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -219,6 +220,100 @@ function setup(q = new Queue(), actors?: FormalInputs["actors"]) {
   };
 }
 type Fixture = ReturnType<typeof setup>;
+
+Deno.test("GitHub の目録と隔離原本を正式判定に接続し、同サイズの差し替えや実測後の失効を保留", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const directory = Deno.makeTempDirSync({ dir: ".test" });
+  const path = directory + "/9.zip";
+  const { q, source, sync, decide, assess, definition, sources } = setup();
+  let reads = 0, expired = false, expireAfterRead = false, staged = false;
+  try {
+    const adapter = githubArtifacts({
+      directory,
+      maxBytes: 3,
+      bindings: [{
+        ...definition.qa,
+        repo: REPO,
+        issue,
+        pr: target.pr,
+        sha,
+        revision: definition.revision,
+        check: null,
+        workflowId: 17,
+        repositoryId: 7,
+        headRepositoryId: 9,
+      }],
+      approved: source.index,
+      request: (req) => {
+        if (
+          req.url !==
+            "https://api.github.com/repos/" + REPO +
+              "/actions/runs/22/artifacts?per_page=100" ||
+          req.method !== "GET" || req.redirect !== "error"
+        ) throw Error("unexpected transport");
+        return Promise.resolve(Response.json({
+          total_count: 1,
+          artifacts: [{
+            id: 9,
+            digest,
+            size_in_bytes: 3,
+            expired,
+            name: "ignore",
+            archive_download_url: "https://example.invalid/ignored",
+            workflow_run: {
+              id: 22,
+              head_sha: sha,
+              repository_id: 7,
+              head_repository_id: 9,
+            },
+          }],
+        }));
+      },
+    });
+    source.index = adapter.index;
+    source.original = async (...args) => {
+      reads++;
+      const result = await adapter.original(...args);
+      if (result) lastByte = result.bytes.at(-1);
+      if (expireAfterRead) expired = true;
+      return result;
+    };
+    let lastByte: number | undefined;
+    eq(await sync(), "scheduled");
+    await decide();
+    eq(await assess(), "qa");
+    eq(q.get(issue)?.reason, "missing evidence");
+    const revision = q.revision(issue);
+    Deno.writeTextFileSync(path, "abd");
+    staged = true;
+    eq(await assess(), "ignored");
+    eq(lastByte, 100);
+    eq(q.revision(issue), revision);
+    eq(q.get(issue)?.stage, "qa");
+    Deno.writeTextFileSync(path, "abc");
+    expireAfterRead = true;
+    eq(await assess(), "ignored");
+    eq(lastByte, 99);
+    eq(expired, true);
+    eq(q.get(issue)?.stage, "qa");
+    eq(reads, 3);
+    expired = expireAfterRead = false;
+    eq(await assess(), "review");
+    eq(reads, 4);
+    const result = JSON.parse(
+      String(q.history().filter((r) => r.event === "result").at(-1)?.detail),
+    );
+    eq(result.evidence.artifacts.length, 2);
+    eq(result.evidence.artifacts[1].actualDigest, digest);
+    expired = true;
+    eq(await sameFormalReview(q, issue, sources), false);
+    eq(JSON.stringify(q.history()).includes("example.invalid"), false);
+  } finally {
+    q.close();
+    if (staged) Deno.removeSync(path);
+    Deno.removeSync(directory);
+  }
+});
 
 Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片側遅延や旧承認ではレビューに進めない", async () => {
   const { q, source, definition, ci, sync, decide, assess, sources } = setup();
