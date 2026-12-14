@@ -185,3 +185,64 @@ export async function reviewFormalPage(
     stopped: stopped(),
   };
 }
+
+// Dispatch may race a sweep or run while periodic checks are paused.
+// Require the published PR and the exact review that queued this notice.
+export function reviewNoticeTarget(q: Queue, issue: number, payload: string) {
+  const { job, detail } = JSON.parse(payload);
+  const current = q.get(issue), proof = q.reviewProof(issue);
+  if (
+    !proof || !current || q.mode() !== "running" ||
+    q.github.restricted(issue) ||
+    current.attempt !== job.attempt || job.issue !== issue ||
+    job.stage !== "review" ||
+    proof.run !== job.expected || proof.sha !== job.sha ||
+    q.dashboardPublications(issue)[0]?.publication !== proof.pr
+  ) return;
+  const result = JSON.parse(detail);
+  if (
+    result.run !== proof.run || result.sha !== proof.sha ||
+    JSON.stringify(result.evidence?.provenance) !==
+      JSON.stringify(proof.provenance)
+  ) return;
+  return {
+    pr: proof.pr,
+    sha: proof.sha,
+    attempt: current.attempt,
+    modeRevision: q.modeRevision(),
+  };
+}
+
+export async function confirmReviewNotice(
+  q: Queue,
+  issue: number,
+  payload: string,
+  inputs: FormalInputs,
+  signal: AbortSignal,
+) {
+  if (signal.aborted) return false;
+  const target = reviewNoticeTarget(q, issue, payload);
+  if (!target) return false;
+  const revision = q.revision(issue), run = q.get(issue)?.expected;
+  if (!run) return false;
+  const state = await formalReviewState(
+    q,
+    issue,
+    formalSources(q, issue, inputs, signal, target),
+  );
+  if (
+    signal.aborted || state === "stale" ||
+    q.modeRevision() !== target.modeRevision || revision !== q.revision(issue)
+  ) return false;
+  if (state === "same") return !!reviewNoticeTarget(q, issue, payload);
+  q.invalidateFormalReview(
+    issue,
+    run,
+    revision,
+    target.modeRevision,
+    state === "changed"
+      ? "formal approval changed"
+      : "formal evidence unavailable",
+  );
+  return false;
+}

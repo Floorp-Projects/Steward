@@ -71,6 +71,13 @@ function scenario(name: string, run: (ctx: Context) => Promise<void>) {
         request: (req) => remote.request(req),
         reviewed: () => remote.destination,
         candidate: () => remote.candidate,
+        // This transport fixture exercises the public projection. The full
+        // verifier and withdrawal races are exercised in formal_sources_test.
+        verifyReview: (op) =>
+          Promise.resolve(
+            op.issue === issue && q.get(issue)?.stage === "review" &&
+              q.get(issue)?.expected === sample.run,
+          ),
         canPublish: () => remote.allowed && q.mode() !== "emergency",
       }, registry);
       return { q, store, adapter, registry };
@@ -370,5 +377,30 @@ scenario(
     s.remote.destination = { ...target, generation: 3 };
     eq(await s.adapter.apply(nextKey, next), "discord/44/101");
     eq(s.remote.posts.length, 2);
+  },
+);
+scenario(
+  "レビューの照合元が未設定なら配送先が正しくても投稿を見送る",
+  async ({ q, store, remote }) => {
+    q.receive(opened(issue));
+    q.release(q.claim()!, "saved", { stage: "qa", sha: sample.sha });
+    q.expect(issue, sample.sha, sample.run);
+    eq(q.result(issue, sample), "review");
+    const op = q.outbox.pending().find((o) =>
+      o.event === "result" && o.target === "discord"
+    )!;
+    const adapter = discordDelivery(store, {
+      request: (r) => remote.request(r),
+      reviewed: () => remote.destination,
+      canPublish: () => true,
+    });
+    await withheld(() =>
+      adapter.apply("Floorp/discord/" + issue + "/" + op.id, {
+        ...op,
+        uncertain: true,
+        tries: 1,
+      })
+    );
+    eq(remote.posts.length, 0);
   },
 );

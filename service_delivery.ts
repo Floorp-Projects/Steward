@@ -1,4 +1,6 @@
 import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
+import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
+import type { FormalInputs } from "./formal_sources.ts";
 import { discordDelivery } from "./discord_delivery.ts";
 import type { DiscordDeliveryStore } from "./discord_delivery_store.ts";
 import { githubQuestions } from "./github_questions.ts";
@@ -40,10 +42,13 @@ type GitHub =
       "reviewed" | "updates"
     >;
   };
-type Discord = Omit<Parameters<typeof discordDelivery>[1], "canPublish"> & {
-  store: DiscordDeliveryStore;
-};
+type Discord =
+  & Omit<Parameters<typeof discordDelivery>[1], "canPublish" | "verifyReview">
+  & {
+    store: DiscordDeliveryStore;
+  };
 export type Services = {
+  formal?: FormalInputs;
   readOpening?: import("./github_content.ts").OpeningReader;
   tracking?: Tracking;
   knowledge?: Omit<KnowledgeOptions, "canRetain"> & { ledger: KnowledgeLedger };
@@ -80,7 +85,7 @@ export async function deliverServices(
   signal: AbortSignal,
 ) {
   const mode = q.modeRevision();
-  const { github, discord, knowledge } = services;
+  const { github, discord, knowledge, formal } = services;
   const tracking = services.tracking &&
     {
       ...services.tracking,
@@ -97,6 +102,11 @@ export async function deliverServices(
   };
   const ready: DispatchCheck = (op) => {
     if (op.target === "discord") {
+      if (
+        op.event === "result" &&
+        JSON.parse(op.payload)?.job?.stage === "review" &&
+        (!formal || !reviewNoticeTarget(q, op.issue, op.payload))
+      ) return false;
       if (
         op.event === "closed" ||
         (op.event === "reopened" && JSON.parse(op.payload).priorClose !== null)
@@ -165,7 +175,14 @@ export async function deliverServices(
             tracking.canWrite({ ...op }, creating) === true && canPublish(op),
         }),
         discord: discord &&
-          discordDelivery(discord.store, { ...discord, canPublish }),
+          discordDelivery(discord.store, {
+            ...discord,
+            canPublish,
+            verifyReview: (op) =>
+              formal
+                ? confirmReviewNotice(q, op.issue, op.payload, formal, signal)
+                : Promise.resolve(false),
+          }),
         question: github?.questions
           ? githubQuestions({ ...github, version, canPublish })
           : undefined,

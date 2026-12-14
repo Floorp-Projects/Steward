@@ -1,3 +1,8 @@
+import { DatabaseSync } from "node:sqlite";
+import { DiscordFixture, target as destination } from "./testing/services.ts";
+import { DiscordDeliveryStore } from "./discord_delivery_store.ts";
+import { deliverServices } from "./service_delivery.ts";
+import data from "./legacy.synthetic.json" with { type: "json" };
 import { reviewFormalPage } from "./formal_monitor.ts";
 import { recordBaseline, recordProposal } from "./case_record.ts";
 import { opened } from "./demo.ts";
@@ -20,7 +25,7 @@ import { Queue, REPO } from "./queue.ts";
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
-const issue = 52, sha = "a".repeat(40), base = "b".repeat(40);
+const issue = destination.issue, sha = "a".repeat(40), base = "b".repeat(40);
 const target = {
   repo: REPO,
   issue,
@@ -777,22 +782,7 @@ Deno.test("正式巡回は受領した PR に固定。判定撤回と欠測時�
   try {
     eq((await run()).unavailable, 1);
     eq(f.reads.runs, 0);
-    const deliver = () =>
-      q.outbox.drain({
-        lookup: () => ({ kind: "unknown" }),
-        apply: (_, op) =>
-          op.target === "github" && op.event === "qa"
-            ? JSON.stringify({
-              repo: REPO,
-              issue,
-              id: op.id,
-              number: target.pr,
-              sha,
-              head: "steward/" + issue,
-              digest: "b".repeat(64),
-            })
-            : "ack",
-      });
+    const deliver = () => acknowledge(q);
     deliver();
     const change = source.change;
     source.change = async (id, signal) => ({
@@ -861,3 +851,81 @@ Deno.test("以前の合格だけでは専用 PR の受領欠落を補えず、�
     f.q.close();
   }
 });
+function acknowledge(q: Queue) {
+  q.outbox.drain({
+    lookup: () => ({ kind: "unknown" }),
+    apply: (_, op) =>
+      op.target === "github" && op.event === "qa"
+        ? JSON.stringify({
+          repo: REPO,
+          issue,
+          id: op.id,
+          number: target.pr,
+          sha,
+          head: "steward/" + issue,
+          digest: "b".repeat(64),
+        })
+        : "ack",
+  });
+}
+
+for (const kind of ["revoked", "rerun", "unavailable", "lost", "disabled"]) {
+  Deno.test(
+    "レビュー通知の宛先確認中にも正式判定を再照合する " + kind,
+    async () => {
+      const f = setup(), { q, source, stop } = f;
+      const db = new DatabaseSync(":memory:"),
+        store = new DiscordDeliveryStore(db),
+        remote = new DiscordFixture();
+      const discord = {
+        store,
+        reviewed: () => destination,
+        request: (req: Request) => remote.request(req),
+      };
+      try {
+        eq(store.threads.import(data.legacy, data.candidate).ok, true);
+        eq(store.threads.switchOwner(issue, "legacy", 0), true);
+        eq(await f.sync(), "scheduled");
+        await f.decide();
+        acknowledge(q);
+        eq(await f.assess(), "review");
+        const pending = () =>
+          q.outbox.pending().find((o) =>
+            o.target === "discord" && o.event === "result"
+          );
+        remote.duringChannel = () => {
+          if (kind === "revoked") f.review.unresolvedMajor = 1;
+          if (kind === "rerun") f.ci.test.attempt++;
+          if (kind === "unavailable") {
+            source.review = () => Promise.reject(Error("offline"));
+          }
+          if (kind === "lost") remote.loseReply = true;
+        };
+        await deliverServices(q, {
+          discord,
+          ...kind === "disabled" ? {} : { formal: source },
+        }, stop.signal);
+        if (kind === "lost") {
+          eq(remote.posts.length, 1);
+          eq(pending()?.uncertain, true);
+          f.review.unresolvedMajor = 1;
+          await deliverServices(q, { discord }, stop.signal);
+          eq(remote.posts.length, 1);
+          eq(pending(), undefined);
+        } else {
+          eq(remote.posts.length, 0);
+          if (kind === "disabled") {
+            eq(pending()?.tries, 0);
+            eq(remote.calls.length, 0);
+          } else {
+            eq(q.get(issue)?.stage, "qa");
+            eq(pending(), undefined);
+          }
+        }
+      } finally {
+        q.close();
+        db.close();
+      }
+    },
+  );
+}

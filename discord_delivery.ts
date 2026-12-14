@@ -11,6 +11,7 @@ import type {
 } from "./discord_delivery_store.ts";
 
 type Options = {
+  verifyReview?: (op: Readonly<Operation>) => Promise<boolean>;
   request: (request: Request) => Promise<Response>;
   reviewed: (operationId: number) => DiscordTarget | null;
   canPublish: (op: Readonly<Operation>) => boolean;
@@ -216,7 +217,7 @@ function matches(data: unknown, intent: Message): data is { id: string } {
 // unarchive a thread, replay old replies, or transfer ownership here.
 export function discordDelivery(
   store: DiscordDeliveryStore,
-  { request, reviewed, canPublish, candidate }: Options,
+  { request, reviewed, canPublish, candidate, verifyReview }: Options,
   other?: AsyncAdapter,
 ): AsyncAdapter {
   async function confirm(intent: Message, hint?: string) {
@@ -288,6 +289,9 @@ export function discordDelivery(
         path = "/channels/" + t.threadId;
         const channel = await json(request, path);
         if (recheck) await recheck();
+        if (op.event === "result") {
+          check(current() && await verifyReview?.({ ...op }) === true);
+        }
         check(
           channel?.id === t.threadId && channel.parent_id === t.channelId &&
             channel.guild_id === t.guildId &&

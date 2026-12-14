@@ -101,7 +101,10 @@ export async function monitorServices(
   }
   if (delivery) {
     add("delivery", delivery.intervalMs, async () => {
-      await deliverServices(q, delivery.config, signal);
+      await deliverServices(q, {
+        ...delivery.config,
+        formal: formal?.config.inputs ?? delivery.config.formal,
+      }, signal);
       return q.outbox.deliverySummary().some((r) => r.pending)
         ? "waiting"
         : "idle";
