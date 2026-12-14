@@ -1,3 +1,4 @@
+import { approvedPriority } from "./tracking_priority.ts";
 import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
 import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
 import type { FormalInputs } from "./formal_sources.ts";
@@ -130,6 +131,7 @@ export async function deliverServices(
           knowledgeReady(knowledge.ledger, op, { ...knowledge, canRetain });
       }
       if (!tracking || !investigationReady(op, tracking)) return false;
+      approvedPriority(op, tracking);
       if (op.event === "tracking-link") return true;
       const stage = JSON.parse(op.payload)?.job?.stage;
       return Object.hasOwn(tracking.stages, stage);

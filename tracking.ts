@@ -1,5 +1,7 @@
+import { approvedPriority, type PriorityPolicy } from "./tracking_priority.ts";
 import {
   type AsyncAdapter,
+  BeforeDispatch,
   type Lookup,
   NotSent,
   type Operation,
@@ -32,8 +34,7 @@ import {
   TrackingLedger,
 } from "./tracking_ledger.ts";
 
-export type TrackingOptions = InvestigationPolicy & {
-  stages: Readonly<Partial<Record<Stage, string>>>;
+export type TrackingOptions = InvestigationPolicy & PriorityPolicy & {
   send: Transport;
   outbox: Pick<Outbox, "reserveTrackingLink">;
   // Recheck the live queue immediately before dispatch. On initial creation
@@ -84,14 +85,26 @@ export async function readInvestigation(
 // separately. Site, stage names and authenticated HTTP transport are injected.
 export function trackingAdapter(
   ledger: TrackingLedger,
-  { site, stages, send, canWrite, outbox, reviewedInvestigation }:
-    TrackingOptions,
+  {
+    site,
+    stages,
+    send,
+    canWrite,
+    outbox,
+    reviewedInvestigation,
+    reviewedPriority,
+  }: TrackingOptions,
 ): AsyncAdapter {
   const location = structuredClone(site);
   const names = structuredClone(stages);
   const cloud = new CloudTracking(location, send);
   const scopeHash = trackingScope(location);
-  const policy = { site: location, reviewedInvestigation };
+  const policy = {
+    site: location,
+    reviewedInvestigation,
+    reviewedPriority,
+    stages: names,
+  };
 
   async function describe(key: string, op: Operation) {
     const service = op.target;
@@ -252,6 +265,7 @@ export function trackingAdapter(
           : location.origin + (service === "jira"
             ? "/wiki/pages/viewpage.action?pageId=" + linked.id
             : "/browse/" + linked.key);
+        const priority = approvedPriority(op, policy);
         let investigation: Intent["investigation"];
         if (isInvestigation(op)) {
           const preview = approvedInvestigation(op, policy);
@@ -271,6 +285,7 @@ export function trackingAdapter(
           const message = link ? key : [
             stage,
             String(attempt),
+            priority?.text,
             "https://github.com/" + REPO + "/issues/" + op.issue,
             key,
           ].filter(Boolean).join(" · ");
@@ -286,6 +301,7 @@ export function trackingAdapter(
           peerId: peer ? linked!.id : last ? last.intent.peerId : null,
           fingerprint,
           expectedBodyHash: await hash(write.expected),
+          priorityDigest: priority?.digest,
           investigation,
         };
         if (recheck) await recheck();
@@ -294,9 +310,17 @@ export function trackingAdapter(
             approvedInvestigation(op, policy).digest === investigation.digest,
           );
         }
+        if (priority) {
+          try {
+            ensure(approvedPriority(op, policy)?.digest === priority.digest);
+          } catch {
+            throw new BeforeDispatch("Priority approval unavailable");
+          }
+        }
         ensure(canWrite({ ...op }, !prior) === true);
-      } catch {
+      } catch (error) {
         if (ledger.get(key)) throw Error("Tracking reconciliation required");
+        if (error instanceof BeforeDispatch) throw error;
         throw new NotSent("Tracking preflight rejected");
       }
       // No await between this durable claim and initiating the single write.

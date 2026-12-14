@@ -20,6 +20,8 @@ export type Intent = {
   peerId?: string | null;
   prior?: RemoteVersion;
   expectedBodyHash: string;
+  // Legacy progress receipts did not bind a reviewed ranking summary.
+  priorityDigest?: string;
   investigation?: {
     event: "baseline" | "proposal" | "result";
     attempt: number;
