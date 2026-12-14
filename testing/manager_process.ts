@@ -116,11 +116,16 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       new WorkspaceManager(db, runtime, { profile, lineage }),
       stop.signal,
     );
-    check(
-      expected !== undefined &&
-        db.prepare("SELECT count(*) AS n FROM synthetic WHERE active=0").get()
-            ?.n === expected,
-    );
+    const retired = db.prepare(
+      "SELECT count(*) AS n FROM synthetic WHERE active=0",
+    ).get()?.n;
+    if (expected === undefined || retired !== expected) {
+      throw Error(
+        `Manager ${phase} ended with ${retired} retired workspaces (expected ${
+          expected ?? "process exit"
+        })`,
+      );
+    }
   } finally {
     clearTimeout(timer);
     db.close();
@@ -165,6 +170,7 @@ export async function exerciseManager() {
         clearEnv: true,
         env: { DENO_NO_UPDATE_CHECK: "1" },
       }).spawn();
+      const failures: unknown[] = [];
       try {
         const worker = new Worker(q, client);
         if (phase === "crash") {
@@ -235,15 +241,24 @@ export async function exerciseManager() {
             }) && !q.occupied(),
           );
         }
-      } finally {
-        const status = await child.status;
-        check(
-          status.code ===
-            (phase === "crash"
-              ? crash
-              : phase === "measurement"
-              ? interruptedSample
-              : 0),
+      } catch (error) {
+        failures.push(error);
+      }
+      const status = await child.status;
+      const expected = phase === "crash"
+        ? crash
+        : phase === "measurement"
+        ? interruptedSample
+        : 0;
+      if (status.code !== expected) {
+        failures.push(
+          Error(`Manager exit ${status.code}, expected ${expected}`),
+        );
+      }
+      if (failures.length) {
+        throw new AggregateError(
+          failures,
+          `Manager exercise failed during ${phase}`,
         );
       }
     }
