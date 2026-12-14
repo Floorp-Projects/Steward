@@ -37,7 +37,15 @@ function files(id: string) {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw Error("Invalid fixture");
   return [".test/channel-" + id, ".test/host-" + id];
 }
-const crash = 75, interruptedSample = 76;
+const phases = {
+  crash: 75,
+  recover: 0,
+  measurement: 76,
+  cleanup: 0,
+  deleted: 81,
+  recorded: 82,
+  release: 0,
+} as const;
 export async function managerChild(id: string, phase: string, lineage: string) {
   const [channelPath, hostPath] = files(id);
   const db = new DatabaseSync(hostPath),
@@ -51,14 +59,21 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       ? 2
       : phase === "cleanup"
       ? 3
+      : phase === "release"
+      ? 4
       : undefined;
+    // The last retirement can predate this process. End only when the
+    // supervisor has completed its final inventory read and closed its pipe.
+    let finished = false;
+    if (expected !== undefined) {
+      void Deno.stdin.read(new Uint8Array(1)).then((n) => {
+        finished = n === null;
+        stop.abort();
+      });
+    }
+    let hideProof = phase === "recorded";
     const runtime: WorkspaceRuntime = {
       list: () => {
-        if (
-          expected !== undefined && db.prepare(
-              "SELECT count(*) AS n FROM manager_slots WHERE phase='retired'",
-            ).get()?.n === expected
-        ) stop.abort();
         return {
           complete: true,
           workspaces: db.prepare("SELECT gen FROM synthetic WHERE active=1")
@@ -72,19 +87,30 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       },
       create(generation) {
         if (
-          !db.prepare("INSERT OR IGNORE INTO synthetic VALUES(?,1)").run(
-            generation,
-          ).changes
+          !db.prepare("INSERT OR IGNORE INTO synthetic(gen,active) VALUES(?,1)")
+            .run(
+              generation,
+            ).changes
         ) return unknown;
         // Lose the manager after a durable physical creation, before its receipt.
-        if (phase === "crash") Deno.exit(crash);
+        if (phase === "crash") Deno.exit(phases.crash);
         return { state: "started", generation };
       },
       retire(generation) {
+        // The synthetic host owns a durable deletion receipt. An empty
+        // inventory alone is not evidence of successful retirement.
+        const removed = db.prepare(
+          "UPDATE synthetic SET active=0, deletions=deletions+1 WHERE gen=? AND active=1",
+        ).run(generation).changes;
+        if (removed && phase === "deleted") Deno.exit(phases.deleted);
+        if (hideProof) {
+          hideProof = false;
+          return unknown;
+        }
         if (
-          !db.prepare("UPDATE synthetic SET active=0 WHERE gen=?").run(
-            generation,
-          ).changes
+          !db.prepare(
+            "SELECT 1 FROM synthetic WHERE gen=? AND active=0 AND deletions=1",
+          ).get(generation)
         ) return unknown;
 
         return {
@@ -101,7 +127,7 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       revokeLostOwner: () => unknown,
       measure: (generation, nonce) => {
         if (phase === "measurement" && ++samples === 2) {
-          Deno.exit(interruptedSample);
+          Deno.exit(phases.measurement);
         }
         return {
           generation,
@@ -111,17 +137,28 @@ export async function managerChild(id: string, phase: string, lineage: string) {
         };
       },
     };
-    await serveChannel(
-      transport,
-      new WorkspaceManager(db, runtime, { profile, lineage }),
-      stop.signal,
-    );
+    const manager = new WorkspaceManager(db, runtime, { profile, lineage });
+    if (phase === "recorded") {
+      const retire = manager.retire.bind(manager);
+      manager.retire = (generation) => {
+        const result = retire(generation);
+        if (result.state === "retired") Deno.exit(phases.recorded);
+        return result;
+      };
+    }
+    await serveChannel(transport, manager, stop.signal);
     const retired = db.prepare(
       "SELECT count(*) AS n FROM synthetic WHERE active=0",
     ).get()?.n;
-    if (expected === undefined || retired !== expected) {
+    const recorded = db.prepare(
+      "SELECT count(*) AS n FROM manager_slots WHERE phase='retired' AND outcome='exited'",
+    ).get()?.n;
+    if (
+      !finished || expected === undefined || retired !== expected ||
+      recorded !== expected
+    ) {
       throw Error(
-        `Manager ${phase} ended with ${retired} retired workspaces (expected ${
+        `Manager ${phase} ended (supervisor finished=${finished}) with ${retired} retired workspaces and ${recorded} receipts (expected ${
           expected ?? "process exit"
         })`,
       );
@@ -144,15 +181,17 @@ export async function exerciseManager() {
   try {
     const binding = initializeManager(db, profile);
     db.exec(
-      "CREATE TABLE synthetic(gen TEXT PRIMARY KEY,active INTEGER NOT NULL)",
+      "CREATE TABLE synthetic(gen TEXT PRIMARY KEY,active INTEGER NOT NULL,deletions INTEGER NOT NULL DEFAULT 0)",
     );
     initializeChannel(transport, binding);
-    const client = new ManagedSandbox(
-      binding,
-      channelExchange(transport, binding, 2000),
-    );
+    const connect = () =>
+      new ManagedSandbox(
+        binding,
+        channelExchange(transport, binding, 2000),
+      );
+    let client = connect();
     let owner: Supervisor | undefined;
-    for (const phase of ["crash", "recover", "measurement", "cleanup"]) {
+    for (const [phase, expected] of Object.entries(phases)) {
       const child = new Deno.Command("deno", {
         args: [
           "run",
@@ -166,7 +205,7 @@ export async function exerciseManager() {
           phase,
           binding.lineage,
         ],
-        stdin: "null",
+        stdin: expected === 0 ? "piped" : "null",
         clearEnv: true,
         env: { DENO_NO_UPDATE_CHECK: "1" },
       }).spawn();
@@ -222,6 +261,49 @@ export async function exerciseManager() {
               q.get(3)?.reason === "resource policy unconfirmed" &&
               q.get(4)?.attempt === 0,
           );
+        } else if (phase === "deleted" || phase === "recorded") {
+          if (phase === "deleted") {
+            q.receive(opened(5));
+            const job = worker.start();
+            check(job?.issue === 4);
+            check(
+              !worker.stop(job, "durable-4", {
+                stage: "reporter",
+                reason: "fixture",
+              }),
+            );
+          } else {
+            const inventory = client.inventory();
+            check(inventory.state === "idle" && inventory.ready === false);
+            // First read has no proof. The second loses the committed receipt.
+            check(!worker.recover("4/1") && q.occupied() && q.claim() === null);
+            check(
+              db.prepare(
+                "SELECT phase FROM manager_slots WHERE generation='4/1'",
+              ).get()?.phase === "retiring",
+            );
+            check(!worker.recover("4/1"));
+          }
+          q.close();
+          q = new Queue(queuePath);
+          client = connect();
+          check(q.occupied() && q.claim() === null && q.get(5)?.attempt === 0);
+          check(q.stopPlan(q.get(4)!)?.ref === "durable-4");
+          check(
+            db.prepare("SELECT phase FROM manager_slots WHERE generation='4/1'")
+              .get()?.phase === (phase === "deleted" ? "retiring" : "retired"),
+          );
+          check(
+            db.prepare("SELECT deletions FROM synthetic WHERE gen='4/1'").get()
+              ?.deletions === 1,
+          );
+        } else if (phase === "release") {
+          check(worker.recover("4/1"));
+          check(
+            !q.occupied() && q.get(4)?.stage === "reporter" &&
+              q.claimCandidate()?.issue === 5,
+          );
+          check(!worker.recover("4/1"));
         } else {
           check(client.inventory().state === "unknown");
           check(client.start("2/1", defaults).state === "unknown");
@@ -244,12 +326,10 @@ export async function exerciseManager() {
       } catch (error) {
         failures.push(error);
       }
+      if (expected === 0) {
+        await child.stdin.close().catch((error) => failures.push(error));
+      }
       const status = await child.status;
-      const expected = phase === "crash"
-        ? crash
-        : phase === "measurement"
-        ? interruptedSample
-        : 0;
       if (status.code !== expected) {
         failures.push(
           Error(`Manager exit ${status.code}, expected ${expected}`),
@@ -264,8 +344,11 @@ export async function exerciseManager() {
     }
     check(
       db.prepare(
-        "SELECT count(*) AS n FROM manager_slots WHERE phase='retired' AND outcome='exited'",
-      ).get()?.n === 3,
+            "SELECT count(*) AS n FROM manager_slots WHERE phase='retired' AND outcome='exited'",
+          ).get()?.n === 4 &&
+        db.prepare(
+            "SELECT count(*) AS n FROM synthetic WHERE active=0 AND deletions=1",
+          ).get()?.n === 4,
     );
   } finally {
     db.close();
