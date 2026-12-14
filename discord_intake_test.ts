@@ -1,3 +1,4 @@
+import { discordGateway } from "./discord_gateway.ts";
 import { MockServices } from "./outbox.ts";
 import { deliverServices } from "./service_delivery.ts";
 import { DiscordFixture } from "./testing/services.ts";
@@ -1019,4 +1020,136 @@ Deno.test("同期の権限照合が期限を過ぎた返信は投稿も撤回も
     await deliver();
     await deliver();
     check(replies().length === 1);
+  }));
+const frame = (s: number, t = "MESSAGE_CREATE", patch: object = {}) => ({
+  op: 0,
+  s,
+  t,
+  d: {
+    guild_id: initial.guildId,
+    channel_id: initial.channelId,
+    id: initial.messageId,
+    type: 0,
+    author: { id: initial.actorId },
+    edited_timestamp: null,
+    content: "/emergency",
+    ...patch,
+  },
+});
+const ready = frame(1, "READY", { user: { id: initial.accountId, bot: true } });
+function gateway(s: ReturnType<typeof setup>, generation = initial.generation) {
+  return discordGateway(s.q, s.worker, s.inbox, s.options, {
+    accountId: initial.accountId,
+    guildId: initial.guildId,
+    generations: new Map([[initial.channelId, generation], [
+      room.channelId,
+      room.generation,
+    ]]),
+    signal: new AbortController().signal,
+  });
+}
+Deno.test("新着の接続・Bot・世代・本人を確認し、履歴・再開・本文の指示を権限に使わない", () =>
+  scenario(async (s) => {
+    for (
+      const invalid of [
+        frame(1),
+        frame(1, "READY", { user: { id: "12", bot: true } }),
+        frame(1, "RESUMED"),
+      ]
+    ) {
+      const g = gateway(s);
+      check((await g.dispatch("live", invalid)).kind === "disconnected");
+      check((await g.dispatch("live", ready)).kind === "disconnected");
+    }
+    const stale = gateway(s, 0);
+    await stale.dispatch("live", ready);
+    check((await stale.dispatch("live", frame(2))).kind === "denied");
+    const g = gateway(s);
+    check((await g.dispatch("live", ready)).kind === "ready");
+    for (const source of ["history", "replay"] as const) {
+      check((await g.dispatch(source, frame(2))).kind === "ignored");
+    }
+    let n = 1;
+    for (
+      const patch of [
+        { guild_id: "9" },
+        { channel_id: "43" },
+        { webhook_id: "2" },
+        { edited_timestamp: "time" },
+        { author: { id: "55", bot: true } },
+        { author: { id: "55", system: true } },
+        { id: 100 },
+      ]
+    ) {
+      check(
+        (await g.dispatch("live", frame(++n, undefined, patch))).kind ===
+          "ignored",
+      );
+    }
+    check(s.fake.calls === 0);
+    s.fake.text = "状況を教えて";
+    check((await g.dispatch("live", frame(++n))).kind === "status");
+    check(s.q.mode() === "running");
+    check((await g.dispatch("live", frame(++n))).kind === "duplicate");
+    s.fake.text = "人間に引き継いで";
+    check(
+      (await g.dispatch(
+        "live",
+        frame(++n, undefined, {
+          id: "101",
+          reviewedRevision: s.q.revision(issue),
+        }),
+      )).kind === "clarify",
+    );
+    check(
+      (await g.dispatch("live", frame(++n, "RESUMED"))).kind === "disconnected",
+    );
+  }));
+Deno.test("編集・一括削除で新着処理を取り下げ、切断中の照合を適用しない", () =>
+  scenario(async (s) => {
+    const g = gateway(s);
+    await g.dispatch("live", ready);
+    s.fake.text = "/pause";
+    const pending = g.dispatch("live", frame(2));
+    check(
+      (await g.dispatch("live", frame(3, "MESSAGE_UPDATE"))).kind ===
+        "withdrawn",
+    );
+    await pending;
+    check(s.inbox.outcome(initial) === "withdrawn" && s.q.mode() === "running");
+    check(
+      (await g.dispatch(
+        "live",
+        frame(4, "MESSAGE_DELETE_BULK", { ids: ["101", "102"] }),
+      )).kind === "withdrawn",
+    );
+    for (const id of ["101", "102"]) {
+      check(s.inbox.outcome({ ...initial, messageId: id }) === "withdrawn");
+    }
+    const late = g.dispatch("live", frame(5, undefined, { id: "103" }));
+    g.close();
+    check((await late).kind === "unconfirmed" && s.q.mode() === "running");
+  }));
+Deno.test("先行するスレッドの無応答を待たず新着の専用窓口から緊急停止", () =>
+  scenario(async (s) => {
+    const g = gateway(s);
+    await g.dispatch("live", ready);
+    const send = s.options.request, delay = Promise.withResolvers<Response>();
+    s.options.request = (req) =>
+      req.url.endsWith("/channels/44") ? delay.promise : send(req);
+    s.fake.text = "/emergency";
+    const slow = g.dispatch("live", frame(2));
+    try {
+      check(
+        (await g.dispatch(
+          "live",
+          frame(3, undefined, { channel_id: room.channelId, id: "101" }),
+        )).kind === "accepted",
+      );
+      check(s.q.mode() === "emergency");
+    } finally {
+      g.close();
+      delay.resolve(new Response(null, { status: 503 }));
+      await slow;
+    }
   }));

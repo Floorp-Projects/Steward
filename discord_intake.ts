@@ -40,7 +40,7 @@ type Result = ReturnType<typeof discordThread> | {
   kind: "duplicate" | "withdrawn" | "unconfirmed";
 };
 const api = "https://discord.com/api/v10";
-const id = (value: unknown): value is string =>
+export const discordId = (value: unknown): value is string =>
   typeof value === "string" &&
   /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
 function check(ok: unknown): asserts ok {
@@ -110,7 +110,7 @@ function message(
   check(row.edited_timestamp === null);
   const attachments = row.attachments.map((a) => {
     const ref = object(a).id;
-    check(id(ref));
+    check(discordId(ref));
     return ref;
   });
   check(new Set(attachments).size === attachments.length);
@@ -157,7 +157,7 @@ async function read(
   } else check(room.type === 0);
   person(member.user, actor);
   check(
-    Array.isArray(member.roles) && member.roles.every(id) &&
+    Array.isArray(member.roles) && member.roles.every(discordId) &&
       new Set(member.roles).size === member.roles.length &&
       member.pending !== true,
   );
@@ -225,7 +225,7 @@ async function handle(
   const unavailable = { kind: "unconfirmed" } as const;
   if (
     n.source !== "live" ||
-    ![n.messageId, n.accountId, n.guildId, n.channelId].every(id) ||
+    ![n.messageId, n.accountId, n.guildId, n.channelId].every(discordId) ||
     !Number.isSafeInteger(n.generation) || n.generation < 0 || signal.aborted
   ) return denied;
   const emergency = () =>
@@ -240,7 +240,7 @@ async function handle(
     target
       ? target.accountId === n.accountId && target.guildId === n.guildId &&
         target.threadId === n.channelId && target.generation === n.generation &&
-        id(target.channelId) && Number.isSafeInteger(target.issue) &&
+        discordId(target.channelId) && Number.isSafeInteger(target.issue) &&
         target.issue > 0 &&
         sameRoute(target, options.target(n.channelId)) && inbox.matches(target)
       : emergency();
@@ -251,7 +251,7 @@ async function handle(
   }
   const actor = n.actorId;
   if (
-    n.event !== "create" || !id(actor) || actor === n.accountId ||
+    n.event !== "create" || !discordId(actor) || actor === n.accountId ||
     !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 ||
     options.timeoutMs > 2147483647
   ) return denied;
@@ -392,7 +392,7 @@ export function replyCurrent(
   const { inbox, inputs } = policy;
   const n: ThreadReply = JSON.parse(op.payload).reply;
   if (
-    !inputs.respond || !id(n.messageId) || !id(n.actorId) ||
+    !inputs.respond || !discordId(n.messageId) || !discordId(n.actorId) ||
     n.channelId !== target.threadId ||
     n.guildId !== target.guildId || n.accountId !== target.accountId ||
     n.generation !== target.generation ||
