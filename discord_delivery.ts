@@ -406,3 +406,31 @@ export async function matchesDiscordRecord(
   return typeof receipt === "string" && receipt.startsWith(prefix) &&
     id(receipt.slice(prefix.length));
 }
+// A user replying to a status must have the exact confirmed rendering in
+// that thread. A matching message ID alone is insufficient.
+export async function matchesStatusPost(
+  store: DiscordDeliveryStore,
+  op: Operation,
+  target: DiscordTarget,
+  id: string,
+  rows: Record<string, unknown>[],
+) {
+  const key = "Floorp/discord/" + op.issue + "/" + op.id;
+  const receipt = "discord/" + target.threadId + "/" + id;
+  const saved = store.get(key), original = store.original(key);
+  if (
+    !original || !saved || saved.receipt !== receipt ||
+    ![1, 2].includes(original.rendering) ||
+    route(original.target) !== route(target)
+  ) return false;
+  const intent = await prepare(key, op, () => target, original.rendering);
+  return !("suppressed" in intent) &&
+    intent.fingerprint === saved.fingerprint &&
+    rows.length === 2 &&
+    rows.every((row) =>
+      row.id === id && row.edited_timestamp === null &&
+      (row.guild_id === undefined || row.guild_id === target.guildId) &&
+      Array.isArray(row.attachments) && !row.attachments.length &&
+      matches(row, intent)
+    );
+}

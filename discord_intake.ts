@@ -1,10 +1,16 @@
+import { matchesStatusPost } from "./discord_delivery.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { createHash } from "node:crypto";
 import { BeforeDispatch, type Operation } from "./outbox.ts";
 import { discord, parse } from "./controls.ts";
 import type { DiscordTarget } from "./discord_delivery_store.ts";
 import { DiscordInbox, type Envelope } from "./discord_inbox.ts";
-import { discordThread, prompts, statusText } from "./discord_thread.ts";
+import {
+  discordThread,
+  prompts,
+  reviewAction,
+  statusText,
+} from "./discord_thread.ts";
 import type { Queue } from "./queue.ts";
 import { readWebhookBody } from "./webhook_body.ts";
 import type { Worker } from "./worker.ts";
@@ -25,6 +31,8 @@ type EmergencyRoom = Pick<
 >;
 export type DiscordInputs = {
   respond?: boolean;
+  // Enable only when replies include both original status observations.
+  confirmStatusReplies?: boolean;
   request: (req: Request) => Promise<Response>;
   directory: () => Parameters<typeof discordThread>[3];
   target: (threadId: string) => DiscordTarget | null;
@@ -167,7 +175,51 @@ async function read(
       JSON.stringify(current.attachments) ===
         JSON.stringify(original.attachments),
   );
-  return { ...current, roles: member.roles };
+  return { ...current, roles: member.roles, observations: [first, latest] };
+}
+
+async function statusReview(
+  q: Queue,
+  inbox: DiscordInbox,
+  inputs: DiscordInputs,
+  target: DiscordTarget,
+  actor: string,
+  observations: Record<string, unknown>[],
+) {
+  const posts: Record<string, unknown>[] = [];
+  for (const row of observations) {
+    if (row.type !== 19 || !row.message_reference || !row.referenced_message) {
+      return;
+    }
+    const ref = object(row.message_reference),
+      post = object(row.referenced_message);
+    if (
+      !discordId(ref.message_id) || ref.message_id !== post.id ||
+      (ref.type !== undefined && ref.type !== 0) ||
+      (ref.channel_id !== undefined && ref.channel_id !== target.threadId) ||
+      (ref.guild_id !== undefined && ref.guild_id !== target.guildId)
+    ) return;
+    posts.push(post);
+  }
+  const id = posts[0].id;
+  if (!discordId(id) || posts[1].id !== id) return;
+  const receipt = "discord/" + target.threadId + "/" + id;
+  const op = q.outbox.confirmedDiscordReply(target.issue, receipt);
+  if (!op) return;
+  const reply: ThreadReply = JSON.parse(op.payload).reply;
+  if (
+    reply.kind !== "status" || reply.actorId !== actor ||
+    !await matchesStatusPost(inbox.delivery, op, target, id, posts)
+  ) return;
+  return () => {
+    const current = q.outbox.confirmedDiscordReply(target.issue, receipt);
+    if (
+      inputs.confirmStatusReplies === true &&
+      inbox.outcome({ ...reply, messageId: id }) === undefined &&
+      current?.id === op.id && current.payload === op.payload &&
+      replyCurrent(q, op, target, { inbox, inputs })
+    ) return reply.revision;
+  };
 }
 
 // Bound the complete observation, including the local role directory. A
@@ -179,11 +231,26 @@ async function authorizedRead(
   target: DiscordTarget | null,
   signal: AbortSignal,
   expires: number,
+  context?: { q: Queue; inbox: DiscordInbox },
 ) {
   const cleanup = new AbortController();
   try {
     return await beforeDeadline(expires, async (stop) => {
       const value = await read(n, actor, inputs, target, stop);
+      stop.throwIfAborted();
+      const review =
+        context && target && inputs.confirmStatusReplies === true &&
+          !value.attachments.length &&
+          reviewAction(value.text.trim())
+          ? await statusReview(
+            context.q,
+            context.inbox,
+            inputs,
+            target,
+            actor,
+            value.observations,
+          )
+          : undefined;
       stop.throwIfAborted();
       const directory = inputs.directory();
       const user = discord(
@@ -192,7 +259,14 @@ async function authorizedRead(
         directory.users,
         directory.groups,
       );
-      return { ...value, directory, user };
+      return {
+        text: value.text,
+        attachments: value.attachments,
+        roles: value.roles,
+        directory,
+        user,
+        review,
+      };
     }, AbortSignal.any([signal, cleanup.signal]));
   } finally {
     cleanup.abort();
@@ -260,14 +334,16 @@ async function handle(
   if (!inbox.claim(n, target?.issue)) return { kind: "duplicate" };
   const expires = performance.now() + options.timeoutMs;
   try {
-    const { roles, text, attachments, directory, user } = await authorizedRead(
-      n,
-      actor,
-      options,
-      target,
-      signal,
-      expires,
-    );
+    const { roles, text, attachments, directory, user, review } =
+      await authorizedRead(
+        n,
+        actor,
+        options,
+        target,
+        signal,
+        expires,
+        { q, inbox },
+      );
     check(route() && !signal.aborted && performance.now() < expires);
     const command = attachments.length ? null : parse(text);
     if (
@@ -277,6 +353,8 @@ async function handle(
       inbox.finish(n, "denied");
       return denied;
     }
+    const reviewedRevision = n.reviewedRevision ??
+      (user.grants.includes("view") ? review?.() : undefined);
     check(
       route() && inbox.begin(n) && !signal.aborted &&
         performance.now() < expires,
@@ -296,7 +374,7 @@ async function handle(
           channel: target.channel,
           thread: target.thread,
           generation: target.generation,
-          revision: n.reviewedRevision,
+          revision: reviewedRevision,
         }
         : undefined,
     });

@@ -1153,3 +1153,125 @@ Deno.test("先行するスレッドの無応答を待たず新着の専用窓口
       await slow;
     }
   }));
+for (
+  const variant of [
+    "current",
+    "off",
+    "stale",
+    "other",
+    "edited",
+    "during",
+    "missing",
+    "wrongThread",
+    "deletedPost",
+    "revoked",
+    "lost",
+    "reinvestigate",
+  ]
+) {
+  Deno.test(
+    "状況返信の原本・受領・本人・案件版を確認してから新着操作に使用 " + variant,
+    () =>
+      scenario(async (s) => {
+        const g = gateway(s), remote = new DiscordFixture();
+        if (variant === "reinvestigate") {
+          const job = s.q.claim()!;
+          s.q.release(job, "checkpoint", { stage: "qa", sha: sample.sha });
+          s.q.expect(issue, sample.sha, sample.run);
+        }
+        const deliver = () =>
+          deliverServices(
+            s.q,
+            {
+              discord: {
+                store: s.inbox.delivery,
+                reviewed: () => target,
+                request: (r) => remote.request(r),
+                replies: { inbox: s.inbox, inputs: s.options },
+              },
+            },
+            new AbortController().signal,
+            "discord",
+          );
+        await deliver();
+        s.options.respond = true;
+        s.options.confirmStatusReplies = variant !== "off";
+        s.fake.text = "/status";
+        await g.dispatch("live", ready);
+        check(
+          (await g.dispatch("live", frame(2, undefined, { id: "700" })))
+            .kind === "status",
+        );
+        remote.loseReply = variant === "lost";
+        await deliver();
+        const post = remote.rows.at(-1)!;
+        check(post.message_reference?.message_id === "700");
+        s.fake.text = variant === "reinvestigate"
+          ? "この件を再調査して"
+          : "人間に引き継いで";
+        s.fake.reads = 0;
+        s.fake.message.type = 19;
+        s.fake.message.message_reference = {
+          message_id: post.id,
+          channel_id: variant === "wrongThread" ? "33" : "44",
+        };
+        s.fake.message.referenced_message = {
+          ...post,
+          edited_timestamp: null,
+          attachments: [],
+        };
+        if (variant === "other") {
+          const user = { id: "56", bot: false };
+          s.directory.users.set("56", grants);
+          s.fake.member.user = user;
+          s.fake.message.author = user;
+          const request = s.options.request;
+          s.options.request = (req) =>
+            request(
+              new Request(req.url.replace("/members/56", "/members/55"), req),
+            );
+        }
+        if (variant === "deletedPost") {
+          check(
+            (await g.dispatch(
+              "live",
+              frame(3, "MESSAGE_DELETE", { id: post.id }),
+            )).kind === "withdrawn",
+          );
+        }
+        if (variant === "stale") s.q.rank(issue, 1, "changed", "human");
+        if (variant === "missing") s.fake.message.referenced_message = null;
+        if (variant === "edited") {
+          s.fake.message.referenced_message = {
+            ...post,
+            edited_timestamp: null,
+            attachments: [],
+            content: "other",
+          };
+        }
+        if (variant === "during") {
+          s.fake.beforeLatest = () => s.fake.message.referenced_message = null;
+        }
+        if (variant === "revoked") s.directory.groups.clear();
+        const result = await g.dispatch(
+          "live",
+          frame(variant === "deletedPost" ? 4 : 3, undefined, {
+            id: "701",
+            type: 19,
+            author: { id: variant === "other" ? "56" : "55" },
+          }),
+        );
+        if (variant === "current" || variant === "reinvestigate") {
+          check(result.kind === "accepted");
+          check(
+            variant === "current"
+              ? s.q.get(issue)?.hold === "handoff"
+              : s.q.get(issue)?.stage === "queued",
+          );
+        } else {
+          check(result.kind === (variant === "revoked" ? "denied" : "clarify"));
+          check(!s.q.get(issue)?.hold);
+        }
+      }),
+  );
+}

@@ -69,6 +69,13 @@ export function statusText(
         : guidance(job))
       : "");
 }
+export function reviewAction(text: string) {
+  return text === "この件を再調査して"
+    ? "reinvestigate" as const
+    : text === "人間に引き継いで"
+    ? "handoff" as const
+    : null;
+}
 const denied = { kind: "denied" } as const;
 const accepted = { kind: "accepted" } as const;
 
@@ -113,11 +120,7 @@ export function discordThread(
   ) return denied;
   const job = q.get(c.issue);
   if (!job || job.hold === "security" || q.github.get(c.issue)) return denied;
-  const action = text === "この件を再調査して"
-    ? "reinvestigate"
-    : text === "人間に引き継いで"
-    ? "handoff"
-    : null;
+  const action = reviewAction(text);
   if (action) {
     if (c.revision === undefined && user.grants.includes(action)) {
       return {

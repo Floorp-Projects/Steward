@@ -94,6 +94,8 @@ export class Outbox {
  id INTEGER PRIMARY KEY AUTOINCREMENT,issue INTEGER,target TEXT,event TEXT,payload TEXT,
  tries INTEGER DEFAULT 0,receipt TEXT, error TEXT,generation INTEGER NOT NULL DEFAULT 0,
  withdrawn INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS confirmed_discord_reply ON operations(issue,receipt)
+    WHERE target='discord' AND event='reply' AND receipt IS NOT NULL;
  CREATE INDEX IF NOT EXISTS pending ON operations(target,issue,id) WHERE receipt IS NULL;`);
       const columns = db.prepare("PRAGMA table_info(operations)").all();
       if (!columns.some((c) => c.name === "generation")) {
@@ -243,6 +245,15 @@ export class Outbox {
        AND event='result' AND receipt IS NULL AND json_valid(payload)
        AND json_extract(payload,'$.job.stage')='review'`,
     ).run(issue);
+  }
+  confirmedDiscordReply(issue: number, receipt: string) {
+    const rows = this.db.prepare(
+      `SELECT id,issue,target,event,payload,tries,generation FROM operations
+      WHERE target='discord' AND event='reply' AND issue=? AND receipt=? AND withdrawn=0 LIMIT 2`,
+    ).all(issue, receipt);
+    return rows.length === 1
+      ? { ...rows[0], uncertain: false } as Operation
+      : null;
   }
   confirmedQuestion(issue: number, attempt: number, id: number) {
     const row = this.db.prepare(
