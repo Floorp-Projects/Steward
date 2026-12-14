@@ -166,6 +166,7 @@ type State = summary.Summary & {
     closing: boolean;
     proposed?: boolean;
     followupPending?: boolean;
+    closurePending?: boolean;
     earlyFollowups?: { awaitingClosure: number; unmatched: number };
   })[];
   historyNext: number | null;
@@ -531,7 +532,9 @@ function App() {
                         </td>
                         <td>
                           <Badge
-                            colorPalette={j.stage === "working"
+                            colorPalette={j.closurePending
+                              ? "orange"
+                              : j.stage === "working"
                               ? "teal"
                               : j.stage === "qa"
                               ? "purple"
@@ -546,6 +549,8 @@ function App() {
                                 ? "クローズ受領待ち"
                                 : j.reopening
                                 ? "再開の受領待ち"
+                                : j.closurePending
+                                ? "開閉の確認待ち"
                                 : j.retryAt
                                 ? "再照合待ち"
                                 : j.hold ?? j.stage,

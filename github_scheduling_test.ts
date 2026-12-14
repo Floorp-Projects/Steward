@@ -765,3 +765,94 @@ Deno.test("観測終了後から着手候補の取得までに運転が切り替
     q.close();
   }
 });
+Deno.test("開始直前に終了後の追記が届いたら古い開始を拒否し後続の案件は進める", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    enqueue(q, 1);
+    enqueue(q, 2);
+    const host = new MockGVisor(), worker = new Worker(q, host);
+    const notice = {
+      issue: 1,
+      comment: 151,
+      reporter: 123,
+      created: later,
+      updated: later,
+      seen: later,
+      delivery: "before-close",
+      action: "created" as const,
+      eligible: true,
+    };
+    const result = await startVerified(q, worker, {
+      quotaAvailable,
+      signal,
+      request: () => {
+        const other = new Queue(path);
+        try {
+          eq(other.github.followups.observe(notice, true, later), true);
+        } finally {
+          other.close();
+        }
+        return Promise.resolve(Response.json(item(1)));
+      },
+    });
+    eq(result.state, "stale");
+    eq(q.get(1)?.attempt, 0);
+    eq(q.occupied(), false);
+    q.close();
+    q = new Queue(path);
+    eq(q.claimCandidate()?.issue, 2);
+    const second = q.claim()!;
+    eq(second.issue, 2);
+    q.release(second, "done", { stage: "blocked", reason: "fixture" });
+    eq(q.claim(), null);
+    eq(q.get(1)?.stage, "queued");
+    eq(
+      q.github.followups.observe(
+        { ...notice, delivery: "deleted", action: "deleted", eligible: false },
+        true,
+        later,
+      ),
+      true,
+    );
+    eq(q.claim(), null);
+    eq(q.github.followups.needsAttention(), true);
+    const held = q.dashboardJobs(true).find((job) => job.issue === 1)!;
+    eq(held.closurePending, true);
+    eq(held.earlyFollowups, undefined);
+    const edited = {
+      issue: 1,
+      assigned: false,
+      updatedAt: later,
+      state: "open",
+      author: "User",
+    } as const;
+    eq(
+      q.github.observe({ ...edited, delivery: "edited", action: "edited" }),
+      true,
+    );
+    eq(
+      q.github.confirm(1, q.github.get(1)!.revision, "normal", edited),
+      "queued",
+    );
+    eq(q.claimCandidate(), null);
+    const reopened = { ...edited, updatedAt: "2026-12-10T08:02:00Z" };
+    eq(
+      q.github.observe({
+        ...reopened,
+        delivery: "reopened",
+        action: "reopened",
+      }),
+      true,
+    );
+    eq(
+      q.github.confirm(1, q.github.get(1)!.revision, "normal", reopened),
+      "queued",
+    );
+    eq(q.claimCandidate()?.issue, 1);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

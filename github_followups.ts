@@ -16,6 +16,13 @@ export const readyFollowups =
        AND g.assigned=0 AND g.state='closed' AND f.created>=coalesce(c.closed_at,g.updatedAt)
        AND (SELECT mode FROM settings WHERE id=1)='running'`;
 
+// The signed event reported a closed Issue. Deleting the comment later
+// does not confirm that the Issue reopened. A later intake confirmation
+// must supersede the reported closure before a queued job can start.
+export const unconfirmedClosures = `SELECT e.issue FROM github_early_followups e
+ JOIN github_intake g USING(issue)
+ WHERE g.state='open' AND (g.revision<=e.prior OR g.updatedAt IS NULL OR g.updatedAt<=e.closed_at)`;
+
 // Only unresolved notices on visible issues. The fact that a comment
 // arrived does not make it eligible for reassessment or public delivery.
 export const visibleEarlyFollowups = `SELECT e.issue,
@@ -136,7 +143,12 @@ export class Followups {
   }
   needsAttention() {
     return this.waiting() ||
-      !!this.db.prepare(visibleEarlyFollowups + " LIMIT 1").get();
+      !!this.db.prepare(visibleEarlyFollowups + " LIMIT 1").get() ||
+      !!this.db.prepare(
+        `SELECT 1 FROM (${unconfirmedClosures}) u JOIN jobs j USING(issue)
+          JOIN github_intake g USING(issue)
+          WHERE j.stage='queued' AND j.hold IS NOT 'security' AND g.tracked=1 AND g.pending=0 LIMIT 1`,
+      ).get();
   }
   active(issue: number) {
     return !!this.db.prepare(readyFollowups + " AND f.issue=? LIMIT 1").get(

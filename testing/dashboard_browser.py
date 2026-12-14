@@ -116,6 +116,9 @@ def exercise(browser, base, width):
         for number, message in (("#13", "追記 2 件の終了通知待ち"),
                                 ("#14", "追記 1 件と終了記録が一致しません。GitHub の履歴を確認してください。")):
             early = page.locator(".jobs tr").filter(has=page.get_by_text(number, exact=True))
+            if number == "#13":
+                expect(early).to_contain_text("開閉の確認待ち")
+                expect(early).not_to_contain_text("着手待ち")
             expect(early.locator(".followup-notice")).to_have_text(message)
             expect(early.locator(".followup-notice")).to_be_visible()
             expect(early).not_to_contain_text("終了後の追記を確認してください")
@@ -164,6 +167,7 @@ def exercise(browser, base, width):
         pause.click()
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
         expect(page.locator(".qa-wait")).to_have_count(0)
+        expect(page.locator(".followup-notice")).to_have_count(0)
         expect(measurement).to_have_count(0)
         expect(page.get_by_role("heading", name=re.compile("作業環境の使用量"))).to_have_count(0)
         expect(page.locator(".resources")).to_have_count(0)

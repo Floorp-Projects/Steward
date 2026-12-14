@@ -1,6 +1,7 @@
 import {
   lastProposal,
   readyFollowups,
+  unconfirmedClosures,
   visibleEarlyFollowups,
 } from "./github_followups.ts";
 import type { WorkspaceStop } from "./ui/workspace_stop.ts";
@@ -1065,6 +1066,7 @@ export class Queue {
          FROM (${visibleEarlyFollowups}) WHERE ? GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
          early.awaiting,early.unmatched,
+         (j.stage='queued' AND EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue)) AS closurePending,
          CASE WHEN ? AND j.stage='closed' THEN EXISTS(SELECT 1 FROM followups f WHERE f.issue=j.issue) END AS followup,
          CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
            CASE WHEN json_extract(stop.plan,'$.next.stage')='blocked'
@@ -1088,7 +1090,7 @@ export class Queue {
        WHERE j.hold IS NOT 'security' AND i.pending IS NOT 1
          GROUP BY j.seq ORDER BY
            CASE j.stage WHEN 'working' THEN 0 WHEN 'queued' THEN 1 WHEN 'closed' THEN 3 ELSE 2 END,
-           reopening,retryAt IS NOT NULL,coalesce(retry.yielded,0),
+           closurePending,reopening,retryAt IS NOT NULL,coalesce(retry.yielded,0),
            CASE WHEN retry.yielded=1 THEN retry.retry_at END,
            CASE WHEN j.stage='queued' AND j.manual IS NULL THEN j.backlog ELSE 0 END,
            CASE WHEN j.stage='queued' THEN coalesce(j.manual,j.priority) END, j.seq`,
@@ -1106,6 +1108,7 @@ export class Queue {
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
+      closurePending: row.closurePending === 1,
       earlyFollowups: row.awaiting === null ? undefined : {
         awaitingClosure: Number(row.awaiting),
         unmatched: Number(row.unmatched),
@@ -1521,6 +1524,7 @@ export class Queue {
       AND (SELECT mode FROM settings WHERE id=1)='running'
       AND github_intake.pending IS NOT 1 AND github_intake.assigned IS NOT 1
       AND github_intake.state IS NOT 'closed'
+      AND NOT EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=jobs.issue)
       AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.issue=jobs.issue AND o.target='github'
         AND o.event='reopened' AND o.receipt IS NULL AND o.withdrawn=0)
       AND (r.retry_at IS NULL OR r.retry_at<=?)
