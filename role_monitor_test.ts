@@ -435,8 +435,9 @@ for (const missing of [true, false]) {
         throw Error("Unexpected issue read");
       };
       try {
-        await monitorRoles(supervisor, options, async () => {
+        await monitorRoles(supervisor, options, () => {
           stop.abort();
+          return Promise.resolve();
         });
         eq(calls, 0);
         eq(q.get(1)?.attempt, missing ? 0 : 1);
