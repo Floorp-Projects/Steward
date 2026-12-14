@@ -137,7 +137,7 @@ export async function monitorServices(
       return {
         next: r.next,
         stopped: r.stopped,
-        state: r.unavailable || r.pending || r.stale || r.stopped
+        state: r.blocked || r.unavailable || r.pending || r.stale || r.stopped
           ? "waiting"
           : r.review + r.invalidated + r.merged + r.requeued
           ? "processed"

@@ -22,6 +22,7 @@ type Options = {
   timeoutMs: number;
 };
 type Outcome =
+  | "blocked"
   | "requeued"
   | "invalidated"
   | "pending"
@@ -126,6 +127,7 @@ async function inspect(
     if (status === "ignored") return "stale";
     const source = formalSources(q, issue, options.inputs, combined, target);
     if (original.stage === "qa") {
+      const assessmentRevision = q.revision(issue);
       const result = await assessFormalQA(q, issue, source);
       if (combined.aborted || !active()) return "stale";
       if (result === "review" && target.merged) {
@@ -137,11 +139,14 @@ async function inspect(
           target.modeRevision,
         );
       }
-      return result === "review"
-        ? "review"
-        : result === "ignored"
-        ? "unchanged"
-        : "pending";
+      if (result === "review" || result === "blocked") return result;
+      if (result === "queued") return "requeued";
+      if (result === "ignored" && q.revision(issue) !== assessmentRevision) {
+        return "stale";
+      }
+      // An identical non-passing result is deduplicated in history, but the
+      // operator still needs to see that formal evidence remains outstanding.
+      return "pending";
     }
     const state = await formalReviewState(q, issue, source);
     if (combined.aborted || performance.now() >= expiresAt) return revoke();
@@ -188,6 +193,7 @@ export async function reviewFormalPage(
     signal.aborted || q.mode() !== "running" ||
     q.modeRevision() !== modeRevision;
   const counts = {
+    blocked: 0,
     requeued: 0,
     invalidated: 0,
     pending: 0,

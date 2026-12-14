@@ -1504,3 +1504,50 @@ Deno.test("正式QAは原本取得中の名寄せ変更と再起動後の台帳�
     Deno.removeSync(path);
   }
 });
+Deno.test("未判定の繰返しは待機として数え、同一結果の履歴や通知を増やさない", async () => {
+  const { q, source, stop, sync } = setup();
+  try {
+    acknowledge(q);
+    eq(await sync(), "scheduled");
+    source.review = () => Promise.resolve(null);
+    const run = () =>
+      reviewFormalPage(
+        q,
+        { limit: 1, inputs: source, timeoutMs: 1000 },
+        stop.signal,
+      );
+    eq((await run()).pending, 1);
+    const revision = q.revision(issue), count = q.outbox.pending().length;
+    const again = await run();
+    eq(again.pending, 1);
+    eq(again.unchanged, 0);
+    eq(q.revision(issue), revision);
+    eq(q.outbox.pending().length, count);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("必須CIの失敗で再修正に移った案件を未判定として集計しない", async () => {
+  const { q, source, stop } = setup();
+  try {
+    acknowledge(q);
+    const runs = source.runs;
+    source.runs = async (...args) => {
+      const history = await runs(...args);
+      if (history && args[0].check === "build") {
+        history.executions[0].status = "failed";
+      }
+      return history;
+    };
+    const result = await reviewFormalPage(q, {
+      limit: 1,
+      inputs: source,
+      timeoutMs: 1000,
+    }, stop.signal);
+    eq(q.get(issue)?.stage, "queued");
+    eq(result.requeued, 1);
+    eq(result.pending, 0);
+  } finally {
+    q.close();
+  }
+});
