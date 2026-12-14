@@ -188,11 +188,16 @@ export class Queue {
     }
   }
   private recordHistory(issue: number, event: string, detail: string) {
-    this.db.prepare("INSERT INTO history(issue,event,detail) VALUES(?,?,?)")
-      .run(issue, event, detail);
+    return Number(
+      this.db.prepare("INSERT INTO history(issue,event,detail) VALUES(?,?,?)")
+        .run(issue, event, detail).lastInsertRowid,
+    );
   }
   private log(issue: number, event: string, detail = "") {
-    this.recordHistory(issue, event, detail);
+    const record = this.recordHistory(issue, event, detail);
+    const transition = event === "closed" || event === "reopened"
+      ? record
+      : undefined;
     const j = this.get(issue)!;
     if (j.hold === "security") return;
     if (
@@ -246,7 +251,7 @@ export class Queue {
       issue,
       event,
       targets,
-      JSON.stringify({ job: j, detail, priorClose }),
+      JSON.stringify({ job: j, detail, priorClose, transition }),
     );
   }
   mode() {

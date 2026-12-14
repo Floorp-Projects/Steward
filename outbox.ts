@@ -83,6 +83,14 @@ export class Outbox {
             AND tries=0 AND receipt IS NULL AND json_valid(payload)
             AND json_extract(payload,'$.priorClose')=NEW.id;
         END;`);
+      db.exec(`CREATE TRIGGER IF NOT EXISTS retire_state_notice
+        AFTER UPDATE OF withdrawn ON operations
+        WHEN NEW.target='github' AND NEW.event IN ('closed','reopened')
+          AND NEW.withdrawn=1 AND NEW.receipt IS NULL
+        BEGIN
+          UPDATE operations SET withdrawn=1 WHERE issue=NEW.issue
+            AND target='discord' AND event=NEW.event AND payload=NEW.payload AND receipt IS NULL;
+        END;`);
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -138,6 +146,23 @@ export class Outbox {
     return this.db.prepare(`SELECT receipt FROM operations
       WHERE id=? AND issue=? AND target='github' AND event='closed' AND receipt IS NOT NULL`)
       .get(id, issue)?.receipt;
+  }
+  // Pair by the exact transition snapshot, never merely by the issue's
+  // current status. A delayed notification cannot borrow another receipt.
+  stateReceipt(op: Readonly<Operation>) {
+    const matches = this.db.prepare(
+      `SELECT id,receipt FROM operations WHERE target='github'
+      AND event=? AND issue=? AND payload=? AND withdrawn=0 AND receipt IS NOT NULL LIMIT 2`,
+    )
+      .all(op.event, op.issue, op.payload);
+    if (matches.length !== 1 || typeof matches[0].receipt !== "string") {
+      return null;
+    }
+    const receipt = JSON.parse(matches[0].receipt);
+    return receipt?.id === matches[0].id && receipt.issue === op.issue &&
+        receipt.kind === op.event
+      ? receipt
+      : null;
   }
   withdrawReview(issue: number) {
     this.db.prepare(

@@ -1,7 +1,11 @@
+import { DatabaseSync } from "node:sqlite";
+import { DiscordDeliveryStore } from "./discord_delivery_store.ts";
+import { DiscordFixture, target } from "./testing/services.ts";
+import legacy from "./legacy.synthetic.json" with { type: "json" };
 import { receiver } from "./github.ts";
 import { confirmOwnTransition } from "./github_transitions.ts";
 import { Queue, REPO } from "./queue.ts";
-import { deliverServices } from "./service_delivery.ts";
+import { deliverServices, type Services } from "./service_delivery.ts";
 import {
   type IssueWriter,
   previewTransition,
@@ -94,7 +98,7 @@ function setup(file: string) {
       approvals.set(op.id, { ...review, approvedDigest: draft.digest });
       return draft;
     },
-    pass() {
+    pass(discord?: Services["discord"]) {
       const w: IssueWriter = {
         guarantee: "conditional-once",
         change: (intent) => {
@@ -131,6 +135,7 @@ function setup(file: string) {
           Promise.resolve(this.missing ? null : saved.get(key) ?? null),
       };
       return deliverServices(this.q, {
+        discord,
         github: {
           botId: bot.id,
           transitions: {
@@ -391,3 +396,62 @@ scenario("別 Bot による変更を自分の完了として引き取らない",
   eq(s.q.reopen(1, "regression", "details"), false);
   eq(s.q.history().at(-1)?.event, "reopen-proposed");
 });
+
+for (const pending of [true, false]) {
+  scenario(
+    "対応する GitHub 受領前に Discord で完了・再開と断定しない 未送信=" +
+      pending,
+    async (s) => {
+      const db = new DatabaseSync(":memory:");
+      try {
+        const store = new DiscordDeliveryStore(db),
+          remote = new DiscordFixture();
+        const migrated = JSON.parse(
+          JSON.stringify(legacy).replaceAll("900001", "1"),
+        );
+        eq(store.threads.import(migrated.legacy, migrated.candidate).ok, true);
+        eq(store.threads.switchOwner(1, "legacy", 0), true);
+        const run = () =>
+          s.pass({
+            store,
+            reviewed: () => ({ ...target, issue: 1 }),
+            request: (r) => remote.request(r),
+          });
+        await run();
+        eq(remote.posts.length, 1);
+        eq(remote.posts[0].content.includes("着手待ち"), true);
+        const paused = s.q.outbox.pending().find((o) =>
+          o.event === "closed" && o.target === "discord"
+        )!;
+        eq(paused.tries, 0);
+        if (!pending) {
+          await s.approve();
+          s.lose = true;
+          await run();
+          await run();
+          eq(remote.posts.length, 1);
+          await run();
+          eq(remote.posts.length, 2);
+          eq(remote.posts[1].content.includes("クローズ"), true);
+        }
+        eq(s.q.reopen(1, "recur", "changed"), true);
+        await run();
+        eq(remote.posts.length, 2);
+        if (pending) {
+          eq(remote.posts[1].content.includes("再調査"), true);
+          eq(s.pending().length, 0);
+        } else {
+          await s.approve();
+          await run();
+          await run();
+          eq(remote.posts.length, 2);
+          await run();
+          eq(remote.posts.length, 3);
+          eq(remote.posts[2].content.includes("再開"), true);
+        }
+      } finally {
+        db.close();
+      }
+    },
+  );
+}

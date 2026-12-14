@@ -68,6 +68,10 @@ function notice(op: Operation) {
       check(job.stage === "closed");
       return "Issue はクローズされました。";
     case "reopened":
+      if (JSON.parse(op.payload).priorClose === null) {
+        return "再調査を待っています。";
+      }
+      return "Issue が再開されました。";
     case "human-reopened":
       return "Issue が再開されました。";
     case "resumed":

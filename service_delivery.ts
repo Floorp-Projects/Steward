@@ -15,7 +15,7 @@ import {
 } from "./knowledge_delivery.ts";
 import { githubPullRequests, type Publication } from "./github_pull_request.ts";
 import type { Operation } from "./outbox.ts";
-import type { Queue } from "./queue.ts";
+import { type Queue, REPO } from "./queue.ts";
 import {
   trackingAdapter,
   type TrackingOptions,
@@ -95,6 +95,17 @@ export async function deliverServices(
   };
   const ready: DispatchCheck = (op) => {
     if (op.target === "discord") {
+      if (
+        op.event === "closed" ||
+        (op.event === "reopened" && JSON.parse(op.payload).priorClose !== null)
+      ) {
+        const r = q.outbox.stateReceipt(op);
+        if (
+          !r || r.repo !== REPO || !github || r.botId !== github.botId ||
+          !Number.isSafeInteger(r.event) || r.event <= 0 ||
+          !Number.isSafeInteger(r.comment) || r.comment <= 0
+        ) return false;
+      }
       const t = discord?.reviewed(op.id);
       return !!(discord && t && op.issue === t.issue &&
         discord.store.matches(t, true));
