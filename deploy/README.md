@@ -224,6 +224,20 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection tracking
 は変更確認済み、`rejected` は恒久的な不着を記録した件数。過去の合計から
 現在の状態や承認の有効性は判断できない。
 
+機能別の知識ページを使う場合、同じキューのコピーと知識の送信台帳を指定する。
+両方を同一ファイルに保存している場合は、同一のパスとハッシュを繰り返す。
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection knowledge_snapshot.ts ./inspection/queue.sqlite "sha256:<キューの取得時ハッシュ>" ./inspection/knowledge.sqlite "sha256:<知識台帳の取得時ハッシュ>"
+```
+
+機能ごとに案件をまたいで元の記録、出典、監査履歴、予約、掲載順と受領を照合する。
+`features` は機能数、`queued` は未送信、`withdrawn` は送信前に撤回済みの件数。
+`confirmed`、`awaitingAck`、`uncertain` は上記の送信台帳と同じ意味。
+不一致は終了コード 1。結果には件数と `releaseAllowed: false` だけを出力する。
+承認原本、現在の公開可否、実際のページ内容、共通の欠落はこの検査では確認できない。
+送信や再開は行わない。
+
 Discord の受信・配信がある場合は
 [移行台帳と受領の照合](../MIGRATION.md#復元コピーでの確認)
 も行う。実行途中の指示と未確認の送信を分けて確認する。
