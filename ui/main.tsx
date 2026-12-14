@@ -146,6 +146,7 @@ type State = summary.Summary & {
     stopping: boolean;
     retryAt: number | null;
     reopening: boolean;
+    closing: boolean;
     proposed?: boolean;
   }[];
   historyNext: number | null;
@@ -483,6 +484,8 @@ function App() {
                             {name(
                               j.stopping
                                 ? "stopping"
+                                : j.closing
+                                ? "クローズ受領待ち"
                                 : j.reopening
                                 ? "再開の受領待ち"
                                 : j.retryAt
@@ -636,7 +639,11 @@ function App() {
                   <div className="row" key={h.id}>
                     <time>{h.ts} UTC</time>
                     <b>#{h.issue}</b>
-                    {name(h.event)}
+                    {h.event === "closed"
+                      ? "クローズを決定"
+                      : h.event === "reopened"
+                      ? "再調査を決定"
+                      : name(h.event)}
                     {h.classification && grants.includes("decision") && (
                       <Classify
                         key={h.classification.previous}

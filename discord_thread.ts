@@ -49,13 +49,22 @@ export function statusText(
   if (!job || job.hold === "security" || q.github.get(issue) || !thread) return;
   const requests = thread.requests.filter((r) => r.state === "pending").length;
   const replies = thread.replies.filter((r) => r.state === "pending").length;
-  const stage = job.stage === "working" && q.stopPlan(job)
+  const pending = q.pendingGitHubTransition(issue);
+  const stage = pending === "closed"
+    ? "GitHub のクローズ受領待ち"
+    : pending === "reopened"
+    ? "GitHub の再開受領待ち"
+    : job.hold === "human-closed" && job.stage === "closed"
+    ? "担当者がクローズ済み"
+    : job.stage === "working" && q.stopPlan(job)
     ? "終了確認中"
     : stageNames[job.stage];
   return stage + "。添付 " + thread.reports.length + " 件、未処理の依頼 " +
     requests + " 件、未処理の返信 " + replies + " 件。" +
     (consult
-      ? (stage === "終了確認中"
+      ? (pending
+        ? "管理画面で配信状況を確認してください。"
+        : stage === "終了確認中"
         ? "作業環境の終了確認を待ってください。"
         : guidance(job))
       : "");

@@ -1,3 +1,4 @@
+import { MockServices } from "./outbox.ts";
 import { deliverServices } from "./service_delivery.ts";
 import { DiscordFixture } from "./testing/services.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -7,6 +8,7 @@ import {
   type DiscordInputs,
   type DiscordNotice,
   receiveDiscord,
+  replySuperseded,
 } from "./discord_intake.ts";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { Queue } from "./queue.ts";
@@ -913,6 +915,54 @@ Deno.test("受入06 無応答の担当を専用窓口から停止し、再起動
   }
 });
 
+Deno.test("Discordの相談はGitHub受領前と人間の終了を区別し、案件版が同じでも古い返信を撤回", () =>
+  scenario(async ({ q, inbox, options, send }) => {
+    const service = new MockServices();
+    options.respond = true;
+    try {
+      check(
+        q.resolve(issue, q.revision(issue), {
+          kind: "duplicate",
+          identical: true,
+          tracker: 55,
+        }, "ja"),
+      );
+      for (const stage of ["クローズ", "再開"]) {
+        const revision = q.revision(issue);
+        const status = await send("何を確認すればいい？");
+        check(
+          status.kind === "status" &&
+            status.text.includes(stage + "受領待ち") &&
+            status.text.includes("配信状況"),
+        );
+        const reply = q.outbox.pending("discord").filter((o) =>
+          o.event === "reply"
+        ).at(-1)!;
+        const stale = () =>
+          replySuperseded(q, reply, { inbox, inputs: options });
+        check(!stale());
+        await q.outbox.drainRoutes(
+          () => ({
+            apply: (k, o) => Promise.resolve(service.apply(k, o)),
+            lookup: (k, o) => Promise.resolve(service.lookup(k, o)),
+          }),
+          false,
+          "github",
+        );
+        check(q.revision(issue) === revision && stale());
+        if (stage === "クローズ") check(q.reopen(issue, "recurrence", "again"));
+      }
+      check(q.observeHumanState(issue, "closed", 1));
+      const status = await send("何を確認すればいい？");
+      check(
+        status.kind === "status" &&
+          status.text.includes("担当者がクローズ済み") &&
+          status.text.includes("自動では再開しません"),
+      );
+    } finally {
+      service.close();
+    }
+  }));
 function stallDirectory(options: DiscordInputs) {
   const directory = options.directory;
   options.timeoutMs = 25;

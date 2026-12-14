@@ -35,6 +35,9 @@ export function guidance(job: Pick<Job, "hold" | "reason" | "stage">) {
     case "review":
       return "PR の変更内容と検証結果、未解決の指摘を確認してください。";
     case "closed":
+      if (job.hold === "human-closed") {
+        return "再発や追加情報があれば担当者に再開を提案してください。自動では再開しません。";
+      }
       return "再発していれば、対象の版と再現手順を確認してください。";
   }
 }

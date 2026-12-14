@@ -91,6 +91,12 @@ export function parseIssue(payload: unknown) {
   return n;
 }
 
+function pendingTransition(event: "closed" | "reopened") {
+  const stage = event === "closed" ? "closed" : "queued";
+  return `(j.stage='${stage}' AND j.hold IS NULL AND EXISTS(SELECT 1 FROM operations o
+           WHERE o.issue=j.issue AND o.target='github' AND o.event='${event}'
+           AND o.receipt IS NULL AND o.withdrawn=0))`;
+}
 const lastProposal = `SELECT event FROM history WHERE issue=j.issue AND event IN
         ('human-closed','human-reopened','reopen-proposed')
         ORDER BY id DESC LIMIT 1`;
@@ -885,6 +891,12 @@ export class Queue {
     )
       .all() as unknown as Job[];
   }
+  pendingGitHubTransition(issue: number) {
+    return this.db.prepare(`SELECT CASE
+      WHEN ${pendingTransition("closed")} THEN 'closed'
+      WHEN ${pendingTransition("reopened")} THEN 'reopened'
+      END AS event FROM jobs j WHERE j.issue=?`).get(issue)?.event;
+  }
   dashboardJobs(showProposals = false) {
     // Batch revisions and roles. Only return roles for the current attempt,
     // preserving their original registration order without loading session IDs.
@@ -894,9 +906,8 @@ export class Queue {
          CASE WHEN ? AND j.stage='closed' AND j.hold='human-closed'
            THEN (${lastProposal}) IS 'reopen-proposed' END AS proposed,
          CASE WHEN retry.retry_at>? THEN retry.retry_at END AS retryAt,
-         (j.stage='queued' AND EXISTS(SELECT 1 FROM operations o
-           WHERE o.issue=j.issue AND o.target='github' AND o.event='reopened'
-           AND o.receipt IS NULL AND o.withdrawn=0)) AS reopening,
+         ${pendingTransition("reopened")} AS reopening,
+         ${pendingTransition("closed")} AS closing,
          (j.stage='working' AND stop.issue IS NOT NULL) AS stopping,
          coalesce(j.manual,j.priority) AS priority,j.attempt,j.failures,j.hold,j.backlog,
          json_group_array(s.role ORDER BY s.rowid) FILTER (WHERE s.role IS NOT NULL) AS roles
@@ -920,6 +931,7 @@ export class Queue {
       revision: Number(row.revision),
       retryAt: row.retryAt === null ? null : Number(row.retryAt),
       reopening: Boolean(row.reopening),
+      closing: Boolean(row.closing),
       stage: row.stage as Stage,
       stopping: Boolean(row.stopping),
       priority: Number(row.priority),

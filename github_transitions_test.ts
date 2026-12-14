@@ -173,6 +173,8 @@ scenario(
   async (s) => {
     await s.pass();
     eq(s.pending()[0].tries, 0);
+    eq(s.q.dashboardJobs()[0].closing, true);
+    eq(s.q.pendingGitHubTransition(1), "closed");
     const close = await s.approve();
     eq(close.body.includes("#55"), true);
     s.lose = true;
@@ -181,6 +183,8 @@ scenario(
     eq(s.pending()[0].uncertain, true);
     s.restart();
     s.missing = true;
+    eq(s.q.dashboardJobs()[0].closing, true);
+    eq(s.q.pendingGitHubTransition(1), "closed");
     await s.pass();
     eq(s.writes.length, 1);
     eq(s.pending()[0].uncertain, true);
@@ -212,7 +216,11 @@ scenario(
     s.events.set("/issues/events/31", e);
     await s.pass();
     eq(s.pending().length, 0);
+    eq(s.q.dashboardJobs()[0].closing, false);
+    eq(s.q.pendingGitHubTransition(1), null);
     eq(s.q.reopen(1, "new-report", "internal"), true);
+    eq(s.q.dashboardJobs()[0].reopening, true);
+    eq(s.q.pendingGitHubTransition(1), "reopened");
     eq(s.q.claimCandidate(), null);
     await s.approve();
     s.wrongOwner = true;
@@ -228,6 +236,8 @@ scenario(
     s.restart();
     await s.pass();
     eq(s.q.claimCandidate()?.issue, 1);
+    eq(s.q.dashboardJobs()[0].reopening, false);
+    eq(s.q.pendingGitHubTransition(1), null);
     eq(s.pending().length, 0);
     eq(s.writes.length, 2);
   },

@@ -132,6 +132,14 @@ await new ContractQuota({
     }),
 }, queue.contracts).refresh(new AbortController().signal);
 let nonce = "";
+queue.receive(opened(10));
+if (
+  !queue.resolve(10, queue.revision(10), {
+    kind: "duplicate",
+    identical: true,
+    tracker: 900002,
+  }, "ja")
+) throw Error("Missing pending close");
 queue.receive(opened(9));
 queue.observeHumanState(9, "closed", 1);
 const handle = dashboardServer({

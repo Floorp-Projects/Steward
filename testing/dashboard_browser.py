@@ -60,6 +60,12 @@ def exercise(browser, base, width):
         expect(quota.get_by_text(re.compile("確認期限を過ぎています"))).to_be_visible()
         expect(quota.locator("time")).to_have_count(2)
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        expect(page.get_by_text("クローズ受領待ち", exact=True)).to_be_visible()
+        if page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).count():
+            page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).click()
+        history = page.locator(".row").filter(has=page.get_by_text("#10", exact=True))
+        expect(history.filter(has_text="クローズを決定")).to_have_count(1)
+        expect(history.filter(has_text="クローズを決定")).to_be_visible()
         expect(page.get_by_text("再照合待ち", exact=True)).to_be_visible()
         expect(page.get_by_text(re.compile("UTC 以降"))).to_be_visible()
         page.get_by_role("button", name="月別集計を開く").click()
@@ -71,7 +77,7 @@ def exercise(browser, base, width):
             page.get_by_role("button", name="月別集計を開く").click()
         expect(page.get_by_text("対象なし", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="翌月")).to_be_disabled()
-        expect(page.get_by_text("0 / 4 件", exact=True)).to_be_visible()
+        expect(page.get_by_text("0 / 5 件", exact=True)).to_be_visible()
         page.get_by_role("button", name="前月").click()
         expect(page.get_by_text("0 / 0 件", exact=True)).to_be_visible()
         later = page.get_by_role("checkbox", name="再開理由と回帰に翌月以降の判定・訂正を含める")
@@ -79,7 +85,7 @@ def exercise(browser, base, width):
         expect(later).to_be_checked()
         page.get_by_role("button", name="今月に戻る").click()
         expect(later).to_have_count(0)
-        expect(page.get_by_text("0 / 4 件", exact=True)).to_be_visible()
+        expect(page.get_by_text("0 / 5 件", exact=True)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.get_by_role("button", name="月別集計を閉じる").click()
         expect(page.get_by_role("button", name="月別集計を開く")).to_be_visible()
@@ -116,12 +122,17 @@ def exercise(browser, base, width):
         page.get_by_role("button", name=re.compile("再開")).click()
         expect(page.get_by_text("稼働中", exact=True)).to_be_visible()
         reason = page.get_by_role("combobox", name="#900001 再開理由")
+        if not reason.count():
+            page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).click()
         choice, label = {320: ("recurrence", "再発"), 390: ("other", "その他"),
                          1366: ("misclassification", "誤判定")}[width]
         reason.select_option(choice)
         page.get_by_role("button", name="記録する" if width == 320 else "訂正する", exact=True).click()
         expect(page.get_by_text("再開理由 " + label, exact=True)).to_be_visible()
         page.reload()
+        expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
+        if not reason.count():
+            page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).click()
         expect(page.get_by_text("再開理由 " + label, exact=True)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         panel = page.get_by_role("region", name="#7 互換性の判断")
