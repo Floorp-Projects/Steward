@@ -1,0 +1,301 @@
+import type { DatabaseSync } from "node:sqlite";
+import {
+  defaults,
+  type Inventory,
+  type Limits,
+  type OwnerFence,
+  type Retirement,
+  type StartReceipt,
+} from "./worker.ts";
+
+export interface Profile {
+  runtime: "runsc";
+  rootless: true;
+  uid: number;
+  gid: number;
+  freshWorkspace: true;
+  privateHome: true;
+  hostMounts: false;
+  controlSocket: false;
+  serviceCredentials: false;
+  network: "none";
+  limits: Limits;
+}
+export interface Binding {
+  lineage: string;
+  profile: Profile;
+}
+export type Measurement = {
+  generation: string;
+  usage: Limits;
+  network: boolean;
+};
+type Unknown = { state: "unknown" };
+const unknown = { state: "unknown" } as const;
+type Deleted = Extract<Retirement, { state: "retired" }> & {
+  workspaceDeleted: true;
+  homeDeleted: true;
+  limitsReleased: true;
+};
+
+// Dedicated manager process only. The runtime enforces the profile before
+// spawning, provides actual effective settings, and atomically fences delayed
+// creates on retirement. No command, path, credential or environment is an input.
+export interface WorkspaceRuntime {
+  list(): {
+    complete: true;
+    workspaces: { generation: string; profile: Profile }[];
+  } | Unknown;
+  create(generation: string, profile: Readonly<Profile>): StartReceipt;
+  revokeLostOwner(
+    generation: string,
+  ): { state: "lost"; generation: string; accessRevoked: true } | Unknown;
+  retire(generation: string): Deleted | Unknown;
+  measure(
+    generation: string,
+    nonce: string,
+  ): (Measurement & { nonce: string }) | Unknown;
+}
+
+export function validGeneration(id: string) {
+  return typeof id === "string" && /^[1-9]\d*\/[1-9]\d*$/.test(id) &&
+    id.split("/").every((n) => Number.isSafeInteger(Number(n)));
+}
+const quantities = ["cpu", "memoryMiB", "diskMiB", "seconds"] as const;
+export function measured(usage: Limits) {
+  return !!usage && Object.keys(usage).length === quantities.length &&
+    quantities.every((key) => Number.isFinite(usage[key]) && usage[key] >= 0);
+}
+export function sameLimits(a: Limits, b: Limits) {
+  return measured(a) && quantities.every((key) => a[key] === b[key]);
+}
+export function validProfile(p: Profile) {
+  return !!p && Object.keys(p).length === 11 &&
+    p.runtime === "runsc" && p.rootless === true &&
+    Number.isSafeInteger(p.uid) && p.uid > 0 &&
+    Number.isSafeInteger(p.gid) && p.gid > 0 &&
+    p.freshWorkspace === true && p.privateHome === true &&
+    p.hostMounts === false && p.controlSocket === false &&
+    p.serviceCredentials === false && p.network === "none" &&
+    measured(p.limits) &&
+    quantities.every((k) => p.limits[k] > 0 && p.limits[k] <= defaults[k]);
+}
+export function sameProfile(p: Profile, expected: Profile) {
+  return validProfile(p) && p.uid === expected.uid && p.gid === expected.gid &&
+    sameLimits(p.limits, expected.limits);
+}
+export function within(usage: Limits, limits: Limits, network: boolean) {
+  return network === false && measured(usage) &&
+    quantities.every((k) => usage[k] <= limits[k]);
+}
+export function pin(binding: Binding): Binding {
+  const b = structuredClone(binding);
+  if (!validProfile(b.profile) || !/^[0-9a-f-]{36}$/.test(b.lineage)) {
+    throw Error("Invalid manager binding");
+  }
+  Object.freeze(b.profile.limits);
+  Object.freeze(b.profile);
+  return Object.freeze(b);
+}
+
+// Use a separate durable database. Initialization is an explicit provisioning
+// operation, never a fallback for lost history or an unknown manager identity.
+export function initializeManager(db: DatabaseSync, profile: Profile) {
+  const binding = pin({ lineage: crypto.randomUUID(), profile });
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`CREATE TABLE manager_identity(id INTEGER PRIMARY KEY CHECK(id=1),
+      lineage TEXT NOT NULL,profile TEXT NOT NULL);
+      CREATE TABLE manager_slots(
+        generation TEXT PRIMARY KEY, phase TEXT NOT NULL CHECK(
+          phase IN ('creating','live','fenced','retiring','retired')),
+        observed INTEGER NOT NULL DEFAULT 0,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        contradiction INTEGER NOT NULL DEFAULT 0,
+        outcome TEXT CHECK(outcome IN ('exited','never-started')));
+      CREATE INDEX manager_conflicts ON manager_slots(contradiction) WHERE contradiction=1;
+      CREATE UNIQUE INDEX manager_single_slot ON manager_slots(1) WHERE phase!='retired';`);
+    db.prepare("INSERT INTO manager_identity VALUES(1,?,?)").run(
+      binding.lineage,
+      JSON.stringify(binding.profile),
+    );
+    db.exec("COMMIT");
+    return binding;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export class WorkspaceManager {
+  readonly binding: Binding;
+  constructor(
+    private db: DatabaseSync,
+    private runtime: WorkspaceRuntime,
+    binding: Binding,
+  ) {
+    this.binding = pin(binding);
+    const record = db.prepare(
+      "SELECT lineage,profile FROM manager_identity WHERE id=1",
+    ).get();
+    if (
+      record?.lineage !== binding.lineage ||
+      !sameProfile(JSON.parse(String(record.profile)), binding.profile)
+    ) {
+      throw Error("Unexpected manager identity");
+    }
+  }
+  private row(id: string) {
+    return this.db.prepare("SELECT * FROM manager_slots WHERE generation=?")
+      .get(id);
+  }
+  private observed(id: string, listed = false) {
+    // A workspace seen after deletion invalidates even a previously confirmed
+    // exit. Do not accept an old receipt again just because the list clears.
+    this.db.prepare(
+      `UPDATE manager_slots SET observed=1, contradiction=CASE
+        WHEN phase='retired' AND (?=1 OR outcome='never-started') THEN 1
+        ELSE contradiction END
+        WHERE generation=? AND (observed=0 OR phase='retired')`,
+    ).run(Number(listed), id);
+  }
+  private inspect(cleanup = false): Inventory {
+    const list = this.runtime.list();
+    if (
+      !list || !("complete" in list) || list.complete !== true ||
+      !Array.isArray(list.workspaces) || list.workspaces.length > 1
+    ) return unknown;
+    if (!list.workspaces.length) return { state: "idle" };
+    const { generation, profile } = list.workspaces[0];
+    if (!validGeneration(generation)) return unknown;
+    const row = this.row(generation);
+    if (!row) return unknown;
+    this.observed(generation, true);
+    if (row.phase === "retired") return unknown;
+    // A policy mismatch never grants execution. It must still be possible
+    // to clean up the exact known generation under an explicit retire request.
+    if (!cleanup && !sameProfile(profile, this.binding.profile)) return unknown;
+    return { state: "active", generation };
+  }
+  inventory() {
+    const result = this.inspect();
+    if (result.state !== "active") return result;
+    const row = this.row(result.generation);
+    if (!row || row.phase === "retired") return unknown;
+    return { ...result, fenced: row.revoked === 1 };
+  }
+  start(generation: string): StartReceipt {
+    if (!validGeneration(generation) || this.inventory().state !== "idle") {
+      return unknown;
+    }
+    // Commit intent before the host call, without holding a DB lock across it.
+    if (
+      !this.db.prepare(
+        `INSERT OR IGNORE INTO manager_slots(generation,phase)
+         SELECT ?,'creating' WHERE NOT EXISTS
+           (SELECT 1 FROM manager_slots WHERE contradiction=1)`,
+      ).run(generation).changes
+    ) return unknown;
+    const receipt = this.runtime.create(generation, this.binding.profile);
+    if (receipt.state !== "started" || receipt.generation !== generation) {
+      return unknown;
+    }
+    this.observed(generation);
+    const actual = this.inventory();
+    if (
+      actual.state !== "active" || actual.generation !== generation ||
+      !this.db.prepare(
+        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating'",
+      ).run(generation).changes
+    ) return unknown;
+    return { state: "started", generation };
+  }
+  private matches(generation: string) {
+    if (!validGeneration(generation)) return false;
+    const pending = this.db.prepare(
+      "SELECT generation FROM manager_slots WHERE phase!='retired'",
+    ).get();
+    if (pending && pending.generation !== generation) return false;
+    const inventory = this.inspect(true);
+    return inventory.state === "idle" ||
+      (inventory.state === "active" && inventory.generation === generation);
+  }
+  fenceOrphan(generation: string): OwnerFence {
+    if (!this.matches(generation)) return unknown;
+    const row = this.row(generation);
+    if (row?.phase === "retired" || row?.phase === "retiring") return unknown;
+    if (row?.phase !== "fenced") {
+      const proof = this.runtime.revokeLostOwner(generation);
+      if (
+        proof.state !== "lost" || proof.generation !== generation ||
+        proof.accessRevoked !== true
+      ) return unknown;
+      this.db.prepare(
+        `INSERT OR IGNORE INTO manager_slots(generation,phase,revoked) VALUES(?,'fenced',1)
+          ON CONFLICT(generation) DO UPDATE SET phase='fenced',revoked=1
+          WHERE phase IN ('creating','live')`,
+      ).run(generation);
+    }
+    return this.row(generation)?.phase === "fenced"
+      ? { state: "fenced", generation }
+      : unknown;
+  }
+  retire(generation: string): Retirement {
+    if (!this.matches(generation)) return unknown;
+    // Also cover a lost request before create reached this manager. An empty
+    // inventory is insufficient. The host must prove and fence non-creation.
+    this.db.prepare(
+      `INSERT OR IGNORE INTO manager_slots(generation,phase) VALUES(?,'retiring')
+       ON CONFLICT(generation) DO UPDATE SET phase='retiring'
+       WHERE phase!='retired' OR contradiction=1`,
+    ).run(generation);
+    const row = this.row(generation);
+    if (!row) return unknown;
+    if (row.phase !== "retired") {
+      const proof = this.runtime.retire(generation);
+      if (proof.state !== "retired" || proof.generation !== generation) {
+        return unknown;
+      }
+      if (proof.outcome === "exited") this.observed(generation);
+      if (
+        (proof.outcome !== "exited" && proof.outcome !== "never-started") ||
+        proof.startFenced !== true || proof.resourcesDeleted !== true ||
+        proof.workspaceDeleted !== true || proof.homeDeleted !== true ||
+        proof.limitsReleased !== true || this.inventory().state !== "idle"
+      ) return unknown;
+      this.db.prepare(
+        `UPDATE manager_slots SET phase='retired',outcome=?,contradiction=0 WHERE generation=?
+         AND phase='retiring' AND (observed=0 OR ?='exited')`,
+      ).run(proof.outcome, generation, proof.outcome);
+    }
+    const saved = this.row(generation);
+    if (
+      !saved || saved.phase !== "retired" || saved.contradiction !== 0 ||
+      (saved.outcome !== "exited" &&
+        (saved.outcome !== "never-started" || saved.observed !== 0))
+    ) return unknown;
+    return {
+      state: "retired",
+      generation,
+      outcome: saved.outcome,
+      startFenced: true,
+      resourcesDeleted: true,
+    };
+  }
+  sample(generation: string, nonce: string): Measurement | null {
+    if (
+      !validGeneration(generation) || this.row(generation)?.phase !== "live"
+    ) return null;
+    const actual = this.inventory();
+    if (actual.state !== "active" || actual.generation !== generation) {
+      return null;
+    }
+    const result = this.runtime.measure(generation, nonce);
+    if (
+      !result || !("nonce" in result) || result.nonce !== nonce ||
+      result.generation !== generation || typeof result.network !== "boolean" ||
+      !measured(result.usage) || this.row(generation)?.phase !== "live"
+    ) return null;
+    return { generation, usage: result.usage, network: result.network };
+  }
+}
