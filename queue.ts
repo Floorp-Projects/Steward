@@ -480,12 +480,24 @@ export class Queue {
     changeId: string,
     reason: string,
     from: "blocked" | "reporter" | "closed" = "blocked",
+    expected?: Pick<Job, "attempt" | "hold" | "reason">,
   ) {
     changeId = changeId.trim();
     if (!changeId || !reason.trim()) throw Error("Change required");
     return this.tx(() => {
       const j = this.get(issue);
       if (j?.stage !== from || j.hold === "security") return false;
+      if (
+        expected && (
+          this.mode() === "emergency" || j.attempt !== expected.attempt ||
+          j.hold !== expected.hold || j.reason !== expected.reason
+        )
+      ) return false;
+      if (
+        j.hold === "spec" && j.reason?.startsWith("knowledge/") && !expected
+      ) {
+        return false;
+      }
       if (
         !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
           issue,

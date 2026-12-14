@@ -1,4 +1,4 @@
-import type { Queue } from "./queue.ts";
+import type { Job, Queue } from "./queue.ts";
 import { metrics } from "./metrics.ts";
 import type { Worker } from "./worker.ts";
 type Action =
@@ -47,7 +47,13 @@ export type Command = { action: "pause" | "resume" | "emergency" | "view" } | {
   action: "priority";
   issue: number;
   priority: number;
-} | { action: "decision"; issue: number; changeId: string; reason: string };
+} | {
+  action: "decision";
+  issue: number;
+  changeId: string;
+  reason: string;
+  expected?: Pick<Job, "attempt" | "hold" | "reason">;
+};
 export function parse(text: string): Command | null {
   const m = /^(?:\/priority|優先度) #(\d+) ([0-4])$/.exec(text.trim());
   if (m) return { action: "priority", issue: +m[1], priority: +m[2] };
@@ -150,7 +156,13 @@ export function control(q: Queue, worker: Worker, user: Principal, c: Command) {
           q.rank(c.issue, c.priority, user.id, "human");
         break;
       case "decision":
-        ok = q.resume(c.issue, c.changeId, user.id + " " + c.reason);
+        ok = q.resume(
+          c.issue,
+          c.changeId,
+          user.id + " " + c.reason,
+          "blocked",
+          c.expected,
+        );
         break;
     }
     return ok;
