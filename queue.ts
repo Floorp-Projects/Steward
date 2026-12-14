@@ -811,6 +811,10 @@ export class Queue {
   history() {
     return this.db.prepare("SELECT * FROM history ORDER BY id").all();
   }
+  workingJob() {
+    return this.db.prepare("SELECT * FROM jobs WHERE stage='working'")
+      .get() as unknown as Job | undefined;
+  }
   get(issue: number) {
     return this.db.prepare("SELECT * FROM jobs WHERE issue=?").get(
       issue,
@@ -1400,7 +1404,9 @@ export class Queue {
     changeId: string,
     reason: string,
     from: "blocked" | "reporter" | "closed" = "blocked",
-    expected?: Pick<Job, "attempt" | "hold" | "reason">,
+    expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
+      modeRevision?: number;
+    },
   ) {
     return this.continueJob(issue, changeId, reason, from, expected);
   }
@@ -1434,7 +1440,9 @@ export class Queue {
     changeId: string,
     reason: string,
     from: "blocked" | "reporter" | "closed",
-    expected?: Pick<Job, "attempt" | "hold" | "reason">,
+    expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
+      modeRevision?: number;
+    },
     evidence?: { revision: number } | { question: number; proof?: AnswerProof },
   ) {
     changeId = changeId.trim();
@@ -1449,6 +1457,11 @@ export class Queue {
             !(from === "closed" && this.github.stateWrites.ownedClose(issue)))
       ) return false;
       if ((expected || evidence) && this.mode() === "emergency") return false;
+      if (
+        expected?.modeRevision !== undefined &&
+        (this.mode() !== "running" ||
+          expected.modeRevision !== this.modeRevision())
+      ) return false;
       if (evidence && "revision" in evidence) {
         if (
           j.hold !== "assigned" || this.revision(issue) !== evidence.revision

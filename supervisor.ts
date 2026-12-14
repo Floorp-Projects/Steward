@@ -14,6 +14,7 @@ export type Tick = {
   restored?: { issue: number; attempt: number; changeId: string };
 };
 
+type ObservationContext = { generation?: string; modeRevision: number };
 const quotaHold = {
   hold: "quota",
   reason: "contract quota exhausted",
@@ -34,13 +35,34 @@ export class Supervisor {
 
   recoverPending() {
     this.worker.refreshLifetime();
-    const current = this.q.list().find((j) => j.stage === "working");
+    const current = this.q.workingJob();
     if (current) return this.pending(current);
     if (this.q.mode() === "emergency") return "emergency";
   }
 
-  private evaluate({ quotaAvailable, sample, restored }: Tick) {
-    const current = this.q.list().find((j) => j.stage === "working");
+  observationContext(): ObservationContext {
+    return this.q.readView(() => {
+      const active = this.q.workingJob();
+      return {
+        generation: active && key(active),
+        modeRevision: this.q.modeRevision(),
+      };
+    });
+  }
+  private evaluate(
+    { quotaAvailable, sample, restored }: Tick,
+    context?: ObservationContext,
+  ) {
+    const current = this.q.workingJob();
+    if (context && context.generation !== (current && key(current))) {
+      return this.recoverPending() ?? "stale";
+    }
+    // Mode changes cannot authorize a start or a quota restoration. Still
+    // enforce adverse measurements against the same running generation.
+    if (context && context.modeRevision !== this.q.modeRevision()) {
+      if (!current) return this.recoverPending() ?? "stale";
+      restored = undefined;
+    }
     if (current) {
       // Recovery has priority even when paused, out of quota or missing metrics.
       const initial = this.pending(current);
@@ -99,7 +121,7 @@ export class Supervisor {
         changeId,
         "contract quota restored",
         "blocked",
-        { attempt, ...quotaHold },
+        { attempt, ...quotaHold, modeRevision: context?.modeRevision },
       );
       return resumed ? "resumed" : "ignored";
     }
@@ -108,11 +130,12 @@ export class Supervisor {
   async tickVerified(
     observation: Tick,
     options: Parameters<typeof startVerified>[2] & {
+      context?: ObservationContext;
       onStarted?: (job: Readonly<Job>, queue: Queue) => void;
     },
   ) {
     if (options.signal.aborted) return "aborted";
-    const state = this.evaluate(observation);
+    const state = this.evaluate(observation, options.context);
     if (state !== "ready") return state;
     const started = await startVerified(this.q, this.worker, options);
     if (started.state === "started") {

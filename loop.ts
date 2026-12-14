@@ -86,6 +86,7 @@ export async function monitorVerified(
         report(recovery);
         return;
       }
+      const context = supervisor.observationContext();
       let observation: Tick;
       let unavailable = false;
       try {
@@ -98,6 +99,7 @@ export async function monitorVerified(
       if (signal.aborted) return;
       clearTimeout(timeout);
       const state = await supervisor.tickVerified(observation, {
+        context,
         readOpening: options.readOpening,
         request,
         quotaAvailable,

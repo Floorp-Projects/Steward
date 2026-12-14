@@ -39,7 +39,8 @@ const issueRetryMs = 60_000;
 export async function startVerified(
   q: Queue,
   worker: Worker,
-  { signal, request, quotaAvailable, readOpening }: Input & {
+  { signal, request, quotaAvailable, readOpening, context }: Input & {
+    context?: { modeRevision: number };
     readOpening?: OpeningReader;
     quotaAvailable: () => boolean;
   },
@@ -49,6 +50,9 @@ export async function startVerified(
   if (typeof request !== "function") return { state: "unconfirmed" } as const;
   const candidate = q.claimCandidate();
   if (!candidate) return { state: "idle" } as const;
+  if (context && context.modeRevision !== candidate.modeRevision) {
+    return { state: "stale" } as const;
+  }
   if (worker.inventory().state !== "idle") {
     return { state: "unconfirmed" } as const;
   }

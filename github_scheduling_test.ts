@@ -738,3 +738,29 @@ Deno.test("運転ループの停止は着手前照合の無応答を待たず、
     q.close();
   }
 });
+
+Deno.test("観測終了後から着手候補の取得までに運転が切り替わったら古い利用枠で着手しない", async () => {
+  const q = new Queue(), supervisor = new Supervisor(q, new MockGVisor());
+  try {
+    enqueue(q, 1);
+    let reads = 0;
+    const result = await supervisor.tickVerified({ quotaAvailable: true }, {
+      context: supervisor.observationContext(),
+      signal: new AbortController().signal,
+      quotaAvailable: () => {
+        q.requestMode("paused");
+        q.requestMode("running");
+        return true;
+      },
+      request: () => {
+        reads++;
+        return Promise.resolve(Response.json(item(1)));
+      },
+    });
+    eq(result, "stale");
+    eq(reads, 0);
+    eq(q.get(1)?.attempt, 0);
+  } finally {
+    q.close();
+  }
+});

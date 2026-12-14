@@ -126,3 +126,68 @@ for (const mode of ["throw", "reject", "pending"]) {
     },
   );
 }
+
+for (const change of ["replaced", "resumed", "emergency"]) {
+  Deno.test(
+    "観測中の世代交代と運転変更。旧利用枠で別の作業を止めず、停止処理は優先 " +
+      change,
+    async () => {
+      const q = new Queue(),
+        host = new MockGVisor(),
+        s = new Supervisor(q, host);
+      const stop = new AbortController(), reports: string[] = [];
+      try {
+        q.receive(opened(1));
+        q.receive(opened(2));
+        const first = s.worker.start()!;
+        if (change === "resumed") s.tick({ quotaAvailable: false });
+        await monitorVerified(s, {
+          intervalMs: 1,
+          observationMs: 500,
+          signal: stop.signal,
+          observe: () => {
+            if (change === "replaced") {
+              eq(
+                s.worker.stop(first, "retired", {
+                  stage: "reporter",
+                  reason: "version",
+                }),
+                true,
+              );
+              eq(s.worker.start()?.issue, 2);
+              return Promise.resolve({ quotaAvailable: false });
+            }
+            if (change === "emergency") q.requestMode("emergency");
+            else {
+              q.requestMode("paused");
+              q.requestMode("running");
+            }
+            return Promise.resolve({
+              quotaAvailable: true,
+              restored: {
+                issue: 1,
+                attempt: first.attempt,
+                changeId: "obsolete",
+              },
+            });
+          },
+          request: () => Promise.reject(Error("unexpected")),
+          quotaAvailable: () => true,
+          record: (state) => reports.push(state),
+        }, () => {
+          stop.abort();
+          return Promise.resolve();
+        });
+        if (change === "replaced") {
+          eq(q.get(2)?.stage, "working");
+          eq(host.active?.id, "2/1");
+        }
+        if (change === "resumed") eq(q.get(1)?.hold, "quota");
+        if (change === "emergency") eq(host.active, undefined);
+        eq(reports.join(), change === "emergency" ? "stopped" : "stale");
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
