@@ -301,13 +301,14 @@ export class Outbox {
     ).get(after);
     return row ? Number(row.issue) : null;
   }
-  pristineDiscordOpening(issue: number) {
+  pristineDiscordOpening(issue: number, intakeRevision: number) {
     return !!this.db.prepare(
       `SELECT 1 FROM operations WHERE target='discord' AND issue=?
        AND event='opened' AND withdrawn=0 AND tries=0 AND receipt IS NULL
+       AND EXISTS(SELECT 1 FROM github_intake g WHERE g.issue=operations.issue AND g.revision=? AND g.pending=0)
        AND NOT EXISTS (SELECT 1 FROM operations WHERE target='discord' AND issue=?
        AND (tries<>0 OR receipt IS NOT NULL OR generation<>0))`,
-    ).get(issue, issue);
+    ).get(issue, intakeRevision, issue);
   }
   pending(target?: Target): Operation[] {
     const rows = this.db.prepare(

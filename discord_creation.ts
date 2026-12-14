@@ -10,6 +10,7 @@ import { beforeDeadline } from "./service_deadline.ts";
 // Only an operator-approved binding, never Issue text or a gateway payload.
 export type ThreadPlan = Omit<DiscordTarget, "generation" | "threadId"> & {
   version: string;
+  intakeRevision: number;
 };
 export type Creation = Readonly<ThreadPlan & { key: string; attempt: string }>;
 type Evidence =
@@ -40,10 +41,12 @@ const original = (p: ThreadPlan) =>
 function valid(p: ThreadPlan) {
   const ids = [p.accountId, p.channelId, p.guildId];
   return !!restoredThread(p.issue, p.account, original(p)) &&
-    timestamp(p.version) && ids.every(discordId) && new Set(ids).size === 3;
+    timestamp(p.version) && Number.isSafeInteger(p.intakeRevision) &&
+    p.intakeRevision > 0 && ids.every(discordId) && new Set(ids).size === 3;
 }
 function same(a: ThreadPlan, b: ThreadPlan) {
-  return a.issue === b.issue && a.version === b.version &&
+  return a.issue === b.issue && a.intakeRevision === b.intakeRevision &&
+    a.version === b.version &&
     a.account === b.account && a.channel === b.channel &&
     a.thread === b.thread && a.accountId === b.accountId &&
     a.guildId === b.guildId && a.channelId === b.channelId;
@@ -58,6 +61,7 @@ function envelope(p: ThreadPlan, attempt: string): Creation {
     guildId,
     channelId,
     version,
+    intakeRevision,
   } = p;
   return Object.freeze({
     issue,
@@ -68,6 +72,7 @@ function envelope(p: ThreadPlan, attempt: string): Creation {
     guildId,
     channelId,
     version,
+    intakeRevision,
     key: identity(issue),
     attempt,
   });
@@ -208,7 +213,17 @@ export class ThreadRegistry {
       // A later approved Issue edit may allow a read-only recovery of the
       // earlier attempt. Never retarget or resend the original request.
       const latest = envelope(plan, intent.attempt);
-      if (!same({ ...intent, version: latest.version }, latest)) return "held";
+      if (
+        latest.intakeRevision < intent.intakeRevision ||
+        latest.version < intent.version ||
+        (!same({
+          ...intent,
+          version: latest.version,
+          intakeRevision: latest.intakeRevision,
+        }, latest)) ||
+        (latest.version !== intent.version &&
+          latest.intakeRevision === intent.intakeRevision)
+      ) return "held";
       const current = () => {
         if (
           signal.aborted || q.mode() !== "running" ||
@@ -221,7 +236,7 @@ export class ThreadRegistry {
           q.mode() === "running" && q.modeRevision() === mode &&
           q.revision(issue) === revision &&
           q.github.approvedVersion(issue) === latest.version &&
-          q.outbox.pristineDiscordOpening(issue) &&
+          q.outbox.pristineDiscordOpening(issue, latest.intakeRevision) &&
           q.get(issue)?.stage !== "closed" && this.clear(intent);
       };
       const inspect = async () => {

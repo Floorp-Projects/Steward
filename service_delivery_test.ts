@@ -509,7 +509,7 @@ Deno.test("受入01 新規スレッド作成直後の応答消失と再起動、
   const authority: ThreadAuthority = {
     guarantee: "exclusive-conditional-create",
     timeoutMs: 1000,
-    approved: () => ({ ...target, version: updatedAt }),
+    approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
     inspect: (p) =>
       Promise.resolve(
         visible && saved
@@ -583,7 +583,7 @@ Deno.test("新規スレッドは未確定の間は読み取りだけを許し、
   const authority: ThreadAuthority = {
     guarantee: "exclusive-conditional-create",
     timeoutMs: 1000,
-    approved: () => ({ ...target, version: updatedAt }),
+    approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
     inspect: (p) =>
       Promise.resolve(
         proof === "created"
@@ -627,7 +627,7 @@ Deno.test("新規スレッドの予約は競合する2接続で共有し、旧�
   const authority: ThreadAuthority = {
     guarantee: "exclusive-conditional-create",
     timeoutMs: 2000,
-    approved: () => ({ ...target, version: updatedAt }),
+    approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
     inspect: (p) => Promise.resolve({ ...p, state: "available" }),
     createOnce: (p) => {
       calls++;
@@ -654,6 +654,7 @@ Deno.test("新規スレッドの予約は競合する2接続で共有し、旧�
         { threadId: target.channelId },
         { threadId: "18446744073709551616" },
         { attempt: "previous" },
+        { intakeRevision: 2 },
         { key: "other" },
         { version: "other" },
         { thread: "thread-2" },
@@ -699,7 +700,7 @@ Deno.test("受入01 常駐監視で新規案件を受け付け、作成中断と
   const authority: ThreadAuthority = {
     guarantee: "exclusive-conditional-create",
     timeoutMs: 1500,
-    approved: () => ({ ...target, version: updatedAt }),
+    approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
     inspect: (p) =>
       Promise.resolve(
         created
@@ -780,7 +781,7 @@ Deno.test("新規スレッド作成中に緊急停止したら追加照会せず
   const authority: ThreadAuthority = {
     guarantee: "exclusive-conditional-create",
     timeoutMs: 1000,
-    approved: () => ({ ...target, version: updatedAt }),
+    approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
     inspect: (p) => {
       reads++;
       return Promise.resolve({ ...p, state: "available" });
@@ -839,6 +840,80 @@ Deno.test("新規スレッド作成中に緊急停止したら追加照会せず
       }
     }
   } finally {
+    q.close();
+    db.close();
+  }
+});
+Deno.test("新規スレッドの照合は同秒の編集でも再承認が必要。期限後に届いた作成結果は旧宛先を維持して再取得", async () => {
+  const q = new Queue(),
+    db = new DatabaseSync(":memory:"),
+    store = new DiscordDeliveryStore(db);
+  let reads = 0, writes = 0, revision = 1, channelId = target.channelId;
+  let saved: Creation | undefined;
+  const delay = Promise.withResolvers<void>();
+  const authority: ThreadAuthority = {
+    guarantee: "exclusive-conditional-create",
+    timeoutMs: 100,
+    approved: () => ({
+      ...target,
+      version: updatedAt,
+      intakeRevision: revision,
+      channelId,
+    }),
+    inspect: (p) => {
+      reads++;
+      return Promise.resolve(
+        saved
+          ? { ...saved, state: "created", threadId: target.threadId }
+          : { ...p, state: "available" },
+      );
+    },
+    createOnce: async (p) => {
+      writes++;
+      await delay.promise;
+      saved = p;
+    },
+  };
+  const run = () => store.creations.provision(q, issue, authority, signal);
+  const current = {
+    issue,
+    updatedAt,
+    state: "open" as const,
+    assigned: false,
+    author: "User" as const,
+  };
+  try {
+    eq((await (await signedDelivery())(q)).status, 202);
+    eq(q.github.confirm(issue, 1, "normal", current), "queued");
+    eq(await run(), "uncertain");
+    delay.resolve();
+    await delay.promise;
+    eq(store.creations.target(issue), null);
+    eq(
+      q.github.observe({
+        ...current,
+        action: "edited",
+        delivery: "same-second",
+      }),
+      true,
+    );
+    eq(q.github.get(issue)?.revision, 2);
+    await run();
+    eq(reads, 1);
+    q.github.confirm(issue, 2, "normal", current);
+    eq(q.github.approvedVersion(issue), updatedAt);
+    await run();
+    eq(reads, 1);
+    revision = 2;
+    channelId = "98";
+    eq(await run(), "held");
+    eq(reads, 1);
+    channelId = target.channelId;
+    eq(await run(), "ready");
+    eq(reads, 2);
+    eq(writes, 1);
+  } finally {
+    delay.resolve();
     q.close();
     db.close();
   }
