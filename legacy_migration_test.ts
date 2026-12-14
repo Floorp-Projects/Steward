@@ -178,18 +178,17 @@ Deno.test("既存スレッドの応答消失、再起動、切り戻し後も同
       q.outbox.drain(m);
       q.outbox.drain(m);
       const blocked = q.outbox.pending();
-      eq(blocked.length, 2);
-      eq(blocked[0].id, lost.id);
-      eq(blocked[0].tries, 3);
-      eq(blocked[1].tries, 0);
+      eq(blocked.length, 1);
+      eq(blocked[0].event, "follow-up");
+      eq(blocked[0].tries, 2);
       eq(m.receipts().length, 2);
       eq(m.receipts().filter((r) => r.ref === b).length, 1);
 
-      // Reconcile the original receipt before releasing the blocked stream.
+      // Receipt lookup is safe even while the legacy owner holds the stream.
       const key = "Floorp/discord/" + first.issue + "/" + lost.id;
       eq(m.receipts().find((r) => r.key === key)?.ref, a);
       eq(m.switchOwner(first.issue, "legacy"), true);
-      eq(q.outbox.retry(lost.id), 1);
+      eq(q.outbox.retry(lost.id), 0);
       q.outbox.drain(m);
       q.outbox.drain(m);
       eq(q.outbox.pending().length, 0);

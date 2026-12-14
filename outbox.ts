@@ -7,11 +7,24 @@ export interface Operation {
   event: string;
   payload: string;
   tries: number;
+  uncertain: boolean;
 }
+
+type Lookup =
+  | { kind: "confirmed"; receipt: string }
+  | { kind: "absent" | "unknown" };
 export interface Adapter {
-  // Resolve an existing receipt or atomically apply once under the same key.
+  // Read only. "absent" requires proof that the previous attempt cannot commit.
+  lookup(key: string, op: Operation): Lookup;
+  // Atomically apply once. Throw NotSent only for a definitive rejection.
   apply(key: string, op: Operation): string;
 }
+export class NotSent extends Error {}
+
+function operationKey(op: Operation) {
+  return "Floorp/" + op.target + "/" + op.issue + "/" + op.id;
+}
+
 export class Outbox {
   constructor(private db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS operations(
@@ -26,15 +39,58 @@ export class Outbox {
       ).run(issue, t, event, payload);
     }
   }
-  pending() {
-    return this.db.prepare(
+  pending(): Operation[] {
+    const rows = this.db.prepare(
       "SELECT * FROM operations WHERE receipt IS NULL ORDER BY id",
-    ).all() as unknown as Operation[];
+    ).all();
+    return rows.map((row) => ({
+      ...row,
+      // Old versions incremented tries before sending and could crash before setting error.
+      uncertain: Number(row.tries) > 0 && row.error !== "not sent",
+    } as unknown as Operation));
   }
   retry(id: number) {
     return this.db.prepare(
-      "UPDATE operations SET tries=0,error=NULL WHERE id=? AND receipt IS NULL AND tries>=3",
+      "UPDATE operations SET tries=0,error=NULL WHERE id=? AND receipt IS NULL AND tries>=3 AND error='not sent'",
     ).run(id).changes;
+  }
+  private received(op: Operation, receipt: string) {
+    if (!receipt.trim()) return false;
+    return !!this.db.prepare(
+      "UPDATE operations SET receipt=?,error=NULL WHERE id=? AND receipt IS NULL AND tries=?",
+    ).run(receipt, op.id, op.tries).changes;
+  }
+  private rejected(op: Operation) {
+    this.db.prepare(
+      "UPDATE operations SET error='not sent' WHERE id=? AND receipt IS NULL AND tries=?",
+    ).run(op.id, op.tries);
+  }
+  private deliver(adapter: Adapter, op: Operation) {
+    const key = operationKey(op);
+    if (op.uncertain) {
+      const evidence = adapter.lookup(key, op);
+      if (evidence.kind === "confirmed") {
+        return this.received(op, evidence.receipt);
+      }
+      if (evidence.kind === "absent") this.rejected(op);
+      // Even confirmed absence only enables a subsequent delivery pass.
+      return false;
+    }
+    // Persist uncertainty before crossing the boundary. Only one connection can claim this try.
+    const claimed = this.db.prepare(
+      `UPDATE operations SET tries=tries+1,error='delivery uncertain'
+       WHERE id=? AND tries=? AND tries<3 AND receipt IS NULL
+       AND (tries=0 OR error='not sent')
+       AND (SELECT mode FROM settings)!='emergency'`,
+    ).run(op.id, op.tries).changes;
+    if (!claimed) return false;
+    const attempt = { ...op, tries: op.tries + 1, uncertain: true };
+    try {
+      return this.received(attempt, adapter.apply(key, attempt));
+    } catch (error) {
+      if (error instanceof NotSent) this.rejected(attempt);
+      return false;
+    }
   }
   drain(adapter: Adapter) {
     const blocked = new Set<string>();
@@ -42,25 +98,14 @@ export class Outbox {
       const stream = op.target + "/" + op.issue;
       if (blocked.has(stream)) continue;
       if (
-        !this.db.prepare(
-          `UPDATE operations SET tries=tries+1 WHERE id=? AND receipt IS NULL AND tries<3
- AND (SELECT mode FROM settings)!='emergency'`,
-        ).run(op.id).changes
-      ) {
-        blocked.add(stream);
-        continue;
-      }
+        this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
+      ) break;
       try {
-        const receipt = adapter.apply("Floorp/" + stream + "/" + op.id, op);
-        if (!receipt.trim()) throw Error();
-        this.db.prepare("UPDATE operations SET receipt=?,error=NULL WHERE id=?")
-          .run(receipt, op.id);
+        if (this.deliver(adapter, op)) continue;
       } catch {
-        blocked.add(stream);
-        this.db.prepare(
-          "UPDATE operations SET error='delivery uncertain' WHERE id=? AND receipt IS NULL",
-        ).run(op.id);
+        // Lookup unavailable or receipt not saved. Never infer a failed send.
       }
+      blocked.add(stream);
     }
   }
 }
@@ -69,11 +114,13 @@ export class Outbox {
 export class MockServices implements Adapter {
   private db: DatabaseSync;
   loseReply?: Target;
+  loseReceipt?: Target;
   constructor(path = ":memory:") {
     this.db = new DatabaseSync(path);
     this.db.exec(
       `CREATE TABLE IF NOT EXISTS objects(ref TEXT PRIMARY KEY, snapshot TEXT);
  CREATE TABLE IF NOT EXISTS legacy(issue INTEGER PRIMARY KEY,thread TEXT UNIQUE,report TEXT,request TEXT,owner TEXT);
+ CREATE TABLE IF NOT EXISTS effects(id INTEGER PRIMARY KEY, key TEXT UNIQUE,ref TEXT,event TEXT,body TEXT);
  CREATE TABLE IF NOT EXISTS receipts(key TEXT PRIMARY KEY,ref TEXT,event TEXT,body TEXT);`,
     );
   }
@@ -102,11 +149,13 @@ export class MockServices implements Adapter {
   close() {
     this.db.close();
   }
-  apply(key: string, op: Operation) {
+  effects() {
+    return this.db.prepare("SELECT * FROM effects ORDER BY id").all();
+  }
+  private describe(op: Operation) {
     const legacy = op.target === "discord"
       ? this.db.prepare("SELECT * FROM legacy WHERE issue=?").get(op.issue)
       : null;
-    if (legacy && legacy.owner !== "steward") throw Error("Legacy owner");
     const ref = legacy
       ? "discord/thread/" + legacy.thread
       : op.target === "confluence" && op.event === "knowledge"
@@ -116,41 +165,90 @@ export class MockServices implements Adapter {
       op.target === "github" &&
       !["qa", "reporter", "closed", "reopened"].includes(op.event)
     ) throw Error("Unsupported operation");
+    const body = op.target === "github"
+      ? JSON.stringify({
+        bot: "Steward",
+        action: ({
+          qa: "upsert-pr",
+          reporter: "question",
+          closed: "close",
+          reopened: "reopen",
+        } as Record<string, string>)[op.event],
+        links: ["jira/" + op.issue, "confluence/" + op.issue],
+        event: op.event,
+        issue: op.issue,
+        branch: "steward/" + op.issue,
+        sha: JSON.parse(op.payload).job.sha,
+      })
+      : op.payload;
+    return { ref, body, owned: !legacy || legacy.owner === "steward" };
+  }
+  lookup(key: string, op: Operation): Lookup {
+    const { ref, body } = this.describe(op);
+    const row = this.db.prepare(
+      "SELECT 1 FROM receipts WHERE key=? AND ref=? AND event=? AND body=?",
+    ).get(key, ref, op.event, body);
+    return row && key === operationKey(op)
+      ? { kind: "confirmed", receipt: ref }
+      : { kind: "unknown" };
+  }
+  // Simulate an independent observation of the exact external message.
+  // A missing receipt or matching thread alone is never sufficient evidence.
+  confirm(op: Operation, effectId: number) {
+    const { ref, body } = this.describe(op);
+    return !!this.db.prepare(
+      `INSERT OR IGNORE INTO receipts(key,ref,event,body)
+       SELECT key,ref,event,body FROM effects
+       WHERE id=? AND key=? AND ref=? AND event=? AND body=?`,
+    ).run(effectId, operationKey(op), ref, op.event, body).changes;
+  }
+  apply(key: string, op: Operation) {
+    if (key !== operationKey(op)) throw Error("Operation key mismatch");
     this.db.exec("BEGIN IMMEDIATE");
+    let ref: string;
+    const missing = this.loseReceipt === op.target;
     try {
-      const body = op.target === "github"
-        ? JSON.stringify({
-          bot: "Steward",
-          action: ({
-            qa: "upsert-pr",
-            reporter: "question",
-            closed: "close",
-            reopened: "reopen",
-          } as Record<string, string>)[op.event],
-          links: ["jira/" + op.issue, "confluence/" + op.issue],
-          event: op.event,
-          issue: op.issue,
-          branch: "steward/" + op.issue,
-          sha: JSON.parse(op.payload).job.sha,
-        })
-        : op.payload;
+      const message = this.describe(op);
+      ref = message.ref;
+      if (this.lookup(key, op).kind === "confirmed") {
+        this.db.exec("COMMIT");
+        return ref;
+      }
       if (
-        this.db.prepare("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)").run(
+        this.db.prepare(
+          "SELECT 1 FROM effects WHERE key=? UNION ALL SELECT 1 FROM receipts WHERE key=?",
+        ).get(key, key)
+      ) {
+        throw Error("Unresolved prior delivery");
+      }
+      if (!message.owned) throw new NotSent("Legacy owner");
+      this.db.prepare("INSERT INTO effects(key,ref,event,body) VALUES(?,?,?,?)")
+        .run(
           key,
           ref,
           op.event,
-          body,
-        ).changes
-      ) {
-        this.db.prepare("INSERT OR REPLACE INTO objects VALUES(?,?)").run(
+          message.body,
+        );
+      this.db.prepare("INSERT OR REPLACE INTO objects VALUES(?,?)").run(
+        ref,
+        message.body,
+      );
+      if (!missing) {
+        this.db.prepare("INSERT INTO receipts VALUES(?,?,?,?)").run(
+          key,
           ref,
-          body,
+          op.event,
+          message.body,
         );
       }
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
+    }
+    if (missing) {
+      this.loseReceipt = undefined;
+      throw Error("lost receipt");
     }
     if (this.loseReply === op.target) {
       this.loseReply = undefined;

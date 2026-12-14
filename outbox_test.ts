@@ -1,0 +1,146 @@
+import { DatabaseSync } from "node:sqlite";
+import { type Adapter, MockServices, type Operation } from "./outbox.ts";
+import { Queue } from "./queue.ts";
+
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+}
+
+Deno.test("外部成功・受領記録なしは再起動と切り戻し後も照合だけ。別案件は進行", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const local = dir + "/queue.sqlite", remote = dir + "/mock.sqlite";
+  let q = new Queue(local), m = new MockServices(remote);
+  try {
+    eq(m.importThread(11, "A", "report", "request"), true);
+    eq(m.switchOwner(11, "legacy"), true);
+    q.outbox.reserve(11, "first", ["discord"], "{}");
+    q.outbox.reserve(11, "second", ["discord"], "{}");
+    m.loseReceipt = "discord";
+    q.outbox.drain(m);
+    eq(m.receipts().length, 0);
+    eq(m.effects().length, 1);
+    const [lost] = q.outbox.pending();
+    eq(lost.tries, 1);
+    eq(lost.uncertain, true);
+    q.close();
+    m.close();
+    q = new Queue(local);
+    m = new MockServices(remote);
+    const calls: number[] = [];
+    const adapter: Adapter = {
+      lookup: (key, op) => m.lookup(key, op),
+      apply(key, op) {
+        calls.push(op.id);
+        return m.apply(key, op);
+      },
+    };
+    q.outbox.reserve(22, "other", ["discord"], "{}");
+    for (let i = 0; i < 4; i++) q.outbox.drain(adapter);
+    eq(calls.length, 1);
+    eq(q.outbox.pending().length, 2);
+    eq(q.outbox.pending()[0].tries, 1);
+    eq(q.outbox.pending()[1].tries, 0);
+    eq(q.outbox.retry(lost.id), 0);
+    eq(m.switchOwner(11, "steward"), true);
+    const effect = m.effects()[0];
+    eq(m.confirm(lost, Number(m.effects()[1].id)), false);
+    eq(m.confirm({ ...lost, payload: "other" }, Number(effect.id)), false);
+    eq(m.confirm(lost, Number(effect.id)), true);
+    q.outbox.drain(adapter);
+    eq(q.outbox.pending().length, 1);
+    eq(q.outbox.pending()[0].event, "second");
+    eq(m.effects().length, 2);
+    eq(m.switchOwner(11, "legacy"), true);
+    q.outbox.drain(adapter);
+    eq(m.switchOwner(11, "steward"), true);
+    q.outbox.drain(adapter);
+    eq(q.outbox.pending().length, 0);
+    eq(calls.includes(lost.id), false);
+    eq(
+      m.effects().filter((x) => x.ref === "discord/thread/A").map((x) =>
+        x.event
+      ).join(),
+      "first,second",
+    );
+    eq(m.receipts().length, 3);
+  } finally {
+    q.close();
+    m.close();
+    Deno.removeSync(local);
+    Deno.removeSync(remote);
+    Deno.removeSync(dir);
+  }
+});
+
+Deno.test("送信中断の旧記録は上限でも照合。未送信を確認するまで再送不可", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path);
+  try {
+    q.outbox.reserve(1, "opened", ["discord"], "{}");
+    const db = new DatabaseSync(path);
+    db.exec("UPDATE operations SET tries=3, error=NULL");
+    db.close();
+    let calls = 0;
+    const adapter: Adapter = {
+      lookup() {
+        throw Error("offline");
+      },
+      apply() {
+        calls++;
+        return "sent";
+      },
+    };
+    q.outbox.drain(adapter);
+    const op = q.outbox.pending()[0];
+    eq(op.uncertain, true);
+    eq(q.outbox.retry(op.id), 0);
+    adapter.lookup = () => ({ kind: "unknown" });
+    q.outbox.drain(adapter);
+    eq(calls, 0);
+    adapter.lookup = () => ({ kind: "absent" });
+    q.outbox.drain(adapter);
+    eq(q.outbox.retry(op.id), 1);
+    q.outbox.drain(adapter);
+    eq(calls, 1);
+    eq(q.outbox.pending().length, 0);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("別接続から送信途中の操作を再送しない。緊急停止中は照合も開始しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const a = new Queue(path), b = new Queue(path);
+  try {
+    let sends = 0, reads = 0;
+    const adapter: Adapter = {
+      lookup() {
+        reads++;
+        return { kind: "unknown" };
+      },
+      apply(_key: string, op: Operation) {
+        sends++;
+        eq(b.outbox.pending()[0].uncertain, true);
+        if (sends === 1) b.outbox.drain(adapter);
+        return "receipt/" + op.id;
+      },
+    };
+    a.outbox.reserve(1, "opened", ["discord"], "{}");
+    a.setMode("emergency");
+    b.outbox.drain(adapter);
+    eq(sends, 0);
+    a.setMode("running");
+    a.outbox.drain(adapter);
+    eq(sends, 1);
+    eq(reads, 1);
+    eq(a.outbox.pending().length, 0);
+  } finally {
+    a.close();
+    b.close();
+    Deno.removeSync(path);
+  }
+});
