@@ -672,13 +672,56 @@ export class Queue {
       return true;
     });
   }
+  // A required workflow can be rerun without a new QA execution.
+  advanceCheck(
+    issue: number,
+    run: string,
+    sha: string,
+    name: string,
+    prior: { runId: number; attempt: number },
+    next: { runId: number; attempt: number },
+  ) {
+    return this.tx(() => {
+      const job = this.get(issue);
+      if (
+        !job || job.expected !== run || job.sha !== sha ||
+        !["qa", "review"].includes(job.stage)
+      ) return false;
+      const plan = this.plan(issue, run);
+      const current = plan?.checkRuns?.[name];
+      if (
+        !current || !plan.required.includes(name) ||
+        current.runId !== prior.runId || current.attempt !== prior.attempt ||
+        ![next.runId, next.attempt].every((n) =>
+          Number.isSafeInteger(n) && n > 0
+        ) ||
+        next.runId < current.runId ||
+        (next.runId === current.runId && next.attempt <= current.attempt)
+      ) return false;
+      const check = { runId: next.runId, attempt: next.attempt };
+      plan.checkRuns[name] = check;
+      this.db.prepare("UPDATE plans SET plan=? WHERE issue=? AND run=?")
+        .run(JSON.stringify(plan), issue, run);
+      this.db.prepare("UPDATE jobs SET stage='qa',reason=NULL WHERE issue=?")
+        .run(issue);
+      this.log(
+        issue,
+        "check-rerun",
+        JSON.stringify({ sha, run, name, prior: current, next: check }),
+      );
+      return true;
+    });
+  }
   // A snapshot assembled by the control plane, never by issue text or PR code.
-  result(issue: number, r: Result) {
+  result(issue: number, r: Result, expectedPlan?: object) {
     return this.tx(() => {
       const job = this.get(issue);
       if (
         !job || job.stage !== "qa" || job.sha !== r.sha ||
-        job.expected !== r.run || !r.run.trim()
+        job.expected !== r.run || !r.run.trim() ||
+        (expectedPlan !== undefined &&
+          JSON.stringify(this.plan(issue, r.run)) !==
+            JSON.stringify(expectedPlan))
       ) {
         return "ignored";
       }

@@ -3,6 +3,7 @@ import {
   assessArchives,
   type Plan,
   type Report,
+  rescheduleCheck,
   schedule,
 } from "./actions.ts";
 import { opened } from "./demo.ts";
@@ -164,13 +165,14 @@ const shared = {
 };
 const archives = new Map([[archive.id, archive]]);
 
+const checkRuns = {
+  build: { runId: 101, attempt: 2 },
+  test: { runId: 102, attempt: 1 },
+};
+const build = { ...report.checks[0], ...checkRuns.build };
+const test = { ...report.checks[1], ...checkRuns.test };
+
 Deno.test("同じ SHA の必須 CI 再実行を QA とは別の実行・試行で照合", async () => {
-  const checkRuns = {
-    build: { runId: 101, attempt: 2 },
-    test: { runId: 102, attempt: 1 },
-  };
-  const build = { ...report.checks[0], ...checkRuns.build };
-  const test = { ...report.checks[1], ...checkRuns.test };
   const old = { ...build, attempt: 1 };
   check("qa", { checks: [build, test] });
   check("qa", { checks: [...report.checks, old] });
@@ -188,6 +190,80 @@ Deno.test("同じ SHA の必須 CI 再実行を QA とは別の実行・試行�
     eq(schedule(q, 1, { ...plan, checkRuns }), true);
     const checks = [{ ...old, status: "failed" as const }, build, test];
     eq(await assessArchives(q, 1, { ...shared, checks }, archives), "review");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("必須 CI 再実行でレビュー待ちを取り消し、更新後の結果だけを採用", () => {
+  const q = start();
+  const next = { runId: 101, attempt: 3 };
+  const update = (run: typeof next) =>
+    rescheduleCheck(q, 1, identity, "build", run);
+  try {
+    eq(schedule(q, 1, { ...plan, checkRuns }), true);
+    const passed = { ...report, checks: [build, test] };
+    eq(assess(q, 1, passed), "review");
+    for (
+      const change of [
+        checkRuns.build,
+        { runId: 100, attempt: 9 },
+        { runId: 101, attempt: 1 },
+        { runId: 101, attempt: 2.5 },
+        { runId: 103, attempt: 0 },
+      ]
+    ) eq(update(change), false);
+    eq(rescheduleCheck(q, 1, identity, "other", next), false);
+    eq(
+      rescheduleCheck(
+        q,
+        1,
+        { ...identity, sha: "b".repeat(40) },
+        "build",
+        next,
+      ),
+      false,
+    );
+    eq(q.get(1)?.stage, "review");
+    eq(update(next), true);
+    eq(update(next), false);
+    eq(q.get(1)?.stage, "qa");
+    eq(q.finish(1, plan.sha), false);
+    eq(assess(q, 1, passed), "qa");
+    eq(
+      assess(q, 1, { ...report, checks: [{ ...build, ...next }, test] }),
+      "review",
+    );
+    const fresh = { runId: 103, attempt: 1 };
+    eq(update(fresh), true);
+    eq(
+      assess(q, 1, {
+        ...report,
+        checks: [{ ...build, ...fresh, status: "failed" }, test],
+      }),
+      "queued",
+    );
+    eq(q.history().filter((h) => h.event === "check-rerun").length, 2);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("判定と書き込みの間に必須 CI が更新されたら旧計画の結果を破棄", () => {
+  const q = start();
+  try {
+    eq(schedule(q, 1, { ...plan, checkRuns }), true);
+    const commit = q.result.bind(q);
+    q.result = (...args) => {
+      eq(
+        rescheduleCheck(q, 1, identity, "build", { runId: 101, attempt: 3 }),
+        true,
+      );
+      return commit(...args);
+    };
+    eq(assess(q, 1, { ...report, checks: [build, test] }), "ignored");
+    eq(q.get(1)?.stage, "qa");
+    eq(q.history().some((h) => h.event === "result"), false);
   } finally {
     q.close();
   }

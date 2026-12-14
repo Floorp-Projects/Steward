@@ -70,6 +70,27 @@ export function schedule(q: Queue, issue: number, p: Plan) {
   return q.expect(issue, p.sha, token(p), p);
 }
 
+// Called on trusted CI scheduling events only; a result cannot move its own pin.
+export function rescheduleCheck(
+  q: Queue,
+  issue: number,
+  run: Identity,
+  name: string,
+  next: Run,
+) {
+  const p = q.plan(issue, token(run)) as Plan | undefined;
+  const prior = p?.checkRuns?.[name];
+  if (
+    !p || !same(p, run) || !name.trim() || !p.required.includes(name) ||
+    !prior ||
+    !positive(prior.runId) || !positive(prior.attempt) ||
+    !positive(next.runId) || !positive(next.attempt) ||
+    next.runId < prior.runId ||
+    (next.runId === prior.runId && next.attempt <= prior.attempt)
+  ) return false;
+  return q.advanceCheck(issue, token(run), run.sha, name, prior, next);
+}
+
 // Bytes and metadata supplied independently by the trusted archive collector.
 export type Archive = Identity & {
   repo: string;
@@ -191,5 +212,5 @@ export function assess(q: Queue, issue: number, r: Report) {
       ? "missing evidence"
       : "CI, QA or independent review incomplete",
     evidence: { plan: p, artifacts: valid, checks },
-  });
+  }, p);
 }
