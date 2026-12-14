@@ -9,6 +9,7 @@ import {
   type DashboardTracking,
   parse,
   type Principal,
+  resourceValues,
   type Sample,
   snapshot,
 } from "./controls.ts";
@@ -145,6 +146,22 @@ export function dashboardApi(
     throw Error("Invalid tracking origin");
   }
   const scope = destination && trackingScope(destination);
+  // Optional telemetry cannot decide whether a committed command is visible.
+  // Only consume an immediately available snapshot here.
+  function currentSample(): Sample | null | undefined {
+    try {
+      const value = sample?.();
+      if (value === undefined) return;
+      if (!value?.usage || !value.limits) return null;
+      return {
+        generation: value.generation,
+        usage: resourceValues(value.usage),
+        limits: resourceValues(value.limits),
+      };
+    } catch {
+      return null;
+    }
+  }
   return async (req: Request) => {
     const fail = (status: number) => new Response(null, { status, headers });
     const url = new URL(req.url);
@@ -308,11 +325,12 @@ export function dashboardApi(
       const result = !command && id
         ? { commandResult: queue.commandResult(user.id, id) }
         : {};
+      const measurement = currentSample();
       return Response.json({
         ...snapshot(
           queue,
           user,
-          sample?.(),
+          measurement ?? undefined,
           {
             historyBefore,
             auditBefore,
@@ -325,6 +343,7 @@ export function dashboardApi(
           references,
         ),
         demo,
+        measurementFailed: measurement === null,
         quota: contract ? queue.contracts.report(contract) : undefined,
         ...result,
       }, {

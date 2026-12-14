@@ -56,6 +56,8 @@ def exercise(browser, base, width):
             expect(page.get_by_role("region", name="#7 互換性の判断")).to_be_visible()
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
         expect(page.get_by_text("閲覧できる調査記録の掲載状況")).to_be_visible()
+        measurement = page.get_by_text("使用量を取得できません。次の更新時に再確認します。", exact=True)
+        expect(measurement).to_be_visible()
         knowledge = page.get_by_role("group", name="閲覧できる機能別知識の掲載状況")
         for label in ("承認待ち", "既掲載分の再確認"):
             row = knowledge.locator("dl > div").filter(has_text=label)
@@ -148,8 +150,13 @@ def exercise(browser, base, width):
         pause.click()
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
         expect(page.locator(".qa-wait")).to_have_count(0)
+        expect(measurement).to_have_count(0)
+        expect(page.get_by_role("heading", name=re.compile("作業環境の使用量"))).to_have_count(0)
+        expect(page.locator(".resources")).to_have_count(0)
         refresh.click()
         expect(page.get_by_role("alert")).to_contain_text("未確認 1 件")
+
+        expect(measurement).to_be_visible()
 
         def drop_after_commit(route):
             assert route.fetch().status == 200

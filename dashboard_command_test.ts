@@ -76,11 +76,17 @@ Deno.test("操作確定後の応答消失は直近5件から消えた後も再�
         queue: q,
         worker: new Worker(q, new MockGVisor()),
         identify: () => admin,
-        sample: () => {
-          throw Error("Interrupted after commit");
-        },
       });
-      check((await api(request(id, "/pause", 0))).status === 503);
+      // Simulate loss of the mandatory response snapshot after committing.
+      const readView = q.readView;
+      q.readView = () => {
+        throw Error("Interrupted after commit");
+      };
+      try {
+        check((await api(request(id, "/pause", 0))).status === 503);
+      } finally {
+        q.readView = readView;
+      }
       check(q.mode() === "paused" && q.modeRevision() === 1);
       const before = endpoint(q);
       for (let i = 0; i < 7; i++) {
@@ -723,3 +729,35 @@ Deno.test("人間のCloseに対する提案は権限・版・再起動を越え�
       q.close();
     }
   }));
+Deno.test("資源計測が停止中も画面の読込と緊急停止の受領確認を継続する", async () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const worker = new Worker(q, new MockGVisor());
+    check(worker.start()?.issue === 1);
+    const api = dashboardApi({
+      origin,
+      queue: q,
+      worker,
+      identify: () => admin,
+      sample: () => {
+        throw Error("private fixture");
+      },
+    });
+    const before = await api(request());
+    check(before.status === 200);
+    const data = await before.json();
+    check(
+      data.measurementFailed === true && data.resources === null &&
+        data.jobs[0].stage === "working" &&
+        !JSON.stringify(data).includes("private fixture"),
+    );
+    const id = crypto.randomUUID();
+    const stopped = await api(request(id, "/emergency", 0));
+    check(stopped.status === 200 && q.mode() === "emergency");
+    check((await result(api, id)).allowed);
+    check(q.audits().filter((a) => a.action === "emergency").length === 1);
+  } finally {
+    q.close();
+  }
+});

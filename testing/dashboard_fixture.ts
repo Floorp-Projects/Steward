@@ -171,6 +171,9 @@ queue.observations.stop(discord, now - 100000);
 const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
 queue.observations.finish(incoming, "unconfirmed", now - 1000);
 const handle = dashboardServer({
+  sample: () => {
+    throw Error("synthetic measurement unavailable");
+  },
   knowledge,
   contractScope,
   origin,

@@ -85,6 +85,9 @@ export function parse(text: string): Command | null {
   }
 }
 export type Sample = { generation: string; usage: Limits; limits: Limits };
+export function resourceValues({ cpu, memoryMiB, diskMiB, seconds }: Limits) {
+  return { cpu, memoryMiB, diskMiB, seconds };
+}
 function measure(
   active: { issue: number; attempt: number } | undefined,
   sample?: Sample,
@@ -93,13 +96,8 @@ function measure(
     !active || !sample ||
     sample.generation !== active.issue + "/" + active.attempt
   ) return null;
-  const select = ({ cpu, memoryMiB, diskMiB, seconds }: Limits) => ({
-    cpu,
-    memoryMiB,
-    diskMiB,
-    seconds,
-  });
-  const usage = select(sample.usage), limits = select(sample.limits);
+  const usage = resourceValues(sample.usage),
+    limits = resourceValues(sample.limits);
   if (
     !Object.values(usage).every((n) => Number.isFinite(n) && n >= 0) ||
     !Object.values(limits).every((n) => Number.isFinite(n) && n > 0)

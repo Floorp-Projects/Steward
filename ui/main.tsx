@@ -150,6 +150,7 @@ type State = summary.Summary & {
   modeRevision: number;
   limit: number;
   grants: string[];
+  measurementFailed?: boolean;
   jobs: (DecisionJob & {
     stage: string;
     qaWait?: QAWait;
@@ -248,9 +249,9 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
   );
 }
 function SessionSummary(
-  { job, stale }: { job: State["jobs"][number]; stale: boolean },
+  { job }: { job: State["jobs"][number] },
 ) {
-  const wait = !stale && job.stage === "qa" && job.qaWait &&
+  const wait = job.stage === "qa" && job.qaWait &&
       Object.hasOwn(qaWaitLabels, job.qaWait)
     ? qaWaitLabels[job.qaWait]
     : null;
@@ -532,7 +533,7 @@ function App() {
                           )}
                         </td>
                         <td data-label="セッション・待機理由">
-                          <SessionSummary job={j} stale={!!error} />
+                          <SessionSummary job={j} />
                           {!error && grants.includes("decision") &&
                             j.proposed !== undefined && (
                             <Suspense fallback="提案を読み込み中…">
@@ -611,11 +612,18 @@ function App() {
               <h2>
                 作業環境の使用量と上限{" "}
                 <small>
-                  {data.demo ? "模擬値" : "計測値"}
+                  {data.resources &&
+                    (data.demo ? "模擬値" : "計測値")}
                   {data.resources && "・#" + data.resources.issue}
                 </small>
               </h2>
-              {data.resources
+              {data.measurementFailed
+                ? (
+                  <p role="status">
+                    使用量を取得できません。次の更新時に再確認します。
+                  </p>
+                )
+                : data.resources
                 ? (
                   <dl className="resources">
                     {summary.resourceRows(data.resources).map((
