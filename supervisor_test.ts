@@ -1,0 +1,217 @@
+import { opened } from "./demo.ts";
+import { Queue } from "./queue.ts";
+import { Supervisor } from "./supervisor.ts";
+import { defaults, MockGVisor } from "./worker.ts";
+
+const ready = { quotaAvailable: true };
+const unavailable = { quotaAvailable: false };
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+}
+
+Deno.test("契約枠なし・一時停止中は未着手。稼働中の世代が不明なら枠を維持", () => {
+  const q = new Queue(), host = new MockGVisor();
+  const s = new Supervisor(q, host);
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    eq(s.tick(unavailable), "quota");
+    q.setMode("paused");
+    eq(s.tick(ready), "paused");
+    eq(q.get(1)?.attempt, 0);
+    eq(host.active, undefined);
+    q.setMode("running");
+    eq(s.tick(ready), "started");
+    eq(s.tick(ready), "working");
+    eq(new Supervisor(q, new MockGVisor()).tick(ready), "unconfirmed");
+    eq(q.get(1)?.stage, "working");
+    eq(q.get(2)?.attempt, 0);
+    eq(host.active?.id, "1/1");
+  } finally {
+    q.close();
+  }
+});
+
+for (const emergency of [false, true]) {
+  Deno.test(
+    "再起動時の終了確認を新規着手より優先 emergency=" + emergency,
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let q = new Queue(path);
+      const host = new MockGVisor();
+      try {
+        q.receive(opened(1));
+        q.receive(opened(2));
+        const job = new Supervisor(q, host).worker.start()!;
+        if (emergency) {
+          q.setMode("emergency");
+        } else {
+          q.prepareStop(job, "saved", { stage: "reporter", reason: "version" });
+        }
+        q.close();
+        q = new Queue(path);
+        const s = new Supervisor(q, host);
+        host.confirm = false;
+        eq(s.tick(unavailable), "stopping");
+        eq(q.get(1)?.stage, "working");
+        eq(host.active?.id, "1/1");
+        host.confirm = true;
+        eq(s.tick(ready), "stopped");
+        eq(host.active, undefined);
+        eq(q.get(2)?.attempt, 0);
+        eq(q.get(1)?.stage, emergency ? "blocked" : "reporter");
+        eq(q.get(1)?.hold, emergency ? "interrupted" : null);
+        eq(s.tick(ready), emergency ? "emergency" : "started");
+      } finally {
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+
+Deno.test("模擬資源超過で保留。終了待ちと再開後の古い計測で別世代を止めない", () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  try {
+    q.receive(opened(1));
+    eq(s.tick(ready), "started");
+    const sample = { generation: "1/1", usage: defaults };
+    eq(s.tick({ ...ready, sample }), "working");
+    const over = {
+      ...sample,
+      usage: { ...defaults, seconds: defaults.seconds + 1 },
+    };
+    host.confirm = false;
+    eq(s.tick({ ...ready, sample: over }), "stopping");
+    eq(q.get(1)?.stage, "working");
+    host.confirm = true;
+    eq(s.tick(ready), "stopped");
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.reason, "resource limit exceeded");
+    eq(q.resume(1, "changed", "reduced workload"), true);
+    eq(s.tick(ready), "started");
+    eq(s.tick({ ...ready, sample: over }), "working");
+    eq(host.active?.id, "1/2");
+    eq(
+      s.tick({
+        ...ready,
+        sample: { ...sample, generation: "1/2", network: true },
+      }),
+      "stopped",
+    );
+    eq(host.active, undefined);
+    eq(q.get(1)?.reason, "network not permitted");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("契約枠復活を試行と変更 ID に結び、再起動後の再送も無視", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const host = new MockGVisor();
+  let s = new Supervisor(q, host);
+  const exhaust = () =>
+    s.worker.runSession(
+      q.get(1)!,
+      "triage",
+      {
+        resume: () => false,
+        create: () => {
+          throw Error("unexpected session");
+        },
+      },
+      { report: "", criteria: "", diff: "", evidence: "" },
+      false,
+    );
+  const restored = { issue: 1, attempt: 1, changeId: "window-1" };
+  try {
+    q.receive(opened(1));
+    eq(s.tick(ready), "started");
+    eq(exhaust(), null);
+    eq(s.tick({ ...unavailable, restored }), "quota");
+    eq(
+      s.tick({ ...ready, restored: { ...restored, changeId: " " } }),
+      "ignored",
+    );
+    eq(s.tick({ ...ready, restored }), "resumed");
+    eq(q.get(1)?.stage, "queued");
+    eq(s.tick({ ...ready, restored }), "ignored");
+    eq(s.tick(ready), "started");
+    eq(exhaust(), null);
+    q.close();
+    q = new Queue(path);
+    s = new Supervisor(q, host);
+    eq(
+      s.tick({ ...ready, restored: { ...restored, changeId: "window-2" } }),
+      "ignored",
+    );
+    eq(s.tick({ ...ready, restored: { ...restored, attempt: 2 } }), "ignored");
+    eq(q.get(1)?.hold, "quota");
+    eq(
+      s.tick({
+        ...ready,
+        restored: { issue: 1, attempt: 2, changeId: "window-2" },
+      }),
+      "resumed",
+    );
+    eq(q.history().filter((h) => h.event === "resumed").length, 2);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("契約枠復活で失敗・仕様・手動・担当済み・機密・中断を解除しない", () => {
+  const q = new Queue(":memory:", 1), s = new Supervisor(q, new MockGVisor());
+  try {
+    for (
+      const next of [
+        { stage: "failed", reason: "timeout" },
+        { stage: "blocked", hold: "spec", reason: "spec" },
+        { stage: "blocked", reason: "manual" },
+        { stage: "blocked", hold: "interrupted", reason: "emergency" },
+      ] as const
+    ) {
+      q.receive(opened(q.list().length + 1));
+      eq(s.worker.stop(s.worker.start()!, "saved", next), true);
+    }
+    q.receive(opened(5), false, undefined, "assigned");
+    q.receive(opened(6), false, undefined, "security");
+    const before = q.list();
+    for (const { issue, attempt } of before) {
+      const restored = { issue, attempt, changeId: "window" };
+      eq(s.tick({ ...ready, restored }), "ignored");
+    }
+    eq(JSON.stringify(q.list()), JSON.stringify(before));
+    eq(s.tick(ready), "idle");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("別案件の稼働中に契約枠が復活しても二重着手せず手動順位を守る", () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  try {
+    for (const issue of [1, 2, 3]) q.receive(opened(issue));
+    s.worker.stop(s.worker.start()!, "saved", {
+      stage: "blocked",
+      hold: "quota",
+      reason: "contract quota exhausted",
+    });
+    const other = s.worker.start()!;
+    const restored = { issue: 1, attempt: 1, changeId: "window" };
+    eq(s.tick({ ...ready, restored }), "resumed");
+    eq(q.get(1)?.stage, "queued");
+    eq(host.active?.id, "2/1");
+    eq(q.rank(3, 0, "urgent", "human"), true);
+    s.worker.stop(other, "saved", { stage: "reporter", reason: "version" });
+    eq(s.tick(ready), "started");
+    eq(host.active?.id, "3/1");
+    eq(q.get(1)?.attempt, 1);
+  } finally {
+    q.close();
+  }
+});

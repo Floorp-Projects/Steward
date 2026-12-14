@@ -1,0 +1,69 @@
+import type { Queue } from "./queue.ts";
+import { key, type Limits, type MockGVisor, Worker } from "./worker.ts";
+
+export type Tick = {
+  quotaAvailable: boolean;
+  sample?: { generation: string; usage: Limits; network?: boolean };
+  restored?: { issue: number; attempt: number; changeId: string };
+};
+
+// A single local observation. Reuse this worker for ACP and control commands.
+export class Supervisor {
+  readonly worker: Worker;
+  constructor(private q: Queue, private host: MockGVisor) {
+    this.worker = new Worker(q, host);
+  }
+
+  tick({ quotaAvailable, sample, restored }: Tick) {
+    const current = this.q.list().find((j) => j.stage === "working");
+    const mode = this.q.mode();
+    if (current) {
+      // Recovery has priority even when paused, out of quota or missing metrics.
+      if (mode === "emergency" || this.q.stopPlan(current)) {
+        return this.worker.recover() ? "stopped" : "stopping";
+      }
+      const generation = key(current);
+      if (this.host.active?.id !== generation) return "unconfirmed";
+      if (
+        sample?.generation === generation &&
+        !this.host.permits(sample.usage, sample.network)
+      ) {
+        const stopped = this.worker.stop(
+          current,
+          current.checkpoint ?? generation,
+          {
+            stage: "blocked",
+            reason: sample.network
+              ? "network not permitted"
+              : "resource limit exceeded",
+          },
+        );
+        return stopped ? "stopped" : "stopping";
+      }
+      if (!restored) return "working";
+    } else if (this.host.active) return "unconfirmed";
+    if (mode !== "running") {
+      return mode === "emergency" ? "emergency" : "paused";
+    }
+    if (quotaAvailable !== true) return "quota";
+    if (restored) {
+      const { issue, attempt, changeId } = restored;
+      if (!changeId.trim()) return "ignored";
+      // A restoration only requeues. A later tick applies normal scheduling priority.
+      const expected = {
+        attempt,
+        hold: "quota",
+        reason: "contract quota exhausted",
+      };
+      const resumed = this.q.resume(
+        issue,
+        changeId,
+        "contract quota restored",
+        "blocked",
+        expected,
+      );
+      return resumed ? "resumed" : "ignored";
+    }
+    return this.worker.start() ? "started" : "idle";
+  }
+}
