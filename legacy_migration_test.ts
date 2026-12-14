@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { LegacyStore } from "./legacy_store.ts";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { matchMigration, previewMigration } from "./legacy_migration.ts";
 import { MockServices } from "./outbox.ts";
@@ -341,5 +343,41 @@ Deno.test("既に新規 Discord 宛先がある場合は旧台帳の部分登録
   } finally {
     m.close();
     q.close();
+  }
+});
+
+Deno.test("復旧時に継承行の欠落・入替・余分な行・世代矛盾があれば処理と移管を保留", () => {
+  for (
+    const sql of [
+      "DELETE FROM inherited WHERE ref='reply-2'",
+      "DELETE FROM inherited WHERE ref='report-2'",
+      "UPDATE inherited SET position=7 WHERE ref='reply-2'",
+      "UPDATE inherited SET pending=1 WHERE ref='request-2'",
+      "UPDATE inherited SET pending=0 WHERE ref='reply-3'",
+      "UPDATE inherited SET pending=2 WHERE ref='request-1'",
+      "INSERT INTO inherited VALUES('reply-9',900001,'reply',3,0)",
+      "UPDATE legacy SET thread='thread-99' WHERE issue=900001",
+      "UPDATE handoffs SET generation=1 WHERE issue=900001",
+      "UPDATE handoffs SET original='{' WHERE issue=900001",
+    ]
+  ) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const store = new LegacyStore(db);
+      eq(store.import(legacy, candidate).ok, true);
+      if (sql.includes("DELETE FROM inherited WHERE ref='reply-2'")) {
+        eq(store.complete(first.issue, "legacy", 0, "reply-2"), true);
+      }
+      db.exec(sql);
+      const reopened = new LegacyStore(db);
+      eq(reopened.get(first.issue), null);
+      eq(reopened.import(legacy, candidate).ok, false);
+      eq(reopened.complete(first.issue, "legacy", 0, "request-1"), false);
+      eq(reopened.switchOwner(first.issue, "legacy", 0), false);
+      eq(reopened.switchOwner(first.issue, "legacy", 1), false);
+      eq(reopened.get(second.issue)?.owner, "legacy");
+    } finally {
+      db.close();
+    }
   }
 });

@@ -1,5 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import { matchMigration, type Thread } from "./legacy_migration.ts";
+import {
+  matchMigration,
+  restoredThread,
+  type Thread,
+} from "./legacy_migration.ts";
 
 type Owner = "legacy" | "steward";
 class Conflict extends Error {}
@@ -45,7 +49,9 @@ export class LegacyStore {
           "SELECT original FROM handoffs WHERE issue=?",
         ).get(issue);
         if (previous) {
-          if (previous.original !== original) throw new Conflict();
+          if (previous.original !== original || !this.get(issue)) {
+            throw new Conflict();
+          }
           continue; // Never rewind ownership or processing progress on replay.
         }
         if (
@@ -102,52 +108,114 @@ export class LegacyStore {
   }
 
   get(issue: number) {
-    const row = this.db.prepare(
-      `SELECT account,original,generation,owner FROM handoffs JOIN legacy USING(issue) WHERE issue=?`,
-    ).get(issue);
-    if (!row) return null;
-    const thread = JSON.parse(String(row.original)) as Thread;
-    const done = new Set(
-      this.db.prepare(
-        "SELECT ref FROM inherited WHERE issue=? AND pending=0",
-      ).all(issue).map((r) => r.ref),
-    );
-    for (const request of thread.requests) {
-      if (done.has(request.id)) request.state = "done";
+    return readHandoff(this.db, issue);
+  }
+
+  private guarded(issue: number, update: () => boolean) {
+    const own = !this.db.isTransaction;
+    if (own) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const changed = !!this.get(issue) && update();
+      if (own) this.db.exec("COMMIT");
+      return changed;
+    } finally {
+      if (own && this.db.isTransaction) this.db.exec("ROLLBACK");
     }
-    for (const reply of thread.replies) {
-      if (done.has(reply.id)) reply.state = "handled";
-    }
-    return {
-      ...thread,
-      account: String(row.account),
-      owner: row.owner as Owner,
-      generation: Number(row.generation),
-    };
   }
 
   // Acknowledgement after processing, never a command to send a message.
   complete(issue: number, owner: Owner, generation: number, ref: string) {
-    return !!this.db.prepare(
-      `UPDATE inherited SET pending=0 WHERE issue=? AND ref=? AND pending=1
+    return this.guarded(issue, () =>
+      !!this.db.prepare(
+        `UPDATE inherited SET pending=0 WHERE issue=? AND ref=? AND pending=1
        AND EXISTS (SELECT 1 FROM legacy JOIN handoffs USING(issue)
                    WHERE issue=inherited.issue AND owner=? AND generation=?)
        AND (kind='request' OR (kind='reply' AND NOT EXISTS (
          SELECT 1 FROM inherited earlier WHERE earlier.issue=inherited.issue
          AND earlier.kind='reply' AND earlier.pending=1 AND earlier.position<inherited.position)))`,
-    ).run(issue, ref, owner, generation).changes;
+      ).run(issue, ref, owner, generation).changes);
   }
 
   switchOwner(issue: number, from: Owner, generation?: number) {
     // Only the pre-inventory, single-thread mock has no handoff generation.
-    return !!this.db.prepare(
-      `UPDATE legacy SET owner=? WHERE issue=? AND owner=?
+    const update = () =>
+      !!this.db.prepare(
+        `UPDATE legacy SET owner=? WHERE issue=? AND owner=?
        AND (SELECT generation FROM handoffs WHERE issue=legacy.issue) IS ?`,
-    ).run(
-      from === "legacy" ? "steward" : "legacy",
-      issue,
-      from,
-      generation ?? null,
-    ).changes;
+      ).run(
+        from === "legacy" ? "steward" : "legacy",
+        issue,
+        from,
+        generation ?? null,
+      ).changes;
+    if (generation === undefined) {
+      return !!this.db.prepare(
+        "SELECT 1 FROM legacy WHERE issue=? AND report IS NOT NULL AND request IS NOT NULL",
+      ).get(issue) && update();
+    }
+    return this.guarded(issue, update);
   }
+}
+
+// Read the header and every inherited item in a single SQLite snapshot.
+// A missing completed row must never turn back into work after a restore.
+export function readHandoff(db: DatabaseSync, issue: number) {
+  const own = !db.isTransaction;
+  if (own) db.exec("BEGIN");
+  try {
+    return checkedThread(db, issue);
+  } finally {
+    if (own) db.exec("ROLLBACK");
+  }
+}
+function checkedThread(db: DatabaseSync, issue: number) {
+  const row = db.prepare(`SELECT account,original,generation,owner,thread
+    FROM handoffs JOIN legacy USING(issue) WHERE issue=?`).get(issue);
+  if (!row) return null;
+  const generation = Number(row.generation);
+  const thread = restoredThread(issue, row.account, row.original);
+  if (
+    !thread || thread.thread !== row.thread ||
+    !Number.isSafeInteger(generation) || generation < 0 ||
+    row.owner !== (generation % 2 ? "steward" : "legacy")
+  ) return null;
+  const items = new Map(
+    db.prepare("SELECT ref,kind,position,pending FROM inherited WHERE issue=?")
+      .all(issue).map((r) => [r.ref, r]),
+  );
+  if (
+    items.size !==
+      thread.reports.length + thread.requests.length + thread.replies.length
+  ) return null;
+  for (const [index, ref] of thread.reports.entries()) {
+    const r = items.get(ref);
+    if (r?.kind !== "report" || r.position !== index || r.pending !== 0) {
+      return null;
+    }
+  }
+  for (const kind of ["request", "reply"] as const) {
+    let waiting = false;
+    for (
+      const [index, item]
+        of (kind === "request" ? thread.requests : thread.replies).entries()
+    ) {
+      const r = items.get(item.id);
+      if (r?.kind !== kind || r.position !== index) return null;
+      if (r.pending === 1) {
+        if (item.state !== "pending") return null;
+        waiting = true;
+      } else if (r.pending === 0) {
+        if (kind === "reply" && waiting && item.state === "pending") {
+          return null;
+        }
+        item.state = kind === "request" ? "done" : "handled";
+      } else return null;
+    }
+  }
+  return {
+    ...thread,
+    account: String(row.account),
+    owner: row.owner as Owner,
+    generation,
+  };
 }

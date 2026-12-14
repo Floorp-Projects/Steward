@@ -168,3 +168,29 @@ export function previewMigration(legacy: unknown, candidate: unknown) {
     pendingReplies,
   } as const;
 }
+
+// Reuse the import contract for a persisted row before overlaying progress.
+export function restoredThread(
+  issue: number,
+  account: unknown,
+  original: unknown,
+) {
+  if (typeof original !== "string") return null;
+  let value;
+  try {
+    value = JSON.parse(original);
+  } catch {
+    return null;
+  }
+  const result = inventory({
+    version: 2,
+    repository: REPO,
+    account,
+    scope: "confirmed",
+    delivery: "settled",
+    threads: [{ ...value, issue, owner: "legacy" }],
+  }, "legacy");
+  if (!result.ok) return null;
+  const thread = result.threads.get(issue);
+  return thread && JSON.stringify(thread) === original ? thread : null;
+}
