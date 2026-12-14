@@ -60,7 +60,15 @@ export function dashboardApi(
     try {
       const user = await identify(req);
       if (!user) return fail(401);
-      if (!user.grants.includes("view")) return fail(403);
+      if (!user.grants.includes("view")) {
+        queue.auditedCommand(
+          user.id,
+          command?.action ?? "view",
+          command && "issue" in command ? command.issue : undefined,
+          () => false,
+        );
+        return fail(403);
+      }
       if (
         command && !control(queue, worker, user, command, undefined, revision)
       ) {

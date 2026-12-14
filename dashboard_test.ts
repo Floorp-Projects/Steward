@@ -32,6 +32,8 @@ Deno.test("管理APIは画面表示後の権限変更と操作競合を区別し
     eq((await api(request())).status, 401);
     user = { ...admin, grants: ["pause"] };
     eq((await api(request("/pause", 0))).status, 403);
+    eq(q.audits().at(-1)?.allowed, 0);
+    eq(q.audits().at(-1)?.action, "pause");
     user = admin;
     const data = await (await api(request())).json();
     eq(data.demo, false);
@@ -95,5 +97,78 @@ Deno.test("管理画面の版、優先度の変更履歴と非表示案件の作
     eq(snapshot(q, admin).occupied, false);
   } finally {
     q.close();
+  }
+});
+
+Deno.test("監査書込に失敗した操作は順位・通知・操作 ID を一括で戻す", () => {
+  const q = new Queue(), worker = new Worker(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    const before = q.revision(1), count = q.outbox.pending().length;
+    const audit = q.audit.bind(q);
+    q.audit = () => {
+      throw Error("audit unavailable");
+    };
+    const change = () =>
+      control(
+        q,
+        worker,
+        admin,
+        { action: "priority", issue: 1, priority: 0 },
+        "one-message",
+      );
+    let failed = false;
+    try {
+      change();
+    } catch {
+      failed = true;
+    }
+    eq(failed, true);
+    eq(q.get(1)?.manual, null);
+    eq(q.revision(1), before);
+    eq(q.outbox.pending().length, count);
+    q.audit = audit;
+    eq(change(), true);
+    eq(JSON.parse(String(q.audits()[0].after)).priority, 0);
+    eq(q.get(1)?.manual, 0);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("別の接続は監査保存までは古い状態だけを読み、環境の停止時には緊急フラグと監査の両方を読める", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path),
+    other = new Queue(path),
+    worker = new Worker(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    const audit = q.audit.bind(q);
+    const observations: (string | number | null | undefined)[] = [];
+    q.audit = (...args) => {
+      observations.push(other.get(1)?.manual, other.mode());
+      return audit(...args);
+    };
+    eq(
+      control(q, worker, admin, { action: "priority", issue: 1, priority: 0 }),
+      true,
+    );
+    eq(other.get(1)?.manual, 0);
+    worker.start();
+    const interrupt = worker.interrupt.bind(worker);
+    worker.interrupt = () => {
+      observations.push(other.mode(), other.audits().length);
+      return interrupt();
+    };
+    eq(control(q, worker, admin, { action: "emergency" }), true);
+    eq(
+      JSON.stringify(observations),
+      JSON.stringify([null, "running", 0, "running", "emergency", 2]),
+    );
+  } finally {
+    q.close();
+    other.close();
+    Deno.removeSync(path);
   }
 });

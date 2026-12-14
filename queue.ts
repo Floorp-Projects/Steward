@@ -139,7 +139,9 @@ export class Queue {
   close() {
     this.db.close();
   }
+  private inCommand = false;
   private tx<T>(fn: () => T): T {
+    if (this.inCommand) return fn();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const value = fn();
@@ -308,6 +310,39 @@ export class Queue {
         "INSERT INTO sessions VALUES(?,?,?,?,?) ON CONFLICT(issue,role) DO UPDATE SET session=excluded.session,ref=excluded.ref,attempt=excluded.attempt",
       ).run(job.issue, role, session, ref, job.attempt);
       this.log(job.issue, "session", JSON.stringify({ role, ref }));
+    });
+  }
+  // Capture the decision and both values in the same write transaction as the
+  // command. Host calls happen after commit, outside the SQLite write lock.
+  auditedCommand(
+    actor: string,
+    action: string,
+    issue: number | undefined,
+    apply: () => boolean,
+  ) {
+    if (this.inCommand) throw Error("Nested command");
+    const state = () => {
+      if (issue === undefined) return JSON.stringify(this.mode());
+      const job = this.get(issue);
+      return JSON.stringify({
+        issue,
+        stage: job?.stage,
+        priority: job?.manual ?? job?.priority,
+      });
+    };
+    return this.tx(() => {
+      const before = state();
+      this.inCommand = true;
+      try {
+        const ok = apply();
+        if (typeof ok !== "boolean") {
+          throw Error("Expected synchronous command");
+        }
+        this.audit(actor, action, before, state(), ok);
+        return ok;
+      } finally {
+        this.inCommand = false;
+      }
     });
   }
   audit(

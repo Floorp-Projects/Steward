@@ -180,61 +180,50 @@ export function control(
   messageId?: string,
   observedRevision?: number,
 ) {
-  const state = () =>
-    JSON.stringify(
-      "issue" in c
-        ? {
-          issue: c.issue,
-          stage: q.get(c.issue)?.stage,
-          priority: q.get(c.issue)?.manual ?? q.get(c.issue)?.priority,
-        }
-        : q.mode(),
-    );
-  const before = state();
-  let ok = false;
-  try {
-    if (!user.grants.includes(c.action)) return false;
-    switch (c.action) {
-      case "view":
-        ok = true;
-        break;
-      case "pause":
-        ok = q.requestMode("paused", messageId, observedRevision);
-        break;
-      case "resume":
-        ok = q.requestMode("running", messageId, observedRevision);
-        break;
-      case "emergency":
-        ok = q.requestMode("emergency", messageId);
-        if (ok) worker.interrupt();
-        break;
-      case "priority":
-        ok = q.get(c.issue)?.hold !== "security" &&
-          q.rank(c.issue, c.priority, user.id, "human", {
-            messageId,
-            observedRevision,
-          });
-        break;
-      case "decision":
-        ok = q.resume(
-          c.issue,
-          c.changeId,
-          user.id + " " + c.reason,
-          "blocked",
-          c.expected,
-        );
-        break;
-      case "handoff":
-      case "reinvestigate":
-        ok = !!messageId &&
-          q.followUp(c.issue, c.revision, c.action, user.id, messageId);
-        if (
-          ok && c.action === "handoff" && q.get(c.issue)?.stage === "working"
-        ) worker.recover();
-        break;
+  const accepted = q.auditedCommand(
+    user.id,
+    c.action,
+    "issue" in c ? c.issue : undefined,
+    () => {
+      if (!user.grants.includes(c.action)) return false;
+      switch (c.action) {
+        case "view":
+          return true;
+        case "pause":
+          return q.requestMode("paused", messageId, observedRevision);
+        case "resume":
+          return q.requestMode("running", messageId, observedRevision);
+        case "emergency":
+          return q.requestMode("emergency", messageId);
+        case "priority":
+          return q.get(c.issue)?.hold !== "security" &&
+            q.rank(c.issue, c.priority, user.id, "human", {
+              messageId,
+              observedRevision,
+            });
+        case "decision":
+          return q.resume(
+            c.issue,
+            c.changeId,
+            user.id + " " + c.reason,
+            "blocked",
+            c.expected,
+          );
+        case "handoff":
+        case "reinvestigate":
+          return !!messageId &&
+            q.followUp(c.issue, c.revision, c.action, user.id, messageId);
+      }
+    },
+  );
+  if (accepted) {
+    if (c.action === "emergency") worker.interrupt();
+    if (c.action === "handoff") {
+      const job = q.get(c.issue);
+      if (job?.stage === "working" && job.hold === "handoff") {
+        worker.recover(c.issue + "/" + job.attempt);
+      }
     }
-    return ok;
-  } finally {
-    q.audit(user.id, c.action, before, state(), ok);
   }
+  return accepted;
 }
