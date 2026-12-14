@@ -350,7 +350,7 @@ async function exerciseArchiveInspection() {
     );
     check((await run()).code === 1, "Accepted partial archive");
     Deno.writeTextFileSync(input + "/9.zip", "abc");
-    const retry = await collect(
+    const args = [
       "artifact_import.ts",
       path,
       digest,
@@ -360,8 +360,46 @@ async function exerciseArchiveInspection() {
       "6",
       input,
       output,
-    );
+    ];
+    const sys = "--allow-sys=statfs";
+    for (
+      const argsWithLimits of [[...args, "6", "0"], [sys, ...args, "5", "0"]]
+    ) {
+      const held = await collect(...argsWithLimits);
+      const status = JSON.parse(new TextDecoder().decode(held.stdout));
+      check(
+        held.code === 1 && status.capacityHeld === 1 && status.existing === 1 &&
+          status.stored === 0,
+        "Unexpected capacity result",
+      );
+    }
+    const retry = await collect(sys, ...args, "6", "1");
     check(retry.code === 0, "Archive retry failed");
+    for (const [limit, expected] of [["6", 2], ["7", 0]] as const) {
+      const report = await new Deno.Command("deno", {
+        args: [
+          "run",
+          "--cached-only",
+          "--deny-net",
+          "--no-prompt",
+          sys,
+          "--allow-read=" + output,
+          "artifact_capacity.ts",
+          output,
+          limit,
+          "1",
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+        stdin: "null",
+      }).output();
+      const state = JSON.parse(new TextDecoder().decode(report.stdout));
+      check(
+        report.code === expected && state.storedBytes === 6 &&
+          state.files === 2 && state.remainingBytes === Number(limit) - 6,
+        "Unexpected read-only archive capacity",
+      );
+    }
     const counts = JSON.parse(new TextDecoder().decode(retry.stdout));
     check(
       counts.existing === 1 && counts.stored === 1 && !counts.releaseAllowed &&
@@ -403,7 +441,7 @@ async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   await exerciseArchiveInspection();
   console.log(
-    "Artifact recovery OK: interrupted import, retry, read-only match and replacement rejection",
+    "Artifact recovery OK: capacity hold, read-only usage, interrupted import, retry, read-only match and replacement rejection",
   );
   const id = crypto.randomUUID();
   const [local, remote] = paths(id);
