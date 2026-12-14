@@ -128,8 +128,14 @@ export class ServiceProgress {
   page(service: Sweep) {
     const from = this.read(service);
     if (!from || from.through !== from.position) return from;
-    // Finish a full last page even when higher IDs keep arriving. Reset
-    // under the same revision guard as any other page, before fetching.
+    // Keep the existing empty-page observation when the tail hasn't moved.
+    // In particular, a second transition at the same issue must wait for
+    // the next pass. Only a growing tail can prevent that normal wrap.
+    const bound = upper(service);
+    if (
+      !bound ||
+      !this.db.prepare("SELECT 1 WHERE (" + bound + ")>?").get(from.through)
+    ) return from;
     if (!this.advance(from, null)) return null;
     const start = this.read(service);
     return start && start.mode === from.mode &&

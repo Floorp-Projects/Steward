@@ -558,6 +558,66 @@ Deno.test("先頭の新着照会が失敗しても追加受付の途中で再確
   }
 });
 
+Deno.test("案件・新着通知・回答はそれぞれの台帳の終点を使い、先頭に戻った後の古い更新を拒む", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path),
+    peer = new Queue(path),
+    db = new DatabaseSync(path);
+  const seed = (id: number) => {
+    eq(q.receive(opened(id)), true);
+    q.github.observe({
+      issue: 1000 + id,
+      updatedAt,
+      assigned: false,
+      state: "open",
+      action: "opened",
+      delivery: "notice-" + id,
+    });
+    db.prepare("INSERT INTO github_answers VALUES(?,?,1,1,?,?,?,1,1,0)").run(
+      2000 + id,
+      id,
+      updatedAt,
+      updatedAt,
+      updatedAt,
+    );
+  };
+  try {
+    seed(1);
+    seed(2);
+    const groups = [
+      ["aging", 0],
+      ["formal", 0],
+      ["discordThreads", 0],
+      ["openings", 1000],
+      ["transitions", 1000],
+      ["answers", 2000],
+    ] as const;
+    for (const [name, offset] of groups) {
+      eq(q.progress.advance(q.progress.page(name)!, offset + 1), true);
+      eq(q.progress.read(name)?.through, offset + 2);
+    }
+    seed(3);
+    for (const [name, offset] of groups) {
+      const from = q.progress.page(name)!;
+      eq(from.position, offset + 1);
+      eq(q.progress.advance(from, offset + 2), true);
+      const stale = q.progress.read(name)!;
+      eq(stale.through, offset + 2);
+      const next = peer.progress.page(name)!;
+      eq(next.position, 0);
+      eq(q.progress.advance(stale, offset + 3), false);
+      eq(peer.progress.advance(next, offset + 1), true);
+      eq(q.progress.read(name)?.through, offset + 3);
+    }
+  } finally {
+    db.close();
+    q.close();
+    peer.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号でも旧接続の再開位置は保存しない", () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });

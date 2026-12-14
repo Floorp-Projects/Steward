@@ -81,6 +81,7 @@ export async function monitorServices(
     >,
   ) {
     add(service, ms, async () => {
+      if (signal.aborted) return "waiting";
       const from = q.progress.page(service);
       if (!from || signal.aborted) return "waiting";
       const result = await visit(from.position);
