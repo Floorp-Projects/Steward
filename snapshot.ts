@@ -1,3 +1,4 @@
+import { inspectEarlyFollowups } from "./github_followups.ts";
 import { inspectProgress } from "./service_progress.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -179,6 +180,7 @@ export function inspectSnapshot(
     try {
       if (!verified(db)) return null;
       const partialSweeps = inspectProgress(db);
+      const earlyFollowups = inspectEarlyFollowups(db);
       const workspaces = manager ? managerSummary(db, manager) : undefined;
       if (workspaces === null) return null;
       const row = db.prepare(`SELECT
@@ -193,6 +195,7 @@ export function inspectSnapshot(
       return {
         releaseAllowed: false as const,
         partialSweeps,
+        earlyFollowups,
         ...(workspaces ? { workspaces } : {}),
         working: Number(row.working),
         branchChecks: Number(row.branches),

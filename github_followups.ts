@@ -1,3 +1,4 @@
+import { timestamp } from "./github_time.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { CommentNotice } from "./github_answer_store.ts";
 
@@ -48,10 +49,14 @@ export class Followups {
      AND comment IN (SELECT comment FROM github_early_followups WHERE issue=? AND prior=? AND closed_at=?)`,
     ).run(intake, issue, issue, intake - 1, closedAt);
     this.db.prepare(
-      "DELETE FROM github_early_followups WHERE issue=? AND prior<?",
-    ).run(issue, intake);
+      `DELETE FROM github_early_followups WHERE issue=? AND prior=? AND closed_at=?`,
+    ).run(issue, intake - 1, closedAt);
   }
   observe(n: CommentNotice, closed: boolean, closedAt?: string) {
+    if (
+      closed && closedAt !== undefined &&
+      (!timestamp(closedAt) || closedAt > n.seen)
+    ) return false;
     return this.tx(() => {
       if (
         this.db.prepare("SELECT 1 FROM github_answers WHERE comment=?").get(
@@ -145,4 +150,53 @@ export class Followups {
       ).get(issue, intake)?.version,
     );
   }
+}
+
+// Detached copy only. Distinguish a lost binding from an older schema, and
+// never return issue, reporter or comment identifiers to an operator.
+export function inspectEarlyFollowups(db: DatabaseSync) {
+  const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+ AND name IN ('github_early_followups','github_followup_closures','github_followups')`)
+    .all();
+  if (!tables.length) return null;
+  const invalid = () => {
+    throw Error("Incomplete followup ledger");
+  };
+  if (tables.length === 1 && tables[0].name === "github_followups") {
+    if (
+      db.prepare("SELECT 1 FROM github_followups WHERE intake<=0 LIMIT 1").get()
+    ) invalid();
+    return null;
+  }
+  if (tables.length !== 3) invalid();
+  if (
+    db.prepare(
+      `SELECT 1 FROM github_followups f LEFT JOIN github_early_followups e USING(comment)
+   WHERE f.intake<0 OR (f.intake=0)<>(e.comment IS NOT NULL) LIMIT 1`,
+    ).get()
+  ) invalid();
+  const counts = { awaitingClosure: 0, unmatched: 0 };
+  for (
+    const row of db.prepare(
+      `SELECT e.prior,e.closed_at,f.created,f.eligible,f.deleted,g.revision,g.state
+   FROM github_early_followups e LEFT JOIN github_followups f USING(issue,comment)
+   LEFT JOIN github_intake g USING(issue)`,
+    ).iterate()
+  ) {
+    if (
+      !Number.isSafeInteger(row.prior) || Number(row.prior) < 1 ||
+      !Number.isSafeInteger(row.revision) ||
+      Number(row.revision) < Number(row.prior) ||
+      !timestamp(row.created) || !timestamp(row.closed_at) ||
+      row.closed_at > row.created ||
+      (row.eligible !== 0 && row.eligible !== 1) ||
+      (row.deleted !== 0 && row.deleted !== 1) ||
+      (row.deleted === 1 && row.eligible === 1)
+    ) invalid();
+    if (row.deleted === 1 || row.eligible === 0) continue;
+    if (row.revision === row.prior && row.state === "open") {
+      counts.awaitingClosure++;
+    } else counts.unmatched++;
+  }
+  return counts;
 }

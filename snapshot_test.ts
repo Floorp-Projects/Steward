@@ -290,3 +290,94 @@ Deno.test("隔離コピーの巡回位置は件数だけを返し、未導入と
     Deno.removeSync(path);
   }
 });
+Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付けの欠落は検査失敗とする", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  try {
+    const q = new Queue(path);
+    try {
+      for (const issue of [1, 2, 3]) {
+        const opening = {
+          issue,
+          delivery: "opening-" + issue,
+          action: "opened",
+          state: "open",
+          assigned: false,
+          updatedAt: "2026-01-01T00:00:00Z",
+        } as const;
+        check(q.github.observe(opening));
+        check(
+          q.github.confirm(issue, 1, "normal", {
+            ...opening,
+            author: "User",
+          }) === "queued",
+        );
+        const at = "2026-01-01T00:00:04Z", closedAt = "2026-01-01T00:00:01Z";
+        check(
+          q.github.followups.observe(
+            {
+              issue,
+              reporter: 345678,
+              comment: 456789 + issue,
+              created: at,
+              updated: at,
+              seen: at,
+              delivery: "comment-" + issue,
+              action: "created",
+              eligible: true,
+            },
+            true,
+            closedAt,
+          ),
+        );
+        if (issue !== 1) {
+          check(
+            q.github.observe({
+              ...opening,
+              delivery: "close-" + issue,
+              state: "closed",
+              action: "closed",
+              updatedAt: issue === 2 ? closedAt : "2026-01-01T00:00:02Z",
+            }),
+          );
+        }
+      }
+    } finally {
+      q.close();
+    }
+    const digest = snapshotDigest(path);
+    const result = inspectSnapshot(path, digest);
+    check(
+      result?.earlyFollowups?.awaitingClosure === 1 &&
+        result.earlyFollowups.unmatched === 1,
+    );
+    check(
+      snapshotDigest(path) === digest &&
+        !JSON.stringify(result).includes("345678") &&
+        !JSON.stringify(result).includes("456790"),
+    );
+    const change = (sql: string) => {
+      const db = new DatabaseSync(path);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+      return inspectSnapshot(path, snapshotDigest(path));
+    };
+    check(
+      change(
+        "UPDATE github_early_followups SET closed_at='2026-00-99T00:00:00Z' WHERE issue=1",
+      ) === null,
+    );
+    check(change("DELETE FROM github_early_followups WHERE issue=1") === null);
+    check(change("DROP TABLE github_early_followups") === null);
+    check(change("DROP TABLE github_followup_closures") === null);
+    check(
+      change("DELETE FROM github_followups WHERE intake=0")?.earlyFollowups ===
+        null,
+    );
+  } finally {
+    Deno.removeSync(path);
+  }
+});
