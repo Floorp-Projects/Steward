@@ -88,6 +88,7 @@ function person(value: unknown, actor: string) {
       (user.system === undefined || user.system === false),
   );
 }
+class EditedMessage extends Error {}
 function message(
   row: Record<string, unknown>,
   n: DiscordNotice,
@@ -97,10 +98,15 @@ function message(
   check(
     row.id === n.messageId && row.channel_id === n.channelId &&
       (row.guild_id === undefined || row.guild_id === n.guildId) &&
-      (row.type === 0 || row.type === 19) && row.edited_timestamp === null &&
+      (row.type === 0 || row.type === 19) &&
       row.webhook_id == null && typeof row.content === "string" &&
       Array.isArray(row.attachments),
   );
+  if (
+    typeof row.edited_timestamp === "string" &&
+    Number.isFinite(Date.parse(row.edited_timestamp))
+  ) throw new EditedMessage();
+  check(row.edited_timestamp === null);
   const attachments = row.attachments.map((a) => {
     const ref = object(a).id;
     check(id(ref));
@@ -386,6 +392,13 @@ export async function verifyReply(
       return false;
     }
     return replyCurrent(q, op, target, policy);
+  } catch (error) {
+    // Only retire a positively identified edit. Missing responses and malformed
+    // records cannot establish a change to the original message.
+    if (!(error instanceof EditedMessage) || combined.aborted) throw error;
+    policy.inbox.withdraw(n);
+    q.outbox.withdrawReply(op);
+    return false;
   } finally {
     clearTimeout(timer);
     combined.removeEventListener("abort", stop);

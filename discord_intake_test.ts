@@ -515,6 +515,7 @@ for (
           )
         ) {
           check(remote.posts.length === before);
+          if (variant !== "rollback") check(pending().length === 0);
           return;
         }
         check(remote.posts.length === before + 1 && pending()[0].uncertain);
