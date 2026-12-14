@@ -184,8 +184,15 @@ export class GitHubIntake {
   }
   // A listing does not classify or publish issues. Replaying a page after a
   // crash does not replace a newer notice, reopen a job, or create deliveries.
-  stageBacklog(items: readonly IssueState[]) {
+  stageBacklog(items: readonly IssueState[], mode?: number) {
     return this.tx(() => {
+      if (
+        mode !== undefined &&
+        !this.db.prepare(
+          `SELECT 1 FROM mode_revision r JOIN settings s USING(id)
+        WHERE r.id=1 AND r.revision=? AND s.mode='running'`,
+        ).get(mode)
+      ) return null;
       let added = 0;
       for (const { issue, assigned, state, updatedAt } of items) {
         if (

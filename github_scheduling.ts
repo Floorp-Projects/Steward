@@ -20,9 +20,14 @@ export async function importBacklogPage(
   page: number,
   { signal, request }: Input,
 ) {
+  const mode = q.modeRevision();
+  if (signal.aborted || q.mode() !== "running") {
+    throw new IssueReadError("aborted");
+  }
   const { items, nextPage } = await readOpenIssues(page, signal, request);
   if (signal.aborted) throw new IssueReadError("aborted");
-  const added = q.github.stageBacklog(items);
+  const added = q.github.stageBacklog(items, mode);
+  if (added === null) throw new IssueReadError("aborted");
   return { added, nextPage };
 }
 

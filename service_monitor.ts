@@ -1,0 +1,143 @@
+import { reviewFormalPage } from "./formal_monitor.ts";
+import { type OpeningOptions, reviewOpenings } from "./github_openings.ts";
+import { importBacklogPage } from "./github_scheduling.ts";
+import { reviewAnswer } from "./github_answers.ts";
+import { deliverServices, type Services } from "./service_delivery.ts";
+import type { Queue } from "./queue.ts";
+
+type ServicesByName = {
+  backlog: { request: typeof fetch };
+  openings: Omit<OpeningOptions, "after">;
+  answers: Omit<Parameters<typeof reviewAnswer>[2], "signal">;
+  formal: Omit<Parameters<typeof reviewFormalPage>[1], "after">;
+  delivery: Services;
+};
+type Name = keyof ServicesByName;
+type Schedule = {
+  [K in Name]?: { intervalMs: number; config: ServicesByName[K] };
+};
+type Status = {
+  service: Name;
+  state: "processed" | "waiting" | "unavailable" | "idle";
+};
+
+// Each loop has an independent cursor, deadline policy and wait. Never
+// abandon an in-flight write or treat a reporting failure as a failed write.
+// A restart scans from the beginning, relying on the durable case ledgers.
+export async function monitorServices(
+  q: Queue,
+  schedule: Schedule,
+  signal: AbortSignal,
+  record: (status: Status) => void,
+) {
+  const { backlog, openings, answers, formal, delivery } = schedule;
+  const tasks = new Map<
+    Name,
+    { intervalMs: number; run: () => Promise<Status["state"]> }
+  >();
+  function add(
+    name: Name,
+    intervalMs: number,
+    run: () => Promise<Status["state"]>,
+  ) {
+    if (
+      !Number.isSafeInteger(intervalMs) || intervalMs < 1 ||
+      intervalMs > 0x7fffffff
+    ) throw Error("Invalid interval");
+    tasks.set(name, { intervalMs, run });
+  }
+  let page = 1, opening = 0, answer = 0, qa = 0;
+  if (backlog) {
+    add("backlog", backlog.intervalMs, async () => {
+      const result = await importBacklogPage(q, page, {
+        request: backlog.config.request,
+        signal,
+      });
+      page = result.nextPage ?? 1;
+      return result.added ? "processed" : "idle";
+    });
+  }
+  if (openings) {
+    add("openings", openings.intervalMs, async () => {
+      const r = await reviewOpenings(
+        q,
+        { ...openings.config, after: opening },
+        signal,
+      );
+      opening = r.next ?? 0;
+      return r.held || r.stopped
+        ? "waiting"
+        : r.queued + r.assigned + r.isolated
+        ? "processed"
+        : "idle";
+    });
+  }
+  if (answers) {
+    add("answers", answers.intervalMs, async () => {
+      const comment = q.github.answers.list(answer)[0];
+      if (!comment) {
+        answer = 0;
+        return "idle";
+      }
+      answer = comment;
+      const r = await reviewAnswer(q, comment, { ...answers.config, signal });
+      return r === "unconfirmed" || r === "stale" ? "waiting" : "processed";
+    });
+  }
+  if (formal) {
+    add("formal", formal.intervalMs, async () => {
+      const r = await reviewFormalPage(
+        q,
+        { ...formal.config, after: qa },
+        signal,
+      );
+      qa = r.next ?? 0;
+      return r.unavailable || r.pending || r.stale || r.stopped
+        ? "waiting"
+        : r.review + r.invalidated + r.merged
+        ? "processed"
+        : "idle";
+    });
+  }
+  if (delivery) {
+    add("delivery", delivery.intervalMs, async () => {
+      await deliverServices(q, delivery.config, signal);
+      return q.outbox.deliverySummary().some((r) => r.pending)
+        ? "waiting"
+        : "idle";
+    });
+  }
+  if (!tasks.size) throw Error("No service configured");
+  await Promise.all(
+    Array.from(tasks, async ([service, { intervalMs, run }]) => {
+      let reporting = false;
+      while (!signal.aborted) {
+        let state: Status["state"] = "waiting";
+        try {
+          const mode = q.mode();
+          if (
+            mode === "running" || (service === "delivery" && mode === "paused")
+          ) state = await run();
+        } catch {
+          state = "unavailable";
+        }
+        if (signal.aborted) return;
+        if (!reporting) {
+          reporting = true;
+          void Promise.resolve().then(() => record({ service, state })).catch(
+            () => {},
+          ).finally(() => reporting = false);
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(done, intervalMs);
+          function done() {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", done);
+            resolve();
+          }
+          signal.addEventListener("abort", done, { once: true });
+        });
+      }
+    }),
+  );
+}
