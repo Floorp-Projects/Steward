@@ -1664,3 +1664,74 @@ Deno.test("終了後の追記が先着したら古い状況返信を撤回し、
     const resumed = await send("/status");
     check(resumed.kind === "status" && resumed.text.includes("着手待ち"));
   }));
+
+Deno.test("初投稿前でも照合済みの相談の宛先を保持し、再起動や再移管で別スレッドに送らない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let s = setup(path);
+  try {
+    s.fake.member.roles = [];
+    check((await s.send("/status")).kind === "denied");
+    check(!s.db.prepare("SELECT 1 FROM discord_routes").get());
+    s.fake.member.roles = ["66"];
+    check((await s.send("/status")).kind === "status");
+    check(!s.db.prepare("SELECT 1 FROM discord_posts").get());
+    s.close();
+    s = setup(path);
+    const other = { ...target, threadId: "99" };
+    check(!s.inbox.matches(other));
+    check(!s.inbox.matches({ ...target, accountId: "99" }));
+    check(!s.inbox.matches({ ...target, channelId: "99" }));
+    check(!s.inbox.matches({ ...target, guildId: "99" }));
+    check(s.inbox.matches(target));
+    check(s.inbox.delivery.threads.switchOwner(issue, "steward", 1));
+    check(s.inbox.delivery.threads.switchOwner(issue, "legacy", 2));
+    check(
+      !s.inbox.delivery.begin({
+        key: "test",
+        serial: 1,
+        target: { ...other, generation: 3 },
+        fingerprint: "test",
+      }),
+    );
+    check(s.inbox.matches({ ...target, generation: 3 }));
+    check(!s.db.prepare("SELECT 1 FROM discord_posts").get());
+    s.options.target = () => ({ ...other, generation: 3 });
+    check(
+      (await s.send("/pause", {
+        messageId: "999",
+        channelId: "99",
+        generation: 3,
+      })).kind === "denied",
+    );
+    check(!s.fake.calls && s.q.mode() === "running");
+  } finally {
+    s.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("初回受信の確認中に別接続が異なる宛先を確定したら操作も返信も残さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const s = setup(path), db = new DatabaseSync(path);
+  try {
+    const peer = new DiscordInbox(db);
+    const bind = s.inbox.delivery.bindIncoming.bind(s.inbox.delivery);
+    s.inbox.delivery.bindIncoming = (t) => {
+      check(peer.delivery.bindIncoming({ ...t, threadId: "99" }));
+      return bind(t);
+    };
+    check((await s.send("/pause")).kind === "unconfirmed");
+    check(
+      s.q.mode() === "running" && peer.matches({ ...target, threadId: "99" }),
+    );
+    check(!s.inbox.matches(target));
+    check(!s.db.prepare("SELECT 1 FROM discord_attempts").get());
+    check(!s.db.prepare("SELECT 1 FROM discord_reply_queue").get());
+  } finally {
+    db.close();
+    s.close();
+    Deno.removeSync(path);
+  }
+});

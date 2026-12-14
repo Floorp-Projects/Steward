@@ -368,6 +368,10 @@ async function handle(
       (action &&
         (reviewedRevision !== undefined || !user.grants.includes(action)));
     check(route());
+    if (target && user.grants.length) {
+      check(inbox.delivery.bindIncoming(target));
+      check(!signal.aborted && performance.now() < expires && route());
+    }
     if (needsDecision) {
       receipt = inbox.startCommand(n, target?.issue);
       check(receipt);

@@ -35,6 +35,7 @@ export class DiscordDeliveryStore {
       CREATE TABLE IF NOT EXISTS discord_routes(
         issue INTEGER PRIMARY KEY, account TEXT NOT NULL, guild TEXT NOT NULL,
         channel TEXT NOT NULL, thread TEXT NOT NULL UNIQUE);
+      CREATE INDEX IF NOT EXISTS discord_route_accounts ON discord_routes(account);
       CREATE TABLE IF NOT EXISTS discord_posts(
         operation TEXT PRIMARY KEY, issue INTEGER NOT NULL, serial INTEGER NOT NULL,
         fingerprint TEXT NOT NULL, dispatching INTEGER NOT NULL, receipt TEXT UNIQUE,
@@ -91,8 +92,43 @@ export class DiscordDeliveryStore {
     return !!row && row.thread === t.thread && row.channel === t.channel &&
       row.account === t.account &&
       (writing
-        ? row.owner === "steward" && row.generation === t.generation
+        ? row.owner === "steward" && row.generation === t.generation &&
+          !this.db.prepare(`SELECT 1 WHERE
+            EXISTS(SELECT 1 FROM discord_routes WHERE account<? OR account>?) OR
+            EXISTS(SELECT 1 FROM discord_routes WHERE issue=? AND (guild<>? OR channel<>? OR thread<>?)) OR
+            EXISTS(SELECT 1 FROM discord_routes WHERE thread=? AND issue<>?)`)
+            .get(
+              t.accountId,
+              t.accountId,
+              t.issue,
+              t.guildId,
+              t.channelId,
+              t.threadId,
+              t.threadId,
+              t.issue,
+            )
         : row.generation >= t.generation);
+  }
+  // A verified inbound observation can precede the first outbound claim.
+  // Pin the same route in either direction under the ownership write lock.
+  private bind(t: DiscordTarget) {
+    if (!this.matches(t, true)) return false;
+    this.db.prepare("INSERT OR IGNORE INTO discord_routes VALUES(?,?,?,?,?)")
+      .run(t.issue, t.accountId, t.guildId, t.channelId, t.threadId);
+    return !!this.db.prepare(
+      "SELECT 1 FROM discord_routes WHERE issue=? AND account=? AND guild=? AND channel=? AND thread=?",
+    )
+      .get(t.issue, t.accountId, t.guildId, t.channelId, t.threadId);
+  }
+  bindIncoming(t: DiscordTarget) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.bind(t)) return false;
+      this.db.exec("COMMIT");
+      return true;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
   }
   // Only for read-only recovery. Reconstruct the original route from the
   // inventory and verify it against the immutable fingerprint before any GET.
@@ -149,18 +185,14 @@ export class DiscordDeliveryStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (
-        !this.matches(t, true) ||
+        !this.bind(t) ||
         (expectedProgress !== undefined &&
           this.inheritedProgress(t.issue) !== expectedProgress)
       ) return false;
-      this.db.prepare(
-        `INSERT OR IGNORE INTO discord_routes VALUES(?,?,?,?,?)`,
-      ).run(t.issue, t.accountId, t.guildId, t.channelId, t.threadId);
       const claimed = this.db.prepare(
         `INSERT OR IGNORE INTO discord_posts
            SELECT ?,issue,?,?,1,NULL FROM discord_routes
            WHERE issue=? AND account=? AND guild=? AND channel=? AND thread=?
-           AND NOT EXISTS(SELECT 1 FROM discord_routes WHERE account<>?)
            AND NOT EXISTS(SELECT 1 FROM discord_posts WHERE issue=? AND serial>=?)`,
       ).run(
         key,
@@ -171,7 +203,6 @@ export class DiscordDeliveryStore {
         t.guildId,
         t.channelId,
         t.threadId,
-        t.accountId,
         t.issue,
         serial,
       );

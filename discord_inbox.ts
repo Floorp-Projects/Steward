@@ -56,20 +56,7 @@ export class DiscordInbox {
     `);
   }
   matches(t: DiscordTarget) {
-    if (!this.delivery.matches(t, true)) return false;
-    // Before the first confirmed outbound operation the operator-supplied
-    // binding is authoritative. Once pinned, both directions must agree.
-    return !this.db.prepare(`SELECT 1 FROM discord_routes
-      WHERE account<>? OR (issue=? AND (guild<>? OR channel<>? OR thread<>?))
-         OR (thread=? AND issue<>?) LIMIT 1`).get(
-      t.accountId,
-      t.issue,
-      t.guildId,
-      t.channelId,
-      t.threadId,
-      t.threadId,
-      t.issue,
-    );
+    return this.delivery.matches(t, true);
   }
   claim(n: Envelope, issue?: number) {
     return !!this.db.prepare(`
