@@ -344,11 +344,31 @@ export class GitHubIntake {
       if (!row || row.revision !== revision) return "stale";
       const current = this.job(issue);
       const confidential = decision === "security";
+      let cancelledClose: number | undefined;
       if (current?.stage === "working" && !confidential) return "stopping";
       if (!confidential) {
         const transition = this.db.prepare(
           "SELECT state FROM github_transitions WHERE issue=?",
         ).get(issue);
+        // A local decision may still be waiting for publication. If the last
+        // close provably never went out, an open Issue has no reopen event to
+        // wait for. Never infer absence from an open snapshot alone.
+        if (
+          snapshot?.state === "open" && current?.stage === "closed" &&
+          transition?.state !== "open"
+        ) {
+          if (current.hold || transition?.state === "closed") return "stale";
+          const close = this.db.prepare(
+            `SELECT id,tries,error,receipt,withdrawn FROM operations
+             WHERE issue=? AND target='github' AND event='closed'
+             ORDER BY id DESC LIMIT 1`,
+          ).get(issue);
+          if (
+            !close || close.withdrawn !== 0 || close.receipt !== null ||
+            (close.tries !== 0 && close.error !== "not sent")
+          ) return "stale";
+          cancelledClose = Number(close.id);
+        }
         if (
           decision !== "normal" || !snapshot || snapshot.issue !== issue ||
           !timestamp(snapshot.updatedAt) ||
@@ -357,8 +377,7 @@ export class GitHubIntake {
           this.db.prepare("SELECT mode FROM settings").get()?.mode ===
             "emergency" ||
           !["User", "Bot", "other"].includes(snapshot.author) ||
-          (snapshot.state === "open" && (transition?.state === "closed" ||
-            (current?.stage === "closed" && transition?.state !== "open"))) ||
+          (snapshot.state === "open" && transition?.state === "closed") ||
           (row.updatedAt && (snapshot.updatedAt < String(row.updatedAt) ||
             (snapshot.updatedAt === row.updatedAt &&
               (snapshot.state !== row.state ||
@@ -451,7 +470,7 @@ export class GitHubIntake {
         ? (first.backlog ? "backlog" : "opened")
         : result === "closed"
         ? "human-closed"
-        : reopened
+        : reopened && !cancelledClose
         ? "human-reopened"
         : result === "queued"
         ? "resumed"
@@ -459,7 +478,12 @@ export class GitHubIntake {
       this.log(
         issue,
         event,
-        JSON.stringify({ received: first?.received, revision, result }),
+        JSON.stringify({
+          received: first?.received,
+          revision,
+          result,
+          cancelledClose,
+        }),
       );
       this.db.prepare(
         "INSERT INTO audit(actor,action,before,after,allowed) VALUES(?,?,?,?,1)",
