@@ -328,7 +328,12 @@ export async function runRoleFlow(
       if (proof.outcome === "question") {
         const pending = question(proof.question);
         if (
-          !pending || !q.roles.record(job, run, { ...stamp, question: pending })
+          !pending ||
+          !q.roles.record(job, run, {
+            ...stamp,
+            question: pending,
+            reuse: selectedNote?.reference,
+          })
         ) {
           return hold("invalid decision request");
         }

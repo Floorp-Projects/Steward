@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import type { Principal } from "./controls.ts";
 import type { Job, Queue } from "./queue.ts";
 
@@ -92,12 +93,25 @@ export class RoleLedger {
     ).get(actor, sha);
   }
   // A later hidden decision must not silently resurrect the last visible one.
+  private origin(id: number) {
+    const entries = this.db.prepare(
+      `SELECT id FROM operations WHERE target='confluence' AND event='knowledge'
+       AND json_valid(payload) AND json_extract(payload,'$.knowledgeId')=? LIMIT 2`,
+    ).all(id);
+    if (entries.length !== 1) return;
+    const source = this.q.knowledgeSource(Number(entries[0].id));
+    if (!source || source.withdrawn !== 0) return;
+    return source.op.issue;
+  }
   reusable(id: number) {
-    return this.db.prepare(`SELECT k.feature,k.source,k.summary FROM knowledge k
+    if (!this.origin(id)) return;
+    return this.db.prepare(
+      `SELECT k.issue,k.feature,k.source,k.summary FROM knowledge k
       JOIN jobs j ON j.issue=k.issue LEFT JOIN github_intake g ON g.issue=k.issue
       WHERE k.id=? AND k.status='approved' AND j.hold IS NOT 'security' AND g.pending IS NOT 1
       AND NOT EXISTS (SELECT 1 FROM knowledge newer WHERE newer.feature=k.feature
-        AND newer.id>k.id AND newer.status IN ('approved','obsolete','conflict'))`)
+        AND newer.id>k.id AND newer.status IN ('approved','obsolete','conflict'))`,
+    )
       .get(id);
   }
   record(job: Job, run: string, proof: Observation) {
@@ -114,7 +128,8 @@ export class RoleLedger {
         proof.reuse;
       if (
         proof.outcome !== "conflict" && reuse &&
-        (reuse.expires <= Date.now() || !this.reusable(reuse.note))
+        (reuse.expires <= Date.now() ||
+          this.reusable(reuse.note)?.issue !== reuse.originIssue)
       ) return false;
       const prior = this.latestQuestion(issue);
       const sessions = this.db.prepare(
@@ -146,7 +161,7 @@ export class RoleLedger {
         proof.receipt,
         JSON.stringify(
           proof.question
-            ? { ...proof, source: this.source(issue, attempt) }
+            ? { ...proof, source: this.source(issue, attempt, reuse) }
             : proof,
         ),
         proof.question ? JSON.stringify(proof.question) : null,
@@ -155,31 +170,73 @@ export class RoleLedger {
   }
   // A rank change does not change the question. Classification, a human
   // close/reopen, or a change to the specification can invalidate a choice.
-  private source(issue: number, attempt: number) {
+  private source(issue: number, attempt: number, reuse?: Observation["reuse"]) {
     const row = this.db.prepare(`SELECT
       (SELECT revision FROM github_intake WHERE issue=?) AS intake,
       (SELECT revision FROM human_state WHERE issue=?) AS human,
       (SELECT max(id) FROM knowledge WHERE issue=?
        AND status IN ('approved','conflict','obsolete')) AS spec`)
       .get(issue, issue, issue)!;
-    return [issue, attempt, row.intake ?? 0, row.human ?? 0, row.spec ?? 0]
+    const base = [
+      issue,
+      attempt,
+      row.intake ?? 0,
+      row.human ?? 0,
+      row.spec ?? 0,
+    ]
       .join("/");
+    if (!reuse) {
+      // Older single-use investigations did not always persist the grant
+      // on a question. Never treat those as an unassisted decision.
+      const restricted = this.db.prepare(`SELECT 1 FROM role_observations r
+        JOIN single_use_sessions s USING(session)
+        WHERE r.issue=? AND r.attempt=? AND r.role='investigate'`).get(
+        issue,
+        attempt,
+      );
+      return restricted ? null : base;
+    }
+    // A shared specification can change without any event on the target.
+    // Never expose its source issue, text, note or editor in the form.
+    if (
+      !Number.isSafeInteger(reuse.originIssue) ||
+      this.origin(reuse.note) !== reuse.originIssue
+    ) return null;
+    const dependency = this.db.prepare(
+      `SELECT k.issue,k.feature,k.source,k.summary,
+      g.revision AS intake,h.revision AS human,
+      (SELECT max(id) FROM knowledge n WHERE n.feature=k.feature
+       AND n.status IN ('approved','obsolete','conflict')) AS latest
+      FROM knowledge k JOIN jobs j ON j.issue=k.issue
+      LEFT JOIN github_intake g ON g.issue=k.issue LEFT JOIN human_state h ON h.issue=k.issue
+      WHERE k.id=? AND k.issue=? AND k.status='approved'
+      AND j.hold IS NOT 'security' AND g.pending IS NOT 1`,
+    ).get(reuse.note, reuse.originIssue);
+    if (!dependency) return null;
+    return base + "/k" +
+      createHash("sha256").update(JSON.stringify([reuse.digest, dependency]))
+        .digest("hex");
   }
   latestQuestion(issue: number) {
     const row = this.db.prepare(
-      `SELECT attempt,question,json_extract(detail,'$.source') AS source FROM role_observations
+      `SELECT attempt,question,detail,json_extract(detail,'$.source') AS source FROM role_observations
        WHERE issue=? AND question IS NOT NULL ORDER BY attempt DESC LIMIT 1`,
     ).get(issue);
     if (!row) return null;
     const question = JSON.parse(String(row.question)) as Question;
     const attempt = Number(row.attempt);
-    const source = this.source(issue, attempt);
-    const decision = this.db.prepare(`SELECT decision FROM role_decisions
+    const source = this.source(
+      issue,
+      attempt,
+      JSON.parse(String(row.detail)).reuse,
+    );
+    const decision = source &&
+      this.db.prepare(`SELECT decision FROM role_decisions
       WHERE issue=? AND attempt=? AND source=?`).get(issue, attempt, source);
     return {
       question,
       attempt,
-      source,
+      source: source ?? "",
       // Historical rows without a source are retained but cannot silently
       // authorize work against today's Issue and specification.
       needsReconfirmation: !decision && row.source !== source,
@@ -196,7 +253,9 @@ export class RoleLedger {
       this.q.github.restricted(issue)
     ) return;
     const pending = this.latestQuestion(issue);
-    if (!pending || pending.decision || pending.reason !== job.reason) return;
+    if (!pending?.source || pending.decision || pending.reason !== job.reason) {
+      return;
+    }
     const { source, needsReconfirmation, question } = pending;
     return {
       source,
@@ -231,7 +290,8 @@ export class RoleLedger {
             (this.q.revision(issue) !== dashboard.revision || !reviewedSource ||
               !principal.grants.includes("view"))) ||
           !principal.grants.includes("decision") || !principal.id.trim() ||
-          !pending || pending.decision || !Number.isSafeInteger(id) || id < 1 ||
+          !pending?.source || pending.decision || !Number.isSafeInteger(id) ||
+          id < 1 ||
           ((pending.needsReconfirmation || reviewedSource !== undefined) &&
             reviewedSource !== pending.source) ||
           this.db.prepare("SELECT 1 FROM signals WHERE token=?")

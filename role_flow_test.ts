@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
 import {
   baseline,
@@ -754,6 +755,7 @@ for (
     "late",
     "receipt",
     "superseded",
+    "origin",
     "reported",
     "expired",
   ]
@@ -777,6 +779,7 @@ for (
           authority: "fixture",
           record: 42,
           note: knowledgeFor(q, "tabs").approved[0].id,
+          originIssue: fault === "origin" ? 8 : 9,
           feature: "tabs",
           source: "private-source",
           summary: "authorized-summary",
@@ -863,6 +866,127 @@ for (
         eq(JSON.stringify(observations).includes("authorized-summary"), false);
       } finally {
         q.close();
+      }
+    },
+  );
+}
+for (const role of ["investigate", "implement"]) {
+  Deno.test(
+    "別案件の承認済み知識による判断は再起動後も元の機能の変更で再確認する " +
+      role,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { q, worker, job, driver } = setup(new Queue(path));
+      try {
+        q.receive(opened(9));
+        q.note(9, "tabs", "approved", "internal-source", "editor", "shared");
+        const expires = Date.now() + 60000;
+        driver.reuse = {
+          authority: "fixture",
+          read: () => ({
+            authority: "fixture",
+            record: 4,
+            note: 1,
+            originIssue: 9,
+            feature: "tabs",
+            source: "internal-source",
+            summary: "shared",
+            actor: 2,
+            issue: 7,
+            attempt: 1,
+            expires,
+          }),
+        };
+        driver.inspect = (r) =>
+          r.role === role ? ask(r) : Promise.resolve(evidence(r));
+        eq(await runRoleFlow(q, worker, job, driver), "blocked");
+        const pending = q.roles.latestQuestion(7)!;
+        eq(q.roles.decide(admin, job, 41, 1, "choice", pending.source), true);
+        eq(q.roles.latestQuestion(7)?.decision?.id, 41);
+      } finally {
+        q.close();
+      }
+      const restored = new Queue(path);
+      try {
+        const prior = restored.roles.latestQuestion(7)!;
+        eq(prior.decision?.id, 41);
+        const db = new DatabaseSync(path);
+        try {
+          const original = db.prepare(
+            "SELECT detail FROM role_observations WHERE question IS NOT NULL",
+          ).get()!;
+          db.exec(
+            "UPDATE role_observations SET detail=json_remove(detail,'$.reuse') WHERE question IS NOT NULL",
+          );
+          eq(restored.roles.latestQuestion(7)?.decision, null);
+          eq(restored.roles.latestQuestion(7)?.source, "");
+          db.prepare(
+            "UPDATE role_observations SET detail=? WHERE question IS NOT NULL",
+          ).run(original.detail);
+          db.exec("UPDATE knowledge SET actor='different' WHERE id=1");
+          eq(restored.roles.latestQuestion(7)?.source, "");
+          db.exec("UPDATE knowledge SET actor='editor' WHERE id=1");
+        } finally {
+          db.close();
+        }
+        restored.note(9, "other", "approved", "other", "editor", "unrelated");
+        eq(restored.roles.latestQuestion(7)?.decision?.id, 41);
+        restored.note(9, "tabs", "obsolete", "changed", "editor", "obsolete");
+        const current = restored.roles.latestQuestion(7)!;
+        eq(current.decision, null);
+        eq(current.needsReconfirmation, true);
+        eq(current.source === prior.source, false);
+        eq(current.source.includes("internal-source"), false);
+        const next = new Worker(restored, new MockGVisor());
+        restored.rank(7, 0, "op", "human");
+        const retry = next.start()!;
+        eq(retry.issue, 7);
+        eq(
+          await runRoleFlow(restored, next, retry, driverFixture().driver),
+          "blocked",
+        );
+        eq(
+          restored.roles.decide(admin, retry, 42, 1, "old", prior.source),
+          false,
+        );
+        const origin = "https://dashboard.invalid";
+        const api = dashboardApi({
+          origin,
+          queue: restored,
+          worker: next,
+          identify: () => adminWithView,
+        });
+        const adminWithView = {
+          id: "admin",
+          grants: ["view", "decision"] as const,
+        };
+        const response = await api(
+          new Request(origin + "/api", {
+            method: "POST",
+            headers: {
+              origin,
+              "content-type": "text/plain",
+              "x-steward-command": crypto.randomUUID(),
+              "x-steward-revision": String(restored.revision(7)),
+            },
+            body: "/choose #7 " + current.source + " 0 revised",
+          }),
+        );
+        eq(response.status, 200);
+        eq(restored.roles.latestQuestion(7)?.decision?.choice, 0);
+        restored.github.observe({
+          issue: 9,
+          action: "edited",
+          state: "open",
+          assigned: false,
+          delivery: "new",
+          updatedAt: "2026-12-01T00:00:00Z",
+        });
+        eq(restored.roles.latestQuestion(7)?.decision, null);
+      } finally {
+        restored.close();
+        Deno.removeSync(path);
       }
     },
   );

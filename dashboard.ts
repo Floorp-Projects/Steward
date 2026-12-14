@@ -54,7 +54,7 @@ function retryCommand(text: string) {
 }
 function choiceCommand(text: string) {
   const m =
-    /^\/choose #([1-9]\d*) (\d+(?:\/\d+){4}) (0|[1-9]\d*) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
+    /^\/choose #([1-9]\d*) (\d+(?:\/\d+){4}(?:\/k[a-f0-9]{64})?) (0|[1-9]\d*) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
       .exec(text);
   if (
     !m || !Number.isSafeInteger(+m[3]) || !m[4].trim() ||

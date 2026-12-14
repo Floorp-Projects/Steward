@@ -19,30 +19,52 @@ const fake = await issuer("local");
 const queue = new Queue();
 const worker = new Worker(queue, new MockGVisor());
 queue.receive(opened(7));
+const active = worker.start()!;
+queue.receive(opened(8));
+queue.note(8, "tabs", "approved", "spec-2", "owner", "new");
 const { driver } = driverFixture();
+const expires = Date.now() + 3600000;
+driver.reuse = {
+  authority: "fixture",
+  read: () => ({
+    issue: 7,
+    attempt: active.attempt,
+    actor: 2,
+    originIssue: 8,
+    note: 1,
+    feature: "tabs",
+    summary: "new",
+    source: "spec-2",
+    record: 10,
+    authority: "fixture",
+    expires,
+  }),
+};
+const inspect = driver.inspect;
 driver.inspect = (r) =>
-  Promise.resolve({
-    ...r,
-    receipt: r.run + "/question",
-    outcome: "question",
-    question: {
-      kind: "compatibility",
-      options: [
-        {
-          proposal: "従来の保存形式を維持する",
-          impact: "旧版と共用できるが、保守対象が増える",
-        },
-        {
-          proposal: "新しい保存形式へ移行する",
-          impact: "旧版で読み込むには変換が必要になる",
-        },
-      ],
-    },
-  });
-if (await runRoleFlow(queue, worker, worker.start()!, driver) !== "blocked") {
+  r.role !== "investigate"
+    ? inspect(r, new AbortController().signal)
+    : Promise.resolve({
+      ...r,
+      receipt: r.run + "/question",
+      outcome: "question",
+      question: {
+        kind: "compatibility",
+        options: [
+          {
+            proposal: "従来の保存形式を維持する",
+            impact: "旧版と共用できるが、保守対象が増える",
+          },
+          {
+            proposal: "新しい保存形式へ移行する",
+            impact: "旧版で読み込むには変換が必要になる",
+          },
+        ],
+      },
+    });
+if (await runRoleFlow(queue, worker, active, driver) !== "blocked") {
   throw Error("Expected decision");
 }
-queue.note(7, "tabs", "approved", "spec-2", "owner", "new");
 const wiki = new KnowledgeFixture();
 const knowledge = {
   ...wiki.options(),
@@ -53,10 +75,12 @@ const note = () => queue.outbox.pending().find((o) => o.event === "knowledge")!;
 await wiki.review(note());
 await deliverServices(queue, { knowledge }, new AbortController().signal);
 wiki.approvals.clear();
-queue.note(7, "tabs", "verified", "spec-3", "owner", "follow-up");
+queue.note(8, "tabs", "approved", "spec-3", "owner", "follow-up");
+if (!queue.roles.pendingChoice(7)?.needsReconfirmation) {
+  throw Error("Expected changed dependency");
+}
 await wiki.review(note());
 queue.note(7, "search", "hypothesis", "spec-4", "owner", "draft");
-queue.receive(opened(8));
 for (let n = 0; n < 2; n++) {
   const job = queue.claim();
   if (job?.issue !== 8) throw Error("Expected failure fixture");

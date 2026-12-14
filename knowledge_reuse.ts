@@ -4,6 +4,7 @@ import type { Job, Queue } from "./queue.ts";
 // A separate review authorizes sharing this exact summary with the assigned
 // investigator. Publication approval and a note's status do not confer access.
 export type ReuseGrant = {
+  originIssue: number;
   issue: number;
   attempt: number;
   actor: number;
@@ -20,6 +21,7 @@ export type ReusePolicy = {
   read: (issue: number, attempt: number, actor: number) => ReuseGrant | null;
 };
 export type ReuseReference = {
+  originIssue: number;
   note: number;
   record: number;
   authority: string;
@@ -48,10 +50,12 @@ export function reuseFor(
   ) return null;
   const row = q.roles.reusable(g.note);
   if (
-    !row || row.feature !== g.feature || row.source !== g.source ||
+    !row || !positive(g.originIssue) || row.issue !== g.originIssue ||
+    row.feature !== g.feature || row.source !== g.source ||
     row.summary !== g.summary
   ) return null;
   const {
+    originIssue,
     issue,
     attempt,
     authority,
@@ -67,6 +71,7 @@ export function reuseFor(
       issue,
       attempt,
       actor,
+      originIssue,
       authority,
       record,
       note,
@@ -77,7 +82,7 @@ export function reuseFor(
     ]),
   ).digest("hex");
   return {
-    reference: { note, record, authority, digest, expires },
+    reference: { note, originIssue, record, authority, digest, expires },
     context: { feature, summary },
   };
 }

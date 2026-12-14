@@ -193,6 +193,9 @@ export class Queue {
       }
     });
     this.outbox = new Outbox(this.db);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS knowledge_reservation
+      ON operations(json_extract(payload,'$.knowledgeId'))
+      WHERE target='confluence' AND event='knowledge' AND json_valid(payload)`);
     this.failureReviews = new FailureReviews(this, this.db);
     this.jira = new JiraWorkflowStore(this.db);
     // Earlier versions retained pending drafts after failed checks or merge.
