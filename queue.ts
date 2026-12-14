@@ -1284,11 +1284,19 @@ export class Queue {
     });
   }
   // A snapshot assembled by the control plane, never by issue text or PR code.
-  result(issue: number, r: Result, expectedPlan?: object) {
+  result(
+    issue: number,
+    r: Result,
+    expectedPlan?: object,
+    expectedRevision?: number,
+  ) {
     return this.tx(() => {
       const job = this.get(issue);
       if (
         !job || job.stage !== "qa" || job.sha !== r.sha ||
+        (expectedRevision !== undefined &&
+          (this.revision(issue) !== expectedRevision ||
+            this.mode() === "emergency")) ||
         job.expected !== r.run || !r.run.trim() ||
         (expectedPlan !== undefined &&
           JSON.stringify(this.plan(issue, r.run)) !==

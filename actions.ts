@@ -101,12 +101,17 @@ export type Archive = Identity & {
 type Unmeasured = Omit<Report, "artifacts"> & {
   artifacts: Omit<Report["artifacts"][number], "actualDigest">[];
 };
+type Binding = {
+  revision: number;
+  provenance: Record<string, string | number | readonly (number | string)[]>;
+};
 
 export async function assessArchives(
   q: Queue,
   issue: number,
   input: Unmeasured,
   archives: ReadonlyMap<number, Archive>,
+  confirm?: () => Promise<Binding | null>,
 ) {
   const job = q.get(issue);
   if (
@@ -155,12 +160,15 @@ export async function assessArchives(
     if (!hashes.has(a.id)) hashes.set(a.id, measure(a.id));
     a.actualDigest = await hashes.get(a.id)!;
   }));
-  // Queue.result checks the current head and run again inside the transaction.
-  return assess(q, issue, r);
+  // Re-read independent sources after hashing. Queue.result also compares the
+  // local issue revision, head and run inside the write transaction.
+  const binding = confirm && await confirm();
+  if (binding === null) return "ignored";
+  return assess(q, issue, r, binding);
 }
 
 // Internal API for reports whose actualDigest values have already been measured.
-export function assess(q: Queue, issue: number, r: Report) {
+export function assess(q: Queue, issue: number, r: Report, binding?: Binding) {
   const p = q.plan(issue, token(r)) as Plan | undefined;
   if (!p || r.repo !== REPO || !same(p, r)) return "ignored";
   const current = r.checks.filter((c) =>
@@ -197,20 +205,30 @@ export function assess(q: Queue, issue: number, r: Report) {
     : complete && valid.every((a) => a.status === "passed")
     ? "passed"
     : "partial";
-  return q.result(issue, {
-    sha: p.sha,
-    run: token(p),
-    mode: r.mode,
-    ci,
-    qa,
-    evidenceVerified: p.enabled && (failed || complete),
-    regressionVerified: r.regression === true && r.resolved === true,
-    reviewClear: r.clear === true && r.independent === true,
-    holdReason: !p.enabled
-      ? "formal QA unavailable"
-      : !complete
-      ? "missing evidence"
-      : "CI, QA or independent review incomplete",
-    evidence: { plan: p, artifacts: valid, checks },
-  }, p);
+  return q.result(
+    issue,
+    {
+      sha: p.sha,
+      run: token(p),
+      mode: r.mode,
+      ci,
+      qa,
+      evidenceVerified: p.enabled && (failed || complete),
+      regressionVerified: r.regression === true && r.resolved === true,
+      reviewClear: r.clear === true && r.independent === true,
+      holdReason: !p.enabled
+        ? "formal QA unavailable"
+        : !complete
+        ? "missing evidence"
+        : "CI, QA or independent review incomplete",
+      evidence: {
+        plan: p,
+        artifacts: valid,
+        checks,
+        provenance: binding?.provenance,
+      },
+    },
+    p,
+    binding?.revision,
+  );
 }
