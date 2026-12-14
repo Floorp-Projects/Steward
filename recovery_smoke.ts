@@ -1,3 +1,4 @@
+import { exerciseReply, replyLost } from "./testing/reply_recovery.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { MockServices } from "./outbox.ts";
@@ -16,8 +17,11 @@ function paths(id: string) {
   const prefix = ".test/process-" + id;
   return [prefix + "-queue.sqlite", prefix + "-remote.sqlite"] as const;
 }
-function child(step: string, id: string) {
+async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "reply") {
+    return await exerciseReply(local + "-discord", remote + "-discord", true);
+  }
   const q = new Queue(local);
   if (step === "delivery") {
     const receiver = new MockServices(remote);
@@ -85,6 +89,8 @@ async function exercise() {
     );
   };
   try {
+    await run("reply", replyLost);
+    await exerciseReply(local + "-discord", remote + "-discord", false);
     await run("delivery", lost);
     const first = new Queue(local), receiver = new MockServices(remote);
     try {
@@ -155,14 +161,16 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-discord");
+    removeExercise(remote + "-discord");
     removeExercise(local);
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: Discord reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
-  if (Deno.args.length === 2) child(Deno.args[0], Deno.args[1]);
+  if (Deno.args.length === 2) await child(Deno.args[0], Deno.args[1]);
   else await exercise();
 }
