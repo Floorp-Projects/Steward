@@ -1,4 +1,8 @@
-import { publicationTitle, validDraft } from "./github_branch_evidence.ts";
+import {
+  draftBinding,
+  publicationTitle,
+  validDraft,
+} from "./github_branch_evidence.ts";
 import { readIssue } from "./github_reader.ts";
 import type {
   PublicationStore,
@@ -254,13 +258,11 @@ async function digest(body: string) {
   return new Uint8Array(hash).toHex();
 }
 function receiptFor(
-  { issue, id, base, head, sha }: Pick<
-    Draft,
-    "issue" | "id" | "base" | "head" | "sha"
-  >,
+  op: Readonly<Operation>,
+  draft: PublishedDraft,
   number: number,
-  digest: string,
 ) {
+  const { issue, id, base, head, sha, digest } = draft;
   return JSON.stringify({
     repo: REPO,
     issue,
@@ -270,6 +272,7 @@ function receiptFor(
     head,
     sha,
     digest,
+    draftBinding: draftBinding({ ...draft, number }, op.generation, op.tries),
   });
 }
 async function match(
@@ -300,7 +303,7 @@ async function match(
     requireMatch(found.body === body);
   }
   if (!found) return null;
-  return receiptFor(draft, found.number, await digest(body));
+  return true;
 }
 
 // Route only public QA proposals here. No fallback transport, key or launcher.
@@ -332,7 +335,7 @@ export function githubPullRequests(
         await digest(found.body) === expected,
     );
     requireMatch(publications.pin(op, stored, found.number));
-    return receiptFor(stored, found.number, expected);
+    return receiptFor(op, stored, found.number);
   }
   return {
     async lookup(key, op): Promise<Lookup> {
@@ -397,6 +400,7 @@ export function githubPullRequests(
           dispatched = true;
           requireMatch(publications.save(op, intent));
           recorded = intent;
+          return intent;
         };
         const guarded = (req: Request) => {
           if (req.method === "GET") allow();
@@ -420,12 +424,10 @@ export function githubPullRequests(
             ref.object.type === "commit" && ref.object.sha === draft.sha,
         );
         const found = await find(guarded, draft, botId);
-        const receipt = await match(draft, found);
-        if (receipt && found) {
+        if (await match(draft, found) && found) {
           // An exact existing draft needs no write. Keep its identity so a
           // lost queue acknowledgement can be reconciled without approval.
-          recordDraft(found.number);
-          return receipt;
+          return receiptFor(op, recordDraft(found.number), found.number);
         }
         if (recheck) await recheck();
         const { title, body, head, base } = draft;
@@ -483,7 +485,7 @@ export function githubPullRequests(
         requireMatch(
           confirmed && recorded && publications.pin(op, recorded, saved.number),
         );
-        return confirmed;
+        return receiptFor(op, recorded, saved.number);
       } catch {
         // Even a transport exception labelled NotSent is ambiguous after dispatch.
         if (!dispatched) throw new NotSent("GitHub publication withheld");

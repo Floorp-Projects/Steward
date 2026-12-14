@@ -28,7 +28,7 @@ export function priorMatches(db: DatabaseSync, intent: BranchIntent) {
   if (intent.previousReceipt !== null) {
     const prior = JSON.parse(intent.previousReceipt);
     const row = db.prepare(
-      `SELECT w.intent,o.payload FROM operations o JOIN github_publication_writes w
+      `SELECT w.intent,o.payload,o.generation,o.tries FROM operations o JOIN github_publication_writes w
         ON o.id=w.operation AND o.generation=w.generation AND o.tries=w.tries
         WHERE o.issue=? AND o.id=? AND o.receipt=? AND o.target='github' AND o.event='qa'`,
     )
@@ -43,6 +43,9 @@ export function priorMatches(db: DatabaseSync, intent: BranchIntent) {
         JSON.parse(String(row.payload))?.job?.sha,
       ) ||
       saved.botId !== intent.botId || saved.sha !== intent.expected ||
+      (prior.draftBinding !== undefined &&
+        prior.draftBinding !==
+          draftBinding(saved, Number(row.generation), Number(row.tries))) ||
       saved.head !== intent.head ||
       saved.repo !== intent.repo ||
       saved.base !== intent.base || saved.digest !== prior.digest ||
@@ -217,6 +220,34 @@ function hasBranch(db: DatabaseSync, operation: number) {
 export const publicationTitle = (issue: number) =>
   "Floorp Steward · Proposed fix for #" + issue;
 
+// Detect mismatched restore copies without storing the approval or PR body.
+export function draftBinding(
+  p: PublishedDraft,
+  generation: number,
+  tries: number,
+) {
+  return "sha256:" + createHash("sha256").update(JSON.stringify([
+    "draft-v1",
+    generation,
+    tries,
+    p.key,
+    p.repo,
+    p.issue,
+    p.id,
+    p.botId,
+    p.number,
+    p.head,
+    p.base,
+    p.sha,
+    p.title,
+    p.digest,
+    p.approvedDigest,
+  ])).digest("hex");
+}
+
+const hasBinding =
+  "CASE WHEN json_valid(receipt) THEN json_type(receipt,'$.draftBinding') IS NOT NULL ELSE 0 END";
+
 export function validDraft(
   p: PublishedDraft,
   operation: number,
@@ -271,6 +302,9 @@ function inspectPublications(
       receipt.issue !== p.issue || receipt.sha !== p.sha ||
       receipt.base !== p.base || receipt.head !== p.head ||
       receipt.digest !== p.digest ||
+      (receipt.draftBinding !== undefined &&
+        receipt.draftBinding !==
+          draftBinding(p, Number(row.generation), Number(row.tries))) ||
       !Number.isSafeInteger(receipt.number) || receipt.number < 1 ||
       receipt.number !== p.number
     ) throw Error("Draft receipt mismatch");
@@ -288,13 +322,13 @@ export function managedPublication(
   sha: string,
 ) {
   const op = db.prepare(
-    "SELECT id,withdrawn FROM operations WHERE issue=? AND target='github' AND event='qa' ORDER BY id DESC LIMIT 1",
+    `SELECT id,withdrawn,${hasBinding} bound FROM operations WHERE issue=? AND target='github' AND event='qa' ORDER BY id DESC LIMIT 1`,
   ).get(issue);
   if (!op) return undefined;
   const id = Number(op.id);
   const branched = hasBranch(db, id);
   if (
-    !branched &&
+    !op.bound && !branched &&
     !db.prepare(
       "SELECT 1 FROM github_publication_writes WHERE operation=? LIMIT 1",
     ).get(id)
@@ -320,6 +354,7 @@ export function inspectBranches(db: DatabaseSync) {
   for (
     const row of db.prepare(
       `SELECT DISTINCT operation FROM github_publication_writes
+    UNION SELECT id FROM operations WHERE target='github' AND event='qa' AND ${hasBinding}
     EXCEPT SELECT operation FROM (${branchOperations})`,
     ).iterate()
   ) {

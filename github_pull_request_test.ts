@@ -1070,6 +1070,31 @@ Deno.test("作成済み PR 番号の保存失敗は照合待ち。再起動後�
     eq(remote.writes.length, 1);
     eq(q.dashboardPublications(1)[0]?.publication, 19);
     eq(detachedSnapshot(peer, path)?.branchConfirmed, 0);
+    peer.exec(
+      "CREATE TEMP TABLE backup AS SELECT * FROM github_publication_writes",
+    );
+    for (
+      const mutation of [
+        "DELETE FROM github_publication_writes",
+        "UPDATE github_publication_writes SET intent=json_set(intent,'$.botId',12345)",
+        "UPDATE github_publication_writes SET intent=json_set(intent,'$.approvedDigest','sha256:" +
+        "f".repeat(64) + "')",
+        "UPDATE github_publication_writes SET tries=tries+1; UPDATE operations SET tries=tries+1 WHERE target='github' AND event='qa'",
+      ]
+    ) {
+      peer.exec(mutation);
+      eq(q.dashboardPublications(1)[0]?.publication, null);
+      eq(detachedSnapshot(peer, path), null);
+      peer.exec(
+        "DELETE FROM github_publication_writes; INSERT INTO github_publication_writes SELECT * FROM backup; UPDATE operations SET tries=(SELECT tries FROM backup) WHERE target='github' AND event='qa'",
+      );
+      eq(q.dashboardPublications(1)[0]?.publication, 19);
+    }
+    peer.exec(
+      "UPDATE operations SET receipt=json_remove(receipt,'$.draftBinding') WHERE target='github' AND event='qa'",
+    );
+    eq(q.dashboardPublications(1)[0]?.publication, 19);
+    eq(detachedSnapshot(peer, path)?.branchConfirmed, 0);
     peer.prepare(
       "UPDATE operations SET receipt=json_set(receipt,'$.number',20) WHERE id=?",
     ).run(lost.id);
