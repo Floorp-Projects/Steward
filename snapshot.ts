@@ -92,8 +92,13 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       "SELECT issue||'/'||attempt AS generation FROM jobs WHERE stage='working'",
     ).all();
     if (active.length > 1) return null;
+    const hasRevision = m.prepare("PRAGMA table_info(manager_slots)").all()
+      .some((c) => c.name === "retirement_revision");
     const lookup = m.prepare(
-      "SELECT phase,outcome,observed,revoked,contradiction,elapsed,restriction,profile_mismatch,measurement_pending FROM manager_slots WHERE generation=?",
+      `SELECT phase,outcome,observed,revoked,contradiction,elapsed,restriction,profile_mismatch,measurement_pending,
+       ${
+        hasRevision ? "retirement_revision" : "0"
+      } AS revision FROM manager_slots WHERE generation=?`,
     );
     const claims = q.prepare(
       "SELECT generation,outcome FROM managed_claims ORDER BY generation",
@@ -113,6 +118,11 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       const slot = lookup.get(gen);
       if (
         !slot || slot.contradiction !== 0 ||
+        typeof slot.revision !== "number" ||
+        !Number.isSafeInteger(slot.revision) || slot.revision < 0 ||
+        (slot.revision > 0 &&
+          (slot.observed !== 1 ||
+            (slot.phase !== "retiring" && slot.phase !== "retired"))) ||
         (slot.observed !== 0 && slot.observed !== 1) ||
         (slot.revoked !== 0 && slot.revoked !== 1) ||
         (slot.phase === "fenced" && slot.revoked !== 1) ||

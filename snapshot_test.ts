@@ -158,8 +158,14 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
         ),
       );
       const deleting = inspectChange(
-        "UPDATE manager_slots SET phase='retiring'",
+        "UPDATE manager_slots SET phase='retiring',retirement_revision=2",
         "deleting",
+      );
+      check(
+        inspectChange(
+          "ALTER TABLE manager_slots DROP COLUMN retirement_revision",
+          "prior-revision",
+        )?.workspaces?.pending === 1,
       );
       check(
         deleting?.workspaces?.retiring === 1 &&
@@ -173,6 +179,9 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
           ["unseen", "phase='creating',observed=0,elapsed=0"],
           ["not-revoked", "phase='fenced',revoked=0"],
           ["bad-revocation", "revoked=2"],
+          ["revision-live", "retirement_revision=1"],
+          ["revision-negative", "phase='retiring',retirement_revision=-1"],
+          ["revision-fraction", "phase='retiring',retirement_revision=1.5"],
         ]
       ) check(!inspectChange("UPDATE manager_slots SET " + change, label));
       const fenced = inspectChange(
@@ -264,6 +273,15 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
       "UPDATE manager_slots SET observed=0,elapsed=0,restriction=NULL,outcome='never-started'",
     );
     check(legacyResult()?.workspaces?.retired === 1);
+    changeCopy(
+      legacyHost.path,
+      "UPDATE manager_slots SET retirement_revision=1",
+    );
+    check(!legacyResult());
+    changeCopy(
+      legacyHost.path,
+      "UPDATE manager_slots SET retirement_revision=0",
+    );
     changeCopy(
       legacyQueue.path,
       "INSERT INTO sessions VALUES(87651,'verify','synthetic','fixture',1)",
