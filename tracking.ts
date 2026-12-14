@@ -11,16 +11,28 @@ import {
   CloudTracking,
   ensure,
   hash,
+  scopeData,
   type Transport,
 } from "./tracking_cloud.ts";
 import {
+  approvedInvestigation,
+  type InvestigationPolicy,
+  isInvestigation,
+} from "./tracking_investigation.ts";
+export {
+  type InvestigationApproval,
+  investigationReady,
+  investigationStatus,
+  previewInvestigation,
+} from "./tracking_investigation.ts";
+import {
   type Intent,
+  investigationReceipt,
   type Service,
   TrackingLedger,
 } from "./tracking_ledger.ts";
 
-export type TrackingOptions = {
-  site: CloudSite;
+export type TrackingOptions = InvestigationPolicy & {
   stages: Readonly<Partial<Record<Stage, string>>>;
   send: Transport;
   outbox: Pick<Outbox, "reserveTrackingLink">;
@@ -30,26 +42,56 @@ export type TrackingOptions = {
 };
 
 export function trackingScope(site: CloudSite): Promise<string> {
-  return hash(JSON.stringify([
-    site.origin,
-    site.projectId,
-    site.issueTypeId,
-    site.spaceId,
-    site.parentId,
-    site.accountId,
-  ]));
+  return hash(scopeData(site));
+}
+
+// Recheck the historical append against the latest page without needing
+// the original CI artifacts. Never return an unverified fragment.
+export async function readInvestigation(
+  ledger: TrackingLedger,
+  key: string,
+  options: {
+    site: CloudSite;
+    send: Transport;
+    canRead: (issue: number) => boolean;
+  },
+) {
+  const step = ledger.investigation(key);
+  if (!step) return null;
+  try {
+    const site = structuredClone(options.site);
+    ensure(
+      step.scope === await trackingScope(site) &&
+        options.canRead(step.issue) === true,
+    );
+    const cloud = new CloudTracking(site, options.send);
+    const { start, end } = step.record;
+    const entry = await cloud.readAppend(
+      step.issue,
+      step.prior,
+      step.result,
+      start,
+      end,
+    );
+    ensure(options.canRead(step.issue) === true);
+    return { entry, receipt: step.result.receipt, record: step.record };
+  } catch {
+    return null;
+  }
 }
 
 // Handles case tracking only. Route Discord, GitHub and feature knowledge
 // separately. Site, stage names and authenticated HTTP transport are injected.
 export function trackingAdapter(
   ledger: TrackingLedger,
-  { site, stages, send, canWrite, outbox }: TrackingOptions,
+  { site, stages, send, canWrite, outbox, reviewedInvestigation }:
+    TrackingOptions,
 ): AsyncAdapter {
   const location = structuredClone(site);
   const names = structuredClone(stages);
   const cloud = new CloudTracking(location, send);
   const scopeHash = trackingScope(location);
+  const policy = { site: location, reviewedInvestigation };
 
   async function describe(key: string, op: Operation) {
     const service = op.target;
@@ -61,6 +103,23 @@ export function trackingAdapter(
         key === "Floorp/" + service + "/" + op.issue + "/" + op.id,
     );
     const scope = await scopeHash;
+    if (isInvestigation(op)) {
+      // No approval or stage mapping is needed to reconcile a dispatched
+      // operation. Legacy progress-only receipts cannot satisfy this digest.
+      return {
+        scope,
+        service: service as Service,
+        fingerprint: await hash(
+          JSON.stringify([
+            scope,
+            key,
+            op.event,
+            op.payload,
+            "investigation-v1",
+          ]),
+        ),
+      };
+    }
     if (op.event === "tracking-link") {
       const link = JSON.parse(op.payload);
       ensure(link?.issue === op.issue && link.scope === scope);
@@ -129,6 +188,9 @@ export function trackingAdapter(
   async function receipt(intent: Intent, hint?: string) {
     const saved = ledger.get(intent.key)?.result;
     const result = saved ?? await cloud.confirm(intent, hint);
+    if (!saved && intent.investigation) {
+      result.receipt = investigationReceipt(intent, result);
+    }
     if (!saved) ensure(ledger.confirm(intent, result));
     linkMissing(intent);
     return result.receipt;
@@ -190,15 +252,30 @@ export function trackingAdapter(
           : location.origin + (service === "jira"
             ? "/wiki/pages/viewpage.action?pageId=" + linked.id
             : "/browse/" + linked.key);
-        // Publish only the configured stage, stable identifiers and references.
-        // The raw operation, notes and review text stay inside Steward.
-        const message = link ? key : [
-          stage,
-          String(attempt),
-          "https://github.com/" + REPO + "/issues/" + op.issue,
-          key,
-        ].filter(Boolean).join(" · ");
-        write = await cloud.prepare(service, op.issue, message, prior, peer);
+        let investigation: Intent["investigation"];
+        if (isInvestigation(op)) {
+          const preview = approvedInvestigation(op, policy);
+          ensure(prior && canWrite({ ...op }, false) === true);
+          write = await cloud.preparePage(preview.title, preview.entry, prior);
+          const end = write.expected.length;
+          investigation = {
+            event: preview.event,
+            attempt: preview.attempt,
+            coverage: preview.coverage,
+            digest: preview.digest,
+            start: end - preview.entry.length,
+            end,
+          };
+        } else {
+          // Progress entries include no investigation notes or reviewer text.
+          const message = link ? key : [
+            stage,
+            String(attempt),
+            "https://github.com/" + REPO + "/issues/" + op.issue,
+            key,
+          ].filter(Boolean).join(" · ");
+          write = await cloud.prepare(service, op.issue, message, prior, peer);
+        }
         intent = {
           key,
           scope,
@@ -209,9 +286,16 @@ export function trackingAdapter(
           peerId: peer ? linked!.id : last ? last.intent.peerId : null,
           fingerprint,
           expectedBodyHash: await hash(write.expected),
+          investigation,
         };
+        if (investigation) {
+          ensure(
+            approvedInvestigation(op, policy).digest === investigation.digest,
+          );
+        }
         ensure(canWrite({ ...op }, !prior) === true);
       } catch {
+        if (ledger.get(key)) throw Error("Tracking reconciliation required");
         throw new NotSent("Tracking preflight rejected");
       }
       // No await between this durable claim and initiating the single write.

@@ -31,6 +31,19 @@ export async function hash(text: string) {
 const numeric = (value: unknown): value is string =>
   typeof value === "string" && /^[1-9][0-9]{0,29}$/.test(value);
 const title = (issue: number) => REPO + " #" + issue;
+export { title as trackingTitle };
+export const scopeData = (site: CloudSite) =>
+  JSON.stringify([
+    site.origin,
+    site.projectId,
+    site.issueTypeId,
+    site.spaceId,
+    site.parentId,
+    site.accountId,
+  ]);
+export const storageText = (text: string) =>
+  text.replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const label = (issue: number) => "floorp-steward-" + issue;
 const jira = "/rest/api/3/issue";
 const wiki = "/wiki/api/v2/pages";
@@ -274,9 +287,7 @@ export class CloudTracking {
     }
     // Peer URLs are constructed from the validated origin and ledger IDs.
     const link = peer ? ' · <a href="' + peer + '">' + peer + "</a>" : "";
-    const entry = "<p>" + message.replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
-      link + "</p>";
+    const entry = "<p>" + storageText(message) + link + "</p>";
     return this.preparePage(title(issue), entry, prior);
   }
 
@@ -327,6 +338,30 @@ export class CloudTracking {
     const response = await this.json(write.path, write.method, write.body);
     ensure(numeric(response.id));
     return response.id;
+  }
+
+  // Later appends must preserve the original prefix. Never return the rest
+  // of the page, even when the current revision belongs to this account.
+  async readAppend(
+    issue: number,
+    prior: RemoteVersion,
+    result: RemoteVersion,
+    start: number,
+    end: number,
+  ) {
+    ensure(
+      prior.id === result.id && prior.version + 1 === result.version &&
+        Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
+        start >= 0 && end > start,
+    );
+    const page = await this.page(title(issue), result.id);
+    ensure(
+      page.version >= result.version && page.content.length >= end &&
+        (page.version > result.version || page.content.length === end) &&
+        await hash(page.content.slice(0, start)) === prior.bodyHash &&
+        await hash(page.content.slice(0, end)) === result.bodyHash,
+    );
+    return page.content.slice(start, end);
   }
 
   private async comment(id: string, expected: string, hint?: string) {

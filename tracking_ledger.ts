@@ -20,7 +20,29 @@ export type Intent = {
   peerId?: string | null;
   prior?: RemoteVersion;
   expectedBodyHash: string;
+  investigation?: {
+    event: "baseline" | "proposal" | "result";
+    attempt: number;
+    coverage: "record" | "formal" | "incomplete";
+    digest: string;
+    start: number;
+    end: number;
+  };
 };
+
+export function investigationReceipt(intent: Intent, result: RemoteVersion) {
+  const record = intent.investigation;
+  if (!record) throw Error("Investigation intent required");
+  return [
+    "investigation",
+    result.id,
+    result.version,
+    record.event,
+    record.attempt,
+    record.coverage,
+    record.digest,
+  ].join("/");
+}
 
 type Step = { intent: Intent; result?: RemoteVersion };
 
@@ -59,6 +81,24 @@ export class TrackingLedger {
         "SELECT intent,result FROM tracking_steps WHERE operation=?",
       ).get(key),
     );
+  }
+  // A creation, link or progress receipt (including a pre-upgrade one)
+  // never attests to the content of an investigation.
+  investigation(key: string) {
+    const step = this.get(key);
+    if (
+      !step?.result || !step.intent.investigation || !step.intent.prior ||
+      step.intent.service !== "confluence" ||
+      step.result.receipt !== investigationReceipt(step.intent, step.result) ||
+      step.result.bodyHash !== step.intent.expectedBodyHash
+    ) return;
+    return {
+      issue: step.intent.issue,
+      scope: step.intent.scope,
+      prior: step.intent.prior,
+      record: step.intent.investigation,
+      result: step.result,
+    };
   }
   head(service: Service, issue: number) {
     return this.parse(
@@ -104,6 +144,11 @@ export class TrackingLedger {
     return this.write(() => {
       const step = this.get(intent.key);
       if (
+        (intent.investigation &&
+          (intent.service !== "confluence" || !intent.prior ||
+            result.version !== intent.prior.version + 1 ||
+            result.bodyHash !== intent.expectedBodyHash ||
+            result.receipt !== investigationReceipt(intent, result))) ||
         !step || JSON.stringify(step.intent) !== JSON.stringify(intent) ||
         (intent.prior && (intent.prior.id !== result.id ||
           intent.prior.key !== result.key ||
