@@ -385,3 +385,108 @@ Deno.test("配信キューが空でも実行途中の指示・未確定の投稿
     q.close();
   }
 });
+
+async function once(q: Queue, schedule: Parameters<typeof monitorServices>[1]) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 3000);
+  let state = "";
+  try {
+    await monitorServices(q, schedule, stop.signal, (s) => {
+      state = s.state;
+      stop.abort();
+    });
+    if (!state) throw Error("No service report");
+    return state;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+Deno.test("毎回再起動しても一覧は失敗したページから再試行し滞留の後半まで走査する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const pages: number[] = [];
+  let q = new Queue(path);
+  const restart = () => {
+    q.close();
+    q = new Queue(path);
+  };
+  try {
+    for (const id of [103, 102, 101]) q.receive(opened(id));
+    const db = new DatabaseSync(path);
+    db.exec(
+      "UPDATE history SET ts='2025-01-01 00:00:00',detail='' WHERE event='opened'",
+    );
+    db.close();
+    const backlog = {
+      intervalMs: 500,
+      config: {
+        request: (url: RequestInfo | URL) => {
+          const page = Number(new URL(String(url)).searchParams.get("page"));
+          pages.push(page);
+          if (pages.length === 2) return Promise.reject(Error("offline"));
+          return Promise.resolve(Response.json(
+            page === 1
+              ? Array.from({ length: 20 }, (_, i) => item(i + 1))
+              : [item(21)],
+          ));
+        },
+      },
+    };
+    for (const state of ["processed", "unavailable", "processed", "idle"]) {
+      eq(await once(q, { backlog }), state);
+      restart();
+      await once(q, {
+        aging: { intervalMs: 500, config: { limit: 1, thresholdSeconds: 2 } },
+      });
+      restart();
+    }
+    eq(pages.join(), "1,2,2,1");
+    eq(q.github.list().length, 21);
+    eq(
+      q.outbox.pending("discord").filter((o) => o.event === "aging").map((o) =>
+        o.issue
+      ).join(),
+      "101,102,103",
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号でも旧接続の再開位置は保存しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new Queue(path);
+  try {
+    for (
+      const service of [
+        "aging",
+        "backlog",
+        "formal",
+        "openings",
+        "answers",
+      ] as const
+    ) {
+      const original = q.progress.read(service)!;
+      eq(
+        peer.progress.advance(
+          peer.progress.read(service)!,
+          original.position + 1,
+        ),
+        true,
+      );
+      eq(peer.progress.advance(peer.progress.read(service)!, null), true);
+      eq(q.progress.advance(original, original.position + 1), false);
+      const second = q.progress.read(service)!;
+      peer.requestMode("emergency");
+      eq(q.progress.read(service), null);
+      peer.requestMode("running");
+      eq(q.progress.advance(second, second.position + 1), false);
+      eq(q.progress.read(service)?.position, original.position);
+    }
+  } finally {
+    q.close();
+    peer.close();
+    Deno.removeSync(path);
+  }
+});

@@ -1,3 +1,4 @@
+import { ServiceProgress } from "./service_progress.ts";
 import type { Denial } from "./ui/audit.ts";
 import { ContractObservations } from "./contract_quota.ts";
 import { knowledgeSource } from "./knowledge_source.ts";
@@ -106,6 +107,7 @@ const lastProposal = `SELECT event FROM history WHERE issue=j.issue AND event IN
 export class Queue {
   private db: DatabaseSync;
   readonly outbox: Outbox;
+  readonly progress: ServiceProgress;
   readonly failureReviews: FailureReviews;
   readonly jira: JiraWorkflowStore;
   readonly github: GitHubIntake;
@@ -212,6 +214,7 @@ export class Queue {
       }
     });
     this.outbox = new Outbox(this.db);
+    this.progress = this.tx(() => new ServiceProgress(this.db));
     this.db.exec(`CREATE INDEX IF NOT EXISTS knowledge_reservation
       ON operations(json_extract(payload,'$.knowledgeId'))
       WHERE target='confluence' AND event='knowledge' AND json_valid(payload)`);

@@ -1,3 +1,4 @@
+import type { Sweep } from "./service_progress.ts";
 import { validateAging } from "./aging_alerts.ts";
 import { reviewFormalPage } from "./formal_monitor.ts";
 import { type OpeningOptions, reviewOpenings } from "./github_openings.ts";
@@ -27,7 +28,7 @@ type Status = {
 
 // Each loop has an independent cursor, deadline policy and wait. Never
 // abandon an in-flight write or treat a reporting failure as a failed write.
-// A restart scans from the beginning, relying on the durable case ledgers.
+// Save a page only after the ledger updates. A crash can repeat the page.
 export async function monitorServices(
   q: Queue,
   schedule: Schedule,
@@ -53,67 +54,94 @@ export async function monitorServices(
     ) throw Error("Invalid interval");
     tasks.push({ service: name, target, intervalMs, run });
   }
-  let page = 1, opening = 0, answer = 0, qa = 0;
+  function sweep(
+    service: Sweep,
+    ms: number,
+    visit: (
+      position: number,
+    ) => Promise<
+      { next: number | null; state: Status["state"]; stopped?: boolean }
+    >,
+  ) {
+    add(service, ms, async () => {
+      const from = q.progress.read(service);
+      if (!from || signal.aborted) return "waiting";
+      const result = await visit(from.position);
+      if (
+        signal.aborted || result.stopped ||
+        !q.progress.advance(from, result.next)
+      ) return "waiting";
+      return result.state;
+    });
+  }
   if (aging) {
     const { thresholdSeconds, limit } = aging.config;
     validateAging(thresholdSeconds, limit);
-    let cursor = 0;
-    add("aging", aging.intervalMs, () => {
+    sweep("aging", aging.intervalMs, (cursor) => {
       const result = q.agingAlerts.scan(thresholdSeconds, limit, cursor);
-      cursor = result.next ?? 0;
-      return Promise.resolve(result.added ? "processed" : "idle");
+      return Promise.resolve({
+        next: result.next,
+        state: result.added ? "processed" : "idle",
+      });
     });
   }
   if (backlog) {
-    add("backlog", backlog.intervalMs, async () => {
+    sweep("backlog", backlog.intervalMs, async (page) => {
       const result = await importBacklogPage(q, page, {
         request: backlog.config.request,
         signal,
       });
-      page = result.nextPage ?? 1;
-      return result.added ? "processed" : "idle";
+      return {
+        next: result.nextPage,
+        state: result.added ? "processed" : "idle",
+      };
     });
   }
   if (openings) {
-    add("openings", openings.intervalMs, async () => {
+    sweep("openings", openings.intervalMs, async (opening) => {
       const r = await reviewOpenings(
         q,
         { ...openings.config, after: opening },
         signal,
       );
-      opening = r.next ?? 0;
-      return r.held || r.stopped
-        ? "waiting"
-        : r.queued + r.assigned + r.isolated
-        ? "processed"
-        : "idle";
+      return {
+        next: r.next,
+        stopped: r.stopped,
+        state: r.held || r.stopped
+          ? "waiting"
+          : r.queued + r.assigned + r.isolated
+          ? "processed"
+          : "idle",
+      };
     });
   }
   if (answers) {
-    add("answers", answers.intervalMs, async () => {
+    sweep("answers", answers.intervalMs, async (answer) => {
       const comment = q.github.answers.list(answer)[0];
-      if (!comment) {
-        answer = 0;
-        return "idle";
-      }
-      answer = comment;
+      if (!comment) return { next: null, state: "idle" };
       const r = await reviewAnswer(q, comment, { ...answers.config, signal });
-      return r === "unconfirmed" || r === "stale" ? "waiting" : "processed";
+      return {
+        next: comment,
+        state: r === "unconfirmed" || r === "stale" ? "waiting" : "processed",
+      };
     });
   }
   if (formal) {
-    add("formal", formal.intervalMs, async () => {
+    sweep("formal", formal.intervalMs, async (qa) => {
       const r = await reviewFormalPage(
         q,
         { ...formal.config, after: qa },
         signal,
       );
-      qa = r.next ?? 0;
-      return r.unavailable || r.pending || r.stale || r.stopped
-        ? "waiting"
-        : r.review + r.invalidated + r.merged + r.requeued
-        ? "processed"
-        : "idle";
+      return {
+        next: r.next,
+        stopped: r.stopped,
+        state: r.unavailable || r.pending || r.stale || r.stopped
+          ? "waiting"
+          : r.review + r.invalidated + r.merged + r.requeued
+          ? "processed"
+          : "idle",
+      };
     });
   }
   if (delivery) {
