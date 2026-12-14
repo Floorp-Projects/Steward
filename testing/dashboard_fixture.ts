@@ -1,3 +1,4 @@
+import { ContractQuota } from "../contract_quota.ts";
 import { runRoleFlow } from "../role_flow.ts";
 import { driverFixture } from "./role_fixture.ts";
 // Browser tests only. Localhost simulates the HTTPS entry point and replaces
@@ -74,8 +75,25 @@ queue.reopen(900001, "synthetic", "recheck");
 if (!queue.deferIssueRead(queue.claimCandidate()!, 404, Date.now() + 3600000)) {
   throw Error("Expected recheck");
 }
+const contractScope = { contract: "private-fixture", unit: "fixture-unit" };
+const observed = Date.now() - 60000;
+await new ContractQuota({
+  ...contractScope,
+  maxAgeMs: 10000,
+  read: (nonce) =>
+    Promise.resolve({
+      ...contractScope,
+      nonce,
+      asOf: observed,
+      expires: observed + 120000,
+      active: true,
+      paidFallback: false,
+      remaining: 3,
+    }),
+}, queue.contracts).refresh(new AbortController().signal);
 let nonce = "";
 const handle = dashboardServer({
+  contractScope,
   origin,
   queue,
   failureReview: {

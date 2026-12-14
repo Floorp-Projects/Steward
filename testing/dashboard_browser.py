@@ -16,10 +16,15 @@ def exercise(browser, base, width):
         service_workers="block",
     )
     faults = []
+    missing_month = width == 320
 
     def dispatch(route):
+        nonlocal missing_month
         req = route.request
         if not req.url.startswith(base + "/"):
+            return route.abort()
+        if missing_month and req.url.startswith(base + "/assets/Month-"):
+            missing_month = False
             return route.abort()
         if req.url == base + "/api" and req.method == "POST" and faults:
             return faults.pop(0)(route)
@@ -42,9 +47,20 @@ def exercise(browser, base, width):
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
         expect(page.get_by_text("閲覧できる調査記録の掲載状況")).to_be_visible()
         expect(page.get_by_text("Jira への優先度変更理由の掲載状況")).to_be_visible()
+        quota = page.get_by_role("group", name="契約枠の最終確認")
+        expect(quota.get_by_text("契約内の残量あり", exact=True)).to_be_visible()
+        expect(quota.get_by_text(re.compile("確認期限を過ぎています"))).to_be_visible()
+        expect(quota.locator("time")).to_have_count(2)
+        assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         expect(page.get_by_text("再照合待ち", exact=True)).to_be_visible()
         expect(page.get_by_text(re.compile("UTC 以降"))).to_be_visible()
         page.get_by_role("button", name="月別集計を開く").click()
+        if width == 320:
+            expect(page.get_by_text(re.compile("月別集計の表示を読み込めません"))).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile("一時停止"))).to_be_enabled()
+            page.get_by_role("button", name="月別集計を閉じる").click()
+            page.reload()
+            page.get_by_role("button", name="月別集計を開く").click()
         expect(page.get_by_text("対象なし", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="翌月")).to_be_disabled()
         expect(page.get_by_text("0 / 3 件", exact=True)).to_be_visible()

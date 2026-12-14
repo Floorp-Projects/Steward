@@ -1,3 +1,4 @@
+import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
 import { FailureReview, type PendingChange } from "./FailureReview.tsx";
 import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
 import { createRoot } from "react-dom/client";
@@ -89,6 +90,7 @@ function ApprovalStatus(
 }
 type State = summary.Summary & {
   outcomes?: OutcomeReport | null;
+  quota?: QuotaObservation | null;
   mode: string;
   demo: boolean;
   investigations?: ApprovalCounts | null;
@@ -562,6 +564,9 @@ function App() {
                   </dl>
                 )
                 : <p>現在の作業枠の計測値はありません。</p>}
+              {!error && data.quota !== undefined && (
+                <QuotaReport data={data.quota} />
+              )}
             </section>
             <div className="bottom">
               <section>
