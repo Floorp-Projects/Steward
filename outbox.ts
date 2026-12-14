@@ -28,6 +28,7 @@ export interface Adapter extends AsyncAdapter {
   apply(key: string, op: Operation): string;
 }
 export class NotSent extends Error {}
+type Route = (op: Readonly<Operation>) => AsyncAdapter | undefined;
 
 function operationKey(op: Operation) {
   return "Floorp/" + op.target + "/" + op.issue + "/" + op.id;
@@ -166,7 +167,30 @@ export class Outbox {
   }
   // Both drivers use the same ordered pass. Each statement finishes before
   // yielding to the adapter. An unresolved row blocks only its service and issue.
-  private *deliveries() {
+  // Recheck immediately before an adapter initiates a write after async reads.
+  // An intervening stop and restart also invalidates the original permission.
+  canDispatch(op: Readonly<Operation>, modeRevision: number) {
+    return op.uncertain && !!this.db.prepare(`
+      SELECT 1 FROM operations o JOIN jobs j USING(issue)
+      LEFT JOIN github_intake g USING(issue)
+      WHERE o.id=? AND o.issue=? AND o.target=? AND o.event=? AND o.payload=?
+        AND o.tries=? AND o.tries>0 AND o.generation=? AND o.withdrawn=0
+        AND o.receipt IS NULL AND o.error='delivery uncertain'
+        AND j.hold IS NOT 'security' AND g.pending IS NOT 1
+        AND (SELECT mode FROM settings)!='emergency'
+        AND (SELECT revision FROM mode_revision WHERE id=1)=?
+    `).get(
+      op.id,
+      op.issue,
+      op.target,
+      op.event,
+      op.payload,
+      op.tries,
+      op.generation,
+      modeRevision,
+    );
+  }
+  private *deliveries(route?: Route) {
     const blocked = new Set<string>();
     for (const candidate of this.pending()) {
       const stream = candidate.target + "/" + candidate.issue;
@@ -175,10 +199,13 @@ export class Outbox {
         this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
       ) break;
       blocked.add(stream);
+      const adapter = route?.({ ...candidate });
+      if (route && !adapter) continue;
       const op = this.prepare(candidate);
       if (!op) continue;
       const lookup = candidate.uncertain;
       yield {
+        adapter,
         method: lookup ? "lookup" : "apply",
         key: operationKey(op),
         op: { ...op },
@@ -210,10 +237,13 @@ export class Outbox {
       }
     }
   }
-  async drainAsync(adapter: AsyncAdapter) {
-    for (const call of this.deliveries()) {
+  async drainAsync(destination: AsyncAdapter | Route) {
+    const route = typeof destination === "function"
+      ? destination
+      : () => destination;
+    for (const call of this.deliveries(route)) {
       try {
-        call.complete(await adapter[call.method](call.key, call.op));
+        call.complete(await call.adapter![call.method](call.key, call.op));
       } catch (error) {
         call.failed(error);
       }
