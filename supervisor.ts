@@ -1,4 +1,4 @@
-import type { Queue } from "./queue.ts";
+import type { Job, Queue } from "./queue.ts";
 import { startVerified } from "./github_scheduling.ts";
 import {
   key,
@@ -27,6 +27,7 @@ export class Supervisor {
   }
 
   recoverPending() {
+    this.worker.refreshLifetime();
     const current = this.q.list().find((j) => j.stage === "working");
     if (
       current && (this.q.mode() === "emergency" || this.q.stopPlan(current))
@@ -98,12 +99,18 @@ export class Supervisor {
   }
   async tickVerified(
     observation: Tick,
-    options: Parameters<typeof startVerified>[2],
+    options: Parameters<typeof startVerified>[2] & {
+      onStarted?: (job: Readonly<Job>, queue: Queue) => void;
+    },
   ) {
     if (options.signal.aborted) return "aborted";
     const state = this.evaluate(observation);
     if (state !== "ready") return state;
-    return (await startVerified(this.q, this.worker, options)).state;
+    const started = await startVerified(this.q, this.worker, options);
+    if (started.state === "started") {
+      options.onStarted?.(Object.freeze(started.job), this.q);
+    }
+    return started.state;
   }
 
   // Synchronous fixture driver only. Connected operation uses tickVerified.

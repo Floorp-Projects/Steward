@@ -38,6 +38,7 @@ type MonitorOptions = {
   request: typeof fetch;
   quotaAvailable: () => boolean;
   record: (state: Outcome) => void;
+  onStarted?: Parameters<Supervisor["tickVerified"]>[1]["onStarted"];
   signal: AbortSignal;
 };
 
@@ -99,6 +100,7 @@ export async function monitorVerified(
         request,
         quotaAvailable,
         signal,
+        onStarted: options.onStarted,
       });
       if (unavailable) report("observation-unavailable");
       if (!signal.aborted) report(state);

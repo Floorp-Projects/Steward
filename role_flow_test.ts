@@ -1,13 +1,15 @@
 import type { Transport } from "./acp.ts";
 import { opened, sample } from "./demo.ts";
 import { knowledgeFor } from "./knowledge.ts";
-import { Queue } from "./queue.ts";
+import { Queue, REPO } from "./queue.ts";
 import {
   type RoleDriver,
   type RoleEvidence,
   runRoleFlow,
 } from "./role_flow.ts";
 import { type Question, type Role, sequence } from "./role_ledger.ts";
+import { monitorRoles } from "./role_monitor.ts";
+import { Supervisor } from "./supervisor.ts";
 import { key, MockGVisor, Worker } from "./worker.ts";
 
 function eq(actual: unknown, expected: unknown) {
@@ -163,6 +165,10 @@ function setup(q = new Queue(), host = new MockGVisor()) {
   q.receive(opened(7));
   const worker = new Worker(q, host);
   const job = worker.start()!;
+  return { q, worker, host, job, ...driverFixture() };
+}
+
+function driverFixture() {
   const openedRoles: Role[] = [], prompts: string[] = [], loaded: string[] = [];
   const requests: Request[] = [];
   const abort = new AbortController();
@@ -183,10 +189,6 @@ function setup(q = new Queue(), host = new MockGVisor()) {
     },
   };
   return {
-    q,
-    worker,
-    host,
-    job,
     driver,
     abort,
     openedRoles,
@@ -195,6 +197,250 @@ function setup(q = new Queue(), host = new MockGVisor()) {
     requests,
   };
 }
+
+for (const phase of ["ACP", "証拠"]) {
+  Deno.test(
+    phase + "・停止応答の両方がなくても緊急停止で世代全体の待機を終了",
+    async () => {
+      const { q, worker, host, driver, job } = setup();
+      const ready = Promise.withResolvers<void>();
+      let stopped = 0;
+      try {
+        host.confirm = false;
+        driver.timeoutMs = 1000;
+        if (phase === "ACP") {
+          driver.open = () => ({
+            input: new WritableStream({
+              write() {
+                ready.resolve();
+              },
+            }),
+            output: new ReadableStream(),
+            stop() {
+              stopped++;
+              return new Promise(() => {});
+            },
+          });
+        } else {
+          driver.inspect = (_, signal) => {
+            signal.addEventListener("abort", () => stopped++, { once: true });
+            ready.resolve();
+            return new Promise(() => {});
+          };
+        }
+        const result = runRoleFlow(q, worker, job, driver);
+        await ready.promise;
+        q.requestMode("emergency");
+        eq(worker.interrupt(key(job)), false);
+        eq(stopped, 1);
+        eq(await result, "stopping");
+        eq(q.occupied(), true);
+        host.confirm = true;
+        eq(worker.recover(key(job)), true);
+        eq(q.get(7)?.hold, "interrupted");
+        eq(q.roles.observations(job).length, 0);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+
+Deno.test("証拠の取得期限を越えたら中断。遅着した原本を採用せず、同じ試行を再実行しない", async () => {
+  const { q, worker, job, driver, openedRoles } = setup();
+  const late = Promise.withResolvers<RoleEvidence>();
+  let request!: Request;
+  try {
+    driver.timeoutMs = 30;
+    driver.inspect = (r) => {
+      request = r;
+      return late.promise;
+    };
+    eq(await runRoleFlow(q, worker, job, driver), "blocked");
+    eq(q.get(7)?.hold, "interrupted");
+    eq(q.get(7)?.reason, "role flow timed out");
+    late.resolve(evidence(request));
+    eq(await runRoleFlow(q, worker, job, driver), "inactive");
+    eq(openedRoles.length, 1);
+    eq(q.roles.observations(job).length, 0);
+  } finally {
+    q.close();
+  }
+});
+
+for (const phase of ["opening", "review"]) {
+  Deno.test(
+    "待機中の枠切れで依頼送信と正式 QA への移行を止める " + phase,
+    async () => {
+      const { q, worker, job, driver, prompts } = setup();
+      let available = true;
+      try {
+        driver.quotaAvailable = () => available;
+        const open = driver.open;
+        driver.open = (r) => {
+          if (phase === "opening") available = false;
+          return open(r);
+        };
+        driver.inspect = (r) => {
+          if (r.role === "review") available = false;
+          return Promise.resolve(evidence(r));
+        };
+        eq(await runRoleFlow(q, worker, job, driver), "blocked");
+        eq(q.get(7)?.hold, "quota");
+        eq(q.get(7)?.checkpoint, "saved");
+        eq(prompts.length, phase === "opening" ? 0 : 5);
+        eq(q.caseRecord(job, "proposal"), undefined);
+        eq(q.outbox.pending().some((o) => o.target === "github"), false);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+
+const ask = (r: Request): Promise<RoleEvidence> =>
+  Promise.resolve({
+    ...r,
+    outcome: "question",
+    receipt: r.run + "/question",
+    question,
+  });
+
+Deno.test("判断を別案件に流用しない。仕様の変更前の選択は再確認まで次の試行に渡さない", async () => {
+  const { q, worker, job, driver, openedRoles } = setup();
+  const inspect = driver.inspect;
+  try {
+    driver.inspect = ask;
+    q.receive(opened(8));
+    eq(await runRoleFlow(q, worker, job, driver), "blocked");
+    const first = q.roles.latestQuestion(7)!;
+    const other = worker.start()!;
+    driver.open = (r) => fake("case/" + r.issue + "/" + r.role, [], []);
+    eq(await runRoleFlow(q, worker, other, driver), "blocked");
+    eq(q.roles.decide(admin, job, 8, 0, "approved", first.source), true);
+    eq(q.roles.decide(admin, other, 8, 1, "wrong issue"), false);
+    eq(q.roles.decide(admin, other, 9, 1, "wrong source", first.source), false);
+    eq(q.roles.latestQuestion(8)?.decision, null);
+    eq(q.note(7, "tabs", "approved", "spec-2", "owner", "new"), true);
+    const expired = q.roles.latestQuestion(7)!;
+    eq(expired.decision, null);
+    eq(expired.needsReconfirmation, true);
+    const retry = worker.start()!;
+    driver.inspect = inspect;
+    eq(await runRoleFlow(q, worker, retry, driver), "blocked");
+    eq(openedRoles.length, 1);
+    eq(q.roles.decide(admin, retry, 10, 1, "old context", first.source), false);
+    eq(q.roles.decide(admin, retry, 10, 1, "missing context"), false);
+    eq(
+      q.roles.decide(admin, retry, 10, 1, "current context", expired.source),
+      true,
+    );
+    eq(await runRoleFlow(q, worker, worker.start()!, driver), "qa");
+    eq(q.roles.latestQuestion(7)?.decision?.id, 10);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("判断を適用した後でも最終レビュー中の仕様改訂で旧判断を失効し、QA を予約しない", async () => {
+  const { q, worker, job, driver } = setup();
+  try {
+    driver.inspect = ask;
+    eq(await runRoleFlow(q, worker, job, driver), "blocked");
+    eq(q.roles.decide(admin, job, 7, 1, "decision"), true);
+    const next = worker.start()!;
+    driver.inspect = (r) => {
+      if (r.role === "review") {
+        eq(q.note(7, "tabs", "obsolete", "spec-2", "owner", "updated"), true);
+      }
+      return Promise.resolve(evidence(r));
+    };
+    eq(await runRoleFlow(q, worker, next, driver), "blocked");
+    eq(q.roles.latestQuestion(7)?.needsReconfirmation, true);
+    eq(q.get(7)?.hold, "spec");
+    eq(q.roles.observations(next).length, 4);
+    eq(q.caseRecord(next, "proposal"), undefined);
+    eq(q.outbox.pending().some((op) => op.target === "github"), false);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("接続開始と中断が重なり接続元が例外を返しても中断対象を一度だけ解放", async () => {
+  const { q, worker, driver, job } = setup();
+  try {
+    driver.open = () => {
+      q.requestMode("emergency");
+      worker.interrupt(key(job));
+      throw Error("transport lost");
+    };
+    eq(await runRoleFlow(q, worker, job, driver), "blocked");
+    eq(q.get(7)?.hold, "interrupted");
+    eq(q.history().filter((h) => h.event === "blocked").length, 1);
+    eq(q.occupied(), false);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("確認済み着手から同じ監視担当の5役と正式 QA までを一度だけ進める", async () => {
+  const q = new Queue(), supervisor = new Supervisor(q, new MockGVisor());
+  const stop = new AbortController(), { driver, openedRoles } = driverFixture();
+  const updatedAt = "2026-11-01T00:00:00Z";
+  let prepared = 0, requests = 0;
+  try {
+    q.github.observe({
+      issue: 7,
+      action: "opened",
+      delivery: "opened",
+      state: "open",
+      updatedAt,
+      assigned: false,
+    });
+    q.github.confirm(7, 1, "normal", {
+      issue: 7,
+      state: "open",
+      assigned: false,
+      updatedAt,
+      author: "User",
+    });
+    await monitorRoles(supervisor, {
+      preparationMs: 1000,
+      intervalMs: 5,
+      observationMs: 1000,
+      signal: stop.signal,
+      observe: () => Promise.resolve({ quotaAvailable: true }),
+      quotaAvailable: () => true,
+      request: () => {
+        requests++;
+        return Promise.resolve(
+          Response.json({
+            repository_url: "https://api.github.com/repos/" + REPO,
+            number: 7,
+            updated_at: updatedAt,
+            state: "open",
+            assignees: [],
+          }),
+        );
+      },
+      prepare(job) {
+        eq(key(job), "7/1");
+        prepared++;
+        return Promise.resolve(driver);
+      },
+      record: () => {},
+    }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (q.get(7)?.stage !== "working" || prepared > 1) stop.abort();
+    });
+    eq(q.get(7)?.stage, "qa");
+    eq(openedRoles.join(), sequence.join());
+    eq(prepared, 1);
+    eq(requests, 1);
+  } finally {
+    q.close();
+  }
+});
 
 Deno.test("5役を順に分け、独立した検証・レビューで同一 SHA を照合。正式 QA には合格させない", async () => {
   const { q, worker, host, job, driver, openedRoles, prompts, requests } =
@@ -237,15 +483,40 @@ Deno.test("5役を順に分け、独立した検証・レビューで同一 SHA 
   }
 });
 
-Deno.test("同じ実装・検証・レビュー担当や同じ ACP セッションを拒む", async () => {
+Deno.test("実装担当の自己判定や同じ ACP セッションを拒む", async () => {
   for (const [verify, review] of [[3, 5], [4, 3], [4, 4], [4, 5]]) {
     const { q, job, worker, driver, prompts } = setup();
     try {
       driver.actors = { ...driver.actors, verify, review };
       driver.open = () => fake("same-session", prompts, []);
       eq(await runRoleFlow(q, worker, job, driver), "blocked");
-      eq(prompts.length, verify === 4 && review === 5 ? 1 : 0);
+      eq(prompts.length, verify === 3 || review === 3 ? 0 : 1);
       eq(q.caseRecord(job, "baseline"), undefined);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("検証とレビューの同一担当には役ごとの独立したセッションと証拠を要求", async () => {
+  for (const reused of [true, false]) {
+    const { q, job, worker, driver } = setup();
+    try {
+      driver.actors = { ...driver.actors, review: driver.actors.verify };
+      driver.inspect = (r) =>
+        Promise.resolve(
+          reused && r.role === "review"
+            ? { ...evidence(r), receipt: r.run + "/verify" }
+            : evidence(r),
+        );
+      eq(await runRoleFlow(q, worker, job, driver), reused ? "blocked" : "qa");
+      const records = q.roles.observations(job);
+      eq(records.length, reused ? 4 : 5);
+      if (!reused) {
+        eq(records[3].actor, records[4].actor);
+        eq(records[3].session === records[4].session, false);
+        eq(records[3].receipt === records[4].receipt, false);
+      }
     } finally {
       q.close();
     }

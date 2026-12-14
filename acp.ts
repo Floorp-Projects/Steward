@@ -77,6 +77,7 @@ export async function runACP(
   cwd: string,
   task: { report: string; criteria: string; diff: string; evidence: string },
   signal: AbortSignal,
+  beforePrompt?: () => void,
 ) {
   const writer = transport.input.getWriter(),
     stream = messages(transport.output);
@@ -87,7 +88,7 @@ export async function runACP(
     );
   let seq = 0, session = "", text = "";
   let stopped: Promise<void> | undefined;
-  const stop = () => stopped ??= transport.stop();
+  const stop = () => stopped ??= (async () => await transport.stop())();
   const cancel = () => {
     void stop().catch(() => {});
   };
@@ -186,6 +187,8 @@ export async function runACP(
       ...(role === "triage" ? {} : { criteria }),
       ...(["verify", "review"].includes(role) ? { diff, evidence } : {}),
     };
+    // Loading or creating the session may outlast quota or approval.
+    beforePrompt?.();
     const result = await request("session/prompt", {
       sessionId: session,
       prompt: [{

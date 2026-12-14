@@ -49,9 +49,11 @@ export class RoleLedger {
         session TEXT NOT NULL, actor INTEGER NOT NULL, receipt TEXT NOT NULL UNIQUE,
         detail TEXT NOT NULL, question TEXT, decision TEXT,
         PRIMARY KEY(issue,attempt,role));
-      CREATE UNIQUE INDEX IF NOT EXISTS independent_checks
-        ON role_observations(issue,attempt,actor)
-        WHERE role IN ('implement','verify','review');
+      DROP INDEX IF EXISTS independent_checks;
+      CREATE TABLE IF NOT EXISTS role_decisions(
+        id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, attempt INTEGER NOT NULL,
+        source TEXT NOT NULL, decision TEXT NOT NULL,
+        UNIQUE(issue,attempt,source));
       CREATE INDEX IF NOT EXISTS role_authors
         ON role_observations(actor,json_extract(detail,'$.sha'))
         WHERE role='implement';`);
@@ -96,11 +98,18 @@ export class RoleLedger {
         ).get(issue, attempt, run)
       ) return false;
       const previous = this.observations(job);
+      const prior = this.latestQuestion(issue);
       const sessions = this.db.prepare(
         "SELECT role,session FROM sessions WHERE issue=? AND attempt=?",
       ).all(issue, attempt);
       if (
         sequence[previous.length] !== proof.role ||
+        (prior && !prior.decision) ||
+        proof.decisionId !== (prior?.decision?.id ?? null) ||
+        ((proof.role === "verify" || proof.role === "review") &&
+          previous.some((p) =>
+            p.role === "implement" && p.actor === proof.actor
+          )) ||
         sessions.length !== previous.length + 1 ||
         ![...previous, proof].every((p) =>
           sessions.some((s) => s.role === p.role && s.session === p.session)
@@ -117,23 +126,48 @@ export class RoleLedger {
         proof.session,
         proof.actor,
         proof.receipt,
-        JSON.stringify(proof),
+        JSON.stringify(
+          proof.question
+            ? { ...proof, source: this.source(issue, attempt) }
+            : proof,
+        ),
         proof.question ? JSON.stringify(proof.question) : null,
       ).changes;
     });
   }
+  // A rank change does not change the question. Classification, a human
+  // close/reopen, or a change to the specification can invalidate a choice.
+  private source(issue: number, attempt: number) {
+    const row = this.db.prepare(`SELECT
+      (SELECT revision FROM github_intake WHERE issue=?) AS intake,
+      (SELECT revision FROM human_state WHERE issue=?) AS human,
+      (SELECT max(id) FROM knowledge WHERE issue=?
+       AND status IN ('approved','conflict','obsolete')) AS spec`)
+      .get(issue, issue, issue)!;
+    return [issue, attempt, row.intake ?? 0, row.human ?? 0, row.spec ?? 0]
+      .join("/");
+  }
   latestQuestion(issue: number) {
     const row = this.db.prepare(
-      `SELECT attempt,question,decision FROM role_observations
+      `SELECT attempt,question,json_extract(detail,'$.source') AS source FROM role_observations
        WHERE issue=? AND question IS NOT NULL ORDER BY attempt DESC LIMIT 1`,
     ).get(issue);
     if (!row) return null;
     const question = JSON.parse(String(row.question)) as Question;
+    const attempt = Number(row.attempt);
+    const source = this.source(issue, attempt);
+    const decision = this.db.prepare(`SELECT decision FROM role_decisions
+      WHERE issue=? AND attempt=? AND source=?`).get(issue, attempt, source);
     return {
       question,
+      attempt,
+      source,
+      // Historical rows without a source are retained but cannot silently
+      // authorize work against today's Issue and specification.
+      needsReconfirmation: !decision && row.source !== source,
       reason: `knowledge/role/${row.attempt}/${question.kind}`,
-      decision: row.decision
-        ? JSON.parse(String(row.decision)) as Decision
+      decision: decision
+        ? JSON.parse(String(decision.decision)) as Decision
         : null,
     };
   }
@@ -145,6 +179,7 @@ export class RoleLedger {
     id: number,
     choice: number,
     reason: string,
+    reviewedSource?: string,
   ) {
     const { issue, attempt } = job;
     return this.q.auditedCommand(principal.id, "decision", issue, () => {
@@ -152,6 +187,10 @@ export class RoleLedger {
       if (
         !principal.grants.includes("decision") || !principal.id.trim() ||
         !pending || pending.decision || !Number.isSafeInteger(id) || id < 1 ||
+        ((pending.needsReconfirmation || reviewedSource !== undefined) &&
+          reviewedSource !== pending.source) ||
+        this.db.prepare("SELECT 1 FROM signals WHERE token=?")
+          .get("knowledge/decision/" + id) ||
         !Number.isSafeInteger(choice) || !pending.question.options[choice] ||
         !reason.trim() ||
         !this.q.resume(
@@ -169,9 +208,14 @@ export class RoleLedger {
       const decision: Decision = { id, actor: principal.id, choice, reason };
       if (
         this.db.prepare(
-          `UPDATE role_observations SET decision=?
-           WHERE issue=? AND question IS NOT NULL AND decision IS NULL`,
-        ).run(JSON.stringify(decision), issue).changes !== 1
+          "INSERT INTO role_decisions VALUES(?,?,?,?,?)",
+        ).run(
+          id,
+          issue,
+          pending.attempt,
+          pending.source,
+          JSON.stringify(decision),
+        ).changes !== 1
       ) throw Error("Ambiguous role decision");
       return true;
     });

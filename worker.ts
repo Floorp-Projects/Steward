@@ -125,8 +125,7 @@ function requireActive(q: Queue, job: Job) {
 }
 
 export class Worker {
-  private connections = new Map<AbortController, string>();
-  private owner?: string;
+  private owner?: { issue: number; generation: string; end: AbortController };
   private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
   private recordStart(generation: string) {
@@ -148,7 +147,27 @@ export class Worker {
     return inventory.state === "active" && inventory.generation === generation;
   }
   owns(generation: string) {
-    return this.active(generation) && this.owner === generation;
+    // Inventory is also durable evidence of a start for non-owning observers.
+    return this.active(generation) && this.owner?.generation === generation &&
+      !this.owner.end.signal.aborted;
+  }
+  // Include time spent outside ACP (driver setup, evidence reads, etc.).
+  // A stale caller can never subscribe to the next generation's lifetime.
+  lifetime(generation: string) {
+    return this.owner?.generation === generation
+      ? this.owner.end.signal
+      : AbortSignal.abort();
+  }
+  // A peer may have completed retirement between monitor ticks. Never
+  // mistake an absent or unconfirmed host inventory for this DB transition.
+  refreshLifetime() {
+    const owner = this.owner;
+    if (!owner || owner.end.signal.aborted) return;
+    const current = this.q.get(owner.issue);
+    if (current?.stage !== "working" || key(current) !== owner.generation) {
+      owner.end.abort();
+      if (this.owner === owner) this.owner = undefined;
+    }
   }
   start(expected?: Parameters<Queue["claim"]>[0]) {
     if (this.inventory().state !== "idle") return null;
@@ -168,7 +187,12 @@ export class Worker {
     ) {
       if (this.q.mode() === "emergency") this.prepareInterrupt(j);
       else if (started) {
-        this.owner = id;
+        this.owner?.end.abort();
+        this.owner = {
+          issue: j.issue,
+          generation: id,
+          end: new AbortController(),
+        };
         return j;
       } else {
         // Do not open ACP or try another generation on a lost start reply.
@@ -199,21 +223,28 @@ export class Worker {
     task: Parameters<typeof runACP>[5],
     signal: AbortSignal,
     quotaAvailable: boolean,
+    beforePrompt?: () => void,
   ) {
     signal.throwIfAborted();
     if (!this.checkQuota(job, quotaAvailable)) return null;
     if (!cwd.startsWith("/")) {
       throw Error("Absolute working directory required");
     }
-    const cancel = new AbortController();
-    this.connections.set(cancel, key(job));
-    const abort = () => cancel.abort(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    const combined = AbortSignal.any([signal, this.lifetime(key(job))]);
+    combined.throwIfAborted();
+    const stopped = Promise.withResolvers<null>();
+    const abort = () => stopped.resolve(null);
+    combined.addEventListener("abort", abort, { once: true });
     try {
-      return await runACP(this.q, job, role, open(), cwd, task, cancel.signal);
+      // Retirement evidence, not the transport's stop reply, owns the slot.
+      const result = await Promise.race([
+        runACP(this.q, job, role, open(), cwd, task, combined, beforePrompt),
+        stopped.promise,
+      ]);
+      combined.throwIfAborted();
+      return result;
     } finally {
-      signal.removeEventListener("abort", abort);
-      this.connections.delete(cancel);
+      combined.removeEventListener("abort", abort);
     }
   }
   runSession(
@@ -227,7 +258,9 @@ export class Worker {
     return connect(this.q, job, role, acp, input);
   }
   stop(j: Job, ref: string, next: Next) {
-    if (this.owner !== key(j)) throw Error("Unconfirmed workspace owner");
+    if (this.owner?.generation !== key(j)) {
+      throw Error("Unconfirmed workspace owner");
+    }
     this.q.prepareStop(j, ref, next);
     return this.recover(key(j));
   }
@@ -275,10 +308,7 @@ export class Worker {
       plan = this.q.stopPlan(j);
     }
     if (!plan) return false;
-    // Ask all local transports for this generation to stop without awaiting ACP.
-    for (const [cancel, id] of this.connections) {
-      if (id === generation) cancel.abort();
-    }
+    if (this.owner?.generation === generation) this.owner.end.abort();
     if (!this.matchesInventory(generation)) return false;
     const proof = observe(() => this.host.retire(generation));
     if (
@@ -298,7 +328,7 @@ export class Worker {
     if (this.q.release(j, plan.ref, plan.next, proof.outcome) === false) {
       return false;
     }
-    if (this.owner === generation) this.owner = undefined;
+    if (this.owner?.generation === generation) this.owner = undefined;
     return true;
   }
   interrupt(expected?: string) {

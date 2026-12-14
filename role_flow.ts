@@ -7,7 +7,7 @@ import {
 import { holdForConflict } from "./knowledge.ts";
 import type { Job, Queue } from "./queue.ts";
 import { type Question, type Role, sequence } from "./role_ledger.ts";
-import { key, type Worker } from "./worker.ts";
+import { defaults, key, type Worker } from "./worker.ts";
 
 interface Assignment {
   issue: number;
@@ -53,6 +53,8 @@ export interface RoleDriver {
   report: string;
   checkpoint: string;
   signal: AbortSignal;
+  // Bounds the whole flow, including providers that ignore cancellation.
+  timeoutMs?: number;
   // Canonical identities from the trusted supervisor. The transport must
   // enforce the assignment and mount the pinned head read-only for checks.
   actors: Readonly<Record<Role, number>>;
@@ -110,7 +112,8 @@ export async function runRoleFlow(
 ): Promise<FlowState> {
   const job = { ...claim }, generation = key(job);
   const { issue, attempt } = job;
-  const { cwd, report, checkpoint, signal } = driver;
+  const { cwd, report, checkpoint } = driver;
+  const timeoutMs = driver.timeoutMs ?? defaults.seconds * 1000;
   const actors = { ...driver.actors };
   const active = () => q.roles.active(job) && worker.owns(generation);
   function state(): FlowState {
@@ -121,8 +124,11 @@ export async function runRoleFlow(
     }
     return q.stopPlan(job) ? "stopping" : "inactive";
   }
-  function hold(reason: string, type?: "spec" | "interrupted"): FlowState {
-    if (active()) {
+  function hold(
+    reason: string,
+    type?: "spec" | "interrupted" | "quota",
+  ): FlowState {
+    if (q.roles.active(job) && !worker.lifetime(generation).aborted) {
       worker.stop(
         job,
         text(checkpoint) ? checkpoint : job.checkpoint ?? generation,
@@ -141,21 +147,30 @@ export async function runRoleFlow(
   const prior = q.roles.latestQuestion(issue);
   if (prior && !prior.decision) return hold(prior.reason, "spec");
   if (
-    !text(checkpoint) || !text(report) || !cwd.startsWith("/") ||
+    !text(checkpoint) || !text(report) || !text(cwd) || !cwd.startsWith("/") ||
+    !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 ||
+    timeoutMs > defaults.seconds * 1000 ||
     !sequence.every((r) => Number.isSafeInteger(actors[r]) && actors[r] > 0) ||
-    new Set([actors.implement, actors.verify, actors.review]).size !== 3
+    actors.implement === actors.verify || actors.implement === actors.review
   ) return hold("invalid role assignment");
   const decision = prior?.decision;
   const selected = decision && prior?.question.options[decision.choice];
   let head: string | null = null;
   let criteria: string[] = [], diff = "", evidence = "";
+  const deadline = new AbortController();
+  const signal = AbortSignal.any([
+    driver.signal,
+    worker.lifetime(generation),
+    deadline.signal,
+  ]);
   const cancelled = Promise.withResolvers<null>();
   const abort = () => cancelled.resolve(null);
   if (signal.aborted) return hold("role flow cancelled", "interrupted");
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
   signal.addEventListener("abort", abort, { once: true });
   try {
     for (const role of sequence) {
-      if (!active()) return state();
+      if (!active()) return hold("workspace owner unconfirmed");
       signal.throwIfAborted();
       if (
         (role === "verify" || role === "review") &&
@@ -169,26 +184,44 @@ export async function runRoleFlow(
         head,
         decisionId: decision?.id ?? null,
       });
+      const guard = () => {
+        signal.throwIfAborted();
+        let available = false;
+        try {
+          available = driver.quotaAvailable(assignment) === true;
+        } catch { /* Missing quota evidence cannot authorize another call. */ }
+        if (!available) {
+          hold("contract quota exhausted", "quota");
+          throw Error("Quota unavailable");
+        }
+        if (
+          prior && q.roles.latestQuestion(issue)?.decision?.id !== decision?.id
+        ) {
+          hold(prior.reason, "spec");
+          throw Error("Decision expired");
+        }
+        signal.throwIfAborted();
+        if (!active()) throw Error("Inactive generation");
+      };
       const task = {
         report,
         criteria: JSON.stringify({ criteria, selected }),
         diff,
         evidence,
       };
-      const result = await Promise.race([
-        worker.runACP(
-          job,
-          role,
-          () => driver.open(assignment),
-          cwd,
-          task,
-          signal,
-          driver.quotaAvailable(assignment) === true,
-        ),
-        cancelled.promise,
-      ]);
-      signal.throwIfAborted();
-      if (!result || !active()) return state();
+      guard();
+      const result = await worker.runACP(
+        job,
+        role,
+        () => driver.open(assignment),
+        cwd,
+        task,
+        signal,
+        true,
+        guard,
+      );
+      if (!result) return state();
+      guard();
       const request: Request = Object.freeze({
         ...assignment,
         run,
@@ -198,8 +231,7 @@ export async function runRoleFlow(
         driver.inspect(request, signal),
         cancelled.promise,
       ]);
-      if (!active()) return state();
-      signal.throwIfAborted();
+      guard();
       if (!matches(request, proof)) return hold("role evidence unconfirmed");
       const stamp = {
         role,
@@ -287,10 +319,13 @@ export async function runRoleFlow(
     }
     return hold("role sequence incomplete");
   } catch {
-    return signal.aborted
+    return deadline.signal.aborted
+      ? hold("role flow timed out", "interrupted")
+      : signal.aborted
       ? hold("role flow cancelled", "interrupted")
       : hold("role execution unconfirmed");
   } finally {
+    clearTimeout(timer);
     signal.removeEventListener("abort", abort);
   }
 }
