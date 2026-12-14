@@ -289,6 +289,45 @@ Deno.test("Jira の受領後または状態取得中に元の進捗内容が変�
   }
 });
 
+Deno.test("Jira の状態・受領取得で同期処理が期限を越えたら遷移せず、受領照合のみ再開", async () => {
+  const { q, ledger, workflow, state, run, writes } = await setup(":memory:");
+  const stall = () =>
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  try {
+    await run(q, ledger, {
+      ...workflow,
+      readTimeoutMs: 25,
+      read(...args) {
+        stall();
+        return workflow.read(...args);
+      },
+    });
+    check(!writes.length && !q.jira.waiting());
+    await run();
+    check(writes.length === 1 && q.jira.waiting() === 1);
+    state.result = {
+      kind: "transitioned",
+      intent: writes[0],
+      event: "event-1",
+      version: "v2",
+    };
+    await run(q, ledger, {
+      ...workflow,
+      readTimeoutMs: 25,
+      lookup(...args) {
+        stall();
+        return workflow.lookup(...args);
+      },
+    });
+    check(q.jira.waiting() === 1);
+    await run();
+    check(!q.jira.waiting() && writes.length === 1);
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});
+
 Deno.test("Jira の事前照合中に中断しても遅着した結果で遷移しない", async () => {
   const { q, ledger, workflow, writes, cloud } = await setup(":memory:");
   try {

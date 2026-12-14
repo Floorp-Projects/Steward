@@ -32,6 +32,8 @@ export type JiraReceipt = {
 // fenced-absent requires proof of permanent rejection, including late arrivals.
 export type JiraWorkflow = {
   guarantee: "compare-and-transition";
+  // May shorten the ten-second preflight and receipt lookup budget.
+  readTimeoutMs?: number;
   reviewed: (issue: number) => JiraApproval | null;
   read: (task: Task, signal: AbortSignal) => Promise<
     (Task & {
@@ -99,16 +101,26 @@ function approved(p: JiraWorkflow, issue: number): JiraIntent | null {
 async function bounded<T>(
   signal: AbortSignal,
   fn: (s: AbortSignal) => Promise<T>,
+  expiresAt = performance.now() + 10000,
 ) {
   signal.throwIfAborted();
+  if (performance.now() >= expiresAt) {
+    throw Error("Jira workflow deadline expired");
+  }
   const timeout = new AbortController(),
     s = AbortSignal.any([signal, timeout.signal]);
   const stop = Promise.withResolvers<never>();
   const abort = () => stop.reject(Error("Jira workflow interrupted"));
   s.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => timeout.abort(), 10000);
+  const timer = setTimeout(
+    () => timeout.abort(),
+    Math.max(0, Math.ceil(expiresAt - performance.now())),
+  );
   try {
-    return await Promise.race([fn(s), stop.promise]);
+    const result = await Promise.race([fn(s), stop.promise]);
+    if (performance.now() >= expiresAt) timeout.abort();
+    s.throwIfAborted();
+    return result;
   } finally {
     clearTimeout(timer);
     s.removeEventListener("abort", abort);
@@ -128,10 +140,16 @@ export async function reconcileWorkflow(
   const stopped = () =>
     signal.aborted || q.modeRevision() !== mode || q.mode() === "emergency";
   if (p.guarantee !== "compare-and-transition" || stopped()) return;
+  const budget = p.readTimeoutMs ?? 10000;
+  if (!Number.isSafeInteger(budget) || budget < 1 || budget > 10000) return;
   for (const intent of q.jira.pending(scope)) {
     if (stopped()) return;
     try {
-      const r = await bounded(signal, (s) => p.lookup(intent.dispatch, s));
+      const r = await bounded(
+        signal,
+        (s) => p.lookup(intent.dispatch, s),
+        performance.now() + budget,
+      );
       if (
         !stopped() && r && matches(intent, r.intent) && code(r.event) &&
         code(r.version) && (r.kind === "fenced-absent" ||
@@ -165,9 +183,11 @@ export async function reconcileWorkflow(
           reservationDigest(step.intent, op.event, op.payload) ||
         canWrite({ ...op }, false) !== true
       ) continue;
+      const deadline = performance.now() + budget;
       const current = await bounded(
         signal,
         (s) => p.read(Object.freeze({ scope, task, key }), s),
+        deadline,
       );
       if (
         stopped() || !current || current.scope !== scope ||
@@ -180,13 +200,21 @@ export async function reconcileWorkflow(
       );
       if (transitions.length !== 1 || transitions[0].to !== intent.to) continue;
       const proof = q.openingProof(issue);
-      if (proof && !await verifyOpening(q, proof, readOpening, signal)) {
+      if (
+        proof &&
+        !await bounded(
+          signal,
+          (s) => verifyOpening(q, proof, readOpening, s),
+          deadline,
+        )
+      ) {
         continue;
       }
       const latest = approved(p, issue);
       if (
         !latest || !matches(intent, latest) ||
-        canWrite({ ...op }, false) !== true || stopped()
+        canWrite({ ...op }, false) !== true || stopped() ||
+        performance.now() >= deadline
       ) continue;
       if (q.jira.claim(intent, mode, op)) {
         await bounded(shutdown, (s) => p.transitionIfUnchanged(intent, s));
