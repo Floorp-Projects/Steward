@@ -184,6 +184,12 @@ Jira の優先度変更理由には `previewPriority` が生成したダイジ�
   を照合し、自分が立ち上げた世代の役割進行を監視する。後者を終了すると、その世代も中断する。役割の証拠は
   ACP
   の応答本文から作らない。利用枠・担当・隔離環境・確認済みの証拠は運用側から渡す。
+- `monitorRoles` の任意の `contract` は契約名、単位、最大経過時間と
+  `read(nonce, signal)` を受け取る。契約と単位が一致し、今回の nonce に対応する
+  有効な観測だけを使う。観測と期限は UNIX ミリ秒で渡し、残量が正の有限値で
+  `active: true` かつ `paidFallback: false` を要求する。従来の利用枠判定も必要。
+  SQLite に記録するのは契約と単位のハッシュ、観測時刻と可否だけで、
+  再起動時に残量を復元しない。契約元の取得処理と実請求は未検証。
 - `syncFormalPlan` が計画と履歴を照合し、`formalSources`
   が判定に必要な原本と独立した記録を扱う。正式な判定は
   `assessFormalQA`、人間のマージの照合は `confirmHumanMerge`
