@@ -74,3 +74,30 @@ export function answerReporter(q: Queue, event: {
     job,
   );
 }
+
+// The trusted integration maps a review to the current PR and resolves conflicts
+// from current mergeability. A comment, approval or merge is never a change request.
+export function observeReview(q: Queue, event: {
+  repo: string;
+  issue: number;
+  sha: string;
+  attempt: number;
+  eventId: number;
+  reason: "changes-requested" | "conflict";
+}) {
+  if (
+    event.repo !== REPO ||
+    ![event.issue, event.attempt, event.eventId].every((n) =>
+      Number.isSafeInteger(n) && n > 0
+    ) ||
+    !/^[0-9a-f]{40}$/.test(event.sha) ||
+    !["changes-requested", "conflict"].includes(event.reason)
+  ) return false;
+  return q.reviewChange(
+    event.issue,
+    event.attempt,
+    event.sha,
+    event.reason,
+    event.eventId,
+  );
+}

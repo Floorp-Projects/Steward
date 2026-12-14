@@ -146,6 +146,20 @@ export class Queue {
     this.recordHistory(issue, event, detail);
     const j = this.get(issue)!;
     if (j.hold === "security") return;
+    if (
+      [
+        "closed",
+        "human-closed",
+        "head",
+        "expect",
+        "check-rerun",
+        "reinvestigate",
+        "handoff",
+        "review-change",
+      ].includes(event)
+    ) {
+      this.outbox.withdrawReview(issue);
+    }
     const targets: Target[] = ["jira", "confluence", "discord"];
     const proposal = event === "qa"
       ? this.caseRecord(j, "proposal")
@@ -526,6 +540,44 @@ export class Queue {
       return true;
     });
   }
+  private requeueReview(
+    issue: number,
+    event: "review-change" | "reinvestigate",
+    detail: string,
+  ) {
+    this.outbox.withdrawWork(issue);
+    this.db.prepare(
+      "UPDATE jobs SET stage='queued',expected=NULL,reason=? WHERE issue=?",
+    ).run(event, issue);
+    this.log(issue, event, detail);
+  }
+  reviewChange(
+    issue: number,
+    attempt: number,
+    sha: string,
+    reason: "changes-requested" | "conflict",
+    eventId: number,
+  ) {
+    return this.tx(() => {
+      const job = this.get(issue);
+      if (
+        !job || job.hold || job.sha !== sha || job.attempt !== attempt ||
+        !["qa", "review"].includes(job.stage)
+      ) return false;
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
+          issue,
+          "github/review/" + eventId,
+        ).changes
+      ) return false;
+      this.requeueReview(
+        issue,
+        "review-change",
+        JSON.stringify({ attempt, sha, reason, eventId }),
+      );
+      return true;
+    });
+  }
   followUp(
     issue: number,
     revision: number,
@@ -543,18 +595,14 @@ export class Queue {
       const detail = JSON.stringify({ actor, revision });
       if (action === "reinvestigate") {
         if (job.stage !== "qa" && job.stage !== "review") return false;
-        this.outbox.withdrawGitHub(issue);
-        this.db.prepare(
-          "UPDATE jobs SET stage='queued',expected=NULL,reason='reinvestigate' WHERE issue=?",
-        ).run(issue);
-        this.log(issue, action, detail);
+        this.requeueReview(issue, action, detail);
         return true;
       }
       if (
         action !== "handoff" || job.stage === "blocked" ||
         job.stage === "closed"
       ) return false;
-      this.outbox.withdrawGitHub(issue);
+      this.outbox.withdrawWork(issue);
       if (job.stage === "working") {
         const ref = job.checkpoint ?? issue + "/" + job.attempt;
         const next = {
@@ -794,6 +842,7 @@ export class Queue {
           "UPDATE jobs SET stage='qa',expected=NULL,reason=NULL,sha=? WHERE issue=? AND sha=? AND stage IN ('qa','review')",
         ).run(sha, issue, previous).changes
       ) return false;
+      this.outbox.withdrawWork(issue);
       this.log(issue, "head", sha);
       return true;
     });

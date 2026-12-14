@@ -1,7 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
-// deno-lint-ignore no-sloppy-imports -- Vite resolves the extension under the UI tsconfig.
 import * as summary from "./summary";
 import "./style.css";
 const labels: Record<string, string> = {
@@ -20,6 +19,7 @@ const labels: Record<string, string> = {
   baseline: "再現条件と受入条件を記録",
   proposal: "変更根拠を記録",
   "check-rerun": "必須 CI を再実行",
+  "review-change": "レビュー指摘・競合で再調査",
   reinvestigate: "再調査を依頼",
   handoff: "人間への引き継ぎ",
   stopping: "終了確認中",

@@ -72,6 +72,18 @@ export class Outbox {
       "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='github' AND receipt IS NULL",
     ).run(issue);
   }
+  withdrawWork(issue: number) {
+    this.db.prepare(
+      "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='github' AND event IN ('qa','reporter') AND receipt IS NULL",
+    ).run(issue);
+  }
+  withdrawReview(issue: number) {
+    this.db.prepare(
+      `UPDATE operations SET withdrawn=1 WHERE issue=? AND target='discord'
+       AND event='result' AND receipt IS NULL AND json_valid(payload)
+       AND json_extract(payload,'$.job.stage')='review'`,
+    ).run(issue);
+  }
   confirmedQuestion(issue: number, attempt: number, id: number) {
     const row = this.db.prepare(
       `SELECT payload FROM operations WHERE target='github' AND event='reporter'

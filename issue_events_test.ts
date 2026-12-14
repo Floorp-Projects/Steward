@@ -3,6 +3,7 @@ import {
   answerReporter,
   askReporter,
   observeHumanState,
+  observeReview,
 } from "./issue_events.ts";
 import { MockServices } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
@@ -196,5 +197,99 @@ Deno.test("未対応の文面で公開予約や自動 Close を作らない", ()
     eq(q.outbox.pending().some((op) => op.target === "github"), false);
   } finally {
     q.close();
+  }
+});
+
+Deno.test("レビューの要修正と競合は現在の試行と SHA で一度だけ再調査。重複や旧承認を無視", () => {
+  for (const reason of ["changes-requested", "conflict"] as const) {
+    const q = new Queue(), m = new MockServices();
+    try {
+      q.receive(opened(1));
+      q.release(q.claim()!, "branch", { stage: "qa", sha: sample.sha });
+      q.expect(1, sample.sha, sample.run);
+      eq(q.result(1, sample), "review");
+      const signal = {
+        repo: REPO,
+        issue: 1,
+        sha: sample.sha,
+        attempt: 1,
+        eventId: 21,
+        reason,
+      };
+      for (
+        const patch of [
+          { repo: "elsewhere" },
+          { issue: 2 },
+          { sha: "b".repeat(40) },
+          { attempt: 2 },
+          { reason: "approved" as typeof reason },
+          { eventId: 0 },
+        ]
+      ) {
+        eq(observeReview(q, { ...signal, ...patch }), false);
+      }
+      eq(q.get(1)?.stage, "review");
+      eq(observeReview(q, signal), true);
+      eq(observeReview(q, signal), false);
+      eq(q.get(1)?.stage, "queued");
+      eq(q.get(1)?.failures, 0);
+      eq(q.get(1)?.checkpoint, "branch");
+      eq(q.finish(1, sample.sha), false);
+      eq(q.result(1, sample), "ignored");
+      q.outbox.drain(m);
+      eq(
+        m.effects().some((o) => o.ref === "discord/1" && o.event === "result"),
+        false,
+      );
+      eq(
+        m.effects().some((o) =>
+          o.ref === "confluence/1" && o.event === "result"
+        ),
+        true,
+      );
+      eq(m.effects().some((o) => o.ref === "github/1"), false);
+      q.release(q.claim()!, "branch2", { stage: "qa", sha: sample.sha });
+      eq(observeReview(q, signal), false);
+      eq(observeReview(q, { ...signal, attempt: 2 }), false);
+      eq(q.get(1)?.stage, "qa");
+    } finally {
+      q.close();
+      m.close();
+    }
+  }
+});
+
+Deno.test("レビュー依頼の未送信は取り下げ、成否不明のものは照合だけ行う", () => {
+  for (const lost of [true, false]) {
+    const q = new Queue(), m = new MockServices();
+    try {
+      q.receive(opened(1));
+      q.release(q.claim()!, "branch", { stage: "qa", sha: sample.sha });
+      q.expect(1, sample.sha, sample.run);
+      q.outbox.drain(m);
+      eq(q.result(1, sample), "review");
+      if (lost) {
+        m.loseReply = "discord";
+        q.outbox.drain(m);
+      }
+      eq(q.changeHead(1, sample.sha, "b".repeat(40)), true);
+      eq(
+        q.outbox.pending().some((o) =>
+          o.target === "discord" && o.event === "result"
+        ),
+        lost,
+      );
+      q.outbox.drain(m);
+      q.outbox.drain(m);
+      eq(
+        m.effects().filter((o) => o.ref === "discord/1" && o.event === "result")
+          .length,
+        lost ? 1 : 0,
+      );
+      eq(q.outbox.pending().length, 0);
+    } finally {
+      q.close();
+      m.close();
+    }
   }
 });
