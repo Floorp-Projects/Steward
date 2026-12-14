@@ -61,6 +61,74 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     const anchored = (d = delivery, anchor = copy(manifest)) =>
       inspectDiscord(copy(queue), copy(d), anchor);
     const approved = copy(manifest);
+    const point = await anchored();
+    check(point?.checkpoint && !point.checkpointVerified);
+    const expected = point.checkpoint;
+    const pinned = (q = queue, d = delivery, key = expected) =>
+      inspectDiscord(copy(q), copy(d), approved, key);
+    check((await pinned())?.checkpointVerified);
+    const changedQueue = dir + "/mode";
+    Deno.copyFileSync(queue, changedQueue);
+    const unrelated = new DatabaseSync(changedQueue);
+    try {
+      unrelated.exec(
+        "CREATE TABLE synthetic_other_service(n INTEGER); INSERT INTO synthetic_other_service VALUES(1)",
+      );
+    } finally {
+      unrelated.close();
+    }
+    check(snapshotDigest(changedQueue) !== snapshotDigest(queue));
+    check((await pinned(changedQueue))?.checkpointVerified);
+    const mode = new DatabaseSync(changedQueue);
+    try {
+      mode.exec(
+        "UPDATE settings SET mode='emergency'; UPDATE settings SET mode='running'",
+      );
+    } finally {
+      mode.close();
+    }
+    check(
+      (await inspectDiscord(copy(changedQueue), copy(delivery), approved))
+        ?.confirmed === 1,
+    );
+    check(await pinned(changedQueue) === null);
+    check(await pinned(queue, delivery, "") === null);
+    check(
+      await inspectDiscord(
+        copy(queue),
+        copy(delivery),
+        undefined,
+        point.checkpoint,
+      ) === null,
+    );
+    // Both earlier files are internally consistent and have the same inventory.
+    check(
+      (await inspectDiscord(
+        copy(dir + "/before"),
+        copy(dir + "/waiting"),
+        approved,
+      ))?.unconfirmed === 1,
+    );
+    check(await pinned(dir + "/before", dir + "/waiting") === null);
+    for (
+      const sql of [
+        "UPDATE inherited SET pending=1 WHERE ref='reply-2'; DELETE FROM inherited_completions; UPDATE handoffs SET completed=0",
+        "UPDATE inherited_completions SET generation=0 WHERE ref='reply-2'",
+        "UPDATE handoffs SET generation=4 WHERE issue=900001",
+        "UPDATE inherited SET pending=0 WHERE ref='request-1'; INSERT INTO inherited_completions VALUES('request-1',900001,2); UPDATE handoffs SET completed=2 WHERE issue=900001",
+      ]
+    ) {
+      const stale = Deno.makeTempFileSync({ dir });
+      Deno.copyFileSync(delivery, stale);
+      const changed = new DatabaseSync(stale);
+      try {
+        changed.exec(sql);
+      } finally {
+        changed.close();
+      }
+      check((await anchored(stale))?.verifiedLegacyThreads === 2);
+      check(await pinned(queue, stale) === null);
+    }
     const partial = dir + "/partial";
     Deno.copyFileSync(delivery, partial);
     const incomplete = new DatabaseSync(partial);

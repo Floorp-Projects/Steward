@@ -1,0 +1,84 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+
+// Fixed table names and unique ordering keys. Scope the comparison to the
+// Discord handoff so unrelated changes in a shared DB do not change the point.
+const queueTables = [
+  ["settings", "id"],
+  ["mode_revision", "id"],
+  ["audit", "id", "WHERE actor LIKE 'discord/%'"],
+  ["operations", "id", "WHERE target='discord'"],
+  ["discord_commands", "id"],
+  ["discord_decisions", "message"],
+] as const;
+const deliveryTables = [
+  ["legacy", "issue"],
+  ["handoffs", "issue"],
+  ["inherited", "ref"],
+  ["inherited_completions", "ref"],
+  ["discord_creations", "issue"],
+  ["discord_routes", "issue"],
+  ["discord_posts", "operation"],
+  ["discord_post_sources", "operation"],
+  ["discord_attempts", "message"],
+  // Staged replies are consumed in insertion order within each issue.
+  ["discord_reply_queue", "rowid"],
+  ["discord_staged_cursor", "id"],
+  ["discord_incoming", "message"],
+] as const;
+
+export function discordCheckpoint(
+  q: DatabaseSync,
+  d: DatabaseSync,
+  inventoryDigest: string | undefined,
+  decisions: ReadonlyMap<string, string>,
+) {
+  const hash = createHash("sha256");
+  hash.update(
+    JSON.stringify(["steward-discord-v1", inventoryDigest ?? null]) + "\n",
+  );
+  let candidate: ReturnType<typeof createHash> | undefined;
+  const add = (value: unknown, after?: unknown) => {
+    const line = JSON.stringify(value) + "\n";
+    hash.update(line);
+    candidate?.update(
+      after === undefined ? line : JSON.stringify(after) + "\n",
+    );
+  };
+  for (const [db, tables] of [[q, queueTables], [d, deliveryTables]] as const) {
+    const exists = db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+    );
+    for (const [table, key, filter] of tables) {
+      const present = !!exists.get(table);
+      add([table, present]);
+      if (!present) continue;
+      // Only already verified decisions can change
+      // in a recovery copy. Predict the resulting digest before any write.
+      if (table === "discord_incoming" && decisions.size) {
+        candidate = hash.copy();
+      }
+      const columns = table === "discord_reply_queue"
+        ? "rowid AS position,*"
+        : "*";
+      for (
+        const row of db.prepare(
+          "SELECT " + columns + " FROM " + table + " " + (filter ?? "") +
+            " ORDER BY " + key,
+        ).iterate()
+      ) {
+        const outcome = table === "discord_incoming"
+          ? decisions.get(String(row.message))
+          : undefined;
+        add(row, outcome ? { ...row, outcome } : undefined);
+      }
+    }
+  }
+  const checkpoint = "sha256:" + hash.digest("hex");
+  return {
+    checkpoint,
+    expectedCandidate: candidate
+      ? "sha256:" + candidate.digest("hex")
+      : checkpoint,
+  };
+}

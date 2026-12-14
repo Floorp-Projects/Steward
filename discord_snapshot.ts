@@ -1,3 +1,4 @@
+import { discordCheckpoint } from "./discord_checkpoint.ts";
 import { replyBinding } from "./discord_reply_evidence.ts";
 import { createHash } from "node:crypto";
 import { inventory } from "./legacy_migration.ts";
@@ -15,7 +16,11 @@ import { readHandoff } from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
 
-function commandSummary(q: DatabaseSync, d: DatabaseSync) {
+function commandSummary(
+  q: DatabaseSync,
+  d: DatabaseSync,
+  changes: Map<string, string>,
+) {
   const table = (db: DatabaseSync, name: string) =>
     !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
       .get(name);
@@ -39,8 +44,10 @@ function commandSummary(q: DatabaseSync, d: DatabaseSync) {
         }
         continue;
       }
-      if (row.outcome === "applying") recoverable++;
-      else if (row.outcome !== result) throw Error("Conflicting decision");
+      if (row.outcome === "applying") {
+        changes.set(String(row.message), result);
+        recoverable++;
+      } else if (row.outcome !== result) throw Error("Conflicting decision");
       verified++;
     }
   }
@@ -50,8 +57,12 @@ function commandSummary(q: DatabaseSync, d: DatabaseSync) {
 
 // A send-only installation may have no inbox. A reply always requires its
 // original incoming record, even if the user subsequently withdrew it.
-function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
-  const commands = commandSummary(q, d);
+function inboxSummary(
+  q: DatabaseSync,
+  d: DatabaseSync,
+  changes: Map<string, string>,
+) {
+  const commands = commandSummary(q, d, changes);
   const present = d.prepare(
     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_incoming'",
   ).get();
@@ -236,7 +247,12 @@ function verifyInventory(d: DatabaseSync, created: Set<number>, source: Copy) {
   return total;
 }
 
-async function compare(q: DatabaseSync, d: DatabaseSync, source?: Copy) {
+async function compare(
+  q: DatabaseSync,
+  d: DatabaseSync,
+  changes: Map<string, string>,
+  source?: Copy,
+) {
   const created = new Set<number>();
   const creations = creationSummary(q, d, created);
   // Separate post-import acknowledgements from old progress whose
@@ -248,7 +264,7 @@ async function compare(q: DatabaseSync, d: DatabaseSync, source?: Copy) {
     inheritedCompleted: Number(progress.recorded),
     inheritedBaseline: Number(progress.baseline),
     releaseAllowed: false as const,
-    inbox: inboxSummary(q, d),
+    inbox: inboxSummary(q, d, changes),
     creations,
     verifiedLegacyThreads: source ? verifyInventory(d, created, source) : null,
     threads: 0,
@@ -366,24 +382,68 @@ async function compare(q: DatabaseSync, d: DatabaseSync, source?: Copy) {
     ? result
     : null;
 }
-export function inspectDiscord(queue: Copy, delivery: Copy, source?: Copy) {
+export function reviewDiscord(
+  queue: Copy,
+  delivery: Copy,
+  source?: Copy,
+  expected?: string,
+) {
   return inspectPair(queue, delivery, async (q, d) => {
-    const result = await compare(q, d, source);
-    return source && snapshotDigest(source.path) !== source.digest
-      ? null
-      : result;
+    if (
+      expected !== undefined &&
+      (!source || !/^sha256:[a-f0-9]{64}$/.test(expected))
+    ) return null;
+    const changes = new Map<string, string>();
+    const result = await compare(q, d, changes, source);
+    if (!result) return null;
+    const { checkpoint, expectedCandidate } = discordCheckpoint(
+      q,
+      d,
+      source?.digest,
+      changes,
+    );
+    if (
+      (source && snapshotDigest(source.path) !== source.digest) ||
+      (expected !== undefined && expected !== checkpoint)
+    ) return null;
+    return {
+      summary: {
+        ...result,
+        checkpoint: source ? checkpoint : null,
+        checkpointVerified: expected !== undefined,
+      },
+      expectedCandidate,
+      actual: checkpoint,
+    };
   });
 }
+export async function inspectDiscord(
+  queue: Copy,
+  delivery: Copy,
+  source?: Copy,
+  expected?: string,
+) {
+  return (await reviewDiscord(queue, delivery, source, expected))?.summary ??
+    null;
+}
 if (import.meta.main) {
-  const [path, digest, delivery, hash, inventoryPath, inventoryHash] =
-    Deno.args;
-  const summary = [4, 6].includes(Deno.args.length)
+  const [
+    path,
+    digest,
+    delivery,
+    hash,
+    inventoryPath,
+    inventoryHash,
+    checkpoint,
+  ] = Deno.args;
+  const summary = [4, 6, 7].includes(Deno.args.length)
     ? await inspectDiscord(
       { path, digest },
       { path: delivery, digest: hash },
-      Deno.args.length === 6
+      Deno.args.length >= 6
         ? { path: inventoryPath, digest: inventoryHash }
         : undefined,
+      checkpoint,
     )
     : null;
   if (summary) console.log(JSON.stringify(summary));
