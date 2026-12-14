@@ -4,10 +4,14 @@ import { matchMigration, type Thread } from "./legacy_migration.ts";
 type Owner = "legacy" | "steward";
 class Conflict extends Error {}
 
-// Lives in the simulated service DB alongside its thread ownership and posts.
+// Own the inventory schema even on an empty delivery database. Older local
+// inventories use objects and the two single-item columns for collision checks.
 export class LegacyStore {
   constructor(private db: DatabaseSync) {
-    db.exec(`CREATE TABLE IF NOT EXISTS handoffs(
+    db.exec(`CREATE TABLE IF NOT EXISTS objects(ref TEXT PRIMARY KEY, snapshot TEXT);
+    CREATE TABLE IF NOT EXISTS legacy(
+      issue INTEGER PRIMARY KEY,thread TEXT UNIQUE,report TEXT,request TEXT,owner TEXT);
+    CREATE TABLE IF NOT EXISTS handoffs(
       issue INTEGER PRIMARY KEY, account TEXT NOT NULL, original TEXT NOT NULL,
       generation INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS inherited(

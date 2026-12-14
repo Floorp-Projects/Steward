@@ -280,9 +280,7 @@ export class MockServices implements Adapter {
   constructor(path = ":memory:") {
     this.db = new DatabaseSync(path);
     this.db.exec(
-      `CREATE TABLE IF NOT EXISTS objects(ref TEXT PRIMARY KEY, snapshot TEXT);
- CREATE TABLE IF NOT EXISTS legacy(issue INTEGER PRIMARY KEY,thread TEXT UNIQUE,report TEXT,request TEXT,owner TEXT);
- CREATE TABLE IF NOT EXISTS effects(id INTEGER PRIMARY KEY, key TEXT UNIQUE,ref TEXT,event TEXT,body TEXT);
+      `CREATE TABLE IF NOT EXISTS effects(id INTEGER PRIMARY KEY, key TEXT UNIQUE,ref TEXT,event TEXT,body TEXT);
  CREATE TABLE IF NOT EXISTS receipts(key TEXT PRIMARY KEY,ref TEXT,event TEXT,body TEXT);`,
     );
     this.threads = new LegacyStore(this.db);

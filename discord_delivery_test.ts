@@ -37,6 +37,18 @@ const operation: Operation = {
   }),
 };
 const key = "Floorp/discord/900001/1";
+Deno.test("空の SQLite から模擬サービスを介さずに継承と配信を初期化できる", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = new DiscordDeliveryStore(db);
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    eq(store.matches(target, true), false);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    eq(new DiscordDeliveryStore(db).matches(target, true), true);
+  } finally {
+    db.close();
+  }
+});
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
