@@ -84,29 +84,39 @@ export async function monitorRoles(
     const cancel = () => stopped.resolve(null);
     lifetime.addEventListener("abort", cancel, { once: true });
     const budget = Math.min(preparationMs, worker.remainingMs(generation));
+    // A synchronous provider can return a resolved promise after the
+    // deadline, before the timer gets a chance to run.
+    const expiresAt = performance.now() + budget;
+    function checkPreparation() {
+      if (performance.now() >= expiresAt) timeout.abort();
+      lifetime.throwIfAborted();
+    }
     const timer = setTimeout(() => timeout.abort(), budget);
     try {
       if (!current()) return;
       if (!budget) return hold("role preparation timed out", "interrupted");
-      lifetime.throwIfAborted();
-      if (!quota()) return hold("contract quota exhausted", "quota");
+      checkPreparation();
+      const available = quota();
+      checkPreparation();
+      if (!available) return hold("contract quota exhausted", "quota");
       refreshDeadline = enforceExpiry;
       enforceExpiry();
-      lifetime.throwIfAborted();
+      checkPreparation();
       const config = await Promise.race([
         options.prepare(job, lifetime),
         stopped.promise,
       ]);
-      clearTimeout(timer);
-      lifetime.throwIfAborted();
-      if (!config || !current() || !worker.owns(generation)) {
+      checkPreparation();
+      const confirmed = config && current() && worker.owns(generation);
+      checkPreparation();
+      if (!config || !confirmed) {
         return hold("role preparation unconfirmed");
       }
       const remaining = worker.remainingMs(generation);
       if (remaining <= 0) {
         return hold("role preparation timed out", "interrupted");
       }
-      const outcome = await runRoleFlow(q, worker, job, {
+      const driver: RoleDriver = {
         cwd: config.cwd,
         report: config.report,
         checkpoint: config.checkpoint,
@@ -118,7 +128,10 @@ export async function monitorRoles(
         quotaAvailable: (a) => config.quotaAvailable(a) === true && quota(),
         open: (a) => config.open(a),
         inspect: (r, s) => config.inspect(r, s),
-      });
+      };
+      checkPreparation();
+      clearTimeout(timer);
+      const outcome = await runRoleFlow(q, worker, job, driver);
       if (outcome === "inactive") hold("role execution unconfirmed");
     } catch {
       if (timeout.signal.aborted) {

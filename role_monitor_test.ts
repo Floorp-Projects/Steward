@@ -505,3 +505,49 @@ Deno.test("同じ観測時刻の短い契約期限を別接続の長い応答や
     Deno.removeSync(path);
   }
 });
+
+for (const phase of ["quota", "prepare", "ownership"]) {
+  Deno.test(
+    "同期処理で準備期限を過ぎたら同じイベントループ内でも担当を起動しない " +
+      phase,
+    async () => {
+      const { q, supervisor, options, stop, driver, opened, host } = setup();
+      options.preparationMs = 40;
+      let stalled = false, preparations = 0;
+      const stall = () => {
+        stalled = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 65);
+      };
+      options.quotaAvailable = () => {
+        if (phase === "quota" && !stalled && q.workingJob()) stall();
+        return true;
+      };
+      options.prepare = () => {
+        preparations++;
+        if (phase === "prepare") stall();
+        if (phase === "ownership") {
+          const owns = supervisor.worker.owns.bind(supervisor.worker);
+          supervisor.worker.owns = (id) => {
+            if (!stalled) stall();
+            return owns(id);
+          };
+        }
+        return Promise.resolve(driver);
+      };
+      try {
+        await monitorRoles(supervisor, options, async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          stop.abort();
+        });
+        eq(stalled, true);
+        eq(preparations, phase === "quota" ? 0 : 1);
+        eq(opened(), 0);
+        eq(q.get(1)?.hold, "interrupted");
+        eq(q.get(1)?.reason, "role preparation timed out");
+        eq(host.active, undefined);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
