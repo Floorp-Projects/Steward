@@ -1,5 +1,5 @@
 // One aggregate per seven calendar days. All inputs and outputs are minutes.
-const fields = [
+export const fields = [
   "investigation",
   "review",
   "rework",
@@ -71,6 +71,10 @@ function period(input: unknown) {
     weeks: starts.length,
     mean: totals((key) => sum[key] / starts.length),
   } as const;
+}
+
+export function validWeek(row: unknown): row is Week {
+  return period([row]).ok;
 }
 
 // Periods may differ in length or omit a rollout interval between them.
