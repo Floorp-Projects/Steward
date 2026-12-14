@@ -24,7 +24,7 @@ export async function deliverConfigured(
   const routes = configure((op) =>
     !signal.aborted && q.outbox.canDispatch(op, version)
   );
-  await q.outbox.drainAsync((op) => {
+  await q.outbox.drainRoutes((op) => {
     if (stopped()) return;
     switch (op.target) {
       case "jira":

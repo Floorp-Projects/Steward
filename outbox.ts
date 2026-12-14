@@ -165,8 +165,6 @@ export class Outbox {
     ).run(op.id, op.tries, op.generation).changes;
     return claimed ? { ...op, tries: op.tries + 1, uncertain: true } : null;
   }
-  // Both drivers use the same ordered pass. Each statement finishes before
-  // yielding to the adapter. An unresolved row blocks only its service and issue.
   // Recheck immediately before an adapter initiates a write after async reads.
   // An intervening stop and restart also invalidates the original permission.
   canDispatch(op: Readonly<Operation>, modeRevision: number) {
@@ -190,6 +188,8 @@ export class Outbox {
       modeRevision,
     );
   }
+  // Both drivers use the same ordered pass. Each statement finishes before
+  // yielding to the adapter. An unresolved row blocks only its service and issue.
   private *deliveries(route?: Route) {
     const blocked = new Set<string>();
     for (const candidate of this.pending()) {
@@ -237,10 +237,10 @@ export class Outbox {
       }
     }
   }
-  async drainAsync(destination: AsyncAdapter | Route) {
-    const route = typeof destination === "function"
-      ? destination
-      : () => destination;
+  drainAsync(adapter: AsyncAdapter) {
+    return this.drainRoutes(() => adapter);
+  }
+  async drainRoutes(route: Route) {
     for (const call of this.deliveries(route)) {
       try {
         call.complete(await call.adapter![call.method](call.key, call.op));
