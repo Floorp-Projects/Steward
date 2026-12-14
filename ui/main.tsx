@@ -1,6 +1,8 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
+import { Outcomes } from "./Outcomes.tsx";
+import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
@@ -65,6 +67,7 @@ const referenceNames = {
   confluence: "調査ページ",
 };
 type State = summary.Summary & {
+  outcomes?: OutcomeReport | null;
   mode: string;
   demo: boolean;
   investigations?:
@@ -177,6 +180,7 @@ function App() {
     load,
     page,
     browse,
+    period,
     pending,
     resolved,
   } = useDashboard<State>();
@@ -464,6 +468,7 @@ function App() {
               </div>
             </section>
             <Flow metrics={data.metrics} />
+            <Outcomes data={data.outcomes} busy={!!busy} change={period} />
             <section>
               <h2>
                 作業環境の使用量と上限{" "}

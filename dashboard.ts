@@ -18,6 +18,21 @@ import type { Operation } from "./outbox.ts";
 import type { CloudSite } from "./tracking_cloud.ts";
 
 const local = "http://127.0.0.1:8787";
+function observation(req: Request) {
+  const month = req.headers.get("X-Steward-Month");
+  if (month === null) return;
+  if (req.method !== "GET") return null;
+  const now = new Date();
+  const at = month === "current" ? now.toISOString().slice(0, 7) : month;
+  if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(at)) return null;
+  const start = new Date(at + "-01T00:00:00.000Z");
+  if (start > now) return null;
+  const next = new Date(start);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  // Exclusive end, including the server observation millisecond.
+  const until = new Date(Math.min(+next, +now + 1));
+  return { start, until, current: now.toISOString().slice(0, 7) };
+}
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Options = {
@@ -68,6 +83,8 @@ export function dashboardApi(
         : null;
     };
     const historyBefore = cursor("History"), auditBefore = cursor("Audit");
+    const period = observation(req);
+    if (period === null) return fail(400);
     if (historyBefore === null || auditBefore === null) return fail(400);
     if (req.method === "POST") {
       if (
@@ -143,7 +160,7 @@ export function dashboardApi(
           queue,
           user,
           sample?.(),
-          { historyBefore, auditBefore },
+          { historyBefore, auditBefore, period },
           references,
         ),
         demo,

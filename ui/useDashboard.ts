@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 type RequestState = { controller: AbortController; command?: string };
 type Outcome = { id: string; action: string; allowed: boolean; reason: string };
-type Page = { history?: number; audit?: number };
+type Page = { history?: number; audit?: number; month?: string };
 const storageKey = "steward-pending-commands";
 // Only correlation IDs survive a reload. No command text, identity, or case data.
 function restored(): string[] {
@@ -73,6 +73,7 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
       let denied = false;
       try {
         const headers = new Headers();
+        if (desired.month) headers.set("X-Steward-Month", desired.month);
         if (id) headers.set("X-Steward-Command", id);
         if (desired.history) {
           headers.set("X-Steward-History-Before", String(desired.history));
@@ -186,9 +187,12 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
       active.current = null;
     };
   }, [load]);
-  const browse = (kind: keyof Page, before?: number) =>
+  const browse = (kind: "history" | "audit", before?: number) =>
     load(undefined, undefined, undefined, { ...pages.current, [kind]: before });
+  const period = (month?: string) =>
+    load(undefined, undefined, undefined, { ...pages.current, month });
   return {
+    period,
     data,
     updated,
     workspace,

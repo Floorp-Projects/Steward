@@ -3,6 +3,7 @@ import type { Service, TrackingLedger } from "./tracking_ledger.ts";
 import type { Operation } from "./outbox.ts";
 import type { investigationStatus } from "./tracking_investigation.ts";
 import { queueMetrics } from "./metrics.ts";
+import type { OutcomeReport } from "./ui/outcome_types.ts";
 import { key, type Limits, type Worker } from "./worker.ts";
 type Action =
   | "pause"
@@ -196,7 +197,29 @@ function trackingLinks(
   return links;
 }
 
-type Page = { historyBefore?: number; auditBefore?: number };
+type Page = {
+  historyBefore?: number;
+  auditBefore?: number;
+  period?: { start: Date; until: Date; current: string };
+};
+function report(
+  q: Queue,
+  period: Page["period"],
+): OutcomeReport | null | undefined {
+  if (!period) return;
+  const { start, until, current } = period;
+  try {
+    return {
+      start: start.toISOString(),
+      until: until.toISOString(),
+      current,
+      ...q.outcomes.measure(start, until),
+    };
+  } catch {
+    // A failed aggregate must not prevent refresh or emergency controls.
+    return null;
+  }
+}
 function investigationCounts(
   q: Queue,
   actor: string,
@@ -268,6 +291,7 @@ function readSnapshot(
       ? investigationCounts(q, user.id, tracking)
       : undefined,
     metrics: queueMetrics(jobs, events),
+    outcomes: report(q, page?.period),
     pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
     history,

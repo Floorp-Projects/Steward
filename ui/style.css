@@ -475,3 +475,29 @@ time {
     text-align: right;
   }
 }
+.outcomes h2 {
+  margin-bottom: 0;
+}
+.outcomes .period {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 14px 0;
+}
+.outcomes .flow {
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,270px),1fr));
+  margin-top: 18px;
+}
+.outcomes h3 {
+  font-size: 16px;
+  font-weight: 650;
+}
+.outcomes p {
+  font-size: 14px;
+  line-height: 1.7;
+  color: #475772;
+}
+.outcomes .flow dl div {
+  flex-wrap: wrap;
+}
