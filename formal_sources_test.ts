@@ -1,3 +1,4 @@
+import { reviewFormalPage } from "./formal_monitor.ts";
 import { recordBaseline, recordProposal } from "./case_record.ts";
 import { opened } from "./demo.ts";
 import {
@@ -761,5 +762,72 @@ Deno.test("予定の取得途中に中断・運転状態・対象が変化した
     } finally {
       f.q.close();
     }
+  }
+});
+
+Deno.test("正式巡回は受領した PR に固定。判定撤回と欠測時に通知を撤回し同じ判定の復帰で二重通知しない", async () => {
+  const f = setup(), { q, source, stop } = f;
+  const run = (timeoutMs = 500) =>
+    reviewFormalPage(q, { limit: 1, inputs: source, timeoutMs }, stop.signal);
+  const notices = () =>
+    q.outbox.pending().filter((o) =>
+      o.event === "result" && o.target === "discord" &&
+      JSON.parse(o.payload).job.stage === "review"
+    ).length;
+  try {
+    eq((await run()).unavailable, 1);
+    eq(f.reads.runs, 0);
+    const deliver = () =>
+      q.outbox.drain({
+        lookup: () => ({ kind: "unknown" }),
+        apply: (_, op) =>
+          op.target === "github" && op.event === "qa"
+            ? JSON.stringify({
+              repo: REPO,
+              issue,
+              id: op.id,
+              number: target.pr,
+              sha,
+              head: "steward/" + issue,
+              digest: "b".repeat(64),
+            })
+            : "ack",
+      });
+    deliver();
+    const change = source.change;
+    source.change = async (id, signal) => ({
+      ...await change(id, signal),
+      pr: target.pr + 1,
+    });
+    eq((await run()).unavailable, 1);
+    eq(q.get(issue)?.expected, null);
+    source.change = change;
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    eq((await run()).review, 1);
+    eq(notices(), 1);
+    deliver();
+    eq((await run()).unchanged, 1);
+    const review = source.review;
+    source.review = () => new Promise(() => {});
+    eq((await run(30)).invalidated, 1);
+    eq(q.get(issue)?.stage, "qa");
+    source.review = review;
+    eq((await run()).review, 1);
+    eq(notices(), 0);
+    f.review.unresolvedMajor = 1;
+    eq((await run()).invalidated, 1);
+    eq(q.get(issue)?.stage, "qa");
+    f.review.unresolvedMajor = 0;
+    f.review.id = "new-approval";
+    eq((await run()).review, 1);
+    eq(notices(), 1);
+    f.ci.build.attempt++;
+    eq((await run()).invalidated, 1);
+    eq(notices(), 0);
+    stop.abort();
+    eq((await run()).stopped, true);
+  } finally {
+    q.close();
   }
 });

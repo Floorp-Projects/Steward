@@ -701,13 +701,21 @@ export class Queue {
   }
   // Project identifiers from the latest matching receipt or formal result.
   // A queued publication, a scheduled run or a bare working SHA is insufficient.
-  dashboardPublications() {
+  formalCandidates(after: number, limit: number) {
+    return this.db.prepare(`SELECT j.issue,j.attempt,j.sha FROM jobs j
+      LEFT JOIN github_intake g USING(issue)
+      WHERE j.stage IN ('qa','review') AND j.hold IS NULL AND j.sha IS NOT NULL
+        AND g.pending IS NOT 1 AND g.assigned IS NOT 1 AND g.state IS NOT 'closed'
+        AND j.issue>? ORDER BY j.issue LIMIT ?`).all(after, limit);
+  }
+  dashboardPublications(issue?: number) {
     return this.db.prepare(`
       WITH visible AS (
         SELECT j.issue,j.sha,j.expected FROM jobs j
         LEFT JOIN github_intake i ON i.issue=j.issue
         WHERE j.stage IN ('qa','review','closed') AND j.hold IS NULL
           AND i.pending IS NOT 1 AND j.sha IS NOT NULL
+          ${issue === undefined ? "" : "AND j.issue=?"}
       ), published AS (
         SELECT o.issue,max(o.id) id FROM operations o JOIN visible USING(issue)
         WHERE o.target='github' AND o.event='qa' GROUP BY o.issue
@@ -747,7 +755,7 @@ export class Queue {
       LEFT JOIN latest ON latest.issue=v.issue
       LEFT JOIN history h ON h.id=latest.id
       LEFT JOIN plans p ON p.issue=v.issue AND p.run=v.expected
-    `).all(REPO);
+    `).all(...(issue === undefined ? [] : [issue]), REPO);
   }
   dashboardEvents() {
     // Only these two detail fields participate in the metrics. Keep raw case
@@ -1608,7 +1616,11 @@ export class Queue {
     run: string,
     revision: number,
     modeRevision: number,
-    reason: "QA policy changed" | "formal checks no longer passing",
+    reason:
+      | "QA policy changed"
+      | "formal checks no longer passing"
+      | "formal evidence unavailable"
+      | "formal approval changed",
   ) {
     return this.tx(() => {
       const proof = this.reviewProof(issue);

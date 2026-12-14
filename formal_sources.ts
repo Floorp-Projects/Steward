@@ -13,6 +13,12 @@ type Subject = Pick<Change, "repo" | "issue" | "pr" | "sha">;
 type Origin = { authority: string; workflow: string };
 type Pin = Pick<Plan, "runId" | "attempt">;
 type Artifact = FormalFacts["qa"]["artifacts"][number];
+export type FormalTarget = Readonly<{
+  pr: number;
+  sha: string;
+  attempt: number;
+  modeRevision: number;
+}>;
 
 // Normalized, independently approved operator input. No assumptions about
 // the external workflow's file format, names, issuer or artifact layout.
@@ -255,9 +261,20 @@ async function readPlan(
   issue: number,
   source: SchedulingInputs,
   signal: AbortSignal,
+  target?: FormalTarget,
 ) {
+  function bound() {
+    const job = eligible(q, issue);
+    ensure(job);
+    if (!target) return;
+    ensure(
+      job.attempt === target.attempt && job.sha === target.sha &&
+        q.mode() === "running" && q.modeRevision() === target.modeRevision &&
+        q.dashboardPublications(issue)[0]?.publication === target.pr,
+    );
+  }
   signal.throwIfAborted();
-  ensure(eligible(q, issue));
+  bound();
   const [change, definition] = await Promise.all([
     readBounded(source, signal, (s) => source.change(issue, s)).then((v) =>
       structuredClone(v)
@@ -266,6 +283,9 @@ async function readPlan(
       structuredClone(v)
     ),
   ]);
+  // A second PR can legitimately point at the same SHA. Its approvals
+  // cannot be borrowed for the Steward-owned PR recorded in the outbox.
+  if (target) ensure(change.pr === target.pr && change.sha === target.sha);
   const input = policy(q, issue, change, definition);
   const { d, cases, excluded } = input;
   const [qa, required] = await Promise.all([
@@ -279,6 +299,7 @@ async function readPlan(
     new TextEncoder().encode(input.commitment),
   );
   signal.throwIfAborted();
+  bound();
   ensure(eligible(q, issue)?.sha === d.sha);
   const checks = required.filter((r) => r !== null).map((r) => ({
     repo: REPO,
@@ -315,6 +336,7 @@ export async function syncFormalPlan(
   issue: number,
   source: SchedulingInputs,
   signal: AbortSignal,
+  target?: FormalTarget,
 ) {
   const revision = q.revision(issue), mode = q.modeRevision();
   try {
@@ -323,6 +345,7 @@ export async function syncFormalPlan(
       issue,
       source,
       signal,
+      target,
     );
     if (
       signal.aborted || q.modeRevision() !== mode ||
@@ -476,9 +499,10 @@ export function formalSources(
   issue: number,
   source: FormalInputs,
   signal: AbortSignal,
+  target?: FormalTarget,
 ): FormalSources {
   async function collect() {
-    const input = requireQA(await readPlan(q, issue, source, signal));
+    const input = requireQA(await readPlan(q, issue, source, signal, target));
     const entries = await artifacts(input, source, signal);
     const qa: FormalFacts["qa"] = {
       repo: REPO,

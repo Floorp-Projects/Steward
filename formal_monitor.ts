@@ -1,0 +1,175 @@
+import {
+  type FormalInputs,
+  formalSources,
+  type FormalTarget,
+  syncFormalPlan,
+} from "./formal_sources.ts";
+import { assessFormalQA, formalReviewState } from "./formal_qa.ts";
+import { confirmHumanMerge, type MergePolicy } from "./github_merge.ts";
+import type { Queue } from "./queue.ts";
+import type { Locale } from "./public_reply.ts";
+
+type Options = {
+  inputs: FormalInputs;
+  merge?: {
+    request: typeof fetch;
+    policy: MergePolicy;
+    locale: (issue: number) => Locale | null;
+  };
+  limit: number;
+  after?: number;
+  timeoutMs: number;
+};
+type Outcome =
+  | "invalidated"
+  | "pending"
+  | "review"
+  | "unchanged"
+  | "stale"
+  | "unavailable"
+  | "merged";
+
+// One case per deadline. A previously accepted decision must stay valid
+// throughout a sweep. Never re-promote it in the same pass as a withdrawal.
+async function inspect(
+  q: Queue,
+  issue: number,
+  target: FormalTarget,
+  options: Options,
+  signal: AbortSignal,
+): Promise<Outcome> {
+  const original = q.get(issue)!;
+  const revision = q.revision(issue);
+  const active = () =>
+    q.mode() === "running" && q.modeRevision() === target.modeRevision &&
+    !q.github.restricted(issue);
+  function revoke(changed = false): Outcome {
+    if (!active() || signal.aborted) return "stale";
+    if (original.stage !== "review" || !original.expected) return "unavailable";
+    if (q.get(issue)?.stage === "qa") return "invalidated";
+    return q.invalidateFormalReview(
+        issue,
+        original.expected,
+        revision,
+        target.modeRevision,
+        changed ? "formal approval changed" : "formal evidence unavailable",
+      )
+      ? "invalidated"
+      : "stale";
+  }
+  const timer = new AbortController();
+  const combined = AbortSignal.any([signal, timer.signal]);
+  const timeout = setTimeout(() => timer.abort(), options.timeoutMs);
+  const cancelled = Promise.withResolvers<false>();
+  const abort = () => cancelled.resolve(false);
+  combined.addEventListener("abort", abort, { once: true });
+  try {
+    const status = await syncFormalPlan(
+      q,
+      issue,
+      options.inputs,
+      combined,
+      target,
+    );
+    if (!active() || signal.aborted) return "stale";
+    if (original.stage === "review" && q.get(issue)?.stage === "qa") {
+      return "invalidated";
+    }
+    if (status === "unavailable" || combined.aborted) return revoke();
+    if (status === "ignored") return "stale";
+    const source = formalSources(q, issue, options.inputs, combined, target);
+    if (original.stage === "qa") {
+      const result = await assessFormalQA(q, issue, source);
+      if (combined.aborted || !active()) return "stale";
+      return result === "review"
+        ? "review"
+        : result === "ignored"
+        ? "unchanged"
+        : "pending";
+    }
+    const state = await formalReviewState(q, issue, source);
+    if (combined.aborted) return revoke();
+    if (state === "stale" || revision !== q.revision(issue)) return "stale";
+    if (state !== "same") return revoke(state === "changed");
+    const merge = options.merge, locale = merge?.locale(issue);
+    if (!merge || !locale) return "unchanged";
+    const merged = await Promise.race([
+      cancelled.promise,
+      confirmHumanMerge(
+        q,
+        issue,
+        locale,
+        merge.policy,
+        source,
+        combined,
+        merge.request,
+      ),
+    ]);
+    return merged ? "merged" : combined.aborted ? "unavailable" : "unchanged";
+  } catch {
+    return revoke();
+  } finally {
+    clearTimeout(timeout);
+    combined.removeEventListener("abort", abort);
+    timer.abort();
+  }
+}
+
+export async function reviewFormalPage(
+  q: Queue,
+  options: Options,
+  signal: AbortSignal,
+) {
+  const { limit, after = 0, timeoutMs } = options;
+  if (
+    !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+    !Number.isSafeInteger(after) || after < 0 ||
+    !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647
+  ) throw Error("Invalid QA sweep parameters");
+  const modeRevision = q.modeRevision();
+  const stopped = () =>
+    signal.aborted || q.mode() !== "running" ||
+    q.modeRevision() !== modeRevision;
+  const counts = {
+    invalidated: 0,
+    pending: 0,
+    review: 0,
+    unchanged: 0,
+    stale: 0,
+    unavailable: 0,
+    merged: 0,
+  };
+  let cursor = after;
+  const page = q.formalCandidates(after, limit);
+  for (const row of page) {
+    if (stopped()) break;
+    const issue = Number(row.issue);
+    cursor = issue;
+    const job = q.get(issue),
+      pr = q.dashboardPublications(issue)[0]?.publication;
+    if (
+      !job?.sha || job.attempt !== row.attempt || job.sha !== row.sha ||
+      !["qa", "review"].includes(job.stage) || q.github.restricted(issue)
+    ) {
+      counts.stale++;
+      continue;
+    }
+    if (typeof pr !== "number" || !Number.isSafeInteger(pr) || pr < 1) {
+      counts.unavailable++;
+      continue;
+    }
+    const result = await inspect(
+      q,
+      issue,
+      { pr, sha: job.sha, attempt: job.attempt, modeRevision },
+      options,
+      signal,
+    );
+    counts[result]++;
+  }
+  return {
+    ...counts,
+    next: stopped() || page.length === limit ? cursor : null,
+    stopped: stopped(),
+  };
+}

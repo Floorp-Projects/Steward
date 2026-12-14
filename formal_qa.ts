@@ -294,6 +294,14 @@ export async function sameFormalReview(
   issue: number,
   sources: FormalSources,
 ) {
+  return await formalReviewState(q, issue, sources) === "same";
+}
+
+export async function formalReviewState(
+  q: Queue,
+  issue: number,
+  sources: FormalSources,
+) {
   const revision = q.revision(issue), mode = q.modeRevision();
   const changed = () =>
     sources.signal?.aborted || q.mode() === "emergency" ||
@@ -301,17 +309,21 @@ export async function sameFormalReview(
     q.github.restricted(issue) || q.get(issue)?.stage !== "review";
   try {
     const proof = q.reviewProof(issue);
-    if (!proof || changed()) return false;
+    if (!proof || changed()) return "stale";
     const p = q.plan(issue, proof.run) as Plan | undefined;
-    if (!p || !pinned(p)) return false;
+    if (!p || !pinned(p)) return "unavailable";
     const latest = await collect(sources, issue);
-    if (changed() || !current(issue, p, latest.facts)) return false;
+    if (changed()) return "stale";
+    if (!current(issue, p, latest.facts)) return "unavailable";
     const context = await formalContext(q, issue, latest.facts);
-    if (!context || changed()) return false;
+    if (changed()) return "stale";
+    if (!context) return "unavailable";
     const decision = decisions(latest, context);
     return decision.reviewed && decision.verified &&
-      canonical(decision.provenance) === canonical(proof.provenance);
+        canonical(decision.provenance) === canonical(proof.provenance)
+      ? "same"
+      : "changed";
   } catch {
-    return false;
+    return changed() ? "stale" : "unavailable";
   }
 }
