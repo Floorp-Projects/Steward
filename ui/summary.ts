@@ -31,6 +31,7 @@ type Usage = {
 };
 export type Summary = {
   branchChecks?: number;
+  branchRejected?: number;
   resources: { issue: number; usage: Usage; limits: Usage } | null;
   pending: number;
   delivery: Delivery[];

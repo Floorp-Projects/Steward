@@ -803,6 +803,11 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
       eq(q.github.branches.ready(pending, doc, 8, policy), false);
     }
     const old = writes[0];
+    const counts = () => q.github.branches.dashboardCounts();
+    eq(counts().branchChecks, 1);
+    db.prepare("UPDATE jobs SET hold='security' WHERE issue=1").run();
+    eq(counts().branchChecks, 0);
+    db.prepare("UPDATE jobs SET hold=NULL WHERE issue=1").run();
     const rejected = {
       kind: "fenced-absent" as const,
       intent: old,
@@ -814,6 +819,13 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     result = rejected;
     await Promise.all([run(q), run(peer)]);
     eq(q.github.branches.waiting(), 0);
+    eq(counts().branchRejected, 1);
+    eq(counts().branchChecks, 0);
+    db.prepare("UPDATE operations SET withdrawn=1 WHERE id=10").run();
+    eq(counts().branchRejected, 0);
+    await run(peer);
+    eq(writes.length, 1);
+    db.prepare("UPDATE operations SET withdrawn=0 WHERE id=10").run();
     eq(
       q.github.branches.authorized(pending, 9, {
         key: old.key,
@@ -836,6 +848,8 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
       await Promise.all([run(q), run(reopened)]);
       eq(writes.length, 2);
       eq(writes[1].key === old.key, false);
+      eq(counts().branchRejected, 0);
+      eq(counts().branchChecks, 1);
       eq(q.github.branches.waiting(), 1);
       await run(reopened);
       eq(q.github.branches.waiting(), 1);

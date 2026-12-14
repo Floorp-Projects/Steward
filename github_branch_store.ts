@@ -57,6 +57,22 @@ export class BranchStore {
         JSON.parse(String(prior.intent)).botId === botId
       : retry === undefined;
   }
+  dashboardCounts() {
+    const row = this.db.prepare(`SELECT
+      COUNT(CASE WHEN w.confirmed=0 THEN 1 END) AS checking,
+      COUNT(CASE WHEN w.operation IS NULL AND o.withdrawn=0 AND o.receipt IS NULL
+        AND EXISTS (SELECT 1 FROM github_branch_rejections r WHERE r.operation=o.id)
+        THEN 1 END) AS rejected
+      FROM operations o JOIN jobs j ON j.issue=o.issue
+      LEFT JOIN github_branch_writes w ON w.operation=o.id
+      WHERE o.target='github' AND o.event='qa' AND j.hold IS NOT 'security'
+      AND NOT EXISTS(SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)`)
+      .get()!;
+    return {
+      branchChecks: Number(row.checking),
+      branchRejected: Number(row.rejected),
+    };
+  }
   waiting() {
     return Number(
       this.db.prepare(

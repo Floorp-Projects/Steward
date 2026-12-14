@@ -634,6 +634,14 @@ function App() {
                     </p>
                   </div>
                 )}
+                {!!data.branchRejected && (
+                  <div role="status">
+                    <b className="attention">
+                      GitHub ブランチの未反映確定 {data.branchRejected} 件
+                    </b>
+                    <p>再試行には、未反映の記録を指定した再承認が必要です。</p>
+                  </div>
+                )}
                 <ApprovalStatus
                   title="閲覧できる調査記録の掲載状況"
                   counts={data.investigations}
