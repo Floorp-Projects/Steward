@@ -1,3 +1,4 @@
+import { githubCaseFiles } from "./github_case_file.ts";
 import { receiver } from "./github.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordFixture, target as destination } from "./testing/services.ts";
@@ -1248,5 +1249,51 @@ Deno.test("QA ケースは別コミット・原本未取得・目録の矛盾・
     } finally {
       q.close();
     }
+  }
+});
+Deno.test("承認した合成 YAML と正式判定を結び、同じ SHA で原本が欠けたら再読取まで案内しない", async () => {
+  const { q, sync, source, definition, decide, assess } = setup();
+  const bytes = new TextEncoder().encode(
+    "name: restore\nplatforms: [windows, linux]\n",
+  );
+  const digest = "sha256:" +
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+  for (const c of definition.cases) c.sourceDigest = digest;
+  let missing = false;
+  source.caseFile = githubCaseFiles((req) => {
+    eq(
+      req.url,
+      "https://api.github.com/repos/" + REPO + "/contents/" + regression +
+        "?ref=" + sha,
+    );
+    return Promise.resolve(
+      missing ? new Response(null, { status: 404 }) : Response.json({
+        type: "file",
+        path: regression,
+        name: "fixture.yaml",
+        size: bytes.length,
+        encoding: "base64",
+        content: bytes.toBase64(),
+      }),
+    );
+  });
+  try {
+    eq(await sync(), "scheduled");
+    await decide();
+    eq(await assess(), "review");
+    missing = true;
+    eq(await sync(), "unavailable");
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.outbox.pending("discord").some((op) => op.event === "result"), false);
+    missing = false;
+    eq(await sync(), "current");
+    await decide();
+    eq(await assess(), "review");
+    eq(
+      q.outbox.pending("discord").filter((op) => op.event === "result").length,
+      1,
+    );
+  } finally {
+    q.close();
   }
 });
