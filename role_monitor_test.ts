@@ -353,3 +353,48 @@ Deno.test("枠切れより古い残量や同時刻の矛盾する残量は復活
   asOf++;
   eq(await gate.refresh(signal), true);
 });
+
+Deno.test("古い利用枠は別監視の枠切れと再起動を越えて有効にならず、契約ごとに証拠を分ける", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const second = new Queue(path);
+  const time = Date.now() - 500;
+  const make = (
+    owner: Queue,
+    asOf: number,
+    remaining: number,
+    contract = "approved",
+  ) =>
+    new Supervisor(owner, new MockGVisor()).contractQuota({
+      contract,
+      unit: "included",
+      maxAgeMs: 10000,
+      read: (nonce) =>
+        Promise.resolve({
+          ...entitlement(nonce, 10000),
+          contract,
+          asOf,
+          remaining,
+        }),
+    });
+  const signal = new AbortController().signal;
+  try {
+    const a = make(q, time, 3);
+    eq(await a.refresh(signal), true);
+    eq(await make(second, time + 1, 0).refresh(signal), false);
+    eq(a.available(), false);
+    q.close();
+    q = new Queue(path);
+    eq(await make(q, time, 2).refresh(signal), false);
+    eq(await make(q, time + 1, 2).refresh(signal), false);
+    eq(await make(q, time, 2, "different").refresh(signal), true);
+    eq(await make(q, time + 2, 2).refresh(signal), true);
+    eq(await make(second, time + 2, 0).refresh(signal), false);
+    eq(await make(q, time + 2, 2).refresh(signal), false);
+  } finally {
+    q.close();
+    second.close();
+    Deno.removeSync(path);
+  }
+});

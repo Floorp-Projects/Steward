@@ -1,3 +1,4 @@
+import { ContractObservations } from "./contract_quota.ts";
 import { AgingAlerts } from "./aging_alerts.ts";
 import { Outbox, type Target } from "./outbox.ts";
 import { RoleLedger } from "./role_ledger.ts";
@@ -84,6 +85,7 @@ export class Queue {
   readonly outbox: Outbox;
   readonly github: GitHubIntake;
   readonly roles: RoleLedger;
+  readonly contracts: ContractObservations;
   readonly agingAlerts: AgingAlerts;
   readonly outcomes: OutcomeLedger;
   constructor(path = ":memory:", readonly limit = 3) {
@@ -167,6 +169,7 @@ export class Queue {
         (j.stage IN ('queued','closed') OR j.hold IN ('limit','unchanged')))
         OR EXISTS(SELECT 1 FROM operations later WHERE later.issue=o.issue
           AND later.target='github' AND later.event='qa' AND later.id>o.id))`);
+    this.contracts = new ContractObservations(this.db);
     this.agingAlerts = new AgingAlerts(
       this.db,
       this.outbox,

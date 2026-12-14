@@ -1,3 +1,4 @@
+import { type ContractPolicy, ContractQuota } from "./contract_quota.ts";
 import type { Job, Queue } from "./queue.ts";
 import { startVerified } from "./github_scheduling.ts";
 import {
@@ -40,6 +41,9 @@ export class Supervisor {
     if (this.q.mode() === "emergency") return "emergency";
   }
 
+  contractQuota(policy: ContractPolicy) {
+    return new ContractQuota(policy, this.q.contracts);
+  }
   observationContext(): ObservationContext {
     return this.q.readView(() => {
       const active = this.q.workingJob();

@@ -1,4 +1,4 @@
-import { type ContractPolicy, ContractQuota } from "./contract_quota.ts";
+import { type ContractPolicy } from "./contract_quota.ts";
 import { monitorVerified } from "./loop.ts";
 import type { Job, Queue } from "./queue.ts";
 import { type RoleDriver, runRoleFlow } from "./role_flow.ts";
@@ -30,7 +30,8 @@ export async function monitorRoles(
   ) throw new RangeError("Invalid preparation deadline");
   const shutdown = new AbortController();
   const active = new Set<Promise<void>>();
-  const contract = options.contract && new ContractQuota(options.contract);
+  const contract = options.contract &&
+    supervisor.contractQuota(options.contract);
   const quota = () => {
     try {
       return options.quotaAvailable() === true &&
