@@ -1,5 +1,6 @@
 import { Outbox, type Target } from "./outbox.ts";
 import { RoleLedger } from "./role_ledger.ts";
+import { OutcomeLedger } from "./outcome_metrics.ts";
 import { GitHubIntake, timestamp } from "./github_intake.ts";
 import type { AnswerProof } from "./github_answer_store.ts";
 import type { IssueState } from "./github_reader.ts";
@@ -82,6 +83,7 @@ export class Queue {
   readonly outbox: Outbox;
   readonly github: GitHubIntake;
   readonly roles: RoleLedger;
+  readonly outcomes: OutcomeLedger;
   constructor(path = ":memory:", readonly limit = 3) {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw Error("Invalid failure limit");
@@ -164,6 +166,7 @@ export class Queue {
         OR EXISTS(SELECT 1 FROM operations later WHERE later.issue=o.issue
           AND later.target='github' AND later.event='qa' AND later.id>o.id))`);
     this.roles = new RoleLedger(this, this.db, (fn) => this.tx(fn));
+    this.outcomes = new OutcomeLedger(this, this.db);
     this.github = new GitHubIntake(
       this.db,
       (fn) => this.tx(fn),

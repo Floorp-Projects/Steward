@@ -278,6 +278,7 @@ export function githubTransitions(
       botId,
       event: proof.event,
       comment: proof.comment,
+      created: comment.created_at,
       updatedAt: proof.updatedAt,
     });
   }
