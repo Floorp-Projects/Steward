@@ -338,7 +338,9 @@ Jira の優先度変更理由には `previewPriority` が生成したダイジ�
   Discord で開閉を断定しない。
 - [サービスを横断する試験](service_delivery_test.ts) は HTTP
   応答を合成する。プロセス終了を含む [復旧試験](recovery_smoke.ts)
-  ではテスト専用の子プロセスだけを終了させる。
+  ではテスト専用の子プロセスだけを終了させる。管理側が環境の作成直後、計測中、
+  削除直後、終了証明の保存直後に停止する場合を含む。削除の前後の区別には合成ホストの
+  記録を使用し、終了証明がない間は次の案件を開始しない。
 
 ```sh
 deno run --cached-only --no-prompt --deny-net --allow-read=./.test --allow-write=./.test --allow-run=deno recovery_smoke.ts
