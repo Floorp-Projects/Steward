@@ -439,6 +439,7 @@ export class Queue {
       pr: number;
       run: string;
       commit: string;
+      parents: [string, string];
       mergedAt: string;
       authority: string;
     },
@@ -455,6 +456,8 @@ export class Queue {
         confirmation
           ? (!proof || confirmation.pr !== proof.pr ||
             confirmation.run !== proof.run ||
+            confirmation.parents[0] !== proof.provenance.base ||
+            confirmation.parents[1] !== proof.sha ||
             this.revision(issue) !== confirmation.revision ||
             this.modeRevision() !== confirmation.modeRevision)
           : !!proof

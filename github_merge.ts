@@ -1,5 +1,5 @@
 import { type FormalSources, sameFormalReview } from "./formal_qa.ts";
-import { readPublicGitHub } from "./github_reader.ts";
+import { readMergeParents, readPublicGitHub } from "./github_reader.ts";
 import { timestamp } from "./github_intake.ts";
 import { type Queue, REPO } from "./queue.ts";
 import type { Locale } from "./public_reply.ts";
@@ -67,6 +67,13 @@ export async function confirmHumanMerge(
       !timestamp(mergedAt) || Date.parse(mergedAt) > Date.now() ||
       typeof commit !== "string" || !/^[a-f0-9]{40}$/.test(commit)
     ) return false;
+    // The moving target branch name cannot establish which base was merged.
+    // Squash and rebase require separate evidence and stay pending.
+    const parents = await readMergeParents(commit, signal, request);
+    if (
+      !parents || parents[0] !== proof.provenance.base ||
+      parents[1] !== proof.sha || changed()
+    ) return false;
     const authority = await policy.authority(id, mergedAt, commit);
     if (
       typeof authority !== "string" || !/^[\w.:-]{1,128}$/.test(authority) ||
@@ -78,6 +85,7 @@ export async function confirmHumanMerge(
       modeRevision,
       pr: proof.pr,
       run: proof.run,
+      parents,
       commit,
       mergedAt,
       authority,

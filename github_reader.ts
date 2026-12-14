@@ -167,6 +167,28 @@ async function readJson(
 }
 
 // Transport only. Each resource reader validates the returned JSON before use.
+export async function readMergeParents(
+  sha: string,
+  signal: AbortSignal,
+  request: typeof fetch,
+) {
+  if (typeof sha !== "string" || !/^[a-f0-9]{40}$/.test(sha)) {
+    throw new IssueReadError("invalid_response");
+  }
+  const data = await readJson("git/commits/" + sha, signal, request);
+  if (
+    !record(data) || data.sha !== sha || !Array.isArray(data.parents) ||
+    data.parents.length !== 2
+  ) return null;
+  const parents = data.parents.map((parent) =>
+    record(parent) ? parent.sha : undefined
+  );
+  return parents.every((p) =>
+      typeof p === "string" && /^[a-f0-9]{40}$/.test(p) && p !== sha
+    )
+    ? parents as [string, string]
+    : null;
+}
 export async function readPublicGitHub(
   path: `issues/${number}` | `pulls/${number}`,
   signal: AbortSignal,

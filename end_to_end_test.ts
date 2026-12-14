@@ -242,7 +242,15 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
       base: { ref: "stable", repo },
       head: { ref: "steward/" + issue, sha: run.sha, repo },
     };
-    const confirm = (data: unknown, check: FormalSources = sources) =>
+    const ancestry = {
+      sha: merged.merge_commit_sha,
+      parents: [{ sha: facts.change.base }, { sha: run.sha }],
+    };
+    const confirm = (
+      data: unknown,
+      check: FormalSources = sources,
+      commit: unknown = ancestry,
+    ) =>
       confirmHumanMerge(
         q,
         issue,
@@ -254,11 +262,18 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
         check,
         new AbortController().signal,
         (input, init) => {
+          eq(init?.method, "GET");
+          if (
+            String(input) ===
+              "https://api.github.com/repos/" + REPO + "/git/commits/" +
+                merged.merge_commit_sha
+          ) {
+            return Promise.resolve(Response.json(commit));
+          }
           eq(
             String(input),
             "https://api.github.com/repos/" + REPO + "/pulls/98",
           );
-          eq(init?.method, "GET");
           return Promise.resolve(Response.json(data));
         },
       );
@@ -278,6 +293,21 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
         { merge_commit_sha: null },
       ]
     ) eq(await confirm({ ...merged, ...patch }), false);
+    for (
+      const commit of [
+        { ...ancestry, sha: "f".repeat(40) },
+        { ...ancestry, parents: ancestry.parents.slice(0, 1) },
+        {
+          ...ancestry,
+          parents: [{ sha: "c".repeat(40) }, ancestry.parents[1]],
+        },
+        {
+          ...ancestry,
+          parents: [ancestry.parents[0], { sha: "d".repeat(40) }],
+        },
+        { ...ancestry, parents: ancestry.parents.toReversed() },
+      ]
+    ) eq(await confirm(merged, sources, commit), false);
     eq(
       await confirm(merged, {
         ...sources,
@@ -310,6 +340,7 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     eq(await confirm(merged), false);
     const record = JSON.parse(String(q.history().at(-1)?.detail));
     eq(record.confirmation.commit, merged.merge_commit_sha);
+    eq(record.confirmation.parents.join(), facts.change.base + "," + run.sha);
     eq(record.confirmation.authority, "approved-23");
     eq(record.confirmation.pr, facts.change.pr);
     eq(q.finish(issue, run.sha), false);
