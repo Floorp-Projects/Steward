@@ -1,4 +1,5 @@
 import { parseIssue, Queue } from "./queue.ts";
+import { readWebhookBody } from "./webhook_body.ts";
 
 function signed(
   key: CryptoKey,
@@ -68,19 +69,8 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     if (req.method !== "POST") return reply(405);
     const headers = req.headers, id = headers.get("x-github-delivery");
     if (!id || id.length > 128 || !req.body) return reply(400);
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    let size = 0;
-    for await (const chunk of req.body) {
-      size += chunk.length;
-      if (size > 2 ** 20) return reply(413);
-      chunks.push(chunk.slice());
-    }
-    const raw = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      raw.set(chunk, offset);
-      offset += chunk.length;
-    }
+    const raw = await readWebhookBody(req);
+    if (typeof raw === "number") return reply(raw);
     if (!await signed(key, raw, headers)) return reply(401);
     if (headers.get("x-github-event") !== "issues") return reply(204);
     let data;

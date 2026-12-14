@@ -37,6 +37,7 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
         method: "POST",
         body: body + (tamper ? " " : ""),
         headers: {
+          "content-type": "application/json",
           "x-github-event": "issues",
           "x-github-delivery": id,
           "x-hub-signature-256": "sha256=" + sig,
