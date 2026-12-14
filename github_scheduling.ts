@@ -25,8 +25,11 @@ export async function importBacklogPage(
   return { added, nextPage };
 }
 
-// Use the supervisor's worker. No SQLite transaction spans the GET. A failed
-// lookup leaves the same candidate available for a later verified attempt.
+// A provisional retry delay for missing issues. Never infer closure or
+// assignment from an HTTP error. One scheduler observation issues at most one GET.
+const issueRetryMs = 60_000;
+
+// Use the supervisor's worker. No SQLite transaction spans the GET.
 export async function startVerified(
   q: Queue,
   worker: Worker,
@@ -68,7 +71,23 @@ export async function startVerified(
       return { state: "stopping" } as const;
     }
     if (error instanceof IssueReadError) {
-      if (error.code === "aborted") return { state: "aborted" } as const;
+      if (error.code === "aborted" || signal.aborted) {
+        return { state: "aborted" } as const;
+      }
+      if (
+        error.code === "http" && (error.status === 404 || error.status === 410)
+      ) {
+        const retryAt = Date.now() + issueRetryMs;
+        if (!q.deferIssueRead(candidate, error.status, retryAt)) {
+          return { state: "stale" } as const;
+        }
+        return {
+          state: "unconfirmed",
+          code: error.code,
+          status: error.status,
+          retryAt,
+        } as const;
+      }
       return { state: "unconfirmed", code: error.code } as const;
     }
     throw error;

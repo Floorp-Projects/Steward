@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
 import { opened } from "./demo.ts";
@@ -365,6 +366,261 @@ for (const change of ["priority", "revision", "mode", "notice", "claimed"]) {
     },
   );
 }
+
+// Move only the synthetic database deadline rather than sleeping or changing
+// the system clock. Return the persisted HTTP status to check restart safety.
+function expire(path: string, issue: number) {
+  const db = new DatabaseSync(path);
+  try {
+    return db.prepare(
+      "UPDATE github_rechecks SET retry_at=0 WHERE issue=? RETURNING status",
+    ).get(issue)?.status;
+  } finally {
+    db.close();
+  }
+}
+
+for (const status of [404, 410]) {
+  Deno.test(
+    "個別の取得不能は再起動後も照合待ち。別案件は独自の確認後だけ着手 " +
+      status,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let q = new Queue(path);
+      const host = new MockGVisor();
+      try {
+        enqueue(q, 1);
+        enqueue(q, 2);
+        const options = { signal, quotaAvailable };
+        let calls = 0;
+        const retry = await startVerified(q, new Worker(q, host), {
+          ...options,
+          request: () => {
+            calls++;
+            return Promise.resolve(new Response(null, { status }));
+          },
+        });
+        eq(calls, 1);
+        eq(retry.state, "unconfirmed");
+        eq("status" in retry && retry.status, status);
+        eq("retryAt" in retry && Number(retry.retryAt) > Date.now(), true);
+        eq(q.get(1)?.attempt, 0);
+        eq(q.get(1)?.failures, 0);
+        eq(q.get(1)?.stage, "queued");
+        eq(q.get(2)?.attempt, 0);
+        q.close();
+        q = new Queue(path);
+        const w = new Worker(q, host);
+        eq(q.rank(1, 0, "priority", "human"), true);
+        eq(q.claimCandidate()?.issue, 2);
+        eq(
+          (await startVerified(q, w, { ...options, request: reply(item(1)) }))
+            .state,
+          "unconfirmed",
+        );
+        eq(host.active, undefined);
+        const started = await startVerified(q, w, {
+          ...options,
+          request: (url) => {
+            eq(url, root + "/issues/2");
+            return Promise.resolve(Response.json(item(2)));
+          },
+        });
+        if (started.state !== "started") throw Error("Expected fresh issue");
+        eq(started.job.issue, 2);
+        eq(
+          w.stop(started.job, "saved", {
+            stage: "reporter",
+            reason: "version",
+          }),
+          true,
+        );
+        eq(q.claimCandidate(), null);
+        eq(expire(path, 1), status);
+        eq(w.start(), null);
+        const changed = await startVerified(q, w, {
+          ...options,
+          request: reply({ ...item(1), assignees: [{}] }),
+        });
+        eq(changed.state, "held");
+        eq(q.get(1)?.hold, "github-check");
+        eq(q.get(1)?.attempt, 0);
+        eq(host.active, undefined);
+      } finally {
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+
+Deno.test("観測間隔が再照合期限より長くても未確認の後続案件に順番が回り、着手後は本来の順位に戻る", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), host = new MockGVisor(), w = new Worker(q, host);
+  const urls: string[] = [];
+  try {
+    for (const issue of [1, 2, 3, 4]) enqueue(q, issue);
+    for (const issue of [1, 2]) {
+      const result = await startVerified(q, w, {
+        signal,
+        quotaAvailable,
+        request: (url) => {
+          urls.push(String(url));
+          return Promise.resolve(new Response(null, { status: 404 }));
+        },
+      });
+      eq(result.state, "unconfirmed");
+      eq(expire(path, issue), 404);
+    }
+    eq(urls.join(), [root + "/issues/1", root + "/issues/2"].join());
+    const third = await startVerified(q, w, {
+      signal,
+      quotaAvailable,
+      request: reply(item(3)),
+    });
+    if (third.state !== "started") throw Error("Expected next candidate");
+    eq(third.job.issue, 3);
+    eq(
+      w.stop(third.job, "saved", { stage: "blocked", reason: "manual" }),
+      true,
+    );
+    eq(q.claimCandidate()?.issue, 1);
+    eq(q.claim(), null);
+    eq(
+      (await startVerified(q, w, {
+        signal,
+        quotaAvailable,
+        request: reply(item(1)),
+      })).state,
+      "started",
+    );
+    eq(host.active?.id, "1/1");
+    eq(q.get(2)?.attempt, 0);
+    eq(q.get(4)?.attempt, 0);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("別接続が404を記録したら期限後にも古い成功応答では着手しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), other = new Queue(path), host = new MockGVisor();
+  const w = new Worker(q, host);
+  try {
+    enqueue(q, 1);
+    const delayed = Promise.withResolvers<Response>();
+    const first = startVerified(q, w, {
+      signal,
+      quotaAvailable,
+      request: () => delayed.promise,
+    });
+    const missing = () => Promise.resolve(new Response(null, { status: 404 }));
+    for (let i = 1; i <= 2; i++) {
+      const result = await startVerified(other, new Worker(other, host), {
+        signal,
+        quotaAvailable,
+        request: missing,
+      });
+      eq(result.state, "unconfirmed");
+      eq(expire(path, 1), 404);
+      eq(q.claimCandidate()?.recheck, i);
+    }
+    delayed.resolve(Response.json(item(1)));
+    eq((await first).state, "stale");
+    eq(q.get(1)?.attempt, 0);
+    eq(host.active, undefined);
+    eq(
+      (await startVerified(q, w, {
+        signal,
+        quotaAvailable,
+        request: reply(item(1)),
+      })).state,
+      "started",
+    );
+    eq(host.active?.id, "1/1");
+  } finally {
+    other.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("取得不能後は新しい通知の分類と最新情報の照合で期限前にも復帰できる", async () => {
+  const q = new Queue(), host = new MockGVisor(), w = new Worker(q, host);
+  try {
+    enqueue(q, 1);
+    await startVerified(q, w, {
+      signal,
+      quotaAvailable,
+      request: () => Promise.resolve(new Response(null, { status: 404 })),
+    });
+    eq(q.claimCandidate(), null);
+    const fresh = {
+      issue: 1,
+      assigned: false,
+      state: "open",
+      updatedAt: later,
+      author: "User",
+    } as const;
+    eq(
+      q.github.observe({ ...fresh, action: "edited", delivery: "changed" }),
+      true,
+    );
+    eq(q.claimCandidate(), null);
+    eq(q.github.confirm(1, 2, "normal", fresh), "queued");
+    eq(q.claimCandidate()?.issue, 1);
+    eq(
+      (await startVerified(q, w, {
+        signal,
+        quotaAvailable,
+        request: reply(item(1)),
+      })).state,
+      "stale",
+    );
+    eq(host.active, undefined);
+    eq(
+      (await startVerified(q, w, {
+        signal,
+        quotaAvailable,
+        request: reply({ ...item(1), updated_at: later }),
+      })).state,
+      "started",
+    );
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("全体の通信障害・サービス制限・認可エラーでは後続案件を順に照会しない", async () => {
+  const q = new Queue(), host = new MockGVisor(), w = new Worker(q, host);
+  try {
+    for (const issue of [1, 2, 3]) enqueue(q, issue);
+    const urls: string[] = [];
+    for (const status of [401, 403, 429, 500, 503, 0]) {
+      const result = await startVerified(q, w, {
+        signal,
+        quotaAvailable,
+        request: (url) => {
+          urls.push(String(url));
+          return status
+            ? Promise.resolve(new Response(null, { status }))
+            : Promise.reject(Error("offline"));
+        },
+      });
+      eq(result.state, "unconfirmed");
+      eq(q.claimCandidate()?.issue, 1);
+    }
+    eq(urls.length, 6);
+    eq(urls.every((url) => url === root + "/issues/1"), true);
+    eq(host.active, undefined);
+  } finally {
+    q.close();
+  }
+});
 
 Deno.test("運転ループは再照合を必須にし、通信失敗時も同期の無条件着手に戻らない", async () => {
   const q = new Queue(),

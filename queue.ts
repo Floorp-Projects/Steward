@@ -30,6 +30,7 @@ export interface ClaimCandidate {
   revision: number;
   modeRevision: number;
   updatedAt: string | null;
+  recheck: number;
 }
 export interface Job {
   issue: number;
@@ -118,6 +119,10 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS stops(issue INTEGER PRIMARY KEY,attempt INTEGER,plan TEXT);
     CREATE TABLE IF NOT EXISTS workspace_starts(
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,PRIMARY KEY(issue,attempt));
+    CREATE TABLE IF NOT EXISTS github_rechecks(
+      issue INTEGER PRIMARY KEY, github_revision INTEGER NOT NULL,
+      status INTEGER NOT NULL CHECK(status IN (404,410)),
+      retry_at INTEGER NOT NULL, generation INTEGER NOT NULL, yielded INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
     CREATE INDEX IF NOT EXISTS current_roles ON sessions(issue,attempt,role);
@@ -950,25 +955,49 @@ export class Queue {
   claimCandidate(expected?: ClaimCandidate) {
     const row = this.db.prepare(
       `SELECT jobs.issue,github_intake.updatedAt,
+        coalesce(r.generation,0) AS recheck,
         (SELECT revision FROM mode_revision WHERE id=1) AS modeRevision,
         coalesce((SELECT max(id) FROM history WHERE issue=jobs.issue),0) AS revision
       FROM jobs LEFT JOIN github_intake USING(issue)
+      LEFT JOIN github_rechecks r ON r.issue=jobs.issue
+        AND r.github_revision=coalesce(github_intake.revision,0)
       WHERE jobs.stage='queued' AND jobs.hold IS NULL
       AND (SELECT mode FROM settings WHERE id=1)='running'
       AND github_intake.pending IS NOT 1 AND github_intake.assigned IS NOT 1
       AND github_intake.state IS NOT 'closed'
+      AND (r.retry_at IS NULL OR r.retry_at<=?)
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE stage='working')
-      ORDER BY CASE WHEN manual IS NULL THEN backlog ELSE 0 END,coalesce(manual,priority),seq LIMIT 1`,
-    ).get() as ClaimCandidate | undefined;
+      ORDER BY coalesce(r.yielded,0),CASE WHEN r.yielded=1 THEN r.retry_at END,
+        CASE WHEN manual IS NULL THEN backlog ELSE 0 END,coalesce(manual,priority),seq LIMIT 1`,
+    ).get(Date.now()) as ClaimCandidate | undefined;
     if (
       !row || (expected !== undefined &&
         (row.issue !== expected.issue || row.revision !== expected.revision ||
           row.modeRevision !== expected.modeRevision ||
+          row.recheck !== expected.recheck ||
           row.updatedAt !== expected.updatedAt))
     ) {
       return null;
     }
     return row;
+  }
+  // Bind the failed read to this GitHub revision. A newer notice must pass
+  // intake confirmation, then it can be checked again before the deadline.
+  deferIssueRead(expected: ClaimCandidate, status: 404 | 410, retryAt: number) {
+    return this.tx(() => {
+      if (
+        !Number.isSafeInteger(retryAt) || retryAt <= Date.now() ||
+        !this.claimCandidate(expected)
+      ) return false;
+      this.db.prepare(
+        `INSERT INTO github_rechecks(issue,github_revision,status,retry_at,generation,yielded)
+         VALUES(?,coalesce((SELECT revision FROM github_intake WHERE issue=?),0),?,?,1,1)
+         ON CONFLICT(issue) DO UPDATE SET github_revision=excluded.github_revision,
+         status=excluded.status,retry_at=excluded.retry_at,
+         generation=generation+1,yielded=1`,
+      ).run(expected.issue, expected.issue, status, retryAt);
+      return true;
+    });
   }
   deferClaim(expected: ClaimCandidate, snapshot: IssueState) {
     return this.tx(() => {
@@ -982,8 +1011,14 @@ export class Queue {
   claim(expected?: ClaimCandidate) {
     return this.tx(() => {
       const row = this.claimCandidate(expected);
-      if (!row) return null;
+      // Expiry permits another check. It never authorizes an unchecked start.
+      if (!row || (row.recheck && !expected)) return null;
       const n = Number(row.issue);
+      this.db.prepare("DELETE FROM github_rechecks WHERE issue=?").run(n);
+      // Even with a polling interval longer than the delay, let other issues
+      // progress. After one successful claim restore ordinary priority for due retries.
+      this.db.prepare("UPDATE github_rechecks SET yielded=0 WHERE yielded=1")
+        .run();
       this.db.prepare(
         "UPDATE jobs SET stage='working', attempt=attempt+1, reason=NULL WHERE issue=?",
       ).run(n);
