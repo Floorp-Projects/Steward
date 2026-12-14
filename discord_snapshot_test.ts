@@ -48,6 +48,7 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     const lost = await inspect();
     check(
       lost?.unconfirmed === 1 && lost.pendingReplies === 1 &&
+        lost.inheritedCompleted === 1 && lost.inheritedBaseline === 0 &&
         lost.pendingRequests === 1 && lost.reports === 2 &&
         lost.threads === 2 && lost.steward === 0 && !lost.releaseAllowed,
     );
@@ -60,6 +61,14 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     for (
       const [file, sql] of [
         [delivery, "DELETE FROM inherited WHERE ref='report-2'"],
+        [delivery, "UPDATE inherited SET pending=1 WHERE ref='reply-2'"],
+        [delivery, "UPDATE inherited SET pending=0 WHERE ref='request-1'"],
+        [delivery, "DELETE FROM inherited_completions"],
+        [
+          delivery,
+          "INSERT INTO inherited_completions VALUES('reply-4',900099,1)",
+        ],
+        [delivery, "DROP TABLE inherited_completions"],
         [delivery, "UPDATE discord_routes SET channel='87'"],
         [delivery, "UPDATE discord_posts SET receipt='discord/44/101'"],
         [delivery, "DELETE FROM discord_post_sources"],
@@ -89,6 +98,31 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
         ) === null,
       );
     }
+    const oldPath = dir + "/old";
+    Deno.copyFileSync(delivery, oldPath);
+    const prior = new DatabaseSync(oldPath);
+    try {
+      prior.exec(
+        "DROP TABLE inherited_completions; ALTER TABLE handoffs DROP COLUMN completed",
+      );
+    } finally {
+      prior.close();
+    }
+    const oldDigest = snapshotDigest(oldPath);
+    check(await inspect(queue, oldPath) === null);
+    check(snapshotDigest(oldPath) === oldDigest);
+    const upgraded = new DatabaseSync(oldPath);
+    try {
+      new DiscordDeliveryStore(upgraded);
+    } finally {
+      upgraded.close();
+    }
+    const baseline = await inspect(queue, oldPath);
+    check(
+      baseline?.inheritedBaseline === 1 && baseline.inheritedCompleted === 0 &&
+        baseline.pendingReplies === 1 && baseline.confirmed === 1 &&
+        !baseline.releaseAllowed,
+    );
     const empty = dir + "/early";
     Deno.copyFileSync(delivery, empty);
     const early = new DatabaseSync(empty);

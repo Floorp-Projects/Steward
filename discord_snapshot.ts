@@ -169,7 +169,14 @@ function creationSummary(q: DatabaseSync, d: DatabaseSync) {
 // Read detached databases only. A consistent pair may still omit newer
 // traffic, or a whole thread absent from both inventories.
 async function compare(q: DatabaseSync, d: DatabaseSync) {
+  // Separate post-import acknowledgements from old progress whose
+  // original owner is unknown. Neither count confirms a Discord post.
+  const progress = d.prepare(`SELECT count(generation) AS recorded,
+    count(*) FILTER(WHERE generation IS NULL) AS baseline FROM inherited_completions`)
+    .get()!;
   const result = {
+    inheritedCompleted: Number(progress.recorded),
+    inheritedBaseline: Number(progress.baseline),
     releaseAllowed: false as const,
     inbox: inboxSummary(q, d),
     creations: creationSummary(q, d),
@@ -207,6 +214,7 @@ async function compare(q: DatabaseSync, d: DatabaseSync) {
  (SELECT count(DISTINCT account) FROM discord_routes)>1 OR
  EXISTS(SELECT 1 FROM legacy LEFT JOIN handoffs USING(issue) WHERE original IS NULL) OR
  EXISTS(SELECT 1 FROM inherited LEFT JOIN handoffs USING(issue) WHERE original IS NULL) OR
+ EXISTS(SELECT 1 FROM inherited_completions LEFT JOIN handoffs USING(issue) WHERE original IS NULL) OR
  EXISTS(SELECT 1 FROM discord_routes LEFT JOIN handoffs USING(issue) WHERE original IS NULL)`)
       .get()
   ) return null;
