@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { LegacyStore } from "./legacy_store.ts";
+import { questionText } from "./public_reply.ts";
 export type Target = "jira" | "confluence" | "discord" | "github";
 export interface Operation {
   id: number;
@@ -70,6 +71,16 @@ export class Outbox {
     this.db.prepare(
       "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='github' AND receipt IS NULL",
     ).run(issue);
+  }
+  confirmedQuestion(issue: number, attempt: number, id: number) {
+    const row = this.db.prepare(
+      `SELECT payload FROM operations WHERE target='github' AND event='reporter'
+       AND id=? AND issue=? AND receipt IS NOT NULL AND withdrawn=0`,
+    ).get(id, issue);
+    if (!row) return false;
+    const job = JSON.parse(String(row.payload)).job;
+    return job?.attempt === attempt && job.issue === issue &&
+      job.stage === "reporter";
   }
   pending(): Operation[] {
     const rows = this.db.prepare(
@@ -217,7 +228,17 @@ export class MockServices implements Adapter {
       op.target === "github" &&
       !["qa", "reporter", "closed", "reopened"].includes(op.event)
     ) throw Error("Unsupported operation");
-    const body = op.target === "github"
+    const question = op.target === "github" && op.event === "reporter"
+      ? questionText(JSON.parse(op.payload).job.reason)
+      : null;
+    const body = question
+      ? JSON.stringify({
+        bot: "Steward",
+        action: "question",
+        issue: op.issue,
+        message: question,
+      })
+      : op.target === "github"
       ? JSON.stringify({
         bot: "Steward",
         action: ({

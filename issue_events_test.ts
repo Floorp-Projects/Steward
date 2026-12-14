@@ -1,5 +1,9 @@
 import { opened, sample } from "./demo.ts";
-import { observeHumanState } from "./issue_events.ts";
+import {
+  answerReporter,
+  askReporter,
+  observeHumanState,
+} from "./issue_events.ts";
 import { MockServices } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
@@ -107,6 +111,89 @@ Deno.test("終了確認待ちの人間による再開は削除後のみ反映し
       "human-closed,human-reopened",
     );
     eq(q.outbox.pending().some((o) => o.target === "github"), false);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("質問の受領・報告者本人・現試行の回答を照合。別人や再送は再開しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const m = new MockServices(), host = new MockGVisor();
+  let q = new Queue(path), w = new Worker(q, host);
+  try {
+    q.receive(opened(1));
+    const job = w.start()!;
+    eq(askReporter(w, job, "working-copy", "ja", "steps"), true);
+    const question = q.outbox.pending().find((op) => op.target === "github")!;
+    const event = {
+      repo: REPO,
+      issue: 1,
+      actor: "human" as const,
+      reporterId: 4,
+      authorId: 4,
+      commentId: 10,
+      question: question.id,
+      classification: "normal" as const,
+    };
+    eq(answerReporter(q, event), false);
+    m.loseReply = "github";
+    q.outbox.drain(m);
+    eq(answerReporter(q, event), false);
+    q.outbox.drain(m);
+    const body = String(m.effects().find((e) => e.ref === "github/1")!.body);
+    eq(body.includes("再現手順"), true);
+    eq(body.includes("working-copy"), false);
+    eq(body.includes("jira/"), false);
+    q.close();
+    q = new Queue(path);
+    w = new Worker(q, host);
+    for (
+      const patch of [
+        { authorId: 5 },
+        { actor: "bot" as const },
+        { classification: "security" as const },
+        { repo: "unrelated" },
+        { issue: 2 },
+        { commentId: 0 },
+        { question: question.id + 1 },
+      ]
+    ) eq(answerReporter(q, { ...event, ...patch }), false);
+    eq(answerReporter(q, event), true);
+    eq(answerReporter(q, event), false);
+    eq(askReporter(w, w.start()!, "another-ref", "en", "version"), true);
+    const latest = q.outbox.pending().find((op) => op.target === "github")!;
+    q.outbox.drain(m);
+    const response = String(
+      m.effects().filter((e) => e.ref === "github/1").at(-1)!.body,
+    );
+    eq(response.includes("version"), true);
+    eq(response.includes("Steward"), true);
+    eq(answerReporter(q, { ...event, commentId: 11 }), false);
+    eq(answerReporter(q, { ...event, question: latest.id }), false);
+    eq(
+      answerReporter(q, { ...event, question: latest.id, commentId: 11 }),
+      true,
+    );
+    eq(q.get(1)?.stage, "queued");
+    eq(q.history().filter((x) => x.event === "resumed").length, 2);
+    eq(JSON.stringify(q.history()).includes("reporterId"), false);
+  } finally {
+    q.close();
+    m.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("未対応の文面で公開予約や自動 Close を作らない", () => {
+  const q = new Queue(), w = new Worker(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    const job = w.start()!;
+    eq(askReporter(w, job, "ref", "ja", "free text" as "steps"), false);
+    eq(askReporter(w, job, "ref", "unknown" as "ja", "steps"), false);
+    eq(q.get(1)?.stage, "working");
+    eq(q.outbox.pending().some((op) => op.target === "github"), false);
   } finally {
     q.close();
   }

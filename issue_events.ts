@@ -1,4 +1,5 @@
-import { type Queue, REPO } from "./queue.ts";
+import { type Locale, questionText, type Topic } from "./public_reply.ts";
+import { type Job, type Queue, REPO } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 
 // A trusted timeline reader supplies a monotonically ordered revision per Issue.
@@ -26,4 +27,50 @@ export function observeHumanState(
     worker.recover();
   }
   return changed;
+}
+
+export function askReporter(
+  worker: Worker,
+  job: Job,
+  checkpoint: string,
+  locale: Locale,
+  topic: Topic,
+) {
+  const reason = "ask/" + locale + "/" + topic;
+  if (!questionText(reason)) return false;
+  return worker.stop(job, checkpoint, { stage: "reporter", reason });
+}
+
+// Only the verified adapter supplies the reporter identity and relation to a specific
+// published question. The incoming text is not part of the contract or audit trail.
+export function answerReporter(q: Queue, event: {
+  repo: string;
+  issue: number;
+  actor: "human" | "bot";
+  reporterId: number;
+  authorId: number;
+  commentId: number;
+  question: number;
+  classification: "normal" | "security" | "assigned";
+}) {
+  if (
+    event.repo !== REPO || event.actor !== "human" ||
+    event.classification !== "normal" ||
+    event.authorId !== event.reporterId ||
+    ![event.issue, event.authorId, event.commentId, event.question].every((n) =>
+      Number.isSafeInteger(n) && n > 0
+    )
+  ) return false;
+  const job = q.get(event.issue);
+  if (
+    job?.stage !== "reporter" ||
+    !q.outbox.confirmedQuestion(job.issue, job.attempt, event.question)
+  ) return false;
+  return q.resume(
+    job.issue,
+    "github/comment/" + event.commentId,
+    "reporter response",
+    "reporter",
+    job,
+  );
 }
