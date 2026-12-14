@@ -1,4 +1,5 @@
 import type { Queue } from "./queue.ts";
+import { metrics } from "./metrics.ts";
 import type { Worker } from "./worker.ts";
 type Action =
   | "pause"
@@ -92,6 +93,7 @@ export function snapshot(q: Queue, user: Principal) {
   return {
     mode: q.mode(),
     delivery,
+    metrics: metrics(q),
     pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
     history,

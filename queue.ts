@@ -264,7 +264,7 @@ export class Queue {
     }
     return this.tx(() => {
       const row = this.db.prepare(
-        "DELETE FROM inbox WHERE issue=? RETURNING assigned",
+        "DELETE FROM inbox WHERE issue=? RETURNING assigned,received",
       ).get(issue);
       if (!row || this.get(issue)) return false;
       const hold = decision === "security"
@@ -275,7 +275,7 @@ export class Queue {
       this.db.prepare(
         "INSERT INTO jobs(issue,stage,backlog,hold,reason) VALUES(?,?,0,?,?)",
       ).run(issue, hold ? "blocked" : "queued", hold, hold);
-      this.log(issue, "opened");
+      this.log(issue, "opened", JSON.stringify({ received: row.received }));
       return true;
     });
   }

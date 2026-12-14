@@ -385,7 +385,18 @@ Deno.test("管理APIは外部Originと未定義コマンドを拒否", async () 
     );
   eq((await post("/pause", "https://other")).status, 403);
   eq((await post("/merge")).status, 403);
-  eq((await (await post("/pause")).json()).mode, "paused");
+  const paused = await (await post("/pause")).json();
+  eq(paused.mode, "paused");
+  eq(paused.metrics.newIssues.open, 5);
+  eq(paused.metrics.backlog.open, 0);
+  eq(paused.metrics.firstReview.meanSeconds, null);
+  eq(
+    paused.delivery.reduce(
+      (sum: number, item: { pending: number }) => sum + item.pending,
+      0,
+    ),
+    paused.pending,
+  );
   q.close();
 });
 disk("環境削除と解放記録の間で停止しても同じ世代の終了確認から復旧", (path) => {
