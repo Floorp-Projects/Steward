@@ -1,3 +1,5 @@
+import { inspectCheckpoints } from "./checkpoint_snapshot.ts";
+import { snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Checkpoints } from "./checkpoints.ts";
 import { opened, sample } from "./demo.ts";
@@ -291,6 +293,7 @@ Deno.test("保存済みでも復元元の起動・終了証拠が欠けたコピ
   Deno.mkdirSync(".test", { recursive: true });
   for (
     const change of [
+      "UPDATE sessions SET session='different' WHERE issue=7 AND role='implement'",
       "DELETE FROM published_changes WHERE issue=7",
       "UPDATE published_changes SET session='unrelated' WHERE issue=7",
       "UPDATE published_changes SET ref='other' WHERE issue=7",
@@ -397,5 +400,79 @@ Deno.test("保存直後の監視停止で古い作業参照に巻き戻さず、
   } finally {
     Deno.removeSync(path);
     Deno.removeSync(data);
+  }
+});
+
+Deno.test("復元用のキューと成果のコピーを両方向に照合し、不一致時に投入せず内容も表示しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" }),
+    qp = dir + "/queue",
+    cp = dir + "/changes";
+  const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
+  const inspect = (q = qp, c = cp) => inspectCheckpoints(copy(q), copy(c));
+  try {
+    const s = setup(lineage, qp, cp);
+    try {
+      await saved(s);
+      retry(s.q);
+      check(
+        await runRoleFlow(s.q, s.worker, s.worker.start()!, s.driver) === "qa",
+      );
+    } finally {
+      s.close();
+    }
+    const expected = await inspect();
+    check(
+      expected?.published === 2 && expected.current === 1 &&
+        expected.unlinked === 0 && !expected.releaseAllowed,
+    );
+    check(
+      !JSON.stringify(expected).includes(lineage) &&
+        !JSON.stringify(expected).includes(plan.next),
+    );
+    for (
+      const [file, sql] of [
+        [qp, "UPDATE sessions SET session='different' WHERE role='implement'"],
+        [qp, "UPDATE managed_claims SET outcome=NULL WHERE generation='7/2'"],
+        [qp, "DELETE FROM workspace_starts WHERE attempt=1"],
+        [
+          qp,
+          "UPDATE published_changes SET session='different' WHERE attempt=1",
+        ],
+        [qp, "UPDATE workspace_manager_binding SET lineage='other'"],
+        [
+          qp,
+          "UPDATE jobs SET checkpoint=(SELECT ref FROM published_changes WHERE attempt=1)",
+        ],
+        [qp, "DELETE FROM published_changes WHERE attempt=2"],
+        [cp, "UPDATE checkpoints SET bytes=x'010203' WHERE attempt=1"],
+        [cp, "DELETE FROM checkpoints WHERE attempt=2"],
+      ]
+    ) {
+      const tmp = Deno.makeTempFileSync({ dir });
+      Deno.copyFileSync(file, tmp);
+      const db = new DatabaseSync(tmp);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+      check(
+        await inspect(file === qp ? tmp : qp, file === cp ? tmp : cp) === null,
+      );
+    }
+    const db = new DatabaseSync(qp);
+    try {
+      db.exec("DELETE FROM published_changes WHERE attempt=1");
+    } finally {
+      db.close();
+    }
+    const pending = await inspect();
+    check(pending?.unlinked === 1 && !pending.releaseAllowed);
+  } finally {
+    for (const file of Deno.readDirSync(dir)) {
+      if (file.isFile) Deno.removeSync(dir + "/" + file.name);
+    }
+    Deno.removeSync(dir);
   }
 });

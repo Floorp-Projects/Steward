@@ -1,5 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
-import { type Copy, snapshotDigest, verified } from "./snapshot.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { type Copy, inspectPair } from "./snapshot.ts";
 import { readHandoff } from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
@@ -190,30 +190,8 @@ async function compare(q: DatabaseSync, d: DatabaseSync) {
     ? result
     : null;
 }
-export async function inspectDiscord(queue: Copy, delivery: Copy) {
-  const matches = () =>
-    [queue, delivery].every((c) =>
-      /^sha256:[a-f0-9]{64}$/.test(c.digest) &&
-      snapshotDigest(c.path) === c.digest
-    );
-  try {
-    if (!matches()) return null;
-    const q = new DatabaseSync(queue.path, { readOnly: true });
-    try {
-      const d = new DatabaseSync(delivery.path, { readOnly: true });
-      try {
-        if (!verified(q) || !verified(d)) return null;
-        const result = await compare(q, d);
-        return matches() ? result : null;
-      } finally {
-        d.close();
-      }
-    } finally {
-      q.close();
-    }
-  } catch {
-    return null;
-  }
+export function inspectDiscord(queue: Copy, delivery: Copy) {
+  return inspectPair(queue, delivery, compare);
 }
 if (import.meta.main) {
   const [path, digest, delivery, hash] = Deno.args;

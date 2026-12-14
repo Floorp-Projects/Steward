@@ -28,6 +28,36 @@ export function verified(db: DatabaseSync) {
   return db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check ===
       "ok" && !db.prepare("PRAGMA foreign_key_check").get();
 }
+export async function inspectPair<T>(
+  queue: Copy,
+  delivery: Copy,
+  compare: (queue: DatabaseSync, peer: DatabaseSync) => Promise<T | null>,
+) {
+  const matches = () =>
+    [queue, delivery].every((c) =>
+      /^sha256:[a-f0-9]{64}$/.test(c.digest) &&
+      snapshotDigest(c.path) === c.digest
+    );
+  try {
+    if (!matches()) return null;
+    const q = new DatabaseSync(queue.path, { readOnly: true });
+    try {
+      const d = new DatabaseSync(delivery.path, { readOnly: true });
+      try {
+        if (!verified(q) || !verified(d)) return null;
+        const result = await compare(q, d);
+        return matches() ? result : null;
+      } finally {
+        d.close();
+      }
+    } finally {
+      q.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 // Compare every managed generation in both directions without attaching
 // either database to a running Queue. Matching records cannot prove that
 // storage and runtime still agree, or that the two copies are recent.

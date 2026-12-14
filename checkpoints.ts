@@ -43,7 +43,7 @@ function checkpointView(q: Queue, claim: Job, role: Role) {
   };
 }
 
-async function reference(
+export async function checkpointReference(
   issue: number,
   attempt: number,
   role: Role,
@@ -91,7 +91,7 @@ export class Checkpoints {
       throw Error("Invalid checkpoint");
     }
     const copy = new Uint8Array(bytes);
-    const ref = await reference(issue, attempt, role, copy);
+    const ref = await checkpointReference(issue, attempt, role, copy);
     // The digest calculation may have outlived a workspace or approval.
     beforeCommit?.();
     const current = recheck();
@@ -144,7 +144,12 @@ export class Checkpoints {
       !(row.bytes instanceof Uint8Array)
     ) throw Error("Missing checkpoint");
     const bytes = new Uint8Array(row.bytes);
-    const ref = await reference(claim.issue, Number(row.attempt), role, bytes);
+    const ref = await checkpointReference(
+      claim.issue,
+      Number(row.attempt),
+      role,
+      bytes,
+    );
     const current = recheck();
     if (
       ref !== entry.ref || current.ref !== ref ||

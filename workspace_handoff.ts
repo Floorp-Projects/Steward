@@ -127,6 +127,27 @@ function decode(packed: Uint8Array<ArrayBuffer>, maxBytes: number) {
   return { change, plan, bytes: packed.subarray(offset) };
 }
 
+// Verify both the source of the selected change and its inner byte stream.
+// This is not permission to install. That requires current independent review.
+export async function checkedChange(
+  packed: Uint8Array<ArrayBuffer>,
+  maxBytes: number,
+  origin: Origin,
+) {
+  const decoded = decode(packed, maxBytes);
+  const { change, plan, bytes } = decoded;
+  check(
+    matches(origin, change) && sha(change.sha) && sha(change.base) &&
+      Number.isSafeInteger(change.author) && change.author > 0 &&
+      (change.decisionId === null ||
+        (Number.isSafeInteger(change.decisionId) && change.decisionId > 0)) &&
+      Number.isSafeInteger(plan.approval) && plan.approval > 0 &&
+      note(plan.next) && note(plan.condition) &&
+      change.digest === await digest(bytes),
+  );
+  return decoded;
+}
+
 // The role driver supplies its own monotonic lifetime and quota check. Recheck
 // the queue and the manager before any mutation after an asynchronous read.
 export function workspaceHandoff(
@@ -236,7 +257,14 @@ export function workspaceHandoff(
       const published = q.latestChange(issue);
       check(
         published && published.ref === session.ref &&
-          published.attempt <= session.attempt,
+          (published.attempt === session.attempt
+            ? published.session === session.session
+            : published.attempt < session.attempt &&
+              q.managedWorkspace(
+                { issue, attempt: session.attempt },
+                lineage,
+                "exited",
+              )),
       );
       const prior = { ...job, attempt: published.attempt };
       source = published;
@@ -244,12 +272,14 @@ export function workspaceHandoff(
       const { origin } = implementation(q, prior, lineage, published);
       const saved = await store.restore(q, job, "implement");
       current();
-      const { change, plan, bytes } = decode(saved, maxBytes);
+      const { change, plan, bytes } = await checkedChange(
+        saved,
+        maxBytes,
+        origin,
+      );
       check(
-        matches(origin, change) && sha(change.base) &&
-          (job.sha === change.sha ||
-            (!job.sha && !q.caseRecord(prior, "proposal"))) &&
-          change.digest === await digest(bytes),
+        job.sha === change.sha ||
+          (!job.sha && !q.caseRecord(prior, "proposal")),
       );
       const target = Object.freeze({ lineage, generation, base: change.base });
       const before = await approve(change, generation);
