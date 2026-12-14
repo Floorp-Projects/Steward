@@ -307,6 +307,8 @@ const jira = queue.observations.begin("jira", 60000, now - 150000);
 queue.observations.finish(jira, "waiting", now - 145000);
 queue.observations.begin("jira", 60000, now - 80000);
 const discord = queue.observations.begin("discord", 60000, now - 120000);
+const posts = queue.observations.begin("discordPosts", 3600000, now - 1200);
+queue.observations.finish(posts, "dispatching", now - 1000);
 queue.observations.finish(discord, "unavailable", now - 110000);
 queue.observations.stop(discord, now - 100000);
 const creation = queue.observations.begin(
@@ -467,7 +469,24 @@ Deno.serve({
     const cycle = queue.observations.begin("archive", 3600000, Date.now());
     queue.observations.finish(cycle, sample);
   }
+  const postState = headers.get("X-Fixture-Post");
+  if (
+    req.method === "GET" && u.pathname === "/api" &&
+    (postState === "lookupOnly" || postState === "idle" ||
+      postState === "dispatching")
+  ) {
+    const posted = queue.observations.begin(
+      "discordPosts",
+      3600000,
+      Date.now(),
+    );
+    queue.observations.finish(
+      posted,
+      postState,
+    );
+  }
   headers.delete("X-Fixture-Archive");
+  headers.delete("X-Fixture-Post");
   if (req.method === "POST") {
     if (headers.get("Origin") !== local) {
       return new Response(null, { status: 403 });

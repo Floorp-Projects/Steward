@@ -20,6 +20,7 @@ def exercise(browser, base, width, screenshots=None):
     missing_decisions = width == 390
     missing_classify = width == 1366
     capacity = None
+    post_state = "dispatching"
 
     def dispatch(route):
         nonlocal missing_month, missing_decisions, missing_classify
@@ -38,7 +39,8 @@ def exercise(browser, base, width, screenshots=None):
         if req.url == base + "/api" and req.method == "POST" and faults:
             return faults.pop(0)(route)
         if capacity and req.url == base + "/api" and req.method == "GET":
-            return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity})
+            return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity,
+                                            "X-Fixture-Post": post_state})
         return route.continue_()
 
     context.route("**/*", dispatch)
@@ -81,7 +83,8 @@ def exercise(browser, base, width, screenshots=None):
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
-        expect(toggle).to_contain_text("要確認 5 件")
+        expect(toggle).to_contain_text("要確認 6 件")
+        expect(toggle).to_contain_text("Discord 投稿 · 送信中の記録あり")
         expect(toggle.get_by_text("QA 保管先 · 残量わずか")).to_be_visible()
         expect(toggle).to_contain_text("終了未確認 1 件")
         expect(toggle).to_contain_text("記録なし 6 件")
@@ -90,7 +93,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(15)
+        expect(monitors.get_by_role("listitem")).to_have_count(16)
         for service, phase, result in (
             ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
             ("終了案件の再評価", "次回待ち", "確認待ちあり"),
@@ -98,6 +101,7 @@ def exercise(browser, base, width, screenshots=None):
             ("作業監視", "次回待ち", "今回の処理なし"),
             ("既存案件の取込", "次回予定超過", "処理あり"),
             ("Discord 配信", "監視終了", "巡回エラー"),
+            ("Discord 投稿台帳", "次回待ち", "送信中の記録あり"),
             ("Discord スレッド作成", "次回待ち", "作成結果が未確認"),
             ("Discord 受信台帳", "次回待ち", "受信結果が未確認"),
             ("Jira 配信", "終了未確認", "確認待ちあり"),
@@ -127,24 +131,43 @@ def exercise(browser, base, width, screenshots=None):
             storage.screenshot(path=screenshots / f"Steward-Archive-{width}.png")
             item = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳")
             item.screenshot(path=screenshots / f"Steward-Discord-Inbox-{width}.png")
+        posts = monitors.get_by_role("listitem").filter(has_text="Discord 投稿台帳")
+        expect(posts).to_contain_text("担当を切り替える前に")
+        assert posts.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            posts.screenshot(path=screenshots / f"Steward-Post-{width}.png")
         capacity = "capacityFull"
+        post_state = "lookupOnly"
         refresh.click()
+        expect(toggle).to_contain_text("Discord 投稿 · 投稿の照合待ち")
+        expect(posts).to_contain_text("再送せず、元のスレッド")
+        expect(posts).not_to_contain_text("担当を切り替える前に")
         expect(toggle).to_contain_text("QA 保管先 · 保存余力なし")
         expect(storage).to_contain_text("既存の原本を残したまま")
         expect(storage).not_to_contain_text("保管上限とディスクの空き")
         assert storage.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             storage.screenshot(path=screenshots / f"Steward-Archive-Full-{width}.png")
+        post_state = "idle"
+        refresh.click()
+        expect(toggle).to_contain_text("要確認 5 件")
+        expect(toggle).to_contain_text("QA 保管先 · 保存余力なし")
+        expect(posts).to_contain_text("未確定の予約なし")
         capacity = "capacityOk"
         refresh.click()
         expect(storage).to_contain_text("残量に余裕あり")
         expect(storage).not_to_contain_text("保留分を再取得")
         expect(toggle).not_to_contain_text("QA 保管先")
         expect(toggle).to_contain_text("要確認 4 件")
+        expect(posts).to_contain_text("未確定の予約なし")
+        expect(posts.locator("p.attention")).to_have_count(0)
+        expect(toggle).not_to_contain_text("Discord 投稿 ·")
         expect(toggle).to_contain_text("Discord 受信結果が未確認")
         capacity = "capacityLow"
+        post_state = "dispatching"
         refresh.click()
         expect(toggle).to_contain_text("QA 保管先 · 残量わずか")
+        expect(toggle).to_contain_text("Discord 投稿 · 送信中の記録あり")
         capacity = None
         toggle.press("Space")
         expect(monitors.locator("ul")).not_to_be_visible()
