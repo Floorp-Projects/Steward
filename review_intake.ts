@@ -1,6 +1,7 @@
 import { IssueReadError, type IssueState, readIssue } from "./github_reader.ts";
 import { actions, timestamp } from "./github_intake.ts";
 import { Queue } from "./queue.ts";
+import { DatabaseSync } from "node:sqlite";
 
 type ReviewQueue = {
   github: Pick<Queue["github"], "list" | "get" | "confirm">;
@@ -136,12 +137,25 @@ export async function reviewIntake(
   }
 }
 
-async function main(args: string[]) {
+export async function runReview(args: string[], path: string) {
   if (!parse(args)) return invalid;
-  const path = "steward.sqlite";
   try {
     const file = Deno.lstatSync(path);
     if (!file.isFile || file.size === 0) return database;
+    // Queue can initialize a new database. Never do that from a review command.
+    const check = new DatabaseSync(path, { readOnly: true });
+    try {
+      if (check.prepare("PRAGMA user_version").get()?.user_version !== 1) {
+        return database;
+      }
+      check.prepare("SELECT issue,stage,attempt,hold FROM jobs LIMIT 0").all();
+      check.prepare("SELECT issue,assigned,received FROM inbox LIMIT 0").all();
+      check.prepare("SELECT issue,id FROM deliveries LIMIT 0").all();
+      check.prepare("SELECT issue,revision,pending FROM github_intake LIMIT 0")
+        .all();
+    } finally {
+      check.close();
+    }
     const q = new Queue(path);
     try {
       return await reviewIntake(q, args);
@@ -154,7 +168,7 @@ async function main(args: string[]) {
 }
 
 if (import.meta.main) {
-  const result = await main(Deno.args);
+  const result = await runReview(Deno.args, "steward.sqlite");
   if (result.ok) console.log(JSON.stringify(result));
   else {
     console.error(JSON.stringify(result));

@@ -1,5 +1,6 @@
 import { Queue, REPO } from "./queue.ts";
-import { reviewIntake } from "./review_intake.ts";
+import { DatabaseSync } from "node:sqlite";
+import { reviewIntake, runReview } from "./review_intake.ts";
 
 function check(ok: boolean) {
   if (!ok) throw Error("Unexpected intake result");
@@ -206,5 +207,51 @@ Deno.test("引数の誤りや欠落では通信も書込みも行わず、入力
     check(!!q.github.get(7) && !q.get(7));
   } finally {
     q.close();
+  }
+});
+
+Deno.test("CLI は既存の Steward DB だけを対象にし、別の DB を初期化しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" }), path = dir + "/db.sqlite";
+  try {
+    const missing = await runReview(["list"], path);
+    check(!missing.ok && missing.error === "database");
+    check([...Deno.readDirSync(dir)].length === 0);
+    const other = new DatabaseSync(path);
+    try {
+      other.exec("CREATE TABLE other(id INTEGER)");
+    } finally {
+      other.close();
+    }
+    const wrong = await runReview(["list"], path);
+    check(!wrong.ok && wrong.error === "database");
+    const after = new DatabaseSync(path, { readOnly: true });
+    try {
+      check(
+        after.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
+          .length === 1,
+      );
+    } finally {
+      after.close();
+    }
+    Deno.removeSync(path);
+    const q = new Queue(path);
+    try {
+      q.github.observe(opened);
+    } finally {
+      q.close();
+    }
+    const accepted = await runReview(["quarantine", "7", "1"], path);
+    check(
+      accepted.ok && "result" in accepted && accepted.result === "security",
+    );
+    const verify = new Queue(path);
+    try {
+      check(verify.get(7)?.hold === "security");
+    } finally {
+      verify.close();
+    }
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
   }
 });
