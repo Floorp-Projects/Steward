@@ -21,15 +21,23 @@ const clock: Timing = {
 };
 const attached = new WeakSet<object>();
 
-// The trusted connection owner handles HELLO and identification. Attach once,
-// before READY, to a fresh, uncompressed JSON socket. Never resume or replay.
-// Outbound traffic here is limited to heartbeats with the last dispatch number.
-export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
-  heartbeatMs: number;
-  readyTimeoutMs: number;
-  observe: (kind: Outcome) => void;
-}, timing = clock) {
-  const { heartbeatMs, readyTimeoutMs, observe } = options;
+// Use one fresh, uncompressed JSON connection. The trusted owner either
+// already handled HELLO or supplies a synchronous Identify sender. Never resume.
+type Start = { heartbeatMs: number; identify?: never } | {
+  identify: () => boolean;
+  heartbeatMs?: never;
+};
+export function attachDiscordSocket(
+  socket: Socket,
+  gateway: Gateway,
+  options: Start & {
+    readyTimeoutMs: number;
+    observe: (kind: Outcome) => void;
+  },
+  timing = clock,
+) {
+  const { identify, readyTimeoutMs, observe } = options;
+  let heartbeatMs = options.heartbeatMs ?? 0;
   if (
     attached.has(socket) || attached.has(gateway) ||
     gateway.sequence() !== undefined
@@ -39,7 +47,7 @@ export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
   let closed = false, ready = false;
   let cancel: (() => void) | undefined;
   const start = timing.now(), jitter = timing.jitter();
-  let next = start + heartbeatMs * jitter;
+  let next = identify ? Infinity : start + heartbeatMs * jitter;
   let awaiting = 0, ackBy = Infinity;
   const readyBy = start + readyTimeoutMs;
 
@@ -110,6 +118,15 @@ export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
       if (!active() || !frame || !Number.isSafeInteger(frame.op)) {
         return close();
       }
+      if (!heartbeatMs) {
+        const interval = frame.d?.heartbeat_interval;
+        if (frame.op !== 10 || !valid(interval) || !identify) return close();
+        heartbeatMs = interval;
+        next = timing.now() + heartbeatMs * jitter;
+        if (identify() !== true || !active()) return close();
+        schedule();
+        return;
+      }
       if (frame.op === 11) {
         if (!awaiting || frame.d !== null) return close();
         awaiting--;
@@ -141,7 +158,8 @@ export function attachDiscordSocket(socket: Socket, gateway: Gateway, options: {
   const valid = (ms: number) =>
     Number.isSafeInteger(ms) && ms > 0 && ms <= 2147483647;
   if (
-    !valid(heartbeatMs) || !valid(readyTimeoutMs) ||
+    (identify ? options.heartbeatMs !== undefined : !valid(heartbeatMs)) ||
+    !valid(readyTimeoutMs) ||
     !(jitter >= 0 && jitter < 1) || !active()
   ) {
     close();

@@ -918,13 +918,13 @@ class TestSocket extends EventTarget {
     );
   }
 }
-function connected(s: ReturnType<typeof setup>) {
+function connected(s: ReturnType<typeof setup>, identify?: () => boolean) {
   const socket = new TestSocket(), g = gateway(s);
   const results: string[] = [];
   let now = 0;
   let timer: { at: number; fire: () => void } | undefined;
   const connection = attachDiscordSocket(socket, g, {
-    heartbeatMs: 100,
+    ...(identify ? { identify } : { heartbeatMs: 100 }),
     readyTimeoutMs: 200,
     observe: (kind) => results.push(kind),
   }, {
@@ -945,6 +945,60 @@ function connected(s: ReturnType<typeof setup>) {
   return { socket, results, g, connection, advance, pending: () => !!timer };
 }
 
+Deno.test("Gateway は HELLO を一度だけ検証し、識別失敗・不正な間隔・期限超過で閉じる", () =>
+  scenario(async (s) => {
+    const hello = (interval: unknown) => ({
+      op: 10,
+      d: { heartbeat_interval: interval },
+    });
+    let calls = 0;
+    for (
+      const first of [
+        ready,
+        hello(0),
+        hello(1.5),
+        hello("100"),
+        hello(2147483648),
+        { op: 10 },
+      ]
+    ) {
+      const { socket, g, pending } = connected(s, () => {
+        calls++;
+        return true;
+      });
+      socket.receive(first);
+      check(g.signal.aborted && !pending() && calls === 0);
+    }
+    for (
+      const identify of [() => false, () => {
+        throw Error("unavailable");
+      }]
+    ) {
+      const { socket, g } = connected(s, identify);
+      socket.receive(hello(100));
+      check(g.signal.aborted);
+    }
+    const late = connected(s, () => {
+      calls++;
+      return true;
+    });
+    late.advance(200, false);
+    late.socket.receive(hello(100));
+    check(late.g.signal.aborted && calls === 0);
+    const { socket, g, advance } = connected(s, () => {
+      calls++;
+      return true;
+    });
+    advance(50);
+    check(socket.sent.length === 0);
+    socket.receive(hello(100));
+    socket.receive(ready);
+    advance(75);
+    check(socket.sent[0] === '{"op":1,"d":1}');
+    socket.receive(hello(100));
+    check(g.signal.aborted && Number(calls) === 1);
+    await Promise.resolve();
+  }));
 Deno.test("Gateway は READY 前後で最新番号を通知し、追加要求でも応答期限を延ばさず、遅い ACK を拒否", () =>
   scenario(async (s) => {
     const { socket, results, advance, pending, g } = connected(s);

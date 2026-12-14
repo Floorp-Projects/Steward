@@ -36,11 +36,18 @@ export async function socketSmoke() {
     const { socket, response } = Deno.upgradeWebSocket(request);
     peer = socket;
     socket.onopen = () => {
-      socket.send(JSON.stringify(ready));
-      socket.send(JSON.stringify(frame(2)));
+      socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 1000 } }));
     };
+    let identified = false;
     socket.onmessage = (event) => {
       try {
+        if (!identified) {
+          check(event.data === "fixture-identify");
+          identified = true;
+          socket.send(JSON.stringify(ready));
+          socket.send(JSON.stringify(frame(2)));
+          return;
+        }
         const heartbeat = JSON.parse(event.data);
         check(heartbeat.op === 1 && Object.keys(heartbeat).length === 2);
         socket.send(JSON.stringify({ op: 11, d: null }));
@@ -70,7 +77,10 @@ export async function socketSmoke() {
       complete.reject(Error("Gateway exercise unavailable"));
     socket.onopen = () => {
       attachDiscordSocket(socket, g, {
-        heartbeatMs: 1000,
+        identify: () => {
+          socket.send("fixture-identify");
+          return true;
+        },
         readyTimeoutMs: 2000,
         observe: (kind) => {
           if (kind === "accepted") complete.resolve();
@@ -90,7 +100,7 @@ export async function socketSmoke() {
     stalled.resolve(new Response(null, { status: 503 }));
     await new Promise((resolve) => setTimeout(resolve, 0));
     check(state.inbox.outcome(initial) === "unconfirmed");
-    return "Gateway loopback OK: heartbeat, stalled case lookup, independent emergency stop, shutdown";
+    return "Gateway loopback OK: HELLO, simulated identification, heartbeat, stalled case lookup, independent emergency stop, shutdown";
   } finally {
     clearTimeout(timer);
     g.close();
