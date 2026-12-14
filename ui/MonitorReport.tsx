@@ -8,6 +8,7 @@ const labels: Record<MonitorKey, string> = {
   reassessments: "終了案件の再評価",
   answers: "報告者の回答",
   formal: "正式 QA",
+  archive: "QA 原本の保管容量",
   aging: "滞留の確認",
   github: "GitHub 配信",
   discord: "Discord 配信",
@@ -17,6 +18,9 @@ const labels: Record<MonitorKey, string> = {
   confluence: "Confluence 配信",
 };
 const results: Record<MonitorResult, string> = {
+  capacityOk: "残量に余裕あり",
+  capacityLow: "残量わずか",
+  capacityFull: "保存余力なし",
   idle: "今回の処理なし",
   waiting: "確認待ちあり",
   processed: "処理あり",
@@ -43,8 +47,24 @@ function phaseProblem(row: MonitorRow) {
 }
 function resultProblem(row: MonitorRow) {
   return "result" in row &&
-    (row.result === "unavailable" || row.result === "unconfirmed");
+    (row.result === "unavailable" || row.result === "unconfirmed" ||
+      row.result === "capacityLow" || row.result === "capacityFull");
 }
+function resultLabel(key: MonitorKey, result: MonitorResult | null) {
+  if (!result) return "未確定";
+  if (key === "archive" && result === "unavailable") return "測定不能";
+  if (key === "discordThreads" && result === "unconfirmed") {
+    return "作成結果が未確認";
+  }
+  if (key === "discordInbox" && result === "idle") return "未確認の受信なし";
+  return results[result];
+}
+const guidance: Partial<Record<MonitorResult, string>> = {
+  capacityLow: "次の取り込み前に、保管上限とディスクの空きを確認してください。",
+  capacityFull:
+    "既存の原本を残したまま容量を確保し、保留分を再取得してください。",
+  unavailable: "保管先と測定権限を確認し、残量を再測定してください。",
+};
 export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   if (!rows) return <p className="notice">巡回記録を取得できません。</p>;
   const warnings =
@@ -55,6 +75,7 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   const pendingThread = rows.some((r) =>
     r.key === "discordThreads" && "result" in r && r.result === "unconfirmed"
   );
+  const archive = rows.find((r) => r.key === "archive" && resultProblem(r));
   const missing = rows.filter((r) => r.phase === "unobserved").length;
   const unfinished = rows.filter((r) => r.phase === "unfinished").length;
   return (
@@ -65,6 +86,11 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           要確認 {warnings} 件
         </span>{" "}
         <span className="monitor-counts">
+          {archive && "result" in archive && (
+            <span className="attention">
+              QA 保管先 · {resultLabel(archive.key, archive.result)}
+            </span>
+          )}
           {unresolved && (
             <span className="attention">Discord 受信結果が未確認</span>
           )}
@@ -96,15 +122,14 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 <div>
                   <span>最終結果</span>
                   <span className={resultProblem(r) ? "attention" : ""}>
-                    {r.key === "discordThreads" && r.result === "unconfirmed"
-                      ? "作成結果が未確認"
-                      : r.result === "idle" && r.key === "discordInbox"
-                      ? "未確認の受信なし"
-                      : r.result
-                      ? results[r.result]
-                      : "未確定"}
+                    {resultLabel(r.key, r.result)}
                   </span>
                 </div>
+                {r.key === "archive" && r.result && guidance[r.result] && (
+                  <p className="attention">
+                    <span>{guidance[r.result]}</span>
+                  </p>
+                )}
                 {r.key === "discordInbox" && r.result === "unconfirmed" && (
                   <p className="attention">
                     <span>

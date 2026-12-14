@@ -315,6 +315,12 @@ const creation = queue.observations.begin(
   now - 1200,
 );
 queue.observations.finish(creation, "unconfirmed", now - 1000);
+const archive = queue.observations.begin("archive", 3600000, now - 1200);
+queue.observations.finish(
+  archive,
+  retirement ? "unavailable" : "capacityLow",
+  now - 1000,
+);
 const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
 queue.observations.finish(incoming, "unconfirmed", now - 1000);
 if (retirement) {

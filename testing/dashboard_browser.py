@@ -78,7 +78,8 @@ def exercise(browser, base, width, screenshots=None):
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
-        expect(toggle).to_contain_text("要確認 4 件")
+        expect(toggle).to_contain_text("要確認 5 件")
+        expect(toggle.get_by_text("QA 保管先 · 残量わずか")).to_be_visible()
         expect(toggle).to_contain_text("終了未確認 1 件")
         expect(toggle).to_contain_text("記録なし 6 件")
         expect(toggle.get_by_text("Discord 受信結果が未確認")).to_be_visible()
@@ -86,10 +87,11 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(14)
+        expect(monitors.get_by_role("listitem")).to_have_count(15)
         for service, phase, result in (
             ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
             ("終了案件の再評価", "次回待ち", "確認待ちあり"),
+            ("QA 原本の保管容量", "次回待ち", "残量わずか"),
             ("作業監視", "次回待ち", "今回の処理なし"),
             ("既存案件の取込", "次回予定超過", "処理あり"),
             ("Discord 配信", "監視終了", "巡回エラー"),
@@ -115,7 +117,11 @@ def exercise(browser, base, width, screenshots=None):
             return lines.length > 0 && lines.every(r => r.width >= 4 * em);
         }""")
         assert monitors.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        storage = monitors.get_by_role("listitem").filter(has_text="QA 原本の保管容量")
+        expect(storage).to_contain_text("保管上限とディスクの空き")
+        assert storage.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
+            storage.screenshot(path=screenshots / f"Steward-Archive-{width}.png")
             item = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳")
             item.screenshot(path=screenshots / f"Steward-Discord-Inbox-{width}.png")
         toggle.press("Space")
@@ -355,6 +361,11 @@ def exercise_retirement(browser, root, command):
         resume = page.get_by_role("button", name=re.compile("再開$"))
         emergency = page.get_by_role("button", name=re.compile("緊急停止$"))
         expect(job).to_contain_text("終了確認中")
+        storage_toggle = page.locator("details.monitor-report summary")
+        expect(storage_toggle).to_contain_text("QA 保管先 · 測定不能")
+        storage_toggle.click()
+        expect(page.get_by_text(re.compile("保管先と測定権限を確認"))).to_be_visible()
+        storage_toggle.click()
         expect(page.get_by_text(re.compile("^契約枠の表示を読み込めません"))).to_be_visible()
         expect(emergency).to_be_enabled()
         emergency.click()
