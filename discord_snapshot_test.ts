@@ -203,6 +203,9 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
       check(inbox.delivery.threads.switchOwner(target.issue, "legacy", 2));
       check(inbox.claim(n, target.issue) && inbox.begin(n));
       check(inbox.finish(n, "status", [], { issue: target.issue, payload }));
+      const silent = { ...n, messageId: "779" };
+      check(inbox.claim(silent, target.issue) && inbox.begin(silent));
+      check(inbox.finish(silent, "status"));
       const interrupted = { ...n, messageId: "778" };
       check(inbox.claim(interrupted, target.issue) && inbox.begin(interrupted));
     } finally {
@@ -213,6 +216,8 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
       state?.inbox?.applying === 1 && state.inbox.staged === 1 &&
         state.inbox.reserved === 0,
     );
+    const staleQueue = dir + "/no-reservation";
+    Deno.copyFileSync(queue, staleQueue);
     const q = new Queue(queue);
     try {
       q.outbox.reserveReply(target.issue, n.messageId, payload);
@@ -220,6 +225,51 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
       q.close();
     }
     check((await inspect())?.inbox?.reserved === 1);
+    const flushed = new DatabaseSync(delivery);
+    const reopened = new Queue(queue);
+    try {
+      new DiscordInbox(flushed).flushReplies(reopened);
+    } finally {
+      reopened.close();
+      flushed.close();
+    }
+    check((await inspect())?.inbox?.staged === 0);
+    check(await inspect(staleQueue) === null);
+    const oldInbox = dir + "/old-inbox";
+    Deno.copyFileSync(delivery, oldInbox);
+    const legacyDb = new DatabaseSync(oldInbox);
+    try {
+      legacyDb.exec("ALTER TABLE discord_incoming DROP COLUMN reply_binding");
+    } finally {
+      legacyDb.close();
+    }
+    check((await inspect(queue, oldInbox))?.inbox?.legacyReplies === 2);
+    const migrated = new DatabaseSync(oldInbox);
+    try {
+      const inbox = new DiscordInbox(migrated);
+      check(!inbox.delivery.currentReply(target.issue, payload));
+      check(inbox.outcome(n) === "status");
+    } finally {
+      migrated.close();
+    }
+    check((await inspect(queue, oldInbox))?.inbox?.legacyReplies === 2);
+    check((await inspect())?.inbox?.legacyReplies === 0);
+    for (
+      const sql of [
+        "UPDATE operations SET payload=json_set(payload,'$.reply.answer','changed') WHERE event='reply'",
+        "UPDATE operations SET payload=json_set(payload,'$.reply.messageId','779') WHERE event='reply'",
+      ]
+    ) {
+      const tmp = Deno.makeTempFileSync({ dir });
+      Deno.copyFileSync(queue, tmp);
+      const peer = new DatabaseSync(tmp);
+      try {
+        peer.exec(sql);
+      } finally {
+        peer.close();
+      }
+      check(await inspect(tmp) === null);
+    }
     const mismatch = new DatabaseSync(delivery);
     try {
       mismatch.exec(

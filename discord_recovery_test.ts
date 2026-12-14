@@ -17,6 +17,7 @@ for (
     "trigger",
     "digest",
     "inventory",
+    "legacy-reply",
   ]
 ) {
   Deno.test(
@@ -31,6 +32,22 @@ for (
         try {
           const inbox = new DiscordInbox(d);
           check(inbox.delivery.threads.import(data.legacy, data.candidate).ok);
+          if (variant === "legacy-reply") {
+            const issue = data.legacy.threads[0].issue;
+            check(inbox.delivery.threads.switchOwner(issue, "legacy", 0));
+            const n = {
+              messageId: "999",
+              accountId: "11",
+              guildId: "22",
+              channelId: "88",
+              generation: 1,
+            };
+            check(
+              inbox.claim(n, issue) && inbox.begin(n) &&
+                inbox.finish(n, "status"),
+            );
+            d.exec("ALTER TABLE discord_incoming DROP COLUMN reply_binding");
+          }
           for (const messageId of ["101", "102"]) {
             const n = {
               messageId,

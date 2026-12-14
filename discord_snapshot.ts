@@ -1,3 +1,4 @@
+import { replyBinding } from "./discord_reply_evidence.ts";
 import { createHash } from "node:crypto";
 import { inventory } from "./legacy_migration.ts";
 import { timestamp } from "./github_intake.ts";
@@ -65,8 +66,24 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
     ) throw Error("Missing inbox");
     return null;
   }
+  const expected = new Set<string>();
+  let legacyReplies = 0;
   for (const row of d.prepare(incomingBindings).iterate()) {
     if (!validIncoming(row)) throw Error("Conflicting Discord intake history");
+    const active = row.outcome === "status" || row.outcome === "clarify";
+    if (row.reply_binding == null) {
+      if (active) legacyReplies++;
+    } else {
+      if (
+        !active && row.outcome !== "withdrawn" && row.outcome !== "reviewed"
+      ) throw Error("Unexpected reply decision");
+      if (row.reply_binding === "none") continue;
+      if (
+        typeof row.reply_binding !== "string" ||
+        !/^[0-9a-f]{64}$/.test(row.reply_binding)
+      ) throw Error("Invalid reply binding");
+      if (active) expected.add(String(row.message));
+    }
   }
   const source = d.prepare("SELECT * FROM discord_incoming WHERE message=?");
   function validate(issue: unknown, payload: unknown) {
@@ -74,6 +91,8 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
     const incoming = source.get(reply.messageId);
     if (
       !incoming || job.issue !== issue || incoming.issue !== issue ||
+      (incoming.reply_binding != null &&
+        incoming.reply_binding !== replyBinding(String(payload))) ||
       incoming.channel !== reply.channelId ||
       incoming.account !== reply.accountId ||
       incoming.guild !== reply.guildId ||
@@ -81,6 +100,7 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
       !["status", "clarify"].includes(reply.kind) ||
       ![reply.kind, "withdrawn", "reviewed"].includes(incoming.outcome)
     ) throw Error("Unverified reply");
+    expected.delete(reply.messageId);
     return reply.messageId;
   }
   const reservation = q.prepare(
@@ -104,6 +124,7 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
     validate(row.issue, row.payload);
     reserved++;
   }
+  if (expected.size) throw Error("Missing Discord reply reservation");
   const totals = d.prepare(
     `SELECT count(*) FILTER(WHERE outcome='applying') AS applying,
  count(*) FILTER(WHERE outcome IN ('checking','unconfirmed')) AS unresolved
@@ -111,6 +132,7 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
   ).get()!;
   return {
     commands,
+    legacyReplies,
     applying: Number(totals.applying),
     unresolved: Number(totals.unresolved),
     staged,

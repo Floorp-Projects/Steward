@@ -33,7 +33,8 @@ export async function prepareDiscordRecovery(
     const state = await inspectDiscord(queue, delivery, source);
     const inbox = state?.inbox;
     if (
-      !inbox || !inbox.applying || inbox.applying !== inbox.commands.recoverable
+      !inbox || inbox.legacyReplies || !inbox.applying ||
+      inbox.applying !== inbox.commands.recoverable
     ) return null;
     const file = "candidate-" + crypto.randomUUID() + ".sqlite";
     const path = directory + "/" + file;
