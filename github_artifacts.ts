@@ -4,7 +4,7 @@ import {
   type Metadata,
   sameSelector,
 } from "./formal_sources.ts";
-import { githubJson, type GitHubTransport } from "./github_http.ts";
+import { type GitHubTransport, readGithubJson } from "./github_http.ts";
 import type { WorkflowBinding } from "./github_workflow_runs.ts";
 import { type Queue, REPO } from "./queue.ts";
 
@@ -88,12 +88,11 @@ export function githubArtifacts(options: {
           !Array.isArray(index.entries) || !index.entries.length ||
           index.entries.length > 100
         ) return null;
-        const response = await githubJson((req) => {
-          signal.throwIfAborted();
-          return request(
-            new Request(req, { signal: AbortSignal.any([signal, req.signal]) }),
-          );
-        }, "/actions/runs/" + ref.runId + "/artifacts?per_page=100");
+        const response = await readGithubJson(
+          request,
+          "/actions/runs/" + ref.runId + "/artifacts?per_page=100",
+          signal,
+        );
         if (
           signal.aborted || !record(response) ||
           !Array.isArray(response.artifacts) ||

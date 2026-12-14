@@ -14,11 +14,22 @@ export async function bounded<T>(
   return await beforeDeadline(performance.now() + 10000, perform, stop);
 }
 
+// Pass cancellation through the whole exchange, including a stalled response
+// body from a transport that no longer watches the original request signal.
+export function readGithubJson(
+  request: GitHubTransport,
+  path: string,
+  stop: AbortSignal,
+) {
+  return githubJson(request, path, "GET", undefined, stop);
+}
+
 export async function githubJson(
   request: GitHubTransport,
   path: string,
   method: "GET" | "POST" = "GET",
   data?: object,
+  stop?: AbortSignal,
 ) {
   const url = api + path;
   requireMatch(path.startsWith("/") && new URL(url).href === url);
@@ -60,5 +71,5 @@ export async function githubJson(
     } finally {
       if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});
     }
-  });
+  }, stop);
 }

@@ -1,5 +1,5 @@
 import { casePath, type SchedulingInputs } from "./formal_sources.ts";
-import { githubJson, type GitHubTransport } from "./github_http.ts";
+import { type GitHubTransport, readGithubJson } from "./github_http.ts";
 import { REPO } from "./queue.ts";
 
 // Always read the file at the reviewed commit. The authority that supplies
@@ -16,12 +16,11 @@ export function githubCaseFiles(
     ) return null;
     try {
       const name = ref.path.slice(4);
-      const body = await githubJson((req) => {
-        signal.throwIfAborted();
-        return request(
-          new Request(req, { signal: AbortSignal.any([signal, req.signal]) }),
-        );
-      }, "/contents/_qa/" + encodeURIComponent(name) + "?ref=" + ref.sha);
+      const body = await readGithubJson(
+        request,
+        "/contents/_qa/" + encodeURIComponent(name) + "?ref=" + ref.sha,
+        signal,
+      );
       if (
         signal.aborted || !body || typeof body !== "object" ||
         Array.isArray(body)

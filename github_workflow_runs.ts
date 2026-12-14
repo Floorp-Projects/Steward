@@ -4,7 +4,7 @@ import {
   type SchedulingInputs,
   type Selector,
 } from "./formal_sources.ts";
-import { githubJson, type GitHubTransport } from "./github_http.ts";
+import { type GitHubTransport, readGithubJson } from "./github_http.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 // Approved outside the candidate PR. Actions does not attest to the policy
@@ -111,15 +111,11 @@ export function githubWorkflowRuns(
         p,
         new Map(Array.from(latest, ([id, r]) => [id, r.attempt])),
       );
-      const response = await githubJson(
-        (req) => {
-          signal.throwIfAborted();
-          return request(
-            new Request(req, { signal: AbortSignal.any([signal, req.signal]) }),
-          );
-        },
+      const response = await readGithubJson(
+        request,
         "/actions/workflows/" + p.workflowId + "/runs?head_sha=" + p.sha +
           "&event=pull_request&per_page=100",
+        signal,
       );
       const observedAttempts = new Map<number, number>();
       if (

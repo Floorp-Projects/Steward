@@ -50,6 +50,37 @@ Deno.test("QA ファイルは対象コミットと固定のリポジトリだけ
   check(await read(ref, stop.signal) === null);
   check(calls === 1);
 });
+Deno.test("正式QAの取得中断をヘッダー受信後の本文読み取りにも伝える", async () => {
+  const stop = new AbortController(), reading = Promise.withResolvers<void>();
+  let cancelled = false;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const read = githubCaseFiles(() =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            stream = c;
+          },
+          pull() {
+            reading.resolve();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }, { highWaterMark: 0 }),
+        { headers: { "Content-Type": "application/json" } },
+      ),
+    )
+  );
+  const pending = read(ref, stop.signal);
+  await reading.promise;
+  stop.abort();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  if (!cancelled) stream.close();
+  check(await pending === null);
+  check(cancelled);
+});
+
 Deno.test("QA 原本の形式、ファイル名、長さ、取得中断を照合して不完全な入力を返さない", async () => {
   for (
     const change of [
