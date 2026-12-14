@@ -1,6 +1,7 @@
 import {
   replyCurrent,
   type ReplyPolicy,
+  replySuperseded,
   verifyReply,
 } from "./discord_intake.ts";
 import { approvedPriority } from "./tracking_priority.ts";
@@ -145,7 +146,7 @@ export async function deliverServices(
           !policy.inputs.respond
         ) return false;
         if (!replyCurrent(q, op, t, policy)) {
-          if (t.issue === op.issue && discord.store.matches(t, true)) {
+          if (t.issue === op.issue && replySuperseded(q, op, policy)) {
             q.outbox.withdrawReply(op);
           }
           return false;

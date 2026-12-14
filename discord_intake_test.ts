@@ -600,3 +600,35 @@ for (const point of ["before", "after"]) {
     },
   );
 }
+
+Deno.test("返信の照合元が一時停止しても予約は残し、復旧後に確認して一度だけ投稿する", () =>
+  scenario(async (s) => {
+    const remote = new DiscordFixture(), { inbox, options, q } = s;
+    options.respond = true;
+    const deliver = () =>
+      deliverServices(
+        q,
+        {
+          discord: {
+            store: inbox.delivery,
+            reviewed: () => target,
+            request: (r) => remote.request(r),
+            replies: { inbox, inputs: options },
+          },
+        },
+        new AbortController().signal,
+        "discord",
+      );
+    await deliver();
+    check((await s.send("/status", { messageId: "911" })).kind === "status");
+    const source = options.target;
+    options.target = () => null;
+    await deliver();
+    check(q.outbox.pending("discord")[0]?.tries === 0);
+    options.target = source;
+    await deliver();
+    check(
+      remote.posts.filter((p) => p.message_reference?.message_id === "911")
+        .length === 1,
+    );
+  }));
