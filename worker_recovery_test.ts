@@ -23,7 +23,10 @@ function rejects(action: () => unknown, reason: string) {
   }
   throw Error("Expected rejection");
 }
-function disk(name: string, run: (q: Queue, restart: () => Queue) => void) {
+function disk(
+  name: string,
+  run: (q: Queue, restart: () => Queue, path: string) => void,
+) {
   Deno.test(name, () => {
     Deno.mkdirSync(".test", { recursive: true });
     const path = Deno.makeTempFileSync({ dir: ".test" });
@@ -34,7 +37,7 @@ function disk(name: string, run: (q: Queue, restart: () => Queue) => void) {
       run(q, () => {
         q.close();
         return q = new Queue(path);
-      });
+      }, path);
     } finally {
       q.close();
       Deno.removeSync(path);
@@ -281,6 +284,165 @@ disk(
     eq(q.get(2)?.attempt, 0);
   },
 );
+
+disk(
+  "稼働中の環境を削除して未作成と応答されても再起動をまたぎ QA に進めない",
+  (q, restart) => {
+    const host = new MockGVisor(), w = new Worker(q, host);
+    const job = w.start()!, id = key(job);
+    const retire = host.retire.bind(host);
+    host.retire = (generation) => {
+      const receipt = retire(generation);
+      return { ...receipt, outcome: "never-started" };
+    };
+    const qa = { stage: "qa", sha: "a".repeat(40) } as const;
+    eq(w.stop(job, "saved", qa), false);
+    eq(host.active, undefined);
+    eq(q.get(1)?.stage, "working");
+    eq(q.claim(), null);
+    q = restart();
+    const next = new Worker(q, host);
+    eq(next.recover(id), false);
+    eq(q.stopPlan(job)?.next.stage, "qa");
+    eq(q.history().some((e) => e.event === "qa"), false);
+    host.retire = retire;
+    eq(next.recover(id), true);
+    eq(q.get(1)?.sha, qa.sha);
+    eq(q.get(1)?.stage, "qa");
+  },
+);
+
+for (
+  const plan of [
+    { stage: "qa", sha: "b".repeat(40) },
+    { stage: "reporter", reason: "version" },
+    { stage: "failed", reason: "timeout" },
+  ] as const
+) {
+  disk(
+    "稼働記録がない旧世代でも未作成の確認だけで処理を進めない " + plan.stage,
+    (q, restart) => {
+      const job = q.claim()!, host = new MockGVisor();
+      q.prepareStop(job, "legacy", plan);
+      host.confirmNeverStarted(key(job));
+      q = restart();
+      eq(new Worker(q, host).recover(), false);
+      eq(q.get(1)?.stage, "working");
+      eq(q.get(1)?.failures, 0);
+      eq(q.stopPlan(job)?.next.stage, plan.stage);
+      eq(q.claim(), null);
+    },
+  );
+}
+
+for (
+  const observation of [
+    "receipt",
+    "inventory",
+    "lost-start-reply",
+    "partial-exit",
+  ]
+) {
+  disk(
+    "保留予定でも稼働を確認した世代の未作成応答は再起動後も拒否 " + observation,
+    (q, restart) => {
+      const host = new MockGVisor(), s = new Supervisor(q, host);
+      if (observation === "receipt" || observation === "lost-start-reply") {
+        const start = host.start.bind(host);
+        host.start = (id, limits) => {
+          const result = start(id, limits);
+          if (observation === "lost-start-reply") throw Error("response lost");
+          host.inventory = () => ({ state: "idle" });
+          return result;
+        };
+        eq(s.tick(ready), "stopping");
+      } else {
+        const job = q.claim()!;
+        if (observation === "inventory") {
+          host.start(key(job), defaults);
+          eq(s.tick(ready), "unconfirmed");
+        }
+        q.prepareStop(job, "saved", { stage: "blocked", reason: "manual" });
+        if (observation === "partial-exit") {
+          host.retire = (generation) => ({
+            state: "retired",
+            generation,
+            outcome: "exited",
+            startFenced: true,
+            resourcesDeleted: false,
+          } as unknown as Retirement);
+          eq(s.tick(ready), "stopping");
+        }
+      }
+      q = restart();
+      const recovered = new MockGVisor();
+      recovered.confirmNeverStarted("1/1");
+      eq(new Supervisor(q, recovered).tick(ready), "stopping");
+      eq(q.get(1)?.stage, "working");
+      eq(q.claim(), null);
+      eq(q.get(2)?.attempt, 0);
+    },
+  );
+}
+
+disk(
+  "別接続で得た稼働証拠を解放直前に照合し、次の試行の未作成とは混同しない",
+  (q, restart, path) => {
+    const first = q.claim()!, host = new MockGVisor();
+    q.prepareStop(first, "first", { stage: "blocked", reason: "manual" });
+    const observer = new Queue(path);
+    let recorded = false;
+    try {
+      host.retire = (id) => {
+        recorded = observer.recordWorkspaceStart(id);
+        return {
+          state: "retired",
+          generation: id,
+          outcome: "never-started",
+          startFenced: true,
+          resourcesDeleted: true,
+        };
+      };
+      eq(new Worker(q, host).recover(), false);
+      eq(recorded, true);
+      eq(observer.claim(), null);
+    } finally {
+      observer.close();
+    }
+    q = restart();
+    const confirmed = new MockGVisor();
+    confirmed.start(key(first), defaults);
+    eq(new Worker(q, confirmed).recover(), true);
+    eq(q.resume(1, "change", "manual review"), true);
+    const next = q.claim()!;
+    eq(key(next), "1/2");
+    eq(q.recordWorkspaceStart("1/1"), false);
+    confirmed.loseOwner(key(next));
+    confirmed.confirmNeverStarted(key(next));
+    eq(new Worker(q, confirmed).reconcileOrphan(key(next)), true);
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.reason, "workspace owner lost");
+  },
+);
+
+for (const evidence of ["session", "case"]) {
+  disk(
+    "旧世代の記録で稼働が判明した場合も未作成を拒否 " + evidence,
+    (q, restart) => {
+      const job = q.claim()!;
+      if (evidence === "session") {
+        q.saveSession(job, "triage", "session-1", "saved");
+      } else eq(q.recordCase(job, "baseline", { synthetic: true }), true);
+      q.prepareStop(job, "saved", { stage: "blocked", reason: "manual" });
+      q = restart();
+      const host = new MockGVisor();
+      host.confirmNeverStarted(key(job));
+      eq(new Worker(q, host).recover(), false);
+      eq(q.get(1)?.stage, "working");
+      eq(q.claim(), null);
+    },
+  );
+}
 
 disk(
   "削除確認中に緊急停止が入った場合は古い終了予定を実行しない",

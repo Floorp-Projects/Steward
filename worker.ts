@@ -127,9 +127,18 @@ function requireActive(q: Queue, job: Job) {
 export class Worker {
   private connections = new Map<AbortController, string>();
   private owner?: string;
+  private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  private recordStart(generation: string) {
+    if (
+      typeof generation === "string" && generation !== this.observed &&
+      this.q.recordWorkspaceStart(generation)
+    ) this.observed = generation;
+  }
   inventory() {
-    return observe(() => this.host.inventory());
+    const inventory = observe(() => this.host.inventory());
+    if (inventory.state === "active") this.recordStart(inventory.generation);
+    return inventory;
   }
   permits(usage: Limits, network?: boolean) {
     return observe(() => this.host.permits(usage, network));
@@ -139,7 +148,7 @@ export class Worker {
     return inventory.state === "active" && inventory.generation === generation;
   }
   owns(generation: string) {
-    return this.owner === generation && this.active(generation);
+    return this.active(generation) && this.owner === generation;
   }
   start() {
     if (this.inventory().state !== "idle") return null;
@@ -147,8 +156,11 @@ export class Worker {
     if (!j) return null;
     const id = key(j);
     const receipt = observe(() => this.host.start(id, { ...defaults }));
-    const started = receipt.state === "started" && receipt.generation === id &&
-      this.active(id);
+    const acknowledged = receipt.state === "started" &&
+      receipt.generation === id;
+    if (acknowledged) this.recordStart(id);
+    // Either source proves a start. Using the workspace requires both.
+    const started = this.active(id) && acknowledged;
     const current = this.q.get(j.issue);
     if (
       current?.stage === "working" && current.attempt === j.attempt &&
@@ -270,6 +282,10 @@ export class Worker {
     if (!this.matchesInventory(generation)) return false;
     const proof = observe(() => this.host.retire(generation));
     if (
+      proof.state === "retired" && proof.generation === generation &&
+      proof.outcome === "exited"
+    ) this.recordStart(generation);
+    if (
       proof.state !== "retired" || proof.generation !== generation ||
       (proof.outcome !== "exited" && proof.outcome !== "never-started") ||
       proof.startFenced !== true || proof.resourcesDeleted !== true ||
@@ -279,7 +295,9 @@ export class Worker {
       JSON.stringify(this.q.stopPlan(j)) !== JSON.stringify(plan) ||
       (this.q.mode() === "emergency" && !preserveHold(plan.next))
     ) return false;
-    this.q.release(j, plan.ref, plan.next);
+    if (this.q.release(j, plan.ref, plan.next, proof.outcome) === false) {
+      return false;
+    }
     if (this.owner === generation) this.owner = undefined;
     return true;
   }

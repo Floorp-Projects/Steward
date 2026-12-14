@@ -106,6 +106,8 @@ export class Queue {
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,kind TEXT NOT NULL,record TEXT NOT NULL,
       PRIMARY KEY(issue,attempt,kind));
     CREATE TABLE IF NOT EXISTS stops(issue INTEGER PRIMARY KEY,attempt INTEGER,plan TEXT);
+    CREATE TABLE IF NOT EXISTS workspace_starts(
+      issue INTEGER NOT NULL,attempt INTEGER NOT NULL,PRIMARY KEY(issue,attempt));
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -882,6 +884,28 @@ export class Queue {
       }
       : null;
   }
+  // Retain positive evidence independently of stop plans, which an emergency
+  // can replace. Ignore inventory observations for unrelated generations.
+  recordWorkspaceStart(generation: string) {
+    return this.tx(() => {
+      const row = this.db.prepare(
+        "SELECT issue,attempt FROM jobs WHERE stage='working' AND issue||'/'||attempt=?",
+      ).get(generation);
+      if (!row) return false;
+      this.db.prepare("INSERT OR IGNORE INTO workspace_starts VALUES(?,?)")
+        .run(row.issue, row.attempt);
+      return true;
+    });
+  }
+  private workspaceStarted(job: Job) {
+    // Older databases may only have ACP or investigation records.
+    const { issue, attempt } = job;
+    return !!this.db.prepare(
+      `SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?
+       UNION ALL SELECT 1 FROM sessions WHERE issue=? AND attempt=?
+       UNION ALL SELECT 1 FROM case_records WHERE issue=? AND attempt=? LIMIT 1`,
+    ).get(issue, attempt, issue, attempt, issue, attempt);
+  }
   // The slot stays occupied until the caller has confirmed workspace cleanup.
   release(
     job: Job,
@@ -891,6 +915,7 @@ export class Queue {
       reason: string;
       hold?: "spec" | "quota" | "interrupted" | "handoff" | "github-check";
     },
+    outcome?: "exited" | "never-started",
   ) {
     if (
       !checkpoint.trim() ||
@@ -906,6 +931,12 @@ export class Queue {
       ) {
         throw Error("Stop plan changed");
       }
+      // A never-created workspace cannot have produced any work. Check inside
+      // the release transaction so another observer's evidence cannot race it.
+      if (
+        outcome === "never-started" &&
+        (next.stage !== "blocked" || this.workspaceStarted(job))
+      ) return false;
       if (
         this.mode() === "emergency" &&
         !(next.stage === "blocked" && (next.hold === "interrupted" ||
