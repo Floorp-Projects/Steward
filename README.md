@@ -197,6 +197,12 @@ Jira の優先度変更理由には `previewPriority` が生成したダイジ�
   と `deliverServices` に `readOpening`
   で原文を再確認できる独立した判定元を渡す。旧版の手動受付、旧 Bot
   からの移行、編集後の再審査は自動審査の対象外。
+- 手動承認した原文は `startVerified` が着手直前の公開 GET で再確認する。
+  `deliverServices` には `readOpening: { manual, automatic }` を渡す。 `manual`
+  は公開情報を認証なしで取得する fetch 互換関数、`automatic` は独立した判定元。
+  自動審査だけの構成では従来の関数形式も使用可能。該当する確認元がない案件は新規送信しない。
+  旧版の手動承認は更新時に再確認が必要。詳細は
+  [分類手順](deploy/README.md#担当者の確認) を参照。
 
 - `monitorVerified` は着手前の照合と運転監視を行う。通常の観測、GitHub 照合、
   次の巡回までの待機中も、別接続で記録した停止と後片付けを約 100ms
