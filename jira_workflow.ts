@@ -60,13 +60,21 @@ function matches(expected: JiraIntent, actual: JiraIntent) {
       actual[k as keyof JiraIntent] === v
     );
 }
+export function validTransition(a: JiraApproval) {
+  return code(a.version) && code(a.approval) && id(a.task) && id(a.from) &&
+    id(a.to) && a.from !== a.to && id(a.transition);
+}
+export function validOutcome(
+  intent: JiraIntent,
+  r: Omit<JiraReceipt, "intent">,
+) {
+  return code(r.event) && code(r.version) &&
+    (r.kind === "fenced-absent" ||
+      (r.kind === "transitioned" && r.version !== intent.version));
+}
 function approved(p: JiraWorkflow, issue: number): JiraIntent | null {
   const a = p.reviewed(issue);
-  if (
-    !a || a.issue !== issue || !code(a.version) || !code(a.approval) ||
-    !id(a.task) ||
-    !id(a.from) || !id(a.to) || a.from === a.to || !id(a.transition)
-  ) return null;
+  if (!a || a.issue !== issue || !validTransition(a)) return null;
   const {
     scope,
     task,
@@ -151,9 +159,7 @@ export async function reconcileWorkflow(
         performance.now() + budget,
       );
       if (
-        !stopped() && r && matches(intent, r.intent) && code(r.event) &&
-        code(r.version) && (r.kind === "fenced-absent" ||
-          (r.kind === "transitioned" && r.version !== intent.version))
+        !stopped() && r && matches(intent, r.intent) && validOutcome(intent, r)
       ) q.jira.confirm(intent, r);
     } catch { /* No authoritative receipt. Remain read-only. */ }
   }

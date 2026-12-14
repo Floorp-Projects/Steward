@@ -1,4 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
+import {
+  type JiraIntent,
+  type JiraReceipt,
+  validOutcome,
+  validTransition,
+} from "./jira_workflow.ts";
 import { type Copy, inspectPair } from "./snapshot.ts";
 import {
   type Intent,
@@ -30,8 +36,55 @@ function validReceipt(i: Intent, r: RemoteVersion) {
       : r.receipt === "confluence/" + r.id + "/" + r.version);
 }
 
-// Detached issue tracking copies only. Knowledge pages and Jira transitions
-// have separate ledgers. An unmatched dispatch is never proof of absence.
+// Transition receipts are not progress receipts. Match each transition to
+// its own historical revision and acknowledged progress, not today's stage.
+function workflow(q: DatabaseSync, t: DatabaseSync, scope: string) {
+  let pending = 0, transitioned = 0, rejected = 0;
+  const progress = t.prepare(
+    "SELECT result FROM tracking_steps WHERE operation=?",
+  );
+  for (
+    const row of q.prepare(
+      `SELECT w.*,o.receipt AS progress,o.payload,o.event AS cause,
+     o.issue AS source,o.target,h.issue AS owner FROM jira_workflow_writes w
+     LEFT JOIN operations o ON o.id=w.operation
+     LEFT JOIN history h ON h.id=json_extract(w.intent,'$.revision')`,
+    ).iterate()
+  ) {
+    const i: JiraIntent = JSON.parse(String(row.intent));
+    if (
+      !validTransition(i) || i.issue !== row.issue || row.owner !== i.issue ||
+      row.source !== i.issue ||
+      i.scope !== scope || i.scope !== row.scope || row.target !== "jira" ||
+      row.cause === "tracking-link" ||
+      row.operation !== i.operation || row.progress !== i.receipt ||
+      JSON.parse(String(row.payload)).job.stage !== i.stage
+    ) return null;
+    const key = "Floorp/jira/" + i.issue + "/" + i.operation;
+    const step = progress.get(key);
+    if (
+      !step?.result ||
+      i.dispatch !== "Floorp/jira-transition/" + i.issue + "/" + i.operation
+    ) return null;
+    const task: RemoteVersion = JSON.parse(String(step.result));
+    if (
+      task.id !== i.task || task.key !== i.key || task.receipt !== i.receipt
+    ) return null;
+    if (row.receipt === null) {
+      if (row.event !== null) return null;
+      pending++;
+      continue;
+    }
+    const r: Omit<JiraReceipt, "intent"> = JSON.parse(String(row.receipt));
+    if (r.event !== row.event || !validOutcome(i, r)) return null;
+    if (r.kind === "fenced-absent") rejected++;
+    else transitioned++;
+  }
+  return { pending, transitioned, rejected };
+}
+
+// Detached issue tracking copies only. Knowledge pages have a separate
+// ledger. An unmatched dispatch is never proof of absence.
 function compare(q: DatabaseSync, t: DatabaseSync) {
   const find = q.prepare("SELECT * FROM operations WHERE id=?");
   const touched = Number(
@@ -94,7 +147,15 @@ function compare(q: DatabaseSync, t: DatabaseSync) {
     else return null;
   }
   if (touched !== confirmed + awaitingAck + uncertain) return null;
-  return { releaseAllowed: false as const, confirmed, awaitingAck, uncertain };
+  const transitions = workflow(q, t, scope);
+  if (!transitions) return null;
+  return {
+    releaseAllowed: false as const,
+    confirmed,
+    awaitingAck,
+    uncertain,
+    transitions,
+  };
 }
 export function inspectTracking(queue: Copy, tracking: Copy) {
   return inspectPair(queue, tracking, compare);

@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import { snapshotDigest } from "./snapshot.ts";
+import { inspectTracking } from "./tracking_snapshot.ts";
 import { snapshot } from "./controls.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
@@ -79,6 +81,76 @@ async function setup(path: string) {
     );
   return { q, ledger, cloud, workflow, run, writes, state, approval };
 }
+Deno.test("Jira の復元検査では進捗と遷移を分けて照合し、別の履歴や受領に結び付いたコピーを保留", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const checkCopy = async () => {
+    const file = { path, digest: snapshotDigest(path) };
+    return await inspectTracking(file, file);
+  };
+  try {
+    const { q, ledger, state, run, writes } = await setup(path);
+    try {
+      await run();
+    } finally {
+      q.close();
+      ledger.close();
+    }
+    const open = await checkCopy();
+    check(
+      open?.transitions.pending === 1 && open.confirmed === 1 &&
+        !open.uncertain,
+    );
+    const queue = new Queue(path), tracking = new TrackingLedger(path);
+    try {
+      state.result = {
+        kind: "transitioned",
+        intent: writes[0],
+        event: "event-2",
+        version: "v2",
+      };
+      await run(queue, tracking);
+    } finally {
+      queue.close();
+      tracking.close();
+    }
+    const done = await checkCopy();
+    check(
+      done?.transitions.transitioned === 1 && !done.transitions.pending &&
+        !done.releaseAllowed,
+    );
+    for (
+      const column of [
+        "event='other'",
+        "intent=json_set(intent,'$.revision',0)",
+        "intent=json_set(intent,'$.task','42')",
+        "intent=json_set(intent,'$.approval','')",
+        "receipt=json_set(receipt,'$.version','v1')",
+      ]
+    ) {
+      const db = new DatabaseSync(path);
+      const old = db.prepare("SELECT * FROM jira_workflow_writes").get()!;
+      try {
+        db.exec("UPDATE jira_workflow_writes SET " + column);
+      } finally {
+        db.close();
+      }
+      check(!await checkCopy());
+      const restore = new DatabaseSync(path);
+      try {
+        restore.prepare(
+          "UPDATE jira_workflow_writes SET intent=?,receipt=?,event=?",
+        ).run(old.intent, old.receipt, old.event);
+      } finally {
+        restore.close();
+      }
+    }
+    check((await checkCopy())?.transitions.transitioned === 1);
+  } finally {
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("Jira の進捗受領と遷移結果を分離し、別接続と再起動後にも旧承認で再送しない", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
