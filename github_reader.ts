@@ -33,13 +33,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function issueState(issue: number, bytes: Uint8Array): IssueState {
-  let data: unknown;
-  try {
-    data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    throw new IssueReadError("invalid_response");
-  }
+function issueState(issue: number, data: unknown): IssueState {
   if (!record(data)) throw new IssueReadError("invalid_response");
   if (data.number !== issue || data.repository_url !== repository) {
     throw new IssueReadError("mismatch");
@@ -67,8 +61,11 @@ function issueState(issue: number, bytes: Uint8Array): IssueState {
   };
 }
 
-async function load(issue: number, signal: AbortSignal, request: typeof fetch) {
-  const url = repository + "/issues/" + issue;
+async function load(
+  url: string,
+  signal: AbortSignal,
+  request: typeof fetch,
+): Promise<unknown> {
   const response = await request(url, {
     method: "GET",
     credentials: "omit",
@@ -118,7 +115,15 @@ async function load(issue: number, signal: AbortSignal, request: typeof fetch) {
       bytes.set(value, offset);
       offset += value.length;
     }
-    return issueState(issue, bytes.subarray(0, offset));
+    try {
+      return JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(
+          bytes.subarray(0, offset),
+        ),
+      );
+    } catch {
+      throw new IssueReadError("invalid_response");
+    }
   } finally {
     signal.removeEventListener("abort", cancel);
     cancel();
@@ -126,14 +131,11 @@ async function load(issue: number, signal: AbortSignal, request: typeof fetch) {
   }
 }
 
-export async function readIssue(
-  issue: number,
+async function readJson(
+  path: string,
   signal: AbortSignal,
-  request: typeof fetch = fetch,
-): Promise<IssueState> {
-  if (!Number.isSafeInteger(issue) || issue <= 0) {
-    throw new IssueReadError("invalid_issue");
-  }
+  request: typeof fetch,
+): Promise<unknown> {
   const deadline = new AbortController();
   const combined = AbortSignal.any([signal, deadline.signal]);
   const stopped = () =>
@@ -152,7 +154,7 @@ export async function readIssue(
   try {
     return await Promise.race([
       interrupted.promise,
-      load(issue, combined, request),
+      load(repository + "/" + path, combined, request),
     ]);
   } catch (error) {
     if (combined.aborted) throw stopped();
@@ -162,4 +164,70 @@ export async function readIssue(
     clearTimeout(timer);
     combined.removeEventListener("abort", abort);
   }
+}
+
+// Transport only. Each resource reader validates the returned JSON before use.
+export async function readPublicGitHub(
+  path: `issues/${number}` | `pulls/${number}`,
+  signal: AbortSignal,
+  request: typeof fetch,
+): Promise<unknown> {
+  if (typeof path !== "string") throw new IssueReadError("invalid_issue");
+  const match = /^(?:issues|pulls)\/([1-9][0-9]*)$/.exec(path);
+  if (!match || !Number.isSafeInteger(Number(match[1]))) {
+    throw new IssueReadError("invalid_issue");
+  }
+  return await readJson(path, signal, request);
+}
+
+export async function readIssue(
+  issue: number,
+  signal: AbortSignal,
+  request: typeof fetch = fetch,
+): Promise<IssueState> {
+  if (!Number.isSafeInteger(issue) || issue <= 0) {
+    throw new IssueReadError("invalid_issue");
+  }
+  return issueState(
+    issue,
+    await readPublicGitHub(`issues/${issue}`, signal, request),
+  );
+}
+
+const pageSize = 20;
+export async function readOpenIssues(
+  page: number,
+  signal: AbortSignal,
+  request: typeof fetch,
+) {
+  if (
+    !Number.isSafeInteger(page) || page < 1 || page >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new IssueReadError("invalid_issue");
+  }
+  const data = await readJson(
+    `issues?state=open&sort=created&direction=asc&per_page=${pageSize}&page=${page}`,
+    signal,
+    request,
+  );
+  if (!Array.isArray(data) || data.length > pageSize) {
+    throw new IssueReadError("invalid_response");
+  }
+  const items: IssueState[] = [];
+  for (const item of data) {
+    if (
+      !record(item) || typeof item.number !== "number" ||
+      !Number.isSafeInteger(item.number) || item.number < 1
+    ) {
+      throw new IssueReadError("invalid_response");
+    }
+    if (item.repository_url !== repository) {
+      throw new IssueReadError("mismatch");
+    }
+    if (Object.hasOwn(item, "pull_request")) continue;
+    const state = issueState(item.number, item);
+    if (state.state === "open") items.push(state);
+  }
+  // Count PRs in pagination. Never follow URLs supplied in response headers.
+  return { items, nextPage: data.length === pageSize ? page + 1 : null };
 }
