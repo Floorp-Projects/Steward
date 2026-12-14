@@ -68,13 +68,30 @@ const referenceNames = {
   jira: "Jira",
   confluence: "調査ページ",
 };
+type ApprovalCounts = { waiting: number; mismatch: number; invalid: number };
+function ApprovalStatus(
+  { title, counts }: { title: string; counts?: ApprovalCounts | null },
+) {
+  if (counts === undefined) return null;
+  if (counts === null) {
+    return <p className="notice">{title}を取得できません。</p>;
+  }
+  return (
+    <div className="investigations">
+      <h3>{title}</h3>
+      <p>
+        承認待ち {counts.waiting} 件 ・ 承認の不一致 {counts.mismatch}{" "}
+        件 ・ 記録の要確認 {counts.invalid} 件
+      </p>
+    </div>
+  );
+}
 type State = summary.Summary & {
   outcomes?: OutcomeReport | null;
   mode: string;
   demo: boolean;
-  investigations?:
-    | { waiting: number; mismatch: number; invalid: number }
-    | null;
+  investigations?: ApprovalCounts | null;
+  priorities?: ApprovalCounts | null;
   occupied: boolean;
   modeRevision: number;
   limit: number;
@@ -606,20 +623,14 @@ function App() {
                   送信予約の合計 <b>{data.pending} 件</b>
                 </div>
                 <p>照合待ちと試行上限に達した分も送信予約に含みます。</p>
-                {data.investigations === null && (
-                  <p className="notice">調査記録の掲載状況を取得できません。</p>
-                )}
-                {data.investigations && (
-                  <div className="investigations">
-                    <h3>閲覧できる調査記録の掲載状況</h3>
-                    <p>
-                      承認待ち {data.investigations.waiting} 件 ・ 承認の不一致
-                      {" "}
-                      {data.investigations.mismatch} 件 ・ 記録の要確認{" "}
-                      {data.investigations.invalid} 件
-                    </p>
-                  </div>
-                )}
+                <ApprovalStatus
+                  title="閲覧できる調査記録の掲載状況"
+                  counts={data.investigations}
+                />
+                <ApprovalStatus
+                  title="Jira への優先度変更理由の掲載状況"
+                  counts={data.priorities}
+                />
               </section>
             </div>
             {audit.length > 0 && (

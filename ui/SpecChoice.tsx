@@ -52,7 +52,7 @@ export function SpecChoice({ question, issue, revision, disabled, send }: {
                 />
                 <span>
                   <strong>{proposal}</strong>
-                  <span>影響{"　"}{impact}</span>
+                  <span>影響&#x3000;{impact}</span>
                 </span>
               </label>
             ))}

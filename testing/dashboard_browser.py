@@ -41,6 +41,7 @@ def exercise(browser, base, width):
         login.click()
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
         expect(page.get_by_text("閲覧できる調査記録の掲載状況")).to_be_visible()
+        expect(page.get_by_text("Jira への優先度変更理由の掲載状況")).to_be_visible()
         expect(page.get_by_text("再照合待ち", exact=True)).to_be_visible()
         expect(page.get_by_text(re.compile("UTC 以降"))).to_be_visible()
         page.get_by_role("button", name="月別集計を開く").click()

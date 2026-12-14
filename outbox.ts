@@ -269,15 +269,16 @@ export class Outbox {
     }));
   }
   // Stream only candidate records, not all pending payloads or past receipts.
-  *awaitingInvestigation() {
+  *awaitingApproval(service: "jira" | "confluence") {
     for (
       const row of this.db.prepare(
         `SELECT o.id,o.issue,o.target,o.event,o.payload,o.tries,o.generation
        FROM operations o JOIN jobs j ON o.issue=j.issue LEFT JOIN github_intake g ON g.issue=o.issue
-       WHERE o.target='confluence' AND o.event IN ('baseline','proposal','result')
+       WHERE o.target=? AND ((o.target='confluence' AND o.event IN ('baseline','proposal','result'))
+         OR (o.target='jira' AND o.event='priority'))
          AND o.withdrawn=0 AND o.receipt IS NULL AND (o.tries=0 OR o.error='not sent')
          AND j.hold IS NOT 'security' AND g.pending IS NOT 1`,
-      ).iterate()
+      ).iterate(service)
     ) {
       yield { ...row, uncertain: false } as unknown as Readonly<Operation>;
     }

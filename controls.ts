@@ -110,6 +110,9 @@ export type DashboardTracking = {
   scope: string;
   ledger: Pick<TrackingLedger, "confirmed">;
   canView: (actor: string, service: Service, issue: number) => boolean;
+  priority?: (
+    op: Readonly<Operation>,
+  ) => ReturnType<typeof investigationStatus>;
   investigation?: (
     op: Readonly<Operation>,
   ) => ReturnType<typeof investigationStatus>;
@@ -220,17 +223,21 @@ function report(
     return null;
   }
 }
-function investigationCounts(
+function approvalCounts(
   q: Queue,
   actor: string,
   tracking: DashboardTracking,
+  service: Service,
 ) {
-  if (!tracking.investigation) return;
+  const assess = service === "jira"
+    ? tracking.priority
+    : tracking.investigation;
+  if (!assess) return;
   const counts = { waiting: 0, mismatch: 0, invalid: 0 };
-  for (const op of q.outbox.awaitingInvestigation()) {
+  for (const op of q.outbox.awaitingApproval(service)) {
     try {
-      if (tracking.canView(actor, "confluence", op.issue) !== true) continue;
-      const status = tracking.investigation(op);
+      if (tracking.canView(actor, service, op.issue) !== true) continue;
+      const status = assess(op);
       if (status === "pending-approval") counts.waiting++;
       if (status === "approval-mismatch") counts.mismatch++;
       if (status === "invalid") counts.invalid++;
@@ -299,8 +306,11 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
+    priorities: tracking
+      ? approvalCounts(q, user.id, tracking, "jira")
+      : undefined,
     investigations: tracking
-      ? investigationCounts(q, user.id, tracking)
+      ? approvalCounts(q, user.id, tracking, "confluence")
       : undefined,
     metrics: queueMetrics(jobs, events),
     outcomes: report(q, page?.period),

@@ -74,3 +74,20 @@ export function approvedPriority(
   ensure(result.digest === approval.approvedDigest);
   return result;
 }
+
+export function priorityStatus(
+  op: Readonly<Operation>,
+  policy: PriorityPolicy,
+) {
+  if (!isPriority(op)) return "progress";
+  const approval = policy.reviewedPriority?.(op.id);
+  if (!approval) return "pending-approval";
+  try {
+    return previewPriority(op, policy, approval).digest ===
+        approval.approvedDigest
+      ? "ready"
+      : "approval-mismatch";
+  } catch {
+    return "invalid";
+  }
+}

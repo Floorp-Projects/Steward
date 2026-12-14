@@ -1,3 +1,4 @@
+import { priorityStatus } from "./tracking_priority.ts";
 import { createHash } from "node:crypto";
 import {
   control,
@@ -75,8 +76,9 @@ type Options = {
   identify: (req: Request) => Principal | null | Promise<Principal | null>;
   sample?: () => Sample | undefined;
   tracking?:
-    & Omit<DashboardTracking, "origin" | "scope" | "investigation">
-    & Pick<TrackingOptions, "reviewedInvestigation">
+    & Omit<DashboardTracking, "origin" | "scope" | "investigation" | "priority">
+    & Pick<TrackingOptions, "reviewedInvestigation" | "reviewedPriority">
+    & Partial<Pick<TrackingOptions, "stages">>
     & { site: CloudSite };
   demo?: boolean;
 };
@@ -150,6 +152,12 @@ export function dashboardApi(
           scope: await scope,
           ledger: tracking.ledger,
           canView: tracking.canView,
+          priority: (op: Readonly<Operation>) =>
+            priorityStatus(op, {
+              site: destination,
+              stages: tracking.stages ?? {},
+              reviewedPriority: tracking.reviewedPriority,
+            }),
           investigation: (op: Readonly<Operation>) =>
             investigationStatus(op, {
               site: destination,

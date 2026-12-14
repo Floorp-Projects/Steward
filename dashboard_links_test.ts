@@ -1,3 +1,4 @@
+import { previewPriority, type PriorityApproval } from "./tracking_priority.ts";
 import { Queue, REPO } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
 import { opened } from "./demo.ts";
@@ -324,5 +325,63 @@ Deno.test("調査台帳の受領・対象・現在の閲覧権限を照合し、
   } finally {
     q.close();
     ledger.close();
+  }
+});
+
+Deno.test("管理画面のJira順位の承認待ちは閲覧可能な件数だけを返し、照合待ちを混ぜない", async () => {
+  const q = new Queue(),
+    worker = new Worker(q, new MockGVisor()),
+    ledger = new TrackingLedger(":memory:"),
+    remote = new TrackingFixture();
+  let access = false, reads = 0, approval: PriorityApproval | null = null;
+  const options = remote.options(q);
+  const handle = dashboardApi({
+    origin,
+    queue: q,
+    worker,
+    identify: () => viewer,
+    tracking: {
+      ...options,
+      ledger,
+      canView: (_, service) => service === "jira" && access,
+      reviewedPriority: () => {
+        reads++;
+        return approval;
+      },
+    },
+  });
+  const state = async () => {
+    const value = await (await handle(get())).json();
+    check(!JSON.stringify(value).includes("private"));
+    return value.priorities;
+  };
+  try {
+    q.receive(opened(issue));
+    const adapter = trackingAdapter(ledger, {
+      ...options,
+      reviewedPriority: () => approval,
+    });
+    const dispatch = () =>
+      q.outbox.drainRoutes((op) => op.target === "jira" ? adapter : undefined);
+    await dispatch();
+    q.rank(issue, 1, "private-review", "human");
+    check((await state()).waiting === 0 && reads === 0);
+    access = true;
+    check((await state()).waiting === 1);
+    const draft = { reviewer: "private-alias", summary: "reviewed" };
+    approval = { ...draft, approvedDigest: "wrong" };
+    check((await state()).mismatch === 1);
+    const op = q.outbox.pending("jira")[0];
+    approval.approvedDigest = previewPriority(op, options, draft).digest;
+    check((await state()).mismatch === 0);
+    remote.lose = true;
+    await dispatch();
+    approval = null;
+    check(
+      q.outbox.pending("jira")[0].uncertain && (await state()).waiting === 0,
+    );
+  } finally {
+    ledger.close();
+    q.close();
   }
 });
