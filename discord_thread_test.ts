@@ -42,10 +42,12 @@ function scenario(
     eq(m.switchOwner(first.issue, "legacy", 0), true);
     q.receive(opened(first.issue));
     q.receive(opened(second.issue), false, "restricted", "security");
+    let id = 0;
     run(
       (text, changes) =>
         discordThread(q, worker, m.threads, directory, {
           source: "live",
+          messageId: String(++id),
           id: "admin",
           roles: ["ops"],
           context,
@@ -155,5 +157,66 @@ Deno.test("過去の返信は実行せず、新着の緊急停止はスレッド
     eq(q.mode(), "emergency");
     eq(q.audits().at(-1)?.action, "emergency");
     eq(q.audits().at(-1)?.allowed, 1);
+  });
+});
+
+Deno.test("同一の新着指示は再起動や担当の往復後に再実行せず、緊急停止を古い再開で解除しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const m = new MockServices(), host = new MockGVisor();
+  let q = new Queue(path);
+  const send = (messageId: string, text: string, generation = 1) =>
+    discordThread(q, new Worker(q, host), m.threads, directory, {
+      id: "admin",
+      messageId,
+      source: "live",
+      text,
+      roles: ["ops"],
+      context: { ...context, generation },
+    }).kind;
+  try {
+    eq(m.threads.import(legacy, candidate).ok, true);
+    eq(m.switchOwner(first.issue, "legacy", 0), true);
+    q.receive(opened(first.issue));
+    const rank = "/priority #" + first.issue + " 2";
+    eq(send("", rank), "denied");
+    eq(send("10", rank), "accepted");
+    eq(send("11", "/pause"), "accepted");
+    eq(send("12", "/resume"), "accepted");
+    eq(send("13", "/emergency"), "accepted");
+    const before = q.outbox.pending().length;
+    q.close();
+    q = new Queue(path);
+    eq(send("12", "/resume"), "denied");
+    eq(q.mode(), "emergency");
+    eq(send("14", "/resume"), "accepted");
+    eq(send("13", "/emergency"), "denied");
+    eq(q.mode(), "running");
+    eq(send("10", rank), "denied");
+    eq(m.switchOwner(first.issue, "steward", 1), true);
+    eq(m.switchOwner(first.issue, "legacy", 2), true);
+    eq(send("10", rank, 3), "denied");
+    eq(q.outbox.pending().length, before);
+    eq(q.history().filter((h) => h.event === "priority").length, 1);
+    eq(send("15", rank, 3), "accepted");
+    eq(q.history().filter((h) => h.event === "priority").length, 2);
+  } finally {
+    q.close();
+    m.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("停止予定の案件は環境の終了確認中として知らせる", () => {
+  scenario((ask, q) => {
+    const job = q.claim()!;
+    q.prepareStop(job, "finish", { stage: "blocked", reason: "hold" });
+    const status = ask("/status");
+    if (status.kind !== "status") throw Error(status.kind);
+    eq(status.text.startsWith("終了確認中"), true);
+    q.release(job, "finish", { stage: "blocked", reason: "hold" });
+    const ready = ask("/status");
+    if (ready.kind !== "status") throw Error(ready.kind);
+    eq(ready.text.startsWith("保留"), true);
   });
 });

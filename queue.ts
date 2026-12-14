@@ -84,6 +84,7 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS signals(issue INTEGER, token TEXT, PRIMARY KEY(issue,token));
     CREATE TABLE IF NOT EXISTS inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,issue INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS discord_commands(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS human_state(issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,mode TEXT NOT NULL);
     INSERT OR IGNORE INTO settings VALUES(1,'running');
@@ -152,6 +153,25 @@ export class Queue {
   }
   setMode(mode: "running" | "paused" | "emergency") {
     this.db.prepare("UPDATE settings SET mode=?").run(mode);
+  }
+  // Consume the verified message ID in the same write transaction as the change.
+  // Dashboard commands do not have Discord IDs.
+  private firstMessage(id?: string) {
+    return id === undefined || !!this.db.prepare(
+      "INSERT OR IGNORE INTO discord_commands VALUES(?)",
+    ).run(id).changes;
+  }
+  requestMode(mode: "running" | "paused" | "emergency", messageId?: string) {
+    return this.tx(() => {
+      if (!this.firstMessage(messageId)) return false;
+      if (
+        this.mode() === "emergency" && (mode === "paused" ||
+          (mode === "running" &&
+            this.list().some((j) => j.stage === "working")))
+      ) return false;
+      this.setMode(mode);
+      return true;
+    });
   }
   sessions() {
     return this.db.prepare("SELECT * FROM sessions").all();
@@ -368,6 +388,7 @@ export class Queue {
     priority: number,
     reason: string,
     source: "human" | "agent",
+    messageId?: string,
   ) {
     if (
       !Number.isInteger(priority) || priority < 0 || priority > 4 ||
@@ -375,7 +396,11 @@ export class Queue {
     ) throw Error("Invalid ranking");
     return this.tx(() => {
       const j = this.get(issue);
-      if (!j || (source === "agent" && j.manual !== null)) return false;
+      if (
+        !j || j.hold === "security" ||
+        (source === "agent" && j.manual !== null) ||
+        !this.firstMessage(messageId)
+      ) return false;
       const field = source === "human" ? "manual" : "priority";
       this.db.prepare("UPDATE jobs SET " + field + "=? WHERE issue=?").run(
         priority,

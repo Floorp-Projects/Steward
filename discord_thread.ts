@@ -6,6 +6,7 @@ import type { Worker } from "./worker.ts";
 // The simulated adapter supplies verified metadata separately from message text.
 export type DiscordMessage = {
   source: "live" | "history";
+  messageId: string;
   id: string;
   roles: string[];
   text: string;
@@ -38,7 +39,10 @@ export function discordThread(
   directory: { users: Directory; groups: Directory },
   message: DiscordMessage,
 ) {
-  if (message.source !== "live") return denied;
+  if (
+    message.source !== "live" || typeof message.messageId !== "string" ||
+    !/^[1-9][0-9]{0,19}$/.test(message.messageId)
+  ) return denied;
   const user = discord(
     message.id,
     message.roles,
@@ -50,7 +54,9 @@ export function discordThread(
   const command = parse(text === "この件の状況は？" ? "/status" : text);
   // Emergency handling must also work when the thread registry is unavailable.
   if (command?.action === "emergency") {
-    return control(q, worker, user, command) ? accepted : denied;
+    return control(q, worker, user, command, message.messageId)
+      ? accepted
+      : denied;
   }
   const c = message.context;
   if (!c || !Number.isSafeInteger(c.issue) || c.issue <= 0) return denied;
@@ -71,14 +77,16 @@ export function discordThread(
     } as const;
   }
   if ("issue" in command && command.issue !== c.issue) return denied;
-  if (!control(q, worker, user, command)) return denied;
+  if (!control(q, worker, user, command, message.messageId)) return denied;
   if (command.action !== "view") return accepted;
   const requests = thread.requests.filter((r) => r.state === "pending").length;
   const replies = thread.replies.filter((r) => r.state === "pending").length;
   return {
     kind: "status",
     text: `${
-      stageNames[job.stage]
+      job.stage === "working" && q.stopPlan(job)
+        ? "終了確認中"
+        : stageNames[job.stage]
     }。添付 ${thread.reports.length} 件、未処理の依頼 ${requests} 件、未処理の返信 ${replies} 件。`,
   } as const;
 }

@@ -112,7 +112,13 @@ export function snapshot(q: Queue, user: Principal) {
     })),
   };
 }
-export function control(q: Queue, worker: Worker, user: Principal, c: Command) {
+export function control(
+  q: Queue,
+  worker: Worker,
+  user: Principal,
+  c: Command,
+  messageId?: string,
+) {
   const state = () =>
     JSON.stringify(
       "issue" in c
@@ -132,28 +138,18 @@ export function control(q: Queue, worker: Worker, user: Principal, c: Command) {
         ok = true;
         break;
       case "pause":
-        if (q.mode() !== "emergency") {
-          q.setMode("paused");
-          ok = true;
-        }
+        ok = q.requestMode("paused", messageId);
         break;
       case "resume":
-        if (
-          q.mode() !== "emergency" ||
-          !q.list().some((j) => j.stage === "working")
-        ) {
-          q.setMode("running");
-          ok = true;
-        }
+        ok = q.requestMode("running", messageId);
         break;
       case "emergency":
-        q.setMode("emergency");
-        worker.interrupt();
-        ok = true;
+        ok = q.requestMode("emergency", messageId);
+        if (ok) worker.interrupt();
         break;
       case "priority":
         ok = q.get(c.issue)?.hold !== "security" &&
-          q.rank(c.issue, c.priority, user.id, "human");
+          q.rank(c.issue, c.priority, user.id, "human", messageId);
         break;
       case "decision":
         ok = q.resume(
