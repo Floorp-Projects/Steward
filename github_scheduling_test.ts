@@ -856,3 +856,111 @@ Deno.test("開始直前に終了後の追記が届いたら古い開始を拒否
     Deno.removeSync(path);
   }
 });
+
+Deno.test("作業中の終了後通知は停止計画を永続化し、削除確認まで後続に枠を渡さない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    enqueue(q, 1);
+    enqueue(q, 2);
+    const host = new MockGVisor();
+    const job = new Worker(q, host).start()!;
+    eq(job.issue, 1);
+    q.prepareStop(job, "reviewed-work", { stage: "qa", sha: "a".repeat(40) });
+    const other = new Queue(path);
+    try {
+      eq(
+        other.github.followups.observe(
+          {
+            issue: 1,
+            comment: 152,
+            reporter: 123,
+            created: later,
+            updated: later,
+            seen: later,
+            delivery: "after-start",
+            action: "created",
+            eligible: true,
+          },
+          true,
+          later,
+        ),
+        true,
+      );
+    } finally {
+      other.close();
+    }
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+    eq(q.stopPlan(job)?.ref, "reviewed-work");
+    q.close();
+    q = new Queue(path);
+    host.confirm = false;
+    const recovery = new Worker(q, host);
+    eq(recovery.recover(), false);
+    eq(q.occupied(), true);
+    eq(q.claim(), null);
+    host.confirm = true;
+    eq(recovery.recover(), true);
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.hold, "github-check");
+    eq(q.outbox.pending().some((op) => op.event === "qa"), false);
+    eq(q.claimCandidate()?.issue, 2);
+    const state = {
+      issue: 1,
+      assigned: false,
+      updatedAt: "2026-12-10T08:02:00Z",
+      state: "open",
+      author: "User",
+    } as const;
+    eq(
+      q.github.observe({
+        ...state,
+        action: "reopened",
+        delivery: "later-open",
+      }),
+      true,
+    );
+    eq(
+      q.github.confirm(1, q.github.get(1)!.revision, "normal", state),
+      "queued",
+    );
+    eq(q.get(1)?.hold, null);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("旧版が保持した終了後通知と稼働枠を開き直すと停止計画を一度だけ補う", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    enqueue(q, 1);
+    const job = q.claim()!;
+    q.close();
+    const old = new DatabaseSync(path);
+    try {
+      old.prepare(
+        "INSERT INTO github_followups VALUES(153,1,0,123,?,?,?,1,1,0)",
+      ).run(later, later, later);
+      old.prepare("INSERT INTO github_early_followups VALUES(153,1,1,?)").run(
+        later,
+      );
+    } finally {
+      old.close();
+    }
+    q = new Queue(path);
+    const plan = q.stopPlan(job);
+    eq(plan?.next.stage, "blocked");
+    eq(q.get(1)?.hold, "github-check");
+    q.close();
+    q = new Queue(path);
+    eq(JSON.stringify(q.stopPlan(job)), JSON.stringify(plan));
+    eq(q.occupied(), true);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

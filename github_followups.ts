@@ -42,7 +42,11 @@ export type Followup =
 // Private identifiers for review only. A notice is never a reopening decision.
 // Bind it to one closure, including when the signed close is still pending.
 export class Followups {
-  constructor(private db: DatabaseSync, private tx: <T>(fn: () => T) => T) {
+  constructor(
+    private db: DatabaseSync,
+    private tx: <T>(fn: () => T) => T,
+    private suspendWorking: (issue: number) => void,
+  ) {
     db.exec(`CREATE TABLE IF NOT EXISTS github_followups(
        comment INTEGER PRIMARY KEY,issue INTEGER NOT NULL,intake INTEGER NOT NULL,
        reporter INTEGER NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL,seen TEXT NOT NULL,
@@ -126,6 +130,7 @@ export class Followups {
       if (changed && !earlier && early) {
         this.db.prepare("INSERT INTO github_early_followups VALUES(?,?,?,?)")
           .run(n.comment, n.issue, row!.revision, closedAt!);
+        this.suspendWorking(n.issue);
       }
       return changed;
     });
@@ -147,7 +152,7 @@ export class Followups {
       !!this.db.prepare(
         `SELECT 1 FROM (${unconfirmedClosures}) u JOIN jobs j USING(issue)
           JOIN github_intake g USING(issue)
-          WHERE j.stage='queued' AND j.hold IS NOT 'security' AND g.tracked=1 AND g.pending=0 LIMIT 1`,
+          WHERE (j.stage='queued' OR j.hold='github-check') AND j.hold IS NOT 'security' AND g.tracked=1 AND g.pending=0 LIMIT 1`,
       ).get();
   }
   active(issue: number) {

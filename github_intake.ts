@@ -105,7 +105,13 @@ export class GitHubIntake {
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
     this.referrals = new PrivateHandoffs(db);
-    this.followups = new Followups(db, tx);
+    const suspendWorking = (issue: number) => {
+      // Fence any planned QA handoff in the same commit as the notice.
+      // The worker retains the slot until it proves deletion.
+      const job = this.job(issue);
+      if (job?.stage === "working" && !job.hold) this.suspend(job);
+    };
+    this.followups = new Followups(db, tx, suspendWorking);
     this.answers = new GitHubAnswers(db, tx);
     this.openingClaims = new OpeningStore(db, tx);
     tx(() => {
@@ -138,6 +144,13 @@ export class GitHubIntake {
           this.suspend(this.job(issue)!);
         }
       }
+      // Restore the same fence for queues created before early notices
+      // invalidated active work. There is at most one occupied slot.
+      const active = db.prepare(
+        `SELECT j.issue FROM jobs j WHERE j.stage='working' AND j.hold IS NULL
+        AND EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue)`,
+      ).get();
+      if (active) suspendWorking(Number(active.issue));
       // Older builds could stop after marking a confidential answer pending,
       // before the terminal hold and withdrawal. Keep it for private review.
       db.exec(`UPDATE jobs SET hold='security', reason='security', expected=NULL
