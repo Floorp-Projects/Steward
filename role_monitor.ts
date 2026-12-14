@@ -98,6 +98,7 @@ export async function monitorRoles(
       checkPreparation();
       const available = quota();
       checkPreparation();
+      if (!current()) return;
       if (!available) return hold("contract quota exhausted", "quota");
       refreshDeadline = enforceExpiry;
       enforceExpiry();
@@ -143,6 +144,11 @@ export async function monitorRoles(
       if (refreshDeadline === enforceExpiry) refreshDeadline = undefined;
       clearTimeout(expiry);
       lifetime.removeEventListener("abort", cancel);
+      // An emergency disables active() before the periodic recovery pass.
+      // If the monitor exits too, finish only this generation's durable stop.
+      if (!owner.aborted && (q.mode() === "emergency" || q.stopPlan(job))) {
+        worker.recover(generation);
+      }
     }
   }
   try {

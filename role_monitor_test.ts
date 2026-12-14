@@ -10,8 +10,8 @@ function eq(actual: unknown, expected: unknown) {
 }
 
 type Options = Parameters<typeof monitorRoles>[1];
-function setup() {
-  const q = new Queue(),
+function setup(path = ":memory:") {
+  const q = new Queue(path),
     host = new MockGVisor(),
     supervisor = new Supervisor(q, host);
   const stop = new AbortController();
@@ -547,6 +547,65 @@ for (const phase of ["quota", "prepare", "ownership"]) {
         eq(host.active, undefined);
       } finally {
         q.close();
+      }
+    },
+  );
+}
+
+for (const phase of ["quota", "preparing", "unconfirmed"]) {
+  Deno.test(
+    "緊急停止直後に監視が終わっても所有する世代の終了確認を開始する " + phase,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { q, supervisor, host, stop, options, opened } = setup(path);
+      let prepared = 0;
+      const emergency = () => {
+        const peer = new Queue(path);
+        try {
+          eq(peer.requestMode("emergency"), true);
+        } finally {
+          peer.close();
+        }
+      };
+      options.quotaAvailable = () => {
+        if (phase === "quota" && q.workingJob()) emergency();
+        return true;
+      };
+      options.prepare = () => {
+        prepared++;
+        return new Promise(() => {});
+      };
+      try {
+        await monitorRoles(supervisor, options, () => {
+          if (phase !== "quota") emergency();
+          if (phase === "unconfirmed") host.confirm = false;
+          stop.abort();
+          return Promise.resolve();
+        });
+        eq(prepared, phase === "quota" ? 0 : 1);
+        eq(opened(), 0);
+        eq(q.mode(), "emergency");
+        if (phase === "unconfirmed") {
+          eq(q.get(1)?.stage, "working");
+          const plan = q.stopPlan(q.get(1)!);
+          eq(plan?.next.stage === "blocked" && plan.next.hold, "interrupted");
+          eq(q.requestMode("running"), false);
+          host.confirm = true;
+          const reopened = new Queue(path);
+          try {
+            eq(new Worker(reopened, host).recover("1/1"), true);
+            eq(reopened.mode(), "emergency");
+          } finally {
+            reopened.close();
+          }
+        }
+        eq(host.active, undefined);
+        eq(q.get(1)?.hold, "interrupted");
+        eq(q.get(1)?.reason, "emergency");
+      } finally {
+        q.close();
+        Deno.removeSync(path);
       }
     },
   );
