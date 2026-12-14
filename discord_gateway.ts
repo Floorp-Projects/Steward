@@ -2,7 +2,6 @@ import {
   discordId,
   type DiscordInbox,
   type DiscordInputs,
-  type DiscordNotice,
   receiveDiscord,
 } from "./discord_intake.ts";
 import type { Queue } from "./queue.ts";
