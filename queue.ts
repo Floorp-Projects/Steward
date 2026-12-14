@@ -734,10 +734,15 @@ export class Queue {
           ? !/^[a-f0-9]{40}$/.test(next.sha)
           : !next.reason.trim())
       ) throw Error("Invalid stop");
-      if (
-        this.stopPlan(job) &&
-        !(next.stage === "blocked" && next.hold === "interrupted")
-      ) throw Error("Already stopping");
+      const saved = this.stopPlan(job);
+      if (saved) {
+        if (!(next.stage === "blocked" && next.hold === "interrupted")) {
+          throw Error("Already stopping");
+        }
+        if (saved.next.stage === "blocked" && saved.next.hold === "spec") {
+          return;
+        }
+      }
       this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
         job.issue,
         job.attempt,
@@ -773,9 +778,17 @@ export class Queue {
         : !next.reason.trim())
     ) throw Error("Missing checkpoint, SHA or reason");
     return this.tx(() => {
+      const saved = this.stopPlan(job);
+      if (
+        saved && (saved.ref !== checkpoint ||
+          JSON.stringify(saved.next) !== JSON.stringify(next))
+      ) {
+        throw Error("Stop plan changed");
+      }
       if (
         this.mode() === "emergency" &&
-        !(next.stage === "blocked" && next.hold === "interrupted")
+        !(next.stage === "blocked" && (next.hold === "interrupted" ||
+          (saved && next.hold === "spec")))
       ) throw Error("Emergency stop");
       this.db.prepare("DELETE FROM stops WHERE issue=? AND attempt=?").run(
         job.issue,

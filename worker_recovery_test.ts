@@ -1,0 +1,307 @@
+import { opened } from "./demo.ts";
+import { decideConflict, holdForConflict, knowledgeFor } from "./knowledge.ts";
+import { Queue } from "./queue.ts";
+import { Supervisor } from "./supervisor.ts";
+import {
+  defaults,
+  key,
+  MockGVisor,
+  type Retirement,
+  Worker,
+} from "./worker.ts";
+
+const ready = { quotaAvailable: true };
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+}
+function rejects(action: () => unknown, reason: string) {
+  try {
+    action();
+  } catch (e) {
+    if (e instanceof Error && e.message === reason) return;
+    throw e;
+  }
+  throw Error("Expected rejection");
+}
+function disk(name: string, run: (q: Queue, restart: () => Queue) => void) {
+  Deno.test(name, () => {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    try {
+      q.receive(opened(1));
+      q.receive(opened(2));
+      run(q, () => {
+        q.close();
+        return q = new Queue(path);
+      });
+    } finally {
+      q.close();
+      Deno.removeSync(path);
+    }
+  });
+}
+
+disk(
+  "停止予定なしの再起動は所有者の失効と同じ世代の削除を照合し保留",
+  (q, restart) => {
+    const host = new MockGVisor(), w = new Worker(q, host);
+    w.stop(w.start()!, "saved", { stage: "blocked", reason: "manual" });
+    eq(q.resume(1, "change", "verified"), true);
+    const job = w.start()!;
+    eq(key(job), "1/2");
+    q = restart();
+    const s = new Supervisor(q, host);
+    eq(s.tick(ready), "unconfirmed");
+    eq(s.worker.reconcileOrphan("1/1"), false);
+    eq(s.worker.reconcileOrphan("1/2"), false);
+    eq(q.stopPlan(job), null);
+    rejects(() =>
+      s.worker.runSession(
+        job,
+        "triage",
+        {
+          resume: () => false,
+          create: () => "unexpected",
+        },
+        { report: "", criteria: "", diff: "", evidence: "" },
+        true,
+      ), "Unconfirmed workspace owner");
+    eq(q.sessions().length, 0);
+    const fence = host.fenceOrphan.bind(host);
+    host.fenceOrphan = () => ({ state: "fenced", generation: "1/1" });
+    eq(s.worker.reconcileOrphan("1/2"), false);
+    eq(q.stopPlan(job), null);
+    host.fenceOrphan = fence;
+    host.loseOwner("1/2");
+    host.confirm = false;
+    eq(s.worker.reconcileOrphan("1/2"), false);
+    eq(q.stopPlan(job)?.ref, "saved");
+    eq(q.claim(), null);
+    eq(host.active?.id, "1/2");
+    q.setMode("paused");
+    q = restart();
+    const next = new Supervisor(q, host);
+    eq(next.tick({ quotaAvailable: false }), "stopping");
+    host.confirm = true;
+    eq(next.tick({ quotaAvailable: false }), "stopped");
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.reason, "workspace owner lost");
+    eq(q.get(1)?.checkpoint, "saved");
+    eq(q.get(1)?.failures, 0);
+    eq(q.get(2)?.attempt, 0);
+    q.setMode("running");
+    eq(
+      next.tick({
+        ...ready,
+        restored: {
+          issue: 1,
+          attempt: 2,
+          changeId: "window",
+        },
+      }),
+      "ignored",
+    );
+    eq(next.tick(ready), "started");
+    eq(next.worker.reconcileOrphan("1/2"), false);
+    eq(host.active?.id, "2/1");
+  },
+);
+
+disk(
+  "確保直後の停止で空の一覧を未作成の証明に使わず、遅延起動も禁止",
+  (q, restart) => {
+    const job = q.claim()!;
+    const host = new MockGVisor();
+    q = restart();
+    const w = new Worker(q, host);
+    host.loseOwner(key(job));
+    eq(w.reconcileOrphan(key(job)), false);
+    eq(w.recover(), false);
+    eq(q.claim(), null);
+    eq(q.get(1)?.stage, "working");
+    host.confirmNeverStarted(key(job));
+    q = restart();
+    eq(new Worker(q, host).recover(), true);
+    eq(q.get(1)?.stage, "blocked");
+    eq(q.get(1)?.checkpoint, "1/1");
+    eq(q.get(2)?.attempt, 0);
+    rejects(() => host.start("1/1", defaults), "Workspace unavailable");
+  },
+);
+
+for (const mode of ["before", "after", "mismatch", "unknown"]) {
+  disk(
+    "作成結果が不明なら新規着手とセッション開始を止めて再起動後も照合 " + mode,
+    (q, restart) => {
+      const host = new MockGVisor(), s = new Supervisor(q, host);
+      const start = host.start.bind(host);
+      host.start = (id, limits) => {
+        if (mode !== "before") start(id, limits);
+        if (mode === "mismatch") return { state: "started", generation: "1/9" };
+        if (mode === "unknown") return { state: "unknown" };
+        throw Error("synthetic manager failure");
+      };
+      eq(s.tick(ready), "stopping");
+      const job = q.get(1)!;
+      eq(q.stopPlan(job)?.next.stage, "blocked");
+      rejects(() =>
+        s.worker.runSession(
+          job,
+          "triage",
+          {
+            resume: () => false,
+            create: () => "unexpected",
+          },
+          { report: "", criteria: "", diff: "", evidence: "" },
+          true,
+        ), "Inactive claim");
+      eq(q.sessions().length, 0);
+      eq(q.claim(), null);
+      q = restart();
+      const next = new Supervisor(q, host);
+      host.confirm = false;
+      eq(next.tick(ready), "stopping");
+      host.confirm = true;
+      if (mode === "before") {
+        eq(next.tick(ready), "stopping");
+        // A delayed create may still arrive until the manager has fenced it.
+        start(key(job), defaults);
+      }
+      eq(next.tick(ready), "stopped");
+      eq(q.get(1)?.reason, "workspace start unconfirmed");
+      eq(q.get(1)?.stage, "blocked");
+      eq(q.get(2)?.attempt, 0);
+      eq(host.active, undefined);
+      rejects(() => start(key(job), defaults), "Workspace unavailable");
+    },
+  );
+}
+
+disk("管理側の障害と別世代の稼働中は停止対象を変更しない", (q) => {
+  const host = new MockGVisor(), s = new Supervisor(q, host);
+  const inventory = host.inventory.bind(host);
+  host.inventory = () => {
+    throw Error("inventory offline");
+  };
+  eq(s.tick(ready), "unconfirmed");
+  eq(s.worker.start(), null);
+  eq(q.get(1)?.attempt, 0);
+  host.inventory = inventory;
+  const job = q.claim()!;
+  host.start("2/3", defaults);
+  let calls = 0;
+  host.fenceOrphan = host.retire = () => {
+    calls++;
+    return { state: "unknown" };
+  };
+  eq(s.worker.reconcileOrphan(key(job)), false);
+  eq(q.stopPlan(job), null);
+  q.setMode("emergency");
+  eq(s.tick(ready), "stopping");
+  eq(calls, 0);
+  eq(q.get(1)?.stage, "working");
+  eq(host.active?.id, "2/3");
+});
+
+disk(
+  "不完全な終了証明を拒否し、削除直後の応答喪失は同一世代で再照合",
+  (q, restart) => {
+    const host = new MockGVisor(), w = new Worker(q, host);
+    const job = w.start()!;
+    q.prepareStop(job, "checkpoint", { stage: "reporter", reason: "version" });
+    const retire = host.retire.bind(host);
+    const proof = {
+      state: "retired",
+      generation: key(job),
+      outcome: "exited",
+      resourcesDeleted: true,
+      startFenced: true,
+    };
+    for (
+      const invalid of [
+        { generation: "2/1" },
+        { outcome: "unknown" },
+        { resourcesDeleted: false },
+        { startFenced: undefined },
+        { state: "pending" },
+      ]
+    ) {
+      host.retire = () => ({ ...proof, ...invalid } as Retirement);
+      eq(w.recover(), false);
+      eq(q.get(1)?.stage, "working");
+      eq(q.claim(), null);
+    }
+    host.retire = (id) => {
+      retire(id);
+      throw Error("reply lost");
+    };
+    eq(w.recover(), false);
+    eq(host.active, undefined);
+    eq(q.claim(), null);
+    q = restart();
+    host.retire = retire;
+    const s = new Supervisor(q, host);
+    eq(s.tick(ready), "stopped");
+    eq(q.get(1)?.stage, "reporter");
+    eq(q.get(1)?.checkpoint, "checkpoint");
+    eq(q.get(2)?.attempt, 0);
+  },
+);
+
+disk(
+  "削除確認中に緊急停止が入った場合は古い終了予定を実行しない",
+  (q, restart) => {
+    const host = new MockGVisor(), w = new Worker(q, host);
+    const job = w.start()!;
+    const retire = host.retire.bind(host);
+    host.retire = (id) => {
+      const result = retire(id);
+      q.setMode("emergency");
+      return result;
+    };
+    eq(w.stop(job, "ref", { stage: "reporter", reason: "version" }), false);
+    eq(q.get(1)?.stage, "working");
+    q = restart();
+    host.retire = retire;
+    eq(new Worker(q, host).recover(), true);
+    eq(q.get(1)?.hold, "interrupted");
+    eq(q.get(1)?.checkpoint, "ref");
+    eq(q.get(2)?.attempt, 0);
+  },
+);
+
+disk(
+  "仕様矛盾の削除確認待ちで緊急停止しても再起動後に元の判断を要求",
+  (q, restart) => {
+    const host = new MockGVisor(), w = new Worker(q, host);
+    q.note(1, "tabs", "approved", "page/approved", "editor", "approved");
+    q.note(1, "tabs", "conflict", "page/conflict", "reviewer", "conflict");
+    const records = knowledgeFor(q, "tabs");
+    const pair = {
+      feature: "tabs",
+      approved: records.approved[0].id,
+      conflict: records.conflict[0].id,
+    };
+    const job = w.start()!;
+    host.confirm = false;
+    eq(holdForConflict(q, w, job, pair, "saved"), "stopping");
+    const saved = q.stopPlan(job);
+    q.setMode("emergency");
+    eq(w.interrupt(), false);
+    eq(JSON.stringify(q.stopPlan(job)), JSON.stringify(saved));
+    q = restart();
+    const s = new Supervisor(q, host);
+    host.confirm = true;
+    eq(s.tick(ready), "stopped");
+    eq(s.tick(ready), "emergency");
+    eq(q.get(1)?.checkpoint, "saved");
+    eq(q.get(1)?.hold, "spec");
+    const principal = { id: "staff", grants: ["decision"] as const };
+    eq(decideConflict(q, s.worker, principal, job, pair, 1), false);
+    q.setMode("running");
+    eq(q.resume(1, "generic", "manual"), false);
+    eq(decideConflict(q, s.worker, principal, job, pair, 1), true);
+    eq(q.get(1)?.stage, "queued");
+  },
+);

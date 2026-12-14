@@ -14,21 +14,68 @@ export const defaults: Limits = {
   seconds: 1800,
 };
 export const key = (j: Job) => j.issue + "/" + j.attempt;
+type Unknown = { state: "unknown" };
+export type Inventory =
+  | { state: "idle" }
+  | { state: "active"; generation: string }
+  | Unknown;
+export type StartReceipt = { state: "started"; generation: string } | Unknown;
+export type OwnerFence = { state: "fenced"; generation: string } | Unknown;
+export type Retirement =
+  | {
+    state: "retired";
+    generation: string;
+    outcome: "exited" | "never-started";
+    resourcesDeleted: true;
+    startFenced: true;
+  }
+  | Unknown;
+
+// A trusted manager binds all actions to an immutable generation. Its fences
+// and retirement receipts must survive restarts. An empty inventory by itself
+// proves neither deletion nor the absence of an outstanding create request.
 export interface Sandbox {
-  start(id: string, limits: Limits): void;
-  // Must confirm both exit and deletion for this generation, even after a restart.
-  destroy(id: string): boolean;
+  inventory(): Inventory;
+  // Atomically reject overlapping or already fenced generations.
+  start(id: string, limits: Limits): StartReceipt;
+  // Only fence a confirmed lost owner, never a healthy or unknown one.
+  fenceOrphan(id: string): OwnerFence;
+  // Idempotently retire only this generation, including pending starts.
+  retire(id: string): Retirement;
+  permits(usage: Limits, network?: boolean): boolean;
 }
 export class MockGVisor implements Sandbox {
   active?: { id: string; limits: Limits; files: Map<string, string> };
   confirm = true;
   private destroyed = new Set<string>();
-  start(id: string, limits: Limits) {
+  private absent = new Set<string>();
+  private lost = new Set<string>();
+  inventory(): Inventory {
+    return this.active
+      ? { state: "active", generation: this.active.id }
+      : { state: "idle" };
+  }
+  start(id: string, limits: Limits): StartReceipt {
     if (
-      this.active || this.destroyed.has(id) ||
+      this.active || this.destroyed.has(id) || this.absent.has(id) ||
+      this.lost.has(id) ||
       Object.values(limits).some((n) => !Number.isFinite(n) || n <= 0)
     ) throw Error("Workspace unavailable");
     this.active = { id, limits: { ...limits }, files: new Map() };
+    return { state: "started", generation: id };
+  }
+  // Synthetic manager evidence, independent of the worker's view of SQLite.
+  loseOwner(id: string) {
+    this.lost.add(id);
+  }
+  confirmNeverStarted(id: string) {
+    if (this.active || this.destroyed.has(id)) throw Error("Conflicting start");
+    this.absent.add(id);
+  }
+  fenceOrphan(id: string): OwnerFence {
+    return this.lost.has(id)
+      ? { state: "fenced", generation: id }
+      : { state: "unknown" };
   }
   permits(usage: Limits, network = false) {
     const a = this.active;
@@ -44,9 +91,31 @@ export class MockGVisor implements Sandbox {
     this.active = undefined;
     return true;
   }
+  retire(id: string): Retirement {
+    const absent = this.absent.has(id);
+    if (absent ? !this.confirm : !this.destroy(id)) return { state: "unknown" };
+    return {
+      state: "retired",
+      generation: id,
+      outcome: absent ? "never-started" : "exited",
+      resourcesDeleted: true,
+      startFenced: true,
+    };
+  }
 }
 
 type Next = Parameters<Queue["release"]>[2];
+// A timeout or a broken manager connection carries no success evidence.
+function observe<T>(read: () => T): T | Unknown {
+  try {
+    return read() ?? { state: "unknown" };
+  } catch {
+    return { state: "unknown" };
+  }
+}
+
+export class StartUnconfirmed extends Error {}
+
 function requireActive(q: Queue, job: Job) {
   const j = q.get(job.issue);
   if (
@@ -57,16 +126,44 @@ function requireActive(q: Queue, job: Job) {
 
 export class Worker {
   private connections = new Map<AbortController, string>();
+  private owner?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  inventory() {
+    return observe(() => this.host.inventory());
+  }
+  owns(generation: string) {
+    const inventory = this.inventory();
+    return this.owner === generation && inventory.state === "active" &&
+      inventory.generation === generation;
+  }
   start() {
+    if (this.inventory().state !== "idle") return null;
     const j = this.q.claim();
     if (!j) return null;
-    // On an ambiguous start failure retain the slot for reconciliation.
-    this.host.start(key(j), defaults);
-    return j;
+    const id = key(j);
+    const receipt = observe(() => this.host.start(id, { ...defaults }));
+    const current = this.q.get(j.issue);
+    if (
+      current?.stage === "working" && current.attempt === j.attempt &&
+      !this.q.stopPlan(j)
+    ) {
+      if (this.q.mode() === "emergency") this.prepareInterrupt(j);
+      else if (receipt.state === "started" && receipt.generation === id) {
+        this.owner = id;
+        return j;
+      } else {
+        // Do not open ACP or try another generation on a lost start reply.
+        this.q.prepareStop(j, j.checkpoint ?? id, {
+          stage: "blocked",
+          reason: "workspace start unconfirmed",
+        });
+      }
+    }
+    throw new StartUnconfirmed("Workspace start unconfirmed");
   }
   private checkQuota(job: Job, available: boolean) {
     requireActive(this.q, job);
+    if (!this.owns(key(job))) throw Error("Unconfirmed workspace owner");
     if (available) return true;
     this.stop(job, job.checkpoint ?? key(job), {
       stage: "blocked",
@@ -112,16 +209,47 @@ export class Worker {
   }
   stop(j: Job, ref: string, next: Next) {
     this.q.prepareStop(j, ref, next);
-    return this.recover();
+    return this.recover(key(j));
   }
-  recover() {
+  // Explicit recovery after a crash before prepareStop. Restarting the
+  // supervisor alone does not transfer ownership or authorize termination.
+  reconcileOrphan(generation: string) {
     const j = this.q.list().find((j) => j.stage === "working");
-    if (!j) return false;
+    if (!j || key(j) !== generation) return false;
+    if (this.q.stopPlan(j) || this.q.mode() === "emergency") {
+      return this.recover(generation);
+    }
+    if (!this.matchesInventory(generation)) return false;
+    const fence = observe(() => this.host.fenceOrphan(generation));
+    if (fence.state !== "fenced" || fence.generation !== generation) {
+      return false;
+    }
+    const current = this.q.get(j.issue);
+    if (current?.stage !== "working" || key(current) !== generation) {
+      return false;
+    }
+    if (!this.q.stopPlan(j) && this.q.mode() !== "emergency") {
+      this.q.prepareStop(j, current.checkpoint ?? generation, {
+        stage: "blocked",
+        reason: "workspace owner lost",
+      });
+    }
+    return this.recover(generation);
+  }
+  private matchesInventory(generation: string) {
+    const inventory = this.inventory();
+    return inventory.state === "idle" ||
+      (inventory.state === "active" && inventory.generation === generation);
+  }
+  recover(expected?: string) {
+    const j = this.q.list().find((j) => j.stage === "working");
+    if (!j || (expected !== undefined && key(j) !== expected)) return false;
+    const generation = key(j);
     let plan = this.q.stopPlan(j);
     // A restart can separate the durable emergency flag from the stop request.
     if (
       this.q.mode() === "emergency" &&
-      !(plan?.next.stage === "blocked" && plan.next.hold === "interrupted")
+      !preserveHold(plan?.next)
     ) {
       this.prepareInterrupt(j);
       plan = this.q.stopPlan(j);
@@ -129,25 +257,43 @@ export class Worker {
     if (!plan) return false;
     // Ask all local transports for this generation to stop without awaiting ACP.
     for (const [cancel, id] of this.connections) {
-      if (id === key(j)) cancel.abort();
+      if (id === generation) cancel.abort();
     }
-    if (!this.host.destroy(key(j))) return false;
+    if (!this.matchesInventory(generation)) return false;
+    const proof = observe(() => this.host.retire(generation));
+    if (
+      proof.state !== "retired" || proof.generation !== generation ||
+      (proof.outcome !== "exited" && proof.outcome !== "never-started") ||
+      proof.startFenced !== true || proof.resourcesDeleted !== true
+    ) return false;
+    if (
+      JSON.stringify(this.q.stopPlan(j)) !== JSON.stringify(plan) ||
+      (this.q.mode() === "emergency" && !preserveHold(plan.next))
+    ) return false;
     this.q.release(j, plan.ref, plan.next);
+    if (this.owner === generation) this.owner = undefined;
     return true;
   }
   interrupt() {
     const j = this.q.list().find((j) => j.stage === "working");
     if (!j) return true;
     this.prepareInterrupt(j);
-    return this.recover();
+    return this.recover(key(j));
   }
   private prepareInterrupt(j: Job) {
-    this.q.prepareStop(j, this.q.stopPlan(j)?.ref ?? j.checkpoint ?? key(j), {
+    const plan = this.q.stopPlan(j);
+    if (preserveHold(plan?.next)) return;
+    this.q.prepareStop(j, plan?.ref ?? j.checkpoint ?? key(j), {
       stage: "blocked",
       hold: "interrupted",
       reason: "emergency",
     });
   }
+}
+
+function preserveHold(next?: Next) {
+  return next?.stage === "blocked" &&
+    (next.hold === "spec" || next.hold === "interrupted");
 }
 
 type Role = Parameters<Queue["saveSession"]>[1];

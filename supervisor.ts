@@ -1,5 +1,11 @@
 import type { Queue } from "./queue.ts";
-import { key, type Limits, type MockGVisor, Worker } from "./worker.ts";
+import {
+  key,
+  type Limits,
+  type Sandbox,
+  StartUnconfirmed,
+  Worker,
+} from "./worker.ts";
 
 export type Tick = {
   quotaAvailable: boolean;
@@ -15,7 +21,7 @@ const quotaHold = {
 // A single local observation. Reuse this worker for ACP and control commands.
 export class Supervisor {
   readonly worker: Worker;
-  constructor(private q: Queue, private host: MockGVisor) {
+  constructor(private q: Queue, private host: Sandbox) {
     this.worker = new Worker(q, host);
   }
 
@@ -25,10 +31,10 @@ export class Supervisor {
     if (current) {
       // Recovery has priority even when paused, out of quota or missing metrics.
       if (mode === "emergency" || this.q.stopPlan(current)) {
-        return this.worker.recover() ? "stopped" : "stopping";
+        return this.worker.recover(key(current)) ? "stopped" : "stopping";
       }
       const generation = key(current);
-      if (this.host.active?.id !== generation) return "unconfirmed";
+      if (!this.worker.owns(generation)) return "unconfirmed";
       if (
         sample?.generation === generation &&
         !this.host.permits(sample.usage, sample.network)
@@ -57,7 +63,7 @@ export class Supervisor {
         return stopped ? "stopped" : "stopping";
       }
       if (!restored) return "working";
-    } else if (this.host.active) return "unconfirmed";
+    } else if (this.worker.inventory().state !== "idle") return "unconfirmed";
     if (mode !== "running") {
       return mode === "emergency" ? "emergency" : "paused";
     }
@@ -75,6 +81,11 @@ export class Supervisor {
       );
       return resumed ? "resumed" : "ignored";
     }
-    return this.worker.start() ? "started" : "idle";
+    try {
+      return this.worker.start() ? "started" : "idle";
+    } catch (error) {
+      if (error instanceof StartUnconfirmed) return "stopping";
+      throw error;
+    }
   }
 }
