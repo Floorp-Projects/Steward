@@ -402,6 +402,164 @@ async function once(q: Queue, schedule: Parameters<typeof monitorServices>[1]) {
     clearTimeout(timer);
   }
 }
+Deno.test("増え続ける外部一覧で前ページへ移動した案件を再起動後に拾い、後半も取り込む", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const pages: number[] = [];
+  const schedule: Parameters<typeof monitorServices>[1] = {
+    backlog: {
+      intervalMs: 300,
+      config: {
+        request: (input) => {
+          const page = Number(new URL(String(input)).searchParams.get("page"));
+          pages.push(page);
+          // After page 1 was read, the oldest issue closes. #21 moves to page 1.
+          const start = (page - 1) * 20 + (pages.length === 1 ? 1 : 2);
+          return Promise.resolve(
+            Response.json(
+              Array.from({ length: 20 }, (_, i) => item(start + i)),
+            ),
+          );
+        },
+      },
+    },
+  };
+  try {
+    for (let step = 0; step < 11; step++) {
+      const q = new Queue(path);
+      try {
+        await once(q, schedule);
+        if (step === 1) eq(q.github.get(21), undefined);
+        if (step === 10) {
+          eq(q.github.get(21)?.revision, 1);
+          eq(q.github.get(181)?.revision, 1);
+          eq(q.github.get(2)?.revision, 1);
+          eq(q.outbox.pending().length, 0);
+        }
+      } finally {
+        q.close();
+      }
+    }
+    eq(pages.join(), "1,2,3,4,1,5,6,7,8,2,9");
+  } finally {
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("外部審査台帳の再確認と通常取得は片方の失敗で互いの位置を失わない", async () => {
+  const q = new Queue(), positions: number[] = [];
+  const schedule: Parameters<typeof monitorServices>[1] = {
+    reassessments: {
+      intervalMs: 300,
+      config: {
+        botId: 3,
+        reviewed: () => null,
+        request: () => Promise.reject(Error("unexpected")),
+        latest: () => Promise.resolve(null),
+        next: (after) => {
+          positions.push(after);
+          if (positions.length === 5 || positions.length === 7) {
+            return Promise.reject(Error("offline"));
+          }
+          return Promise.resolve({ issue: 100, record: after + 17 });
+        },
+      },
+    },
+  };
+  try {
+    for (let i = 1; i <= 15; i++) {
+      eq(
+        await once(q, schedule),
+        i === 5 || i === 7 ? "unavailable" : "waiting",
+      );
+    }
+    eq(positions.join(), "0,17,34,51,0,68,85,85,102,0,119,136,153,170,17");
+    eq(q.progress.read("reassessments")?.position, 187);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("再確認中に過去の審査記録がなくなっても範囲外の案件は通常取得に残す", async () => {
+  const q = new Queue();
+  let reads = 0;
+  const schedule: Parameters<typeof monitorServices>[1] = {
+    reassessments: {
+      intervalMs: 300,
+      config: {
+        botId: 3,
+        reviewed: () => null,
+        request: () => Promise.reject(Error("unexpected")),
+        latest: () => Promise.resolve(null),
+        next: (after) => {
+          reads++;
+          if (reads === 5) eq(after, 0);
+          if (reads === 6) eq(after, 40);
+          return Promise.resolve({
+            issue: 100,
+            record: reads >= 5 ? 90 : after + 10,
+          });
+        },
+      },
+    },
+  };
+  try {
+    for (let i = 0; i < 4; i++) eq(await once(q, schedule), "waiting");
+    eq(await once(q, schedule), "idle");
+    eq(q.progress.read("reassessments")?.position, 40);
+    eq(await once(q, schedule), "waiting");
+    eq(q.progress.read("reassessments")?.position, 90);
+    eq(reads, 6);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("外部一覧の再確認は終点を延長せず、停止後の失敗と旧接続の成功は位置に反映しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new Queue(path);
+  try {
+    const page = () => q.progress.page("backlog")!;
+    const forward = () => {
+      for (let i = 0; i < 4; i++) {
+        const current = page();
+        eq(current.visit, current.position);
+        eq(q.progress.advance(current, current.visit + 1), true);
+      }
+    };
+    forward();
+    const stale = page();
+    eq(stale.visit, 1);
+    peer.requestMode("emergency");
+    peer.requestMode("running");
+    q.progress.failed(stale);
+    eq(page().visit, 1);
+    eq(peer.progress.advance(peer.progress.page("backlog")!, 2), true);
+    eq(q.progress.advance(stale, 2), false);
+    for (const n of [2, 3, 4]) {
+      forward();
+      const recheck = page();
+      eq(recheck.visit, n);
+      eq(recheck.revisit?.until, 5);
+      eq(q.progress.advance(recheck, n + 1), true);
+    }
+    eq(page().position, 17);
+    forward();
+    eq(page().visit, 1);
+    eq(page().revisit?.until, 21);
+    eq(q.progress.advance(page(), null), true);
+    eq(page().visit, 21);
+    eq(q.progress.advance(page(), null), true);
+    eq(page().visit, 1);
+    eq(page().revisit, null);
+  } finally {
+    q.close();
+    peer.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("毎回再起動しても一覧は失敗したページから再試行し滞留の後半まで走査する", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });

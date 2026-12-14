@@ -348,6 +348,22 @@ Deno.test("隔離コピーの巡回位置は件数だけを返し、未導入と
     check(inspect() === null);
     change("ALTER TABLE service_progress DROP COLUMN through");
     check(inspect()?.partialSweeps === 2);
+    for (
+      const bad of [
+        '{"turns":4,"after":1,"until":3}',
+        '{"turns":1,"after":0,"until":null}',
+        '{"turns":4,"after":1,"until":null}',
+        '{"turns":4,"after":2,"until":2}',
+        '{"turns":5,"after":1,"until":2}',
+      ]
+    ) {
+      change(
+        `UPDATE service_progress SET revisit='${bad}' WHERE service='backlog'`,
+      );
+      check(inspect() === null);
+    }
+    change("ALTER TABLE service_progress DROP COLUMN revisit");
+    check(inspect()?.partialSweeps === 2);
     change(
       "DELETE FROM service_progress WHERE service IN ('transitions','reassessments')",
     );
@@ -355,6 +371,7 @@ Deno.test("隔離コピーの巡回位置は件数だけを返し、未導入と
     const upgraded = new Queue(path);
     try {
       check(upgraded.progress.read("answers")?.position === 871234);
+      check(upgraded.progress.page("backlog")?.visit === 2);
       const older = upgraded.progress.page("answers")!;
       check(older.through === null && older.position === 871234);
       check(upgraded.progress.advance(older, 871235));

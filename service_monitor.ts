@@ -76,6 +76,7 @@ export async function monitorServices(
     ms: number,
     visit: (
       position: number,
+      until: number | null,
     ) => Promise<
       { next: number | null; state: Status["state"]; stopped?: boolean }
     >,
@@ -84,7 +85,16 @@ export async function monitorServices(
       if (signal.aborted) return "waiting";
       const from = q.progress.page(service);
       if (!from || signal.aborted) return "waiting";
-      const result = await visit(from.position);
+      let result;
+      try {
+        result = await visit(
+          from.visit,
+          from.visit === from.position ? null : from.revisit?.until ?? null,
+        );
+      } catch (error) {
+        if (!signal.aborted) q.progress.failed(from);
+        throw error;
+      }
       if (
         signal.aborted || result.stopped ||
         !q.progress.advance(from, result.next)
@@ -181,7 +191,7 @@ export async function monitorServices(
   }
   if (reassessments) {
     const source = reassessments.config;
-    sweep("reassessments", reassessments.intervalMs, async (after) => {
+    sweep("reassessments", reassessments.intervalMs, async (after, until) => {
       const mode = q.modeRevision();
       const entry = await bounded((stop) => source.next(after, stop), signal);
       if (entry === null) {
@@ -197,6 +207,11 @@ export async function monitorServices(
       ) throw Error("Invalid review position");
       if (signal.aborted || mode !== q.modeRevision()) {
         return { next: null, state: "waiting", stopped: true };
+      }
+      // Earlier active records may have disappeared. Leave a replacement
+      // beyond the captured range to the uninterrupted forward pass.
+      if (until !== null && record > until) {
+        return { next: null, state: "idle" };
       }
       const result = await reassessClosed(q, issue, record, source, signal);
       return {
