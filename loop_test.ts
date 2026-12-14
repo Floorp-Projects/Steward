@@ -351,3 +351,58 @@ Deno.test("監視の次周期より前でも期限後の担当権限を認めず
     q.close();
   }
 });
+for (const phase of ["queued", "working", "restore"]) {
+  Deno.test(
+    "同期の監視元が期限後に返した利用許可で着手・継続・保留解除しない " + phase,
+    async () => {
+      const q = new Queue(),
+        host = new MockGVisor(),
+        s = new Supervisor(q, host);
+      const stop = new AbortController(), reports: string[] = [];
+      try {
+        q.receive(opened(1));
+        if (phase !== "queued") eq(s.worker.start()?.issue, 1);
+        if (phase === "restore") {
+          eq(s.tick({ quotaAvailable: false }), "stopped");
+        }
+        let reads = 0;
+        await monitorVerified(s, {
+          signal: stop.signal,
+          intervalMs: 5,
+          observationMs: 30,
+          quotaAvailable: () => true,
+          observe: () => {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+            return Promise.resolve({
+              quotaAvailable: true,
+              restored: phase === "restore"
+                ? { issue: 1, attempt: 1, changeId: "stale-quota" }
+                : undefined,
+            });
+          },
+          request: () => {
+            reads++;
+            return Promise.reject(Error("unexpected"));
+          },
+          record: (state) => {
+            reports.push(state);
+          },
+        }, async () => {
+          stop.abort();
+          await Promise.resolve();
+        });
+        eq(reads, 0);
+        eq(q.get(1)?.stage, phase === "queued" ? "queued" : "blocked");
+        if (phase !== "queued") eq(q.get(1)?.hold, "quota");
+        eq(host.active, undefined);
+        eq(
+          reports.join(),
+          "observation-unavailable," +
+            (phase === "working" ? "stopped" : "quota"),
+        );
+      } finally {
+        q.close();
+      }
+    },
+  );
+}

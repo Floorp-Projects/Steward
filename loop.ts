@@ -1,3 +1,4 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import type { Supervisor, Tick } from "./supervisor.ts";
 
 function delay(ms: number, signal: AbortSignal) {
@@ -101,12 +102,7 @@ export async function monitorVerified(
     const cancel = new AbortController();
     inFlight = cancel;
     const pass = AbortSignal.any([signal, cancel.signal]);
-    const deadline = new AbortController();
-    const combined = AbortSignal.any([pass, deadline.signal]);
-    const timeout = setTimeout(() => deadline.abort(), observationMs);
-    const stopped = Promise.withResolvers<never>();
-    const abort = () => stopped.reject(Error("Observation ended"));
-    combined.addEventListener("abort", abort, { once: true });
+    const expires = performance.now() + observationMs;
     try {
       const recovery = supervisor.recoverPending();
       if (recovery) {
@@ -117,14 +113,13 @@ export async function monitorVerified(
       let observation: Tick;
       let unavailable = false;
       try {
-        observation = await Promise.race([stopped.promise, observe(combined)]);
+        observation = await beforeDeadline(expires, observe, pass);
       } catch {
         if (pass.aborted) return;
         unavailable = true;
         observation = { quotaAvailable: false };
       }
       if (pass.aborted) return;
-      clearTimeout(timeout);
       const state = await supervisor.tickVerified(observation, {
         context,
         readOpening: options.readOpening,
@@ -138,8 +133,6 @@ export async function monitorVerified(
     } catch {
       if (!signal.aborted) report("supervision-failed");
     } finally {
-      clearTimeout(timeout);
-      combined.removeEventListener("abort", abort);
       if (inFlight === cancel) inFlight = undefined;
       cancel.abort();
     }
