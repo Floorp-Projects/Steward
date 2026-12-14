@@ -1,0 +1,76 @@
+import { IssueReadError, readIssue, readOpenIssues } from "./github_reader.ts";
+import type { Queue } from "./queue.ts";
+import { StartUnconfirmed, type Worker } from "./worker.ts";
+
+type Input = { request: typeof fetch; signal: AbortSignal };
+
+function quotaReady(available: () => boolean) {
+  try {
+    return available() === true;
+  } catch {
+    return false;
+  }
+}
+
+// One bounded page per call. Retry the same page on failure, then supply
+// nextPage until null. A subsequent sweep starts again at page one.
+export async function importBacklogPage(
+  q: Queue,
+  page: number,
+  { signal, request }: Input,
+) {
+  const { items, nextPage } = await readOpenIssues(page, signal, request);
+  if (signal.aborted) throw new IssueReadError("aborted");
+  const added = q.github.stageBacklog(items);
+  return { added, nextPage };
+}
+
+// Use the supervisor's worker. No SQLite transaction spans the GET. A failed
+// lookup leaves the same candidate available for a later verified attempt.
+export async function startVerified(
+  q: Queue,
+  worker: Worker,
+  { signal, request, quotaAvailable }: Input & {
+    quotaAvailable: () => boolean;
+  },
+) {
+  if (signal.aborted) return { state: "aborted" } as const;
+  if (!quotaReady(quotaAvailable)) return { state: "quota" } as const;
+  if (typeof request !== "function") return { state: "unconfirmed" } as const;
+  const candidate = q.claimCandidate();
+  if (!candidate) return { state: "idle" } as const;
+  if (worker.inventory().state !== "idle") {
+    return { state: "unconfirmed" } as const;
+  }
+  try {
+    const current = await readIssue(candidate.issue, signal, request);
+    if (signal.aborted) return { state: "aborted" } as const;
+    if (candidate.updatedAt && current.updatedAt < candidate.updatedAt) {
+      return { state: "stale" } as const;
+    }
+    if (
+      current.assigned || current.state !== "open" ||
+      current.updatedAt !== candidate.updatedAt
+    ) {
+      // Older imports with no verified baseline must be reviewed once.
+      return q.deferClaim(candidate, current)
+        ? { state: "held" } as const
+        : { state: "stale" } as const;
+    }
+    if (!quotaReady(quotaAvailable)) return { state: "quota" } as const;
+    if (signal.aborted) return { state: "aborted" } as const;
+    const job = worker.start(candidate);
+    return job
+      ? { state: "started", job } as const
+      : { state: "stale" } as const;
+  } catch (error) {
+    if (error instanceof StartUnconfirmed) {
+      return { state: "stopping" } as const;
+    }
+    if (error instanceof IssueReadError) {
+      if (error.code === "aborted") return { state: "aborted" } as const;
+      return { state: "unconfirmed", code: error.code } as const;
+    }
+    throw error;
+  }
+}

@@ -1,0 +1,365 @@
+import { opened } from "./demo.ts";
+import { IssueReadError, readPublicGitHub } from "./github_reader.ts";
+import { importBacklogPage, startVerified } from "./github_scheduling.ts";
+import { Queue, REPO } from "./queue.ts";
+import { reviewIntake } from "./review_intake.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+}
+
+const root = "https://api.github.com/repos/" + REPO;
+const signal = new AbortController().signal;
+const now = "2026-12-10T08:00:00Z";
+const later = "2026-12-10T08:01:00Z";
+const earlier = "2026-12-10T07:59:00Z";
+const quotaAvailable = () => true;
+function item(number: number) {
+  return {
+    number,
+    repository_url: root,
+    state: "open",
+    assignee: null,
+    assignees: [],
+    updated_at: now,
+    user: { type: "User" },
+    body: "discard-this-fixture",
+  };
+}
+function reply(data: unknown): typeof fetch {
+  return () => Promise.resolve(Response.json(data));
+}
+function enqueue(q: Queue, issue: number) {
+  const state = {
+    issue,
+    assigned: false,
+    state: "open",
+    updatedAt: now,
+    author: "User",
+  } as const;
+  eq(
+    q.github.observe({
+      ...state,
+      action: "opened",
+      delivery: "opened-" + issue,
+    }),
+    true,
+  );
+  eq(q.github.confirm(issue, 1, "normal", state), "queued");
+}
+
+Deno.test("公開 GET は指定リポジトリと正の番号に限定し、PR 読取も同じ制限を使う", async () => {
+  let calls = 0;
+  const request: typeof fetch = (url, init) => {
+    calls++;
+    eq(url, root + "/pulls/7");
+    eq(init?.credentials, "omit");
+    eq(init?.redirect, "error");
+    eq(init?.method, "GET");
+    return Promise.resolve(Response.json(7));
+  };
+  for (
+    const path of [
+      "pulls/-1",
+      "pulls/1.2",
+      "issues/0",
+      "pulls/9007199254740992",
+    ] as const
+  ) {
+    const error = await readPublicGitHub(path, signal, request).catch((e) => e);
+    eq(error instanceof IssueReadError && error.code, "invalid_issue");
+  }
+  eq(await readPublicGitHub("pulls/7", signal, request), 7);
+  eq(calls, 1);
+});
+
+Deno.test("未解決の全ページで PR・既知案件を除外し、再起動後の重複受信でも分類待ちを維持", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    enqueue(q, 40);
+    q.receive(opened(41), false, undefined, "security");
+    const before = q.outbox.pending().length;
+    const pending = {
+      issue: 3,
+      updatedAt: later,
+      state: "open",
+      assigned: true,
+      action: "assigned",
+      delivery: "early",
+    } as const;
+    eq(q.github.observe(pending), true);
+    const first = [
+      item(1),
+      item(1),
+      { ...item(2), assignees: [{ id: 4 }] },
+      item(3),
+      item(40),
+      item(41),
+      { ...item(42), state: "closed" },
+      ...Array.from(
+        { length: 13 },
+        (_, i) => ({ ...item(i + 10), pull_request: {} }),
+      ),
+    ];
+    const request: typeof fetch = (url, init) => {
+      eq(init?.method, "GET");
+      eq(init?.credentials, "omit");
+      eq(init?.redirect, "error");
+      eq(
+        url,
+        root +
+          "/issues?state=open&sort=created&direction=asc&per_page=20&page=1",
+      );
+      return Promise.resolve(
+        Response.json(first, { headers: { Link: "ignored" } }),
+      );
+    };
+    const page = await importBacklogPage(q, 1, { signal, request });
+    eq(page.added, 3);
+    eq(page.nextPage, 2);
+    eq(q.github.get(3)?.updatedAt, later);
+    eq(q.github.get(3)?.action, "assigned");
+    eq(q.get(1), undefined);
+    eq(q.get(41)?.hold, "security");
+    eq(q.outbox.pending().length, before);
+    q.close();
+    q = new Queue(path);
+    eq((await importBacklogPage(q, 1, { signal, request })).added, 0);
+    const last = await importBacklogPage(q, 2, {
+      signal,
+      request: (url) => {
+        eq(String(url).endsWith("&page=2"), true);
+        return Promise.resolve(Response.json([item(1), item(4)]));
+      },
+    });
+    eq(last.added, 1);
+    eq(last.nextPage, null);
+    eq(q.github.get(1)?.revision, 1);
+    eq(q.github.get(1)?.action, "backlog");
+    eq(q.awaitingClassification().length, 4);
+    eq(q.classify(1, "normal"), false);
+    const list = await reviewIntake(q, ["list"], request);
+    eq(list.ok && "pending" in list && list.pending?.length, 4);
+    eq(JSON.stringify(list).includes("discard-this-fixture"), false);
+    eq(q.outbox.pending().length, before);
+    const inspect = await reviewIntake(q, ["inspect", "1"], reply(item(1)));
+    if (!inspect.ok || !("ref" in inspect)) throw Error("Expected inspection");
+    eq(
+      (await reviewIntake(q, ["accept", inspect.ref], reply(item(1)))).ok,
+      true,
+    );
+    eq(q.get(1)?.backlog, 1);
+    eq(q.claimCandidate()?.issue, 40);
+    const count = q.outbox.pending().length;
+    eq((await importBacklogPage(q, 1, { signal, request })).added, 0);
+    eq(q.outbox.pending().length, count);
+    eq(JSON.stringify(q.history()).includes("discard-this-fixture"), false);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("一覧の異常・中止・件数超過・対象外はページの一部も登録しない", async () => {
+  const q = new Queue();
+  try {
+    const stopped = new AbortController();
+    stopped.abort();
+    for (
+      const options of [
+        {
+          signal,
+          request: reply([item(1), {
+            ...item(2),
+            repository_url: root + "-other",
+          }]),
+        },
+        {
+          signal,
+          request: reply([item(1), { ...item(2), updated_at: "bad" }]),
+        },
+        { signal, request: reply(Array(21).fill(item(1))) },
+        { signal: stopped.signal, request: reply([item(1)]) },
+        { signal, request: reply({}) },
+      ]
+    ) {
+      const error = await importBacklogPage(q, 1, options).catch((e) => e);
+      eq(error instanceof IssueReadError, true);
+      eq(q.github.list().length, 0);
+    }
+    eq(q.outbox.pending().length, 0);
+  } finally {
+    q.close();
+  }
+});
+
+for (
+  const [change, patch] of Object.entries({
+    edited: { updated_at: later },
+    assigned: { assignees: [{ id: 42 }] },
+    closed: { state: "closed" },
+    legacy: {},
+  })
+) {
+  Deno.test(
+    "着手直前の再照合で変更または基準なしを保留し、他案件へ切り替えない " +
+      change,
+    async () => {
+      const q = new Queue(), host = new MockGVisor(), w = new Worker(q, host);
+      try {
+        if (change === "legacy") q.receive(opened(1));
+        else enqueue(q, 1);
+        enqueue(q, 2);
+        const request = reply({ ...item(1), ...patch });
+        const result = await startVerified(q, w, {
+          signal,
+          request,
+          quotaAvailable,
+        });
+        eq(result.state, "held");
+        eq(q.get(1)?.hold, "github-check");
+        eq(q.get(1)?.attempt, 0);
+        eq(q.get(2)?.attempt, 0);
+        eq(host.active, undefined);
+        eq(q.github.get(1)?.action, "preflight");
+        const list = await reviewIntake(q, ["list"], request);
+        eq(list.ok && "pending" in list && list.pending?.length, 1);
+        const inspect = await reviewIntake(q, ["inspect", "1"], request);
+        if (!inspect.ok || !("ref" in inspect)) {
+          throw Error("Expected inspection");
+        }
+        eq((await reviewIntake(q, ["accept", inspect.ref], request)).ok, true);
+        if (change === "assigned") eq(q.get(1)?.hold, "assigned");
+        else if (change === "closed") eq(q.get(1)?.stage, "closed");
+        else {
+          const verified = await startVerified(q, w, {
+            signal,
+            request,
+            quotaAvailable,
+          });
+          eq(verified.state === "started" && verified.job.issue, 1);
+          eq(host.active?.id, "1/1");
+        }
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+
+Deno.test("着手前の照合不能、対象違い、古い応答、契約枯渇・中断では着手せず再確認できる", async () => {
+  const q = new Queue(), host = new MockGVisor(), w = new Worker(q, host);
+  try {
+    enqueue(q, 1);
+    enqueue(q, 2);
+    const args = { signal, request: reply(item(1)), quotaAvailable };
+    for (
+      const request of [
+        reply(item(2)),
+        reply({ ...item(1), pull_request: {} }),
+        () => Promise.resolve(new Response(null, { status: 503 })),
+        () => Promise.reject(Error("offline")),
+      ]
+    ) {
+      eq(
+        (await startVerified(q, w, { ...args, request })).state,
+        "unconfirmed",
+      );
+    }
+    eq(
+      (await startVerified(q, w, {
+        ...args,
+        request: reply({ ...item(1), updated_at: earlier }),
+      })).state,
+      "stale",
+    );
+    let quota = 1;
+    eq(
+      (await startVerified(q, w, {
+        ...args,
+        quotaAvailable: () => quota-- > 0,
+      })).state,
+      "quota",
+    );
+    eq(
+      (await startVerified(q, w, {
+        ...args,
+        quotaAvailable: () => {
+          throw Error("unavailable");
+        },
+      })).state,
+      "quota",
+    );
+    const cancel = new AbortController();
+    const attempt = startVerified(q, w, { ...args, signal: cancel.signal });
+    cancel.abort();
+    eq((await attempt).state, "aborted");
+    eq(host.active, undefined);
+    eq(q.get(1)?.attempt, 0);
+    eq(q.get(2)?.attempt, 0);
+    eq((await startVerified(q, w, args)).state, "started");
+    eq(host.active?.id, "1/1");
+  } finally {
+    q.close();
+  }
+});
+
+for (const change of ["priority", "revision", "mode", "notice", "claimed"]) {
+  Deno.test(
+    "別接続で照合中に変更された場合は古い確認で着手しない " + change,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const q = new Queue(path), other = new Queue(path);
+      const host = new MockGVisor(), w = new Worker(q, host);
+      try {
+        enqueue(q, 1);
+        enqueue(q, 2);
+        const response = Promise.withResolvers<Response>();
+        const pending = startVerified(q, w, {
+          signal,
+          quotaAvailable,
+          request: () => response.promise,
+        });
+        if (change === "priority") {
+          eq(other.rank(2, 0, "urgent", "human"), true);
+        }
+        if (change === "revision") {
+          eq(other.rank(1, 0, "urgent", "human"), true);
+        }
+        if (change === "mode") {
+          other.setMode("paused");
+          other.setMode("running");
+        }
+        if (change === "notice") {
+          eq(
+            other.github.observe({
+              issue: 1,
+              action: "edited",
+              updatedAt: later,
+              state: "open",
+              assigned: false,
+              delivery: "edited",
+            }),
+            true,
+          );
+        }
+        if (change === "claimed") {
+          eq(other.claim()?.issue, 1);
+        }
+        response.resolve(Response.json(item(1)));
+        eq((await pending).state, "stale");
+        eq(q.get(1)?.attempt, change === "claimed" ? 1 : 0);
+        eq(q.get(2)?.attempt, 0);
+        eq(host.active, undefined);
+      } finally {
+        q.close();
+        other.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

@@ -1,5 +1,6 @@
 import { Outbox, type Target } from "./outbox.ts";
 import { GitHubIntake } from "./github_intake.ts";
+import type { IssueState } from "./github_reader.ts";
 import {
   type Locale,
   mergedNotice,
@@ -24,6 +25,12 @@ export type Stage =
   | "review"
   | "reporter"
   | "closed";
+export interface ClaimCandidate {
+  issue: number;
+  revision: number;
+  modeRevision: number;
+  updatedAt: string | null;
+}
 export interface Job {
   issue: number;
   stage: Stage;
@@ -835,17 +842,42 @@ export class Queue {
       return true;
     });
   }
-  claim() {
-    return this.tx(() => {
-      if (this.mode() !== "running") return null;
-      const row = this.db.prepare(
-        `SELECT issue FROM jobs WHERE stage='queued' AND hold IS NULL
-      AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=jobs.issue
-        AND (pending=1 OR assigned=1 OR state='closed'))
+  // Selection and the comparison at claim time use exactly the same ordering.
+  claimCandidate(expected?: ClaimCandidate) {
+    const row = this.db.prepare(
+      `SELECT jobs.issue,github_intake.updatedAt,
+        (SELECT revision FROM mode_revision WHERE id=1) AS modeRevision,
+        coalesce((SELECT max(id) FROM history WHERE issue=jobs.issue),0) AS revision
+      FROM jobs LEFT JOIN github_intake USING(issue)
+      WHERE jobs.stage='queued' AND jobs.hold IS NULL
+      AND (SELECT mode FROM settings WHERE id=1)='running'
+      AND github_intake.pending IS NOT 1 AND github_intake.assigned IS NOT 1
+      AND github_intake.state IS NOT 'closed'
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE stage='working')
       ORDER BY CASE WHEN manual IS NULL THEN backlog ELSE 0 END,coalesce(manual,priority),seq LIMIT 1`,
-      )
-        .get();
+    ).get() as ClaimCandidate | undefined;
+    if (
+      !row || (expected !== undefined &&
+        (row.issue !== expected.issue || row.revision !== expected.revision ||
+          row.modeRevision !== expected.modeRevision ||
+          row.updatedAt !== expected.updatedAt))
+    ) {
+      return null;
+    }
+    return row;
+  }
+  deferClaim(expected: ClaimCandidate, snapshot: IssueState) {
+    return this.tx(() => {
+      if (
+        snapshot.issue !== expected.issue || !this.claimCandidate(expected) ||
+        (expected.updatedAt && snapshot.updatedAt < expected.updatedAt)
+      ) return false;
+      return this.github.deferStart(snapshot);
+    });
+  }
+  claim(expected?: ClaimCandidate) {
+    return this.tx(() => {
+      const row = this.claimCandidate(expected);
       if (!row) return null;
       const n = Number(row.issue);
       this.db.prepare(

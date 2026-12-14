@@ -150,9 +150,9 @@ export class Worker {
   owns(generation: string) {
     return this.active(generation) && this.owner === generation;
   }
-  start() {
+  start(expected?: Parameters<Queue["claim"]>[0]) {
     if (this.inventory().state !== "idle") return null;
-    const j = this.q.claim();
+    const j = this.q.claim(expected);
     if (!j) return null;
     const id = key(j);
     const receipt = observe(() => this.host.start(id, { ...defaults }));

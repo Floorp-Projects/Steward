@@ -1,5 +1,5 @@
 import { IssueReadError, type IssueState, readIssue } from "./github_reader.ts";
-import { actions, timestamp } from "./github_intake.ts";
+import { pendingActions, timestamp } from "./github_intake.ts";
 import { Queue } from "./queue.ts";
 import { DatabaseSync } from "node:sqlite";
 
@@ -81,7 +81,7 @@ export async function reviewIntake(
         ({ issue, revision, action, updatedAt }) => {
           if (
             !positive(String(issue)) || !positive(String(revision)) ||
-            (action !== "legacy" && !actions.includes(action)) ||
+            !pendingActions.includes(action) ||
             (updatedAt !== null && !timestamp(updatedAt))
           ) {
             throw Error("Invalid pending record");

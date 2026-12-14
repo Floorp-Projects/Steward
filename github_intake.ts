@@ -12,6 +12,12 @@ export const actions = [
   "deleted",
   "transferred",
 ] as const;
+export const pendingActions = [
+  ...actions,
+  "legacy",
+  "backlog",
+  "preflight",
+] as const;
 type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
   delivery: string;
   action: typeof actions[number];
@@ -19,7 +25,7 @@ type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
 export type Pending = {
   issue: number;
   revision: number;
-  action: Notice["action"] | "legacy";
+  action: typeof pendingActions[number];
   updatedAt: string | null;
 };
 type Result =
@@ -84,6 +90,64 @@ export class GitHubIntake {
   restricted(issue: number) {
     return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
       AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);
+  }
+  // A listing does not classify or publish issues. Replaying a page after a
+  // crash does not replace a newer notice, reopen a job, or create deliveries.
+  stageBacklog(items: readonly IssueState[]) {
+    return this.tx(() => {
+      let added = 0;
+      for (const { issue, assigned, state, updatedAt } of items) {
+        if (
+          !Number.isSafeInteger(issue) || issue < 1 || state !== "open" ||
+          typeof assigned !== "boolean" || !timestamp(updatedAt)
+        ) {
+          throw Error("Invalid backlog item");
+        }
+        if (
+          this.job(issue) ||
+          this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(issue)
+        ) continue;
+        if (this.adoptBacklog(issue, null)) {
+          added++;
+          continue;
+        }
+        const inserted = this.db.prepare(
+          `INSERT OR IGNORE INTO github_intake
+           (issue,revision,action,updatedAt,state,assigned,tracked,pending)
+           VALUES(?,1,'backlog',?,'open',?,1,1)`,
+        ).run(issue, updatedAt, Number(assigned)).changes;
+        if (!inserted) continue;
+        this.db.prepare(
+          "INSERT INTO inbox(issue,assigned,backlog) VALUES(?,?,1)",
+        ).run(issue, Number(assigned));
+        added++;
+      }
+      return added;
+    });
+  }
+  // Queue.deferClaim has rechecked identity and priority in the same transaction.
+  deferStart(snapshot: IssueState) {
+    const { issue, assigned, state, updatedAt } = snapshot;
+    const job = this.job(issue);
+    if (
+      job?.stage !== "queued" || job.hold || this.restricted(issue) ||
+      typeof assigned !== "boolean" || !timestamp(updatedAt) ||
+      (state !== "open" && state !== "closed")
+    ) return false;
+    if (state === "closed") this.transition(issue, "closed", updatedAt);
+    this.db.prepare(
+      `INSERT INTO github_intake
+       (issue,revision,action,updatedAt,state,assigned,tracked,pending)
+       VALUES(?,1,'preflight',?,?,?,1,1)
+       ON CONFLICT(issue) DO UPDATE SET revision=revision+1,action='preflight',
+       updatedAt=excluded.updatedAt,state=excluded.state,assigned=excluded.assigned,
+       tracked=1,pending=1`,
+    ).run(issue, updatedAt, state, Number(assigned));
+    this.db.prepare(
+      `UPDATE jobs SET stage='blocked',hold='github-check',reason='GitHub update',
+       expected=NULL WHERE issue=?`,
+    ).run(issue);
+    return true;
   }
   // Queue.receive owns the transaction and validates the trusted backlog entry.
   // An older issue may never receive an opened delivery. Keep the latest notice
