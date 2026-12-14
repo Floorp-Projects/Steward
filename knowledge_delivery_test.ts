@@ -1,4 +1,6 @@
 import { opened } from "./demo.ts";
+import { inspectKnowledge } from "./knowledge_snapshot.ts";
+import { snapshotDigest } from "./snapshot.ts";
 import {
   knowledgeDelivery,
   KnowledgeLedger,
@@ -217,6 +219,12 @@ Deno.test("作成・追記の応答消失後は再起動しても照合だけで
       );
       q.close();
       ledger.close();
+      const copy = { path, digest: snapshotDigest(path) };
+      const report = await inspectKnowledge(copy, copy);
+      check(
+        report?.uncertain === 1 && report.confirmed === i - 1 &&
+          !report.releaseAllowed,
+      );
       q = new Queue(path);
       ledger = new KnowledgeLedger(path);
       w.approvals.clear();
