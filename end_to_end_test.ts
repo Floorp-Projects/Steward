@@ -348,6 +348,8 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     q.outbox.drain(mock);
     eq(q.reopen(issue, "regression-1", "recurred"), true);
     eq(q.reopen(issue, "regression-1", "recurred"), false);
+    eq(q.claimCandidate(), null);
+    q.outbox.drain(mock);
     eq(new Supervisor(q, host).tick({ quotaAvailable: true }), "started");
     eq(host.active?.id, issue + "/2");
     eq(q.list().length, 1);

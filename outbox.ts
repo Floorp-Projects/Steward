@@ -59,6 +59,18 @@ export class Outbox {
           "ALTER TABLE operations ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0",
         );
       }
+      // Recurrence during a close leaves that close in lookup-only mode.
+      // If it was never delivered, there is nothing for the Bot to reopen.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS cancel_unneeded_reopen
+        AFTER UPDATE OF error ON operations
+        WHEN NEW.target='github' AND NEW.event='closed' AND NEW.withdrawn=1
+          AND NEW.receipt IS NULL AND NEW.error='not sent'
+        BEGIN
+          UPDATE operations SET withdrawn=1
+            WHERE target='github' AND event='reopened' AND issue=NEW.issue
+            AND tries=0 AND receipt IS NULL AND json_valid(payload)
+            AND json_extract(payload,'$.priorClose')=NEW.id;
+        END;`);
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -93,6 +105,27 @@ export class Outbox {
     this.db.prepare(
       "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='github' AND event IN ('qa','reporter') AND receipt IS NULL",
     ).run(issue);
+  }
+  // Called in the same transaction that records recurrence. Only a previous
+  // Bot close with an actual or still possible effect can require reopening.
+  supersedeClose(issue: number) {
+    const row = this.db.prepare(`SELECT id,receipt,tries,error FROM operations
+      WHERE target='github' AND issue=? AND event='closed' ORDER BY id DESC LIMIT 1`)
+      .get(issue);
+    this.db.prepare(
+      `UPDATE operations SET withdrawn=1 WHERE issue=? AND event='closed'
+        AND target IN ('github','discord') AND receipt IS NULL`,
+    ).run(issue);
+    if (
+      !row ||
+      (row.receipt === null && (row.tries === 0 || row.error === "not sent"))
+    ) return null;
+    return Number(row.id);
+  }
+  priorClose(issue: number, id: number) {
+    return this.db.prepare(`SELECT receipt FROM operations
+      WHERE id=? AND issue=? AND target='github' AND event='closed' AND receipt IS NOT NULL`)
+      .get(id, issue)?.receipt;
   }
   withdrawReview(issue: number) {
     this.db.prepare(

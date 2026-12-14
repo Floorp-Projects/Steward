@@ -210,6 +210,9 @@ export class Queue {
       this.outbox.withdrawReview(issue);
     }
     const targets: Target[] = ["jira", "confluence", "discord"];
+    const priorClose = event === "reopened"
+      ? this.outbox.supersedeClose(issue)
+      : undefined;
     const proposal = event === "qa"
       ? this.caseRecord(j, "proposal")
       : undefined;
@@ -236,14 +239,14 @@ export class Queue {
         ["github"],
         JSON.stringify({ job: { sha: j.sha }, summary }),
       );
-    } else if (["reporter", "qa", "closed", "reopened"].includes(event)) {
+    } else if (["reporter", "qa", "closed"].includes(event) || priorClose) {
       targets.push("github");
     }
     this.outbox.reserve(
       issue,
       event,
       targets,
-      JSON.stringify({ job: j, detail }),
+      JSON.stringify({ job: j, detail, priorClose }),
     );
   }
   mode() {
@@ -1028,6 +1031,8 @@ export class Queue {
       AND (SELECT mode FROM settings WHERE id=1)='running'
       AND github_intake.pending IS NOT 1 AND github_intake.assigned IS NOT 1
       AND github_intake.state IS NOT 'closed'
+      AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.issue=jobs.issue AND o.target='github'
+        AND o.event='reopened' AND o.receipt IS NULL AND o.withdrawn=0)
       AND (r.retry_at IS NULL OR r.retry_at<=?)
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE stage='working')
       ORDER BY coalesce(r.yielded,0),CASE WHEN r.yielded=1 THEN r.retry_at END,
