@@ -1,3 +1,5 @@
+import { monitorVerified } from "./loop.ts";
+import { Supervisor } from "./supervisor.ts";
 import { opened } from "./demo.ts";
 import { IssueReadError, readPublicGitHub } from "./github_reader.ts";
 import { importBacklogPage, startVerified } from "./github_scheduling.ts";
@@ -363,3 +365,115 @@ for (const change of ["priority", "revision", "mode", "notice", "claimed"]) {
     },
   );
 }
+
+Deno.test("運転ループは再照合を必須にし、通信失敗時も同期の無条件着手に戻らない", async () => {
+  const q = new Queue(),
+    host = new MockGVisor(),
+    supervisor = new Supervisor(q, host);
+  const stop = new AbortController(), states: string[] = [];
+  let lookups = 0;
+  try {
+    enqueue(q, 1);
+    await monitorVerified(supervisor, {
+      intervalMs: 10,
+      observationMs: 500,
+      signal: stop.signal,
+      quotaAvailable,
+      observe: () => Promise.resolve({ quotaAvailable: true }),
+      request: () =>
+        ++lookups === 1
+          ? Promise.reject(Error("unavailable"))
+          : Promise.resolve(Response.json(item(1))),
+      record: (s) => states.push(s),
+    }, () => {
+      if (lookups === 1) {
+        eq(q.get(1)?.attempt, 0);
+        eq(host.active, undefined);
+      }
+      if (states.length >= 2) stop.abort();
+      return Promise.resolve();
+    });
+    eq(lookups, 2);
+    eq(states.join(), "unconfirmed,started");
+    eq(host.active?.id, "1/1");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("停止予定は観測不能時にも先に処理し、期限後の遅延応答では再着手しない", async () => {
+  const q = new Queue(),
+    host = new MockGVisor(),
+    supervisor = new Supervisor(q, host);
+  const stop = new AbortController(), states: string[] = [];
+  const late = Promise.withResolvers<{ quotaAvailable: boolean }>();
+  let observed = 0;
+  try {
+    enqueue(q, 1);
+    enqueue(q, 2);
+    const active = supervisor.worker.start()!;
+    host.confirm = false;
+    supervisor.worker.stop(active, "ref", {
+      stage: "reporter",
+      reason: "version",
+    });
+    await monitorVerified(supervisor, {
+      intervalMs: 10,
+      observationMs: 10,
+      signal: stop.signal,
+      quotaAvailable,
+      observe: () => {
+        observed++;
+        return late.promise;
+      },
+      request: () => {
+        throw Error("unexpected request");
+      },
+      record: (s) => states.push(s),
+    }, () => {
+      host.confirm = true;
+      if (states.length >= 4) stop.abort();
+      return Promise.resolve();
+    });
+    late.resolve({ quotaAvailable: true });
+    await Promise.resolve();
+    eq(observed, 1);
+    eq(states.join(), "stopping,stopped,observation-unavailable,quota");
+    eq(q.get(1)?.stage, "reporter");
+    eq(q.get(2)?.attempt, 0);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("運転ループの停止は着手前照合の無応答を待たず、応答の後着も無効にする", async () => {
+  const q = new Queue(), supervisor = new Supervisor(q, new MockGVisor());
+  const stop = new AbortController(),
+    pending = Promise.withResolvers<Response>(),
+    requested = Promise.withResolvers<void>();
+  try {
+    enqueue(q, 1);
+    const run = monitorVerified(supervisor, {
+      intervalMs: 10,
+      observationMs: 500,
+      signal: stop.signal,
+      quotaAvailable,
+      observe: () => Promise.resolve({ quotaAvailable: true }),
+      request: () => {
+        requested.resolve();
+        return pending.promise;
+      },
+      record: () => {
+        throw Error("unexpected cycle");
+      },
+    });
+    await requested.promise;
+    stop.abort();
+    await run;
+    pending.resolve(Response.json(item(1)));
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    eq(q.get(1)?.attempt, 0);
+  } finally {
+    q.close();
+  }
+});

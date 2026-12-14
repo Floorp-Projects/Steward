@@ -20,6 +20,92 @@ export async function monitor(
   signal: AbortSignal,
   wait = delay,
 ) {
+  return await repeat(intervalMs, signal, wait, async () => {
+    const observation = await observe(signal);
+    if (!signal.aborted) supervisor.tick(observation);
+  });
+}
+
+type Observation = Parameters<typeof monitor>[2];
+type Outcome =
+  | Awaited<ReturnType<Supervisor["tickVerified"]>>
+  | "observation-unavailable"
+  | "supervision-failed";
+type MonitorOptions = {
+  intervalMs: number;
+  observationMs: number;
+  observe: Observation;
+  request: typeof fetch;
+  quotaAvailable: () => boolean;
+  record: (state: Outcome) => void;
+  signal: AbortSignal;
+};
+
+// An unavailable observer must not stall emergency handling or silently open
+// a second path to start work. Bound the wait, discard late responses and
+// explicitly mark quota unavailable for an active worker.
+export async function monitorVerified(
+  supervisor: Supervisor,
+  options: MonitorOptions,
+  wait = delay,
+) {
+  const {
+    intervalMs,
+    observationMs,
+    signal,
+    observe,
+    record,
+    request,
+    quotaAvailable,
+  } = options;
+  if (
+    !Number.isSafeInteger(observationMs) || observationMs <= 0 ||
+    observationMs > 0x7fffffff
+  ) throw new RangeError("Invalid observation deadline");
+  await repeat(intervalMs, signal, wait, async () => {
+    const cancel = new AbortController();
+    const combined = AbortSignal.any([signal, cancel.signal]);
+    const timeout = setTimeout(() => cancel.abort(), observationMs);
+    const stopped = Promise.withResolvers<never>();
+    const abort = () => stopped.reject(Error("Observation ended"));
+    combined.addEventListener("abort", abort, { once: true });
+    try {
+      const recovery = supervisor.recoverPending();
+      if (recovery) {
+        record(recovery);
+        return;
+      }
+      let observation: Tick;
+      try {
+        observation = await Promise.race([stopped.promise, observe(combined)]);
+      } catch {
+        if (signal.aborted) return;
+        record("observation-unavailable");
+        observation = { quotaAvailable: false };
+      }
+      if (signal.aborted) return;
+      clearTimeout(timeout);
+      const state = await supervisor.tickVerified(observation, {
+        request,
+        quotaAvailable,
+        signal,
+      });
+      if (!signal.aborted) record(state);
+    } catch {
+      if (!signal.aborted) record("supervision-failed");
+    } finally {
+      clearTimeout(timeout);
+      combined.removeEventListener("abort", abort);
+      cancel.abort();
+    }
+  });
+}
+async function repeat(
+  intervalMs: number,
+  signal: AbortSignal,
+  wait: typeof delay,
+  run: () => Promise<void>,
+) {
   if (
     !Number.isSafeInteger(intervalMs) || intervalMs <= 0 ||
     intervalMs > 0x7fffffff
@@ -27,9 +113,7 @@ export async function monitor(
     throw new RangeError("Expected a positive timer interval in milliseconds");
   }
   async function step() {
-    const observation = await observe(signal);
-    if (signal.aborted) return;
-    supervisor.tick(observation);
+    await run();
     if (!signal.aborted) await wait(intervalMs, signal);
   }
   while (!signal.aborted) {
