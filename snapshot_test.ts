@@ -114,6 +114,14 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     q,
     new ManagedSandbox(binding, managementHandler(runtime)),
   );
+  function changeCopy(path: string, sql: string) {
+    const changed = new DatabaseSync(path);
+    try {
+      changed.exec(sql);
+    } finally {
+      changed.close();
+    }
+  }
   function copy(path: string, label: string) {
     const target = path + label;
     snapshotDigest(path);
@@ -137,12 +145,7 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     try {
       const inspectChange = (sql: string, label: string) => {
         const { path } = copy(mp, label);
-        const changed = new DatabaseSync(path);
-        try {
-          changed.exec(sql);
-        } finally {
-          changed.close();
-        }
+        changeCopy(path, sql);
         return inspectSnapshot(live.path, live.digest, {
           path,
           digest: snapshotDigest(path),
@@ -247,39 +250,31 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     // Simulate an older copy without explicit start markers. A claim and
     // manager can agree on non-creation yet contradict prior work.
     const legacyQueue = copy(qp, "-legacy"), legacyHost = copy(mp, "-legacy");
-    function changeLegacy(path: string, sql: string) {
-      const db = new DatabaseSync(path);
-      try {
-        db.exec(sql);
-      } finally {
-        db.close();
-      }
-    }
     const legacyResult = () =>
       inspectSnapshot(legacyQueue.path, snapshotDigest(legacyQueue.path), {
         path: legacyHost.path,
         digest: snapshotDigest(legacyHost.path),
       });
-    changeLegacy(
+    changeCopy(
       legacyQueue.path,
       "DELETE FROM workspace_starts; UPDATE managed_claims SET outcome='never-started'",
     );
-    changeLegacy(
+    changeCopy(
       legacyHost.path,
       "UPDATE manager_slots SET observed=0,elapsed=0,restriction=NULL,outcome='never-started'",
     );
     check(legacyResult()?.workspaces?.retired === 1);
-    changeLegacy(
+    changeCopy(
       legacyQueue.path,
       "INSERT INTO sessions VALUES(87651,'verify','synthetic','fixture',1)",
     );
     check(!legacyResult());
-    changeLegacy(
+    changeCopy(
       legacyQueue.path,
       "DELETE FROM sessions; INSERT INTO case_records VALUES(87651,1,'fixture','{}')",
     );
     check(!legacyResult());
-    changeLegacy(legacyQueue.path, "UPDATE case_records SET issue=87652");
+    changeCopy(legacyQueue.path, "UPDATE case_records SET issue=87652");
     check(legacyResult()?.workspaces?.retired === 1);
     check(w.start()?.issue === 87652);
     check(!inspectSnapshot(released.path, released.digest, copy(mp, "3")));
