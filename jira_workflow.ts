@@ -1,3 +1,4 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import type { Queue, Stage } from "./queue.ts";
 import { type OpeningReader, verifyOpening } from "./github_content.ts";
 import { reservationDigest, type TrackingLedger } from "./tracking_ledger.ts";
@@ -106,33 +107,12 @@ function approved(p: JiraWorkflow, issue: number): JiraIntent | null {
     dispatch: "Floorp/jira-transition/" + issue + "/" + operation,
   });
 }
-async function bounded<T>(
+function bounded<T>(
   signal: AbortSignal,
   fn: (s: AbortSignal) => Promise<T>,
   expiresAt = performance.now() + 10000,
 ) {
-  signal.throwIfAborted();
-  if (performance.now() >= expiresAt) {
-    throw Error("Jira workflow deadline expired");
-  }
-  const timeout = new AbortController(),
-    s = AbortSignal.any([signal, timeout.signal]);
-  const stop = Promise.withResolvers<never>();
-  const abort = () => stop.reject(Error("Jira workflow interrupted"));
-  s.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(
-    () => timeout.abort(),
-    Math.max(0, Math.ceil(expiresAt - performance.now())),
-  );
-  try {
-    const result = await Promise.race([fn(s), stop.promise]);
-    if (performance.now() >= expiresAt) timeout.abort();
-    s.throwIfAborted();
-    return result;
-  } finally {
-    clearTimeout(timer);
-    s.removeEventListener("abort", abort);
-  }
+  return beforeDeadline(expiresAt, fn, signal);
 }
 export async function reconcileWorkflow(
   q: Queue,

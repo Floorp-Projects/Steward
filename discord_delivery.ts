@@ -1,3 +1,4 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import { currentRendering, guidance } from "./discord_guidance.ts";
 import {
   type AsyncAdapter,
@@ -180,50 +181,46 @@ async function prepare(
 }
 
 async function json(send: Options["request"], path: string, body?: object) {
-  const abort = new AbortController();
-  const expired = Promise.withResolvers<never>();
-  const deadline = setTimeout(() => {
-    abort.abort();
-    expired.reject(Error("Discord deadline"));
-  }, 10000);
-  let res: Response | undefined;
-  try {
-    const req = new Request(api + path, {
-      method: body ? "POST" : "GET",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: body && JSON.stringify(body),
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
-      signal: abort.signal,
-    });
-    res = await Promise.race([send(req), expired.promise]);
-    check(
-      res.status === 200 && !res.redirected &&
-        (!res.url || res.url === req.url) &&
-        /^application\/json(?:;|$)/i.test(
-          res.headers.get("content-type") ?? "",
-        ) && res.body,
-    );
-    let size = 0;
-    const stream = res.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, destination) {
-          size += chunk.byteLength;
-          check(size <= 2 ** 20);
-          destination.enqueue(chunk);
+  return await beforeDeadline(performance.now() + 10000, async (signal) => {
+    let res: Response | undefined;
+    try {
+      const req = new Request(api + path, {
+        method: body ? "POST" : "GET",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
         },
-      }),
-      { signal: abort.signal },
-    );
-    return await Promise.race([new Response(stream).json(), expired.promise]);
-  } finally {
-    clearTimeout(deadline);
-    if (!res?.bodyUsed) void res?.body?.cancel().catch(() => {});
-  }
+        body: body && JSON.stringify(body),
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+        signal,
+      });
+      res = await send(req);
+      signal.throwIfAborted();
+      check(
+        res.status === 200 && !res.redirected &&
+          (!res.url || res.url === req.url) &&
+          /^application\/json(?:;|$)/i.test(
+            res.headers.get("content-type") ?? "",
+          ) && res.body,
+      );
+      let size = 0;
+      const stream = res.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, destination) {
+            size += chunk.byteLength;
+            check(size <= 2 ** 20);
+            destination.enqueue(chunk);
+          },
+        }),
+        { signal },
+      );
+      return await new Response(stream).json();
+    } finally {
+      if (!res?.bodyUsed) void res?.body?.cancel().catch(() => {});
+    }
+  });
 }
 
 function matches(data: unknown, intent: Message): data is { id: string } {

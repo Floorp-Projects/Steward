@@ -324,6 +324,17 @@ Deno.test("同じ操作を2つの接続で作成しても送信を一度に制�
   }
 });
 
+Deno.test("Confluence の検索結果が同期処理で期限を過ぎたら新規ページの準備を拒否する", async () => {
+  let signal: AbortSignal | undefined;
+  const cloud = new CloudTracking(site, (req) => {
+    signal = req.signal;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    return Promise.resolve(Response.json({ results: [] }));
+  }, 25);
+  await failed(() => cloud.preparePage("Feature", "<p>item</p>"));
+  check(signal?.aborted);
+});
+
 Deno.test("Confluence の通信や本文の読み込みが中断を無視しても期限で戻る", async () => {
   for (const stalledBody of [false, true]) {
     let signal: AbortSignal | undefined;

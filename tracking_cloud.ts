@@ -1,3 +1,4 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import { REPO } from "./queue.ts";
 import type { Intent, RemoteVersion, Service } from "./tracking_ledger.ts";
 
@@ -107,20 +108,10 @@ export class CloudTracking {
 
   // Authentication is owned by the injected transport. Never follow service links.
   private async json(path: string, method = "GET", body?: object) {
-    const controller = new AbortController();
-    const expiry = Promise.withResolvers<never>();
-    const timer = setTimeout(() => {
-      controller.abort();
-      expiry.reject(Error("Tracking deadline exceeded"));
-    }, this.timeoutMs);
-    try {
-      return await Promise.race([
-        this.read(path, method, body, controller.signal),
-        expiry.promise,
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+    return await beforeDeadline(
+      performance.now() + this.timeoutMs,
+      (signal) => this.read(path, method, body, signal),
+    );
   }
 
   private async read(
