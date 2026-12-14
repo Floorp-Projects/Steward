@@ -84,6 +84,7 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS signals(issue INTEGER, token TEXT, PRIMARY KEY(issue,token));
     CREATE TABLE IF NOT EXISTS inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,issue INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS human_state(issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,mode TEXT NOT NULL);
     INSERT OR IGNORE INTO settings VALUES(1,'running');
     CREATE TABLE IF NOT EXISTS failure_signals(issue INTEGER,condition TEXT,PRIMARY KEY(issue,condition));
@@ -201,6 +202,61 @@ export class Queue {
   }
   reopen(issue: number, id: string, reason: string) {
     return this.resume(issue, id, reason, "closed");
+  }
+  // Only trusted, ordered observations of a human action. Never echo the change to GitHub.
+  observeHumanState(issue: number, state: "open" | "closed", revision: number) {
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (!j || j.hold === "security" || j.hold === "assigned") return false;
+      if (
+        !this.db.prepare(
+          `INSERT INTO human_state VALUES (?,?,?) ON CONFLICT(issue) DO UPDATE SET
+          revision=excluded.revision,state=excluded.state WHERE excluded.revision>revision`,
+        ).run(issue, revision, state).changes
+      ) return false;
+      if (state === "open") {
+        if (j.stage === "closed") this.humanReopen(issue);
+        // A pending shutdown must finish before the new attempt can start.
+        return true;
+      }
+      this.outbox.withdrawGitHub(issue);
+      if (j.hold === "human-closed") return true;
+      if (j.stage === "working") {
+        const ref = this.stopPlan(j)?.ref ?? j.checkpoint ??
+          issue + "/" + j.attempt;
+        const next = {
+          stage: "blocked",
+          hold: "interrupted",
+          reason: "human-closed",
+        };
+        this.db.prepare("UPDATE jobs SET hold='human-closed' WHERE issue=?")
+          .run(issue);
+        this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)")
+          .run(issue, j.attempt, JSON.stringify({ ref, next }));
+        this.recordHistory(issue, "closing", JSON.stringify({ revision }));
+      } else this.humanClose(issue, j.checkpoint);
+      return true;
+    });
+  }
+  private humanClose(issue: number, checkpoint: string | null) {
+    this.db.prepare(
+      "UPDATE jobs SET stage='closed',hold='human-closed',reason='closed by human',expected=NULL,checkpoint=? WHERE issue=?",
+    ).run(checkpoint, issue);
+    this.log(issue, "human-closed");
+    if (
+      this.db.prepare("SELECT state FROM human_state WHERE issue=?").get(issue)
+        ?.state === "open"
+    ) {
+      this.humanReopen(issue);
+    }
+  }
+  private humanReopen(issue: number) {
+    this.outbox.withdrawGitHub(issue);
+    this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
+    this.db.prepare(
+      "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=0,expected=NULL WHERE issue=?",
+    ).run(issue);
+    this.log(issue, "human-reopened");
   }
   answer(issue: number, id: string) {
     return this.resume(issue, id, "reporter response", "reporter");
@@ -451,6 +507,14 @@ export class Queue {
         job.issue,
         job.attempt,
       );
+      const current = this.get(job.issue);
+      if (current?.hold === "human-closed") {
+        if (current.stage !== "working" || current.attempt !== job.attempt) {
+          throw Error("Stale claim");
+        }
+        this.humanClose(job.issue, checkpoint);
+        return;
+      }
       const changed = this.db.prepare(
         `UPDATE jobs SET stage=?,expected=NULL,checkpoint=?,sha=coalesce(?,sha),reason=?,hold=?
       WHERE issue=? AND stage='working' AND attempt=?`,
@@ -504,6 +568,14 @@ export class Queue {
           changeId,
         ).changes
       ) return false;
+      if (j.hold === "human-closed") {
+        this.log(
+          issue,
+          "reopen-proposed",
+          JSON.stringify({ changeId, reason }),
+        );
+        return false;
+      }
       this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
       this.db.prepare(
         "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=0,expected=NULL WHERE issue=?",
