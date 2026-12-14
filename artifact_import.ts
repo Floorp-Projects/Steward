@@ -2,6 +2,7 @@ import {
   type ArchiveCapacity,
   capacityArgs,
   type FreeBytes,
+  headroom,
   inspectCapacity,
   validCapacity,
 } from "./artifact_capacity.ts";
@@ -84,6 +85,7 @@ async function stage(
   output: Deno.FsFile,
   entry: Entry,
   signal: AbortSignal,
+  fits: (bytes: number) => boolean,
 ) {
   const reader = stream.getReader();
   const cancel = () => {
@@ -93,6 +95,7 @@ async function stage(
   let complete = false;
   try {
     let left = entry.bytes;
+    let allowance = 0;
     while (true) {
       signal.throwIfAborted();
       const { done, value } = await reader.read();
@@ -101,10 +104,15 @@ async function stage(
       if (
         !(value instanceof Uint8Array) || !value.length || value.length > left
       ) return false;
-      left -= value.length;
       for (let offset = 0; offset < value.length;) {
         signal.throwIfAborted();
-        const piece = value.subarray(offset, offset + 65536);
+        // Recheck after waiting for the provider, then at most 64 KiB
+        // between volume readings even for a single very large chunk.
+        if (!allowance) {
+          if (!fits(left)) return "capacityHeld";
+          allowance = Math.min(left, 65536);
+        }
+        const piece = value.subarray(offset, offset + allowance);
         let at = 0;
         while (at < piece.length) {
           const n = await output.write(piece.subarray(at));
@@ -112,6 +120,8 @@ async function stage(
           at += n;
         }
         offset += piece.length;
+        left -= piece.length;
+        allowance -= piece.length;
       }
     }
     complete = true;
@@ -171,8 +181,14 @@ async function collectOne(
       created = true;
       signal.throwIfAborted();
       const stream = await openSource(read, entry.id, signal);
-      if (!stream || !await stage(stream, output, entry, signal)) {
-        return "unavailable";
+      if (!stream) return "unavailable";
+      const result = await stage(stream, output, entry, signal, (left) => {
+        if (!capacity) return true;
+        const space = headroom(directory, capacity, measure);
+        return space !== null && space >= BigInt(left);
+      });
+      if (result !== true) {
+        return result === "capacityHeld" ? result : "unavailable";
       }
     }
     // Verify the bytes on disk after closing the writer.

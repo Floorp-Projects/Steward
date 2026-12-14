@@ -391,3 +391,66 @@ Deno.test("残量取得不能と取得途中の空き不足で保留し、正式
     );
     check((await run(enough))?.stored === 2);
   }));
+Deno.test("原本の転送中に空きが減れば残りを読み続けず、仮ファイルを閉じて保留", () =>
+  fixture(async ({ copy, output }) => {
+    let chunks = 0, cancelled = false;
+    const capacity = { maxStoredBytes: 70003, minFreeBytes: 100 };
+    const result = await collectArtifacts(
+      copy,
+      { ...target, capacity },
+      output,
+      () =>
+        Promise.resolve(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              chunks++;
+              controller.enqueue(new Uint8Array(16384));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }, { highWaterMark: 0 }),
+        ),
+      signal,
+      () => chunks >= 1 ? 100n : 70100n,
+    );
+    check(
+      result?.capacityHeld === 2 && cancelled && chunks === 1 &&
+        staged(output).length === 0,
+    );
+  }));
+Deno.test("単一チャンクでも64KiB経過後と正式名の確定前に残量を再確認", () =>
+  fixture(async ({ copy, output }) => {
+    const capacity = { maxStoredBytes: 70003, minFreeBytes: 100 };
+    for (const stopAt of [3, 4]) {
+      let checks = 0;
+      const observed: number[] = [];
+      const result = await collectArtifacts(
+        copy,
+        { ...target, capacity },
+        output,
+        () =>
+          Promise.resolve(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(first);
+                c.close();
+              },
+            }),
+          ),
+        signal,
+        () => {
+          checks++;
+          if (checks > 1 && checks <= stopAt) {
+            observed.push(Deno.statSync(output + "/.steward-import.part").size);
+          }
+          return checks < stopAt ? 70100n : 99n;
+        },
+      );
+      check(
+        result?.capacityHeld === 2 && result.stored === 0 &&
+          staged(output).length === 0,
+      );
+      check(observed.join() === (stopAt === 3 ? "0,65536" : "0,65536,70000"));
+    }
+  }));

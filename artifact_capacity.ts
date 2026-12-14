@@ -9,6 +9,21 @@ function available(directory: string) {
   return bavail * bsize;
 }
 
+export function headroom(
+  directory: string,
+  policy: ArchiveCapacity,
+  measure: FreeBytes = available,
+) {
+  try {
+    const free = measure(directory);
+    return typeof free === "bigint" && free >= 0n
+      ? free - BigInt(policy.minFreeBytes)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function validCapacity(policy: ArchiveCapacity) {
   return Number.isSafeInteger(policy?.maxStoredBytes) &&
     policy.maxStoredBytes > 0 &&
@@ -39,13 +54,13 @@ export function inspectCapacity(
       if (!Number.isSafeInteger(storedBytes)) return null;
       files++;
     }
-    const free = measure(directory);
-    if (typeof free !== "bigint" || free < 0n) return null;
+    const remaining = headroom(directory, policy, measure);
+    if (remaining === null) return null;
     const remainingBytes = Math.max(
       0,
       Math.min(
         policy.maxStoredBytes - storedBytes,
-        Number(free - BigInt(policy.minFreeBytes)),
+        Number(remaining),
       ),
     );
     return {
@@ -54,7 +69,7 @@ export function inspectCapacity(
       stagingBytes,
       remainingBytes,
       overLimit: storedBytes > policy.maxStoredBytes,
-      belowReserve: free < BigInt(policy.minFreeBytes),
+      belowReserve: remaining < 0n,
     };
   } catch {
     return null;
