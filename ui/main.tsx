@@ -1,3 +1,4 @@
+import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
@@ -80,6 +81,7 @@ type State = summary.Summary & {
   grants: string[];
   jobs: {
     issue: number;
+    question?: PendingChoice;
     revision: number;
     stage: string;
     attempt: number;
@@ -490,6 +492,18 @@ function App() {
                 </table>
               </div>
             </section>
+            {!error && grants.includes("decision") && jobs.map((j) =>
+              j.question && (
+                <SpecChoice
+                  key={j.question.source + "/" + j.revision}
+                  question={j.question}
+                  issue={j.issue}
+                  revision={j.revision}
+                  disabled={locked || mode === "emergency"}
+                  send={load}
+                />
+              )
+            )}
             <Flow metrics={data.metrics} />
             <Outcomes data={data.outcomes} busy={!!busy} change={period} />
             <section>

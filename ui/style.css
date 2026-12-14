@@ -535,3 +535,57 @@ time {
   font-size: 12px;
   max-width: 14ch;
 }
+.spec-choice {
+  overflow-wrap: anywhere;
+}
+.spec-choice fieldset {
+  min-width: 0;
+}
+.spec-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+.spec-options label,
+.spec-check {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  cursor: pointer;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid #c2cada;
+}
+.spec-options label:has(:checked) {
+  border-color: #09756a;
+  background: #effbf7;
+}
+.spec-options strong,
+.spec-options span span {
+  display: block;
+}
+.spec-options span span,
+.spec-choice .bar span {
+  color: #455971;
+  font-size: 14px;
+}
+.spec-check {
+  background: #fff8df;
+  margin-bottom: 12px;
+}
+.spec-choice input[type=text] {
+  width: 100%;
+  padding: 9px;
+  display: block;
+  border: 1px solid #a5b5c9;
+  border-radius: 7px;
+  margin: 6px 0 12px;
+}
+.spec-choice input {
+  accent-color: #09756a;
+}
+.spec-choice input:focus-visible {
+  outline: 2px solid #2453a4;
+  outline-offset: 3px;
+}

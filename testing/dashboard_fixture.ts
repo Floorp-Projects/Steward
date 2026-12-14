@@ -1,3 +1,5 @@
+import { runRoleFlow } from "../role_flow.ts";
+import { driverFixture } from "./role_fixture.ts";
 // Browser tests only. Localhost simulates the HTTPS entry point and replaces
 // the provider redirect with a signed, in-memory identity. Never deploy this.
 import { workspaceDashboard } from "../workspace_dashboard.ts";
@@ -11,6 +13,32 @@ let local = "";
 const origin = "https://dashboard.invalid";
 const fake = await issuer("local");
 const queue = new Queue();
+const worker = new Worker(queue, new MockGVisor());
+queue.receive(opened(7));
+const { driver } = driverFixture();
+driver.inspect = (r) =>
+  Promise.resolve({
+    ...r,
+    receipt: r.run + "/question",
+    outcome: "question",
+    question: {
+      kind: "compatibility",
+      options: [
+        {
+          proposal: "従来の保存形式を維持する",
+          impact: "旧版と共用できるが、保守対象が増える",
+        },
+        {
+          proposal: "新しい保存形式へ移行する",
+          impact: "旧版で読み込むには変換が必要になる",
+        },
+      ],
+    },
+  });
+if (await runRoleFlow(queue, worker, worker.start()!, driver) !== "blocked") {
+  throw Error("Expected decision");
+}
+queue.note(7, "tabs", "approved", "spec-2", "owner", "new");
 queue.receive(opened(900001));
 queue.resolve(900001, queue.revision(900001), {
   kind: "duplicate",
@@ -21,7 +49,6 @@ queue.reopen(900001, "synthetic", "recheck");
 if (!queue.deferIssueRead(queue.claimCandidate()!, 404, Date.now() + 3600000)) {
   throw Error("Expected recheck");
 }
-const worker = new Worker(queue, new MockGVisor());
 let nonce = "";
 const handle = workspaceDashboard({
   origin,
