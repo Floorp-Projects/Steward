@@ -1,3 +1,4 @@
+import { inspectSnapshot, snapshotDigest } from "../snapshot.ts";
 import { Supervisor } from "../supervisor.ts";
 import { Queue } from "../queue.ts";
 import { opened } from "../demo.ts";
@@ -169,6 +170,32 @@ export async function managerChild(id: string, phase: string, lineage: string) {
     transport.close();
   }
 }
+// Both writers are quiescent after child exit. Inspect detached copies only.
+function verifyCopies(queue: string, manager: string, phase: string) {
+  const copies: string[] = [];
+  const copy = (source: string) => {
+    const digest = snapshotDigest(source);
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    copies.push(path);
+    Deno.copyFileSync(source, path);
+    return { path, digest };
+  };
+  try {
+    const q = copy(queue);
+    const result = inspectSnapshot(q.path, q.digest, copy(manager));
+    const slots = result?.workspaces;
+    check(
+      result && !result.releaseAllowed && slots &&
+        slots.pending === Number(phase !== "release") &&
+        slots.retired === (phase === "release" ? 4 : 3) &&
+        slots.retiring === Number(phase === "deleted") &&
+        slots.unapplied === Number(phase === "recorded"),
+    );
+  } finally {
+    for (const path of copies) Deno.removeSync(path);
+  }
+}
+
 export async function exerciseManager() {
   Deno.mkdirSync(".test", { recursive: true });
   const id = crypto.randomUUID(), [channelPath, hostPath] = files(id);
@@ -340,6 +367,9 @@ export async function exerciseManager() {
           failures,
           `Manager exercise failed during ${phase}`,
         );
+      }
+      if (["deleted", "recorded", "release"].includes(phase)) {
+        verifyCopies(queuePath, hostPath, phase);
       }
     }
     check(

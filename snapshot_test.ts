@@ -135,6 +135,53 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     const drift = copy(mp, "drift");
     const old = new DatabaseSync(drift.path);
     try {
+      const inspectChange = (sql: string, label: string) => {
+        const { path } = copy(mp, label);
+        const changed = new DatabaseSync(path);
+        try {
+          changed.exec(sql);
+        } finally {
+          changed.close();
+        }
+        return inspectSnapshot(live.path, live.digest, {
+          path,
+          digest: snapshotDigest(path),
+        });
+      };
+      check(
+        !inspectChange(
+          "UPDATE manager_identity SET profile='{}'",
+          "bad-profile",
+        ),
+      );
+      const deleting = inspectChange(
+        "UPDATE manager_slots SET phase='retiring'",
+        "deleting",
+      );
+      check(
+        deleting?.workspaces?.retiring === 1 &&
+          deleting.workspaces.pending === 1 &&
+          deleting.workspaces.unapplied === 0,
+      );
+      for (
+        const [label, change] of [
+          ["no-observation", "observed=0,elapsed=0"],
+          ["wrong-observation", "observed=2,elapsed=0"],
+          ["unseen", "phase='creating',observed=0,elapsed=0"],
+          ["not-revoked", "phase='fenced',revoked=0"],
+          ["bad-revocation", "revoked=2"],
+        ]
+      ) check(!inspectChange("UPDATE manager_slots SET " + change, label));
+      const fenced = inspectChange(
+        "UPDATE manager_slots SET phase='fenced',revoked=1",
+        "fenced",
+      );
+      check(fenced?.workspaces?.restricted === 1 && !fenced.releaseAllowed);
+      const revoked = inspectChange(
+        "UPDATE manager_slots SET revoked=1",
+        "revoked",
+      );
+      check(revoked?.workspaces?.restricted === 1 && !revoked.releaseAllowed);
       old.exec("UPDATE manager_slots SET profile_mismatch=1");
       const restricted = inspectSnapshot(
         live.path,

@@ -1,3 +1,4 @@
+import { validProfile } from "./workspace_manager.ts";
 import { inspectEarlyFollowups } from "./github_followups.ts";
 import { inspectProgress } from "./service_progress.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -77,17 +78,20 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
     const lineage = q.prepare(
       "SELECT lineage FROM workspace_manager_binding WHERE id=1",
     ).get()?.lineage;
+    const manager = m.prepare(
+      "SELECT lineage,profile FROM manager_identity WHERE id=1",
+    ).get();
     if (
       typeof lineage !== "string" || !/^[a-f0-9-]{36}$/.test(lineage) ||
-      m.prepare("SELECT lineage FROM manager_identity WHERE id=1").get()
-          ?.lineage !== lineage
+      manager?.lineage !== lineage || typeof manager.profile !== "string" ||
+      !validProfile(JSON.parse(manager.profile))
     ) return null;
     const active = q.prepare(
       "SELECT issue||'/'||attempt AS generation FROM jobs WHERE stage='working'",
     ).all();
     if (active.length > 1) return null;
     const lookup = m.prepare(
-      "SELECT phase,outcome,observed,contradiction,elapsed,restriction,profile_mismatch,measurement_pending FROM manager_slots WHERE generation=?",
+      "SELECT phase,outcome,observed,revoked,contradiction,elapsed,restriction,profile_mismatch,measurement_pending FROM manager_slots WHERE generation=?",
     );
     const claims = q.prepare(
       "SELECT generation,outcome FROM managed_claims ORDER BY generation",
@@ -96,7 +100,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       "SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?",
     );
     const job = q.prepare("SELECT attempt FROM jobs WHERE issue=?");
-    let retired = 0, pending = 0, unapplied = 0, restricted = 0;
+    let retired = 0, pending = 0, unapplied = 0, retiring = 0, restricted = 0;
     for (const claim of claims.iterate()) {
       const gen = claim.generation;
       if (typeof gen !== "string" || !/^\d+\/\d+$/.test(gen)) return null;
@@ -109,6 +113,11 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       const slot = lookup.get(gen);
       if (
         !slot || slot.contradiction !== 0 ||
+        (slot.observed !== 0 && slot.observed !== 1) ||
+        (slot.revoked !== 0 && slot.revoked !== 1) ||
+        (slot.phase === "fenced" && slot.revoked !== 1) ||
+        (slot.observed === 0 &&
+          (slot.phase === "live" || seen.get(issue, attempt))) ||
         (slot.profile_mismatch !== 0 && slot.profile_mismatch !== 1) ||
         (slot.measurement_pending !== 0 && slot.measurement_pending !== 1) ||
         ((slot.profile_mismatch === 1 || slot.measurement_pending === 1) &&
@@ -127,9 +136,6 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
         )
       ) return null;
       if (slot.phase === "retired") {
-        if (slot.outcome === "never-started" && seen.get(issue, attempt)) {
-          return null;
-        }
         if (
           (slot.outcome !== "exited" && slot.outcome !== "never-started") ||
           slot.observed !== Number(slot.outcome === "exited")
@@ -137,9 +143,11 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       } else if (slot.outcome !== null) return null;
       if (claim.outcome === null) {
         if (active[0]?.generation !== gen) return null;
+        if (slot.phase === "retiring") retiring++;
         if (slot.phase === "retired") unapplied++;
         else if (
-          slot.restriction !== null || slot.profile_mismatch === 1 ||
+          slot.revoked === 1 || slot.restriction !== null ||
+          slot.profile_mismatch === 1 ||
           slot.measurement_pending === 1
         ) {
           restricted++;
@@ -158,7 +166,7 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
         retired + pending ||
       snapshotDigest(copy.path) !== copy.digest
     ) return null;
-    return { retired, pending, unapplied, restricted };
+    return { retired, pending, unapplied, retiring, restricted };
   } finally {
     m.close();
   }
