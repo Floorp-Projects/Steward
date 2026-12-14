@@ -56,6 +56,14 @@ export class GitHubIntake {
         issue INTEGER PRIMARY KEY,stage TEXT NOT NULL,hold TEXT,reason TEXT,expected TEXT);
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
+    tx(() => {
+      const columns = db.prepare("PRAGMA table_info(inbox)").all();
+      if (!columns.some((c) => c.name === "backlog")) {
+        db.exec(
+          "ALTER TABLE inbox ADD COLUMN backlog INTEGER NOT NULL DEFAULT 0",
+        );
+      }
+    });
   }
   list(limit = 100, after = 0) {
     if (
@@ -76,6 +84,29 @@ export class GitHubIntake {
   restricted(issue: number) {
     return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
       AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);
+  }
+  // Queue.receive owns the transaction and validates the trusted backlog entry.
+  // An older issue may never receive an opened delivery. Keep the latest notice
+  // and require the same revision and snapshot checks as for a new issue.
+  adoptBacklog(issue: number, hold: "security" | "assigned" | null) {
+    const confidential = hold === "security";
+    const row = this.db.prepare(
+      `UPDATE github_intake SET tracked=1,revision=revision+1,pending=?
+       WHERE issue=? AND tracked=0 AND pending=1 RETURNING assigned`,
+    ).get(Number(!confidential), issue);
+    if (!row) return false;
+    if (confidential) {
+      this.db.prepare(
+        `INSERT INTO jobs(issue,stage,backlog,hold,reason)
+         VALUES(?,'blocked',1,'security','security')`,
+      ).run(issue);
+      this.log(issue, "backlog", "");
+    } else {
+      this.db.prepare(
+        "INSERT INTO inbox(issue,assigned,backlog) VALUES(?,?,1)",
+      ).run(issue, hold === "assigned" ? 1 : row.assigned);
+    }
+    return true;
   }
   private transition(
     issue: number,
@@ -214,7 +245,7 @@ export class GitHubIntake {
         ) return "stale";
       }
       const first = this.db.prepare(
-        "DELETE FROM inbox WHERE issue=? RETURNING received",
+        "DELETE FROM inbox WHERE issue=? RETURNING received,backlog",
       ).get(issue);
       if (!current && !first) throw Error("Intake missing");
       const closed = snapshot?.state === "closed";
@@ -277,10 +308,10 @@ export class GitHubIntake {
           ? "human-closed"
           : result;
         this.db.prepare(
-          `INSERT INTO jobs(issue,stage,backlog,hold,reason) VALUES(?,?,0,?,?)
+          `INSERT INTO jobs(issue,stage,backlog,hold,reason) VALUES(?,?,?,?,?)
           ON CONFLICT(issue) DO UPDATE SET stage=excluded.stage,hold=excluded.hold,
           reason=excluded.reason,expected=NULL`,
-        ).run(issue, stage, hold, hold);
+        ).run(issue, stage, first?.backlog ?? 0, hold, hold);
       }
       this.db.prepare(
         `UPDATE github_intake SET pending=0,updatedAt=coalesce(?,updatedAt),
@@ -293,17 +324,20 @@ export class GitHubIntake {
           issue,
         );
       // Suppress obsolete publications. Keep uncertain attempts available for receipt lookup.
-      if (confidential || (current && (closed || snapshot?.assigned))) {
+      const reopened = current?.stage === "closed" && !closed && !confidential;
+      if (
+        confidential || reopened || (current && (closed || snapshot?.assigned))
+      ) {
         this.db.prepare(
           `UPDATE operations SET withdrawn=1 WHERE issue=? AND receipt IS NULL
           AND (?=1 OR target IN ('github','discord'))`,
         ).run(issue, Number(confidential));
       }
       const event = first
-        ? "opened"
+        ? (first.backlog ? "backlog" : "opened")
         : result === "closed"
         ? "human-closed"
-        : current?.stage === "closed" && !confidential
+        : reopened
         ? "human-reopened"
         : result === "queued"
         ? "resumed"

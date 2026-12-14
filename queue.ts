@@ -519,6 +519,7 @@ export class Queue {
             n,
           ).changes)
       ) return false;
+      if (backlog && this.github.adoptBacklog(n, hold)) return true;
       if (
         this.github.restricted(n) ||
         this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(n)
