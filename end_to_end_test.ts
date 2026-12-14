@@ -134,7 +134,9 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
         repository_url: "https://api.github.com/repos/" + REPO,
         updated_at: "2026-12-10T12:00:00Z",
         state: "open",
-        user: { type: "User" },
+        title: "fixture-only",
+        body: null,
+        user: { id: 123, type: "User" },
         assignees: [],
       }));
     };

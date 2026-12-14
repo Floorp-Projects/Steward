@@ -70,7 +70,9 @@ export async function smoke() {
         Promise.resolve(Response.json({
           ...data.issue,
           repository_url: "https://api.github.com/repos/" + REPO,
-          user: { type: "User" },
+          title: "fixture-only",
+          body: null,
+          user: { id: 123, type: "User" },
         }));
       const inspection = await reviewIntake(q, [
         "inspect",

@@ -131,8 +131,11 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --al
 には確認時に表示された `ref` をそのまま渡す。これらの二操作だけが
 `api.github.com` 上の公開 Floorp Issue を認証なしで GET
 する。転送先には接続しない。
-本文を含み得るレスポンスはメモリ内で処理し、番号、開閉、担当有無、更新時刻、投稿者種別だけを照合する。
-`ref` は公開情報と受信版の比較用。内容の機密判定や本人認証は行わない。
+番号、開閉、担当有無、更新時刻、投稿者種別に加え、タイトル・本文・投稿者
+ID・担当者 ID 一覧をメモリ内で SHA-256
+にまとめて比較する。同じ秒の編集や担当者交代も再確認が必要。旧形式の `ref`
+は再取得する。 `ref`
+は公開情報と受信版の比較用。内容の機密判定や本人認証は行わない。
 
 ```sh
 deno run --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts inspect <issue>

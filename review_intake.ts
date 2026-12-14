@@ -1,4 +1,8 @@
-import { IssueReadError, type IssueState, readIssue } from "./github_reader.ts";
+import {
+  IssueReadError,
+  type IssueState,
+  readReviewedIssue,
+} from "./github_reader.ts";
 import { pendingActions, timestamp } from "./github_intake.ts";
 import { Queue } from "./queue.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -16,7 +20,7 @@ function positive(value: string) {
 }
 
 // A public comparison value for the operator, not an authorization credential.
-function reference(s: IssueState, revision: number) {
+function reference(s: IssueState, revision: number, digest: string) {
   return [
     s.issue,
     revision,
@@ -24,6 +28,7 @@ function reference(s: IssueState, revision: number) {
     s.assigned ? "assigned" : "unassigned",
     s.updatedAt,
     s.author,
+    digest,
   ].join("/");
 }
 
@@ -43,11 +48,12 @@ function parse(args: readonly string[]) {
   if (command === "inspect" && positive(arg)) {
     return { command, issue: Number(arg) } as const;
   }
-  if (command !== "accept" || arg.length > 96) return null;
+  if (command !== "accept" || arg.length > 180) return null;
   const parts = arg.split("/");
-  const [issue, revision, state, assigned, updatedAt, author] = parts;
+  const [issue, revision, state, assigned, updatedAt, author, digest] = parts;
   if (
-    parts.length !== 6 || !positive(issue) || !positive(revision) ||
+    parts.length !== 7 || !/^sha256:[a-f0-9]{64}$/.test(digest) ||
+    !positive(issue) || !positive(revision) ||
     !["open", "closed"].includes(state) ||
     !["assigned", "unassigned"].includes(assigned) ||
     !timestamp(updatedAt) || !["User", "Bot", "other"].includes(author)
@@ -106,7 +112,11 @@ export async function reviewIntake(
     if (op.command === "quarantine") {
       return confirmed(q.github.confirm(issue, revision, "security"));
     }
-    const state = await readIssue(issue, signal, request);
+    const { state, contentDigest } = await readReviewedIssue(
+      issue,
+      signal,
+      request,
+    );
     // A new webhook can arrive while the GET is pending.
     const latest = q.github.get(issue);
     if (
@@ -116,7 +126,7 @@ export async function reviewIntake(
     ) {
       return stale;
     }
-    const ref = reference(state, revision);
+    const ref = reference(state, revision, contentDigest);
     if (op.command === "inspect") {
       return { ok: true, revision, ...state, ref } as const;
     }

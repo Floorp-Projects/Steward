@@ -20,7 +20,8 @@ function current(patch: object = {}) {
     state: "open",
     assignees: [],
     updated_at: opened.updatedAt,
-    user: { type: "User", login: "fixture-only" },
+    title: "fixture-only",
+    user: { id: 123, type: "User", login: "fixture-only" },
     body: "fixture-only",
     ...patch,
   }));
@@ -90,8 +91,12 @@ Deno.test("確認時は未確定のまま、承認時に現況を再取得し全
       const patch of [
         { number: 8 },
         { state: "closed" },
-        { assignees: [{}] },
-        { user: { type: "Bot" } },
+        { assignees: [{ id: 31 }] },
+        { user: { id: 123, type: "Bot" } },
+        { user: { id: 124, type: "User" } },
+        { title: "updated" },
+        { body: "changed" },
+        { body: null },
         { updated_at: "2026-12-10T12:00:01Z" },
         { updated_at: "2026-12-10T11:59:59Z" },
       ]
@@ -164,7 +169,7 @@ Deno.test("担当済み・閉鎖済みの最新状態を承認しても着手し
         current({
           updated_at: "2026-12-10T12:00:01Z",
           ...(expected === "assigned"
-            ? { assignees: [{}] }
+            ? { assignees: [{ id: 31 }] }
             : { state: "closed" }),
         });
       const result = await reviewIntake(q, ["inspect", "7"], request);
@@ -192,6 +197,7 @@ Deno.test("引数の誤りや欠落では通信も書込みも行わず、入力
         ["inspect", "07"],
         ["list", "-1"],
         ["accept", "fixture-only"],
+        ["accept", "7/1/open/unassigned/2026-12-10T12:00:00Z/User"],
         ["accept", "7/1/open/unassigned/2026-02-30T00:00:00Z/User"],
         ["quarantine", "7"],
         ["quarantine", "7", "0"],
@@ -253,5 +259,41 @@ Deno.test("CLI は既存の Steward DB だけを対象にし、別の DB を初�
     }
   } finally {
     Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("担当者の順番に依存せず交代を検出し、不完全な原本を承認しない", async () => {
+  const q = new Queue();
+  try {
+    q.github.observe({ ...opened, assigned: true });
+    const read = (...ids: number[]) => () =>
+      current({ assignees: ids.map((id) => ({ id })) });
+    const seen = await reviewIntake(q, ["inspect", "7"], read(8, 9));
+    if (!seen.ok || !("ref" in seen)) throw Error("Expected reference");
+    for (
+      const patch of [
+        { title: undefined },
+        { body: undefined },
+        { user: { type: "User" } },
+        { assignees: [{}] },
+        { assignees: [{ id: 8 }, { id: 8 }] },
+        { assignee: { id: 1 } },
+      ]
+    ) {
+      const result = await reviewIntake(
+        q,
+        ["accept", seen.ref],
+        () => current(patch),
+      );
+      check(
+        !result.ok && result.error === "github" &&
+          result.code === "invalid_response",
+      );
+    }
+    const changed = await reviewIntake(q, ["accept", seen.ref], read(8, 10));
+    check(!changed.ok && changed.error === "stale");
+    check((await reviewIntake(q, ["accept", seen.ref], read(9, 8))).ok);
+  } finally {
+    q.close();
   }
 });

@@ -26,7 +26,8 @@ function item(number: number) {
     assignee: null,
     assignees: [],
     updated_at: now,
-    user: { type: "User" },
+    title: "fixture-only",
+    user: { id: 123, type: "User" },
     body: "discard-this-fixture",
   };
 }

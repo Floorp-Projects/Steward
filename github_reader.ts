@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { REPO } from "./queue.ts";
 
 export type IssueState = {
@@ -217,6 +218,45 @@ export async function readIssue(
     issue,
     await readPublicGitHub(`issues/${issue}`, signal, request),
   );
+}
+
+function accountId(value: unknown) {
+  if (
+    !record(value) || typeof value.id !== "number" ||
+    !Number.isSafeInteger(value.id) || value.id <= 0
+  ) throw new IssueReadError("invalid_response");
+  return value.id;
+}
+
+// Resolve metadata and content from one bounded response. Never return the raw report.
+export async function readReviewedIssue(
+  issue: number,
+  signal: AbortSignal,
+  request: typeof fetch,
+) {
+  const data = await readPublicGitHub(`issues/${issue}`, signal, request);
+  const state = issueState(issue, data);
+  if (
+    !record(data) || typeof data.title !== "string" || !data.title.trim() ||
+    !(data.body === null || typeof data.body === "string") ||
+    !Array.isArray(data.assignees)
+  ) throw new IssueReadError("invalid_response");
+  const ids = data.assignees.map(accountId).sort((a, b) => a - b);
+  if (
+    new Set(ids).size !== ids.length ||
+    (data.assignee != null && !ids.includes(accountId(data.assignee)))
+  ) throw new IssueReadError("invalid_response");
+  const contentDigest = "sha256:" + createHash("sha256").update(JSON.stringify([
+    "manual-v1",
+    REPO,
+    issue,
+    accountId(data.user),
+    state.author,
+    ids,
+    data.title,
+    data.body,
+  ])).digest("hex");
+  return { state, contentDigest };
 }
 
 const pageSize = 20;
