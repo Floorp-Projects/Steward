@@ -349,6 +349,9 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./.test --allow-write
 - 同一の Queue(path, limit) を同じ設定で開く。初版 DB はバックアップ後に開くと
   user_version 1
   へ移行する。旧案件の外部予約は自動生成しない。先に外部の既存記録と照合する。
+- 終了後の再評価は `github_reassessment.ts` で審査記録と現在の Issue、
+  最後の開閉イベントを照合する。人が閉じた案件では提案だけを登録し、
+  その後の別の根拠で同じ提案を重複させない。実際の再発の検出と審査元は未接続。
 - 新規受付は対象リポジトリの `issues.opened`
   から開始する。担当変更、編集、Close、再開などは 照合待ちにし、受信した版と公開
   API の現況を確認する。既存未解決分は `importBacklogPage`
