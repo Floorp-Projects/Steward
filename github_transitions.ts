@@ -1,0 +1,279 @@
+import type { DispatchCheck } from "./delivery.ts";
+import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
+import { timestamp } from "./github_intake.ts";
+import { issueState } from "./github_reader.ts";
+import { type AsyncAdapter, NotSent, type Operation } from "./outbox.ts";
+import {
+  type Locale,
+  mergedNotice,
+  type Resolution,
+  resolutionNotice,
+} from "./public_reply.ts";
+import { type Queue, REPO } from "./queue.ts";
+
+type Target = {
+  botId: number;
+  issueUpdatedAt: string;
+  // The last state event on this issue, including changes in the same second.
+  predecessor: number | null;
+  locale: Locale;
+  evidence: Resolution | { kind: "merged" } | { kind: "recurrence" };
+};
+export type StateApproval = Target & { approvedDigest: string };
+type Intent = Readonly<{
+  key: string;
+  repo: typeof REPO;
+  issue: number;
+  botId: number;
+  from: "open" | "closed";
+  to: "open" | "closed";
+  updatedAt: string;
+  predecessor: number | null;
+  body: string;
+  digest: string;
+}>;
+type Evidence = {
+  key: string;
+  digest: string;
+  event: number;
+  comment: number;
+  updatedAt: string;
+};
+// A separate GET followed by PATCH cannot guarantee this. Enable only for a
+// trusted writer with a durable operation key, exact predecessor, no assignee,
+// matching issue version, and atomic state + notice. Never retry partial effects.
+export interface IssueWriter {
+  guarantee: "conditional-once";
+  change(
+    intent: Intent,
+    signal: AbortSignal,
+  ): Promise<"submitted" | "definitely-not-sent">;
+  inspect(key: string, signal: AbortSignal): Promise<Evidence | null>;
+}
+export interface TransitionPolicy {
+  reviewed: (id: number) => StateApproval | null;
+  writer: IssueWriter;
+}
+const api = "https://api.github.com/repos/" + REPO;
+const positive = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Issue state not confirmed");
+}
+function render(op: Readonly<Operation>, target: Target) {
+  const { botId, locale, evidence, issueUpdatedAt: updatedAt, predecessor } =
+    target;
+  const { issue, id } = op;
+  check(
+    op.target === "github" && positive(issue) && positive(id) &&
+      positive(botId) &&
+      timestamp(updatedAt) && (predecessor === null || positive(predecessor)) &&
+      (locale === "ja" || locale === "en"),
+  );
+  const { job, detail, priorClose } = JSON.parse(op.payload);
+  check(job?.issue === issue && !job.hold);
+  const d = JSON.parse(detail);
+  let message: string | null;
+  if (op.event === "closed") {
+    check(
+      job.stage === "closed" && evidence.kind !== "recurrence" &&
+        evidence.kind === d.kind,
+    );
+    if (evidence.kind === "merged") {
+      const c = d.confirmation;
+      check(
+        c && positive(c.pr) && positive(c.revision) && timestamp(c.mergedAt) &&
+          typeof c.authority === "string" && c.authority.trim() &&
+          /^[a-f0-9]{40}$/.test(c.commit) &&
+          c.run === job.expected && Array.isArray(c.parents) &&
+          c.parents.length === 2 && c.parents[1] === job.sha &&
+          job.sha === d.sha && /^[a-f0-9]{40}$/.test(d.sha),
+      );
+      message = mergedNotice(locale);
+    } else {
+      check(positive(d.revision));
+      message = resolutionNotice(issue, evidence, locale);
+    }
+    check(message && message === d.message);
+  } else {
+    check(
+      op.event === "reopened" && job.stage === "queued" &&
+        positive(priorClose) && priorClose < id &&
+        evidence.kind === "recurrence" && positive(predecessor) &&
+        typeof d.changeId === "string" && d.changeId.trim(),
+    );
+    message = locale === "ja"
+      ? "Floorp Steward (Bot) — 追加情報を受けて再調査します。"
+      : "Floorp Steward (Bot) — We will investigate again following new information.";
+  }
+  const key = "Floorp/github/" + issue + "/" + id;
+  return {
+    key,
+    repo: REPO,
+    issue,
+    botId,
+    updatedAt,
+    predecessor,
+    from: op.event === "closed" ? "open" : "closed",
+    to: op.event === "closed" ? "closed" : "open",
+    body: message + "\n\n<!-- " + key + " -->",
+  } as const;
+}
+export async function previewTransition(
+  op: Readonly<Operation>,
+  target: Target,
+): Promise<Intent> {
+  const draft = render(op, target);
+  // Bind even internal decision fields to approval without publishing them.
+  const bytes = new TextEncoder().encode(
+    JSON.stringify([draft, op.event, op.payload]),
+  );
+  const digest = "sha256:" +
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+  return Object.freeze({ ...draft, digest });
+}
+export function transitionReady(
+  q: Queue,
+  op: Readonly<Operation>,
+  botId: number,
+  policy: TransitionPolicy,
+) {
+  const doc = policy.reviewed(op.id), job = q.get(op.issue);
+  if (
+    !doc || doc.botId !== botId || !job || job.hold ||
+    policy.writer.guarantee !== "conditional-once"
+  ) return false;
+  const intent = render(op, doc);
+  const current = q.github.approvedVersion(op.issue);
+  if (!current) return false;
+  if (intent.to === "closed") {
+    return job.stage === "closed" && current === doc.issueUpdatedAt;
+  }
+  if (job.stage !== "queued" || q.github.restricted(op.issue)) return false;
+  const prior = JSON.parse(op.payload).priorClose;
+  const receipt = q.outbox.priorClose(op.issue, prior);
+  if (typeof receipt !== "string") return false;
+  const r = JSON.parse(receipt);
+  return r?.kind === "closed" && r.repo === REPO && r.issue === op.issue &&
+    r.botId === botId && r.id === prior &&
+    r.event === doc.predecessor && r.updatedAt === doc.issueUpdatedAt &&
+    r.updatedAt >= current;
+}
+export function githubTransitions(
+  policy: TransitionPolicy,
+  request: GitHubTransport,
+  botId: number,
+  canPublish: DispatchCheck,
+): AsyncAdapter {
+  const { writer, reviewed } = policy;
+  async function intent(key: string, op: Readonly<Operation>) {
+    const approval = structuredClone(reviewed(op.id));
+    check(approval && approval.botId === botId);
+    const draft = await previewTransition(op, approval);
+    check(key === draft.key && draft.digest === approval.approvedDigest);
+    return draft;
+  }
+  async function confirm(d: Intent, id: number) {
+    const proof = await bounded((signal) => writer.inspect(d.key, signal));
+    check(
+      proof && proof.key === d.key && proof.digest === d.digest &&
+        positive(proof.event) &&
+        proof.event !== d.predecessor && positive(proof.comment) &&
+        timestamp(proof.updatedAt) &&
+        proof.updatedAt >= d.updatedAt,
+    );
+    const event = await githubJson(
+      request,
+      "/issues/events/" + proof.event,
+    ) as {
+      id: number;
+      issue: { number: number; repository_url: string };
+      actor: { id: number; type: string };
+      event: string;
+      created_at: string;
+    };
+    const kind = d.to === "closed" ? "closed" : "reopened";
+    check(
+      event?.id === proof.event && event.event === kind &&
+        event.issue?.number === d.issue &&
+        event.issue.repository_url === api && event.actor?.id === botId &&
+        event.actor.type === "Bot" &&
+        timestamp(event.created_at) && event.created_at >= d.updatedAt &&
+        event.created_at <= proof.updatedAt,
+    );
+    const comment = await githubJson(
+      request,
+      "/issues/comments/" + proof.comment,
+    ) as {
+      id: number;
+      user: { id: number; type: string };
+      issue_url: string;
+      body: string;
+      created_at: string;
+    };
+    check(
+      comment?.id === proof.comment &&
+        comment.issue_url === api + "/issues/" + d.issue &&
+        comment.user?.id === botId && comment.user.type === "Bot" &&
+        comment.body === d.body &&
+        timestamp(comment.created_at) && comment.created_at >= d.updatedAt &&
+        comment.created_at <= proof.updatedAt,
+    );
+    return JSON.stringify({
+      kind,
+      repo: REPO,
+      issue: d.issue,
+      id,
+      botId,
+      event: proof.event,
+      comment: proof.comment,
+      updatedAt: proof.updatedAt,
+    });
+  }
+  return {
+    async lookup(key, op) {
+      try {
+        return {
+          kind: "confirmed",
+          receipt: await confirm(await intent(key, op), op.id),
+        };
+      } catch {
+        return { kind: "unknown" };
+      }
+    },
+    async apply(key, input) {
+      const op = Object.freeze({ ...input });
+      let submitted = false;
+      try {
+        const d = await intent(key, op);
+        const guard = () =>
+          check(
+            writer.guarantee === "conditional-once" &&
+              reviewed(op.id)?.approvedDigest === d.digest && canPublish(op),
+          );
+        guard();
+        const raw = await githubJson(request, "/issues/" + d.issue) as {
+          closed_by?: { id: number; type: string };
+        };
+        const live = issueState(d.issue, raw);
+        check(
+          live.state === d.from && live.updatedAt === d.updatedAt &&
+            !live.assigned &&
+            (d.from === "open" ||
+              (raw.closed_by?.id === botId && raw.closed_by.type === "Bot")),
+        );
+        const result = await bounded((signal) => {
+          guard();
+          submitted = true;
+          return writer.change(d, signal);
+        });
+        if (result === "definitely-not-sent") submitted = false;
+        check(result === "submitted");
+        return await confirm(d, op.id);
+      } catch {
+        if (!submitted) throw new NotSent("State change withheld");
+        throw Error("State change needs reconciliation");
+      }
+    },
+  };
+}

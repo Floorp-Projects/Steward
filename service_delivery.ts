@@ -3,6 +3,11 @@ import { discordDelivery } from "./discord_delivery.ts";
 import type { DiscordDeliveryStore } from "./discord_delivery_store.ts";
 import { githubQuestions } from "./github_questions.ts";
 import {
+  githubTransitions,
+  type TransitionPolicy,
+  transitionReady,
+} from "./github_transitions.ts";
+import {
   knowledgeDelivery,
   type KnowledgeLedger,
   type KnowledgeOptions,
@@ -28,6 +33,7 @@ type GitHub =
   & {
     questions?: boolean;
     candidate?: (operationId: number) => number | undefined;
+    transitions?: TransitionPolicy;
     drafts?: Pick<
       Parameters<typeof githubPullRequests>[0],
       "reviewed" | "updates"
@@ -105,6 +111,10 @@ export async function deliverServices(
     }
     const j = q.get(op.issue), current = version(op);
     if (!j || j.hold || !current) return false;
+    if (op.event === "closed" || op.event === "reopened") {
+      return !!github?.transitions &&
+        transitionReady(q, op, github.botId, github.transitions);
+    }
     if (op.event === "reporter") {
       return github?.questions === true && j.stage === "reporter" &&
         j.attempt === JSON.parse(op.payload)?.job?.attempt;
@@ -119,6 +129,12 @@ export async function deliverServices(
     return {
       ready,
       featurePages: true,
+      githubIssue: github?.transitions && githubTransitions(
+        github.transitions,
+        github.request,
+        github.botId,
+        canPublish,
+      ),
       knowledge: knowledge && knowledgeDelivery(knowledge.ledger, {
         ...knowledge,
         canWrite: (op, creating) =>
