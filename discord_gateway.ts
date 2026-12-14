@@ -7,13 +7,20 @@ import {
 import type { Queue } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 
-type Binding = {
+export type DiscordBinding = {
   accountId: string;
   guildId: string;
   // Captured at cutover. Replace the session on any ownership change.
   generations: ReadonlyMap<string, number>;
   signal: AbortSignal;
 };
+export function sameEmergencyRoom(
+  a: DiscordInputs["emergency"],
+  b: DiscordInputs["emergency"],
+) {
+  return a?.accountId === b?.accountId && a?.guildId === b?.guildId &&
+    a?.channelId === b?.channelId && a?.generation === b?.generation;
+}
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -28,9 +35,12 @@ export function discordGateway(
   worker: Worker,
   inbox: DiscordInbox,
   inputs: DiscordInputs,
-  binding: Binding,
+  binding: DiscordBinding,
+  allowNormal: () => boolean = () => true,
 ) {
   const { accountId, guildId } = binding;
+  const emergencyRoom = structuredClone(inputs.emergency);
+  const unchanged = () => sameEmergencyRoom(emergencyRoom, inputs.emergency);
   const generations = new Map(binding.generations);
   const session = new AbortController();
   const signal = AbortSignal.any([binding.signal, session.signal]);
@@ -63,6 +73,7 @@ export function discordGateway(
   ) {
     if (signal.aborted) return stopped;
     if (source !== "live") return ignored;
+    if (!unchanged()) return close();
     if (!object(value) || value.op === 7 || value.op === 9) return close();
     if (value.op !== 0) return ignored;
     const { s, t, d } = value;
@@ -139,8 +150,9 @@ export function discordGateway(
       event: "create" as const,
       actorId: d.author.id,
     };
-    const lane = channelId === inputs.emergency?.channelId ? emergency : normal;
-    if (lane.active.size >= lane.max) {
+    const urgent = sameEmergencyRoom(emergencyRoom, route);
+    const lane = urgent ? emergency : normal;
+    if ((!urgent && !allowNormal()) || lane.active.size >= lane.max) {
       // Fence the message as unconfirmed without waiting or replaying it.
       return await receiveDiscord(
         q,
@@ -162,7 +174,7 @@ export function discordGateway(
         inputs,
         notice,
         AbortSignal.any([signal, lookup.stop.signal]),
-        { current },
+        { current: () => unchanged() && (current?.() ?? true) },
       );
     } finally {
       lane.active.delete(lookup);
