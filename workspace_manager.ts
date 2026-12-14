@@ -115,6 +115,8 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
       CREATE TABLE manager_slots(
         generation TEXT PRIMARY KEY, phase TEXT NOT NULL CHECK(
           phase IN ('creating','live','fenced','retiring','retired')),
+        elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0),
+        restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy')),
         observed INTEGER NOT NULL DEFAULT 0,
         revoked INTEGER NOT NULL DEFAULT 0,
         contradiction INTEGER NOT NULL DEFAULT 0,
@@ -149,6 +151,27 @@ export class WorkspaceManager {
       !sameProfile(JSON.parse(String(record.profile)), binding.profile)
     ) {
       throw Error("Unexpected manager identity");
+    }
+    // Old active generations have no trusted time baseline. Permit cleanup
+    // only. A restart never resets the high-water mark for current schemas.
+    const columns = () =>
+      db.prepare("PRAGMA table_info(manager_slots)").all().map((c) => c.name);
+    if (!columns().includes("elapsed")) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (!columns().includes("elapsed")) {
+          db.exec(`
+          ALTER TABLE manager_slots ADD COLUMN elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0);
+          ALTER TABLE manager_slots ADD COLUMN restriction TEXT CHECK(restriction IN ('network','resource','clock','legacy'));
+          UPDATE manager_slots SET restriction='legacy' WHERE phase!='retired';`);
+        }
+        db.exec("COMMIT");
+      } finally {
+        if (db.isTransaction) db.exec("ROLLBACK");
+      }
+    }
+    if (!columns().includes("restriction")) {
+      throw Error("Missing resource history");
     }
   }
   private row(id: string) {
@@ -209,6 +232,17 @@ export class WorkspaceManager {
     if (result.state !== "active") return result;
     const row = this.row(result.generation);
     if (row?.phase !== "live" || row.revoked !== 0) return unknown;
+    const reason = row.restriction;
+    if (reason !== null) {
+      if (
+        reason !== "network" && reason !== "resource" && reason !== "clock" &&
+        reason !== "legacy"
+      ) return unknown;
+      return {
+        ...unknown,
+        denial: { generation: result.generation, reason },
+      } as const;
+    }
     return { ...result, fenced: false };
   }
   start(generation: string): StartReceipt {
@@ -328,9 +362,29 @@ export class WorkspaceManager {
       result.generation !== generation || typeof result.network !== "boolean" ||
       !measured(result.usage)
     ) return null;
-    const current = this.inventory();
-    if (current.state !== "active" || current.generation !== generation) {
-      return null;
+    // Commit the first adverse reading before replying. A lost response or
+    // a later low reading cannot rehabilitate this generation.
+    const violation = result.network
+      ? "network"
+      : within(result.usage, this.binding.profile.limits, false)
+      ? null
+      : "resource";
+    const recorded = this.db.prepare(`UPDATE manager_slots SET
+      restriction=CASE WHEN elapsed>? THEN 'clock' ELSE ? END,
+      elapsed=MAX(elapsed,?)
+      WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL
+      RETURNING restriction`).get(
+      result.usage.seconds,
+      violation,
+      result.usage.seconds,
+      generation,
+    );
+    if (!recorded || recorded.restriction === "clock") return null;
+    if (!violation) {
+      const current = this.inventory();
+      if (current.state !== "active" || current.generation !== generation) {
+        return null;
+      }
     }
     return { generation, usage: result.usage, network: result.network };
   }

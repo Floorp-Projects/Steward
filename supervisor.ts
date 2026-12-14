@@ -72,10 +72,8 @@ export class Supervisor {
       const initial = this.pending(current);
       if (initial) return initial;
       const generation = key(current);
-      const owns = this.worker.owns(generation);
-      const reason = owns
-        ? this.worker.resourceFailure(generation, sample)
-        : "workspace ownership unconfirmed";
+      const failure = this.worker.ownershipFailure(generation);
+      const reason = failure ?? this.worker.resourceFailure(generation, sample);
       // Manager calls can take time. A concurrent stop or retirement takes
       // precedence over this reading, including a normal measurement.
       const latest = this.q.get(current.issue);
@@ -87,7 +85,7 @@ export class Supervisor {
       if (pending) return pending;
       // A passive observer cannot stop another owner's work. An active
       // owner losing confirmation must cancel locally and await cleanup.
-      if (!owns && this.worker.lifetime(generation).aborted) {
+      if (failure && this.worker.lifetime(generation).aborted) {
         return "unconfirmed";
       }
       if (reason) {

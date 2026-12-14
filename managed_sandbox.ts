@@ -168,6 +168,17 @@ export class ManagedSandbox implements Sandbox {
         !sameProfile(reply.profile, this.binding.profile)
       ) return unknown;
       const r: Receipt = reply.receipt;
+      if (
+        operation === "inventory" && r.state === "unknown" && "denial" in r &&
+        r.denial
+      ) {
+        const { generation, reason } = r.denial;
+        if (
+          validGeneration(generation) &&
+          ["network", "resource", "clock", "legacy"].includes(reason)
+        ) return { ...unknown, denial: { generation, reason } };
+        return unknown;
+      }
       if (operation === "inventory" || operation === "cleanup") {
         if (
           r.state === "idle" && operation === "inventory" &&
@@ -232,7 +243,10 @@ export class ManagedSandbox implements Sandbox {
   }
   inventory(): Inventory {
     const value = this.request("inventory", null);
-    return value.state === "idle" || value.state === "active" ? value : unknown;
+    return value.state === "unknown" || value.state === "idle" ||
+        value.state === "active"
+      ? value
+      : unknown;
   }
   cleanupInventory(id: string): Inventory {
     const value = this.request("cleanup", id);

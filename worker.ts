@@ -18,7 +18,12 @@ type Unknown = { state: "unknown" };
 export type Inventory =
   | { state: "idle"; ready?: boolean }
   | { state: "active"; generation: string }
-  | Unknown;
+  | (Unknown & {
+    denial?: {
+      generation: string;
+      reason: "network" | "resource" | "clock" | "legacy";
+    };
+  });
 export type StartReceipt = { state: "started"; generation: string } | Unknown;
 export type ResourceSample = {
   generation: string;
@@ -159,7 +164,7 @@ export class Worker {
       this.q.recordWorkspaceStart(generation)
     ) this.observed = generation;
   }
-  inventory() {
+  inventory(): Inventory {
     if (!this.q.managerMatches(this.host.lineage, true)) {
       return { state: "unknown" } as const;
     }
@@ -200,10 +205,30 @@ export class Worker {
     const inventory = this.inventory();
     return inventory.state === "active" && inventory.generation === generation;
   }
-  owns(generation: string) {
+  ownershipFailure(generation: string) {
     // Inventory is also durable evidence of a start for non-owning observers.
-    return this.active(generation) && this.owner?.generation === generation &&
-      !this.owner.end.signal.aborted;
+    const inventory = this.inventory();
+    if (
+      inventory.state === "active" && inventory.generation === generation &&
+      this.owner?.generation === generation && !this.owner.end.signal.aborted
+    ) return;
+    if (
+      inventory.state === "unknown" &&
+      inventory.denial?.generation === generation
+    ) {
+      switch (inventory.denial.reason) {
+        case "network":
+          return "network not permitted";
+        case "resource":
+          return "resource limit exceeded";
+        default:
+          return "resource policy unconfirmed";
+      }
+    }
+    return "workspace ownership unconfirmed";
+  }
+  owns(generation: string) {
+    return this.ownershipFailure(generation) === undefined;
   }
   // Include time spent outside ACP (driver setup, evidence reads, etc.).
   // A stale caller can never subscribe to the next generation's lifetime.

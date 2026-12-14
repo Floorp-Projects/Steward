@@ -958,3 +958,105 @@ Deno.test("管理台帳が異なる同名の世代で旧作業の削除を証明
     Deno.removeSync(path);
   }
 });
+
+Deno.test("管理側で超過・経過時間逆行を記録し、応答消失と再起動後も同じ世代を再許可しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  for (const mode of ["time", "cpu", "network"]) {
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const { db, runtime, client, binding, server, time } = setup(path);
+    let current = db;
+    try {
+      const owner = client((frame, deadline) => {
+        const response = server(frame, deadline);
+        return JSON.parse(new TextDecoder().decode(frame)).operation ===
+            "sample"
+          ? undefined
+          : response;
+      });
+      eq(owner.start("1/1", defaults).state, "started");
+      const good = runtime.measure;
+      client().sample("1/1");
+      runtime.measure = (generation, nonce) => ({
+        generation,
+        nonce,
+        network: mode === "network",
+        usage: {
+          ...usage,
+          seconds: mode === "time" ? 1 : 7,
+          cpu: mode === "cpu" ? defaults.cpu + 1 : 1,
+        },
+      });
+      throws(() => owner.sample("1/1"));
+      runtime.measure = good;
+      db.close();
+      current = new DatabaseSync(path);
+      const restart = client(
+        managementHandler(
+          new WorkspaceManager(current, runtime, binding),
+          time,
+        ),
+      );
+      eq(restart.inventory().state, "unknown");
+      throws(() => restart.sample("1/1"));
+      eq(restart.start("1/2", defaults).state, "unknown");
+      eq(restart.cleanupInventory("1/1").state, "active");
+      eq(restart.retire("1/1").state, "retired");
+      eq(restart.start("1/2", defaults).state, "started");
+      eq(restart.sample("1/2").usage.seconds, 6);
+    } finally {
+      current.close();
+      Deno.removeSync(path);
+    }
+  }
+});
+
+Deno.test("計測履歴のない旧世代は移行後に実行できず終了確認だけを許可", () => {
+  const { db, runtime, binding, client, time } = setup();
+  try {
+    eq(client().start("9/1", defaults).state, "started");
+    db.exec(
+      "ALTER TABLE manager_slots DROP COLUMN elapsed;ALTER TABLE manager_slots DROP COLUMN restriction",
+    );
+    const manager = new WorkspaceManager(db, runtime, binding);
+    const sandbox = client(managementHandler(manager, time));
+    eq(sandbox.inventory().state, "unknown");
+    throws(() => sandbox.sample("9/1"));
+    eq(sandbox.retire("9/1").state, "retired");
+    eq(sandbox.start("9/2", defaults).state, "started");
+    eq(sandbox.sample("9/2").usage.seconds, 6);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("別の監視元で観測した通信違反の理由を再起動後の所有者にも伝え、停止と削除を確認", () => {
+  const { db, runtime, binding, client, time, server } = setup();
+  const q = new Queue();
+  let exchange = server;
+  try {
+    q.receive(opened(1));
+    const supervisor = new Supervisor(q, client((a, b) => exchange(a, b)));
+    eq(supervisor.tick({ quotaAvailable: true }), "started");
+    const signal = supervisor.worker.lifetime("1/1");
+    const good = runtime.measure;
+    runtime.measure = (generation, nonce) => ({
+      generation,
+      nonce,
+      network: true,
+      usage,
+    });
+    eq(client().sample("1/1").network, true);
+    runtime.measure = good;
+    exchange = managementHandler(
+      new WorkspaceManager(db, runtime, binding),
+      time,
+    );
+    eq(supervisor.tick({ quotaAvailable: true }), "stopped");
+    eq(q.get(1)?.reason, "network not permitted");
+    eq(signal.aborted, true);
+    eq(client(exchange).inventory().state, "idle");
+  } finally {
+    db.close();
+    q.close();
+  }
+});
