@@ -46,6 +46,24 @@ export class DiscordDeliveryStore {
         SELECT 1 FROM discord_posts WHERE issue=OLD.issue AND dispatching=1)
       BEGIN SELECT RAISE(IGNORE); END;`);
   }
+  // Inspect the durable registry even when replies are disabled or the
+  // queue was restored from an earlier backup. Never flush on this path.
+  waiting() {
+    if (
+      this.db.prepare(
+        "SELECT 1 FROM discord_posts WHERE receipt IS NULL LIMIT 1",
+      ).get()
+    ) return true;
+    const tables = this.db.prepare(
+      "SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('discord_incoming','discord_reply_queue')",
+    ).get()?.n;
+    if (tables === 0) return false;
+    if (tables !== 2) throw Error("Incomplete Discord inbox");
+    return !!this.db.prepare(
+      `SELECT 1 WHERE EXISTS(SELECT 1 FROM discord_incoming WHERE outcome='applying')
+      OR EXISTS(SELECT 1 FROM discord_reply_queue)`,
+    ).get();
+  }
   matches(t: DiscordTarget, writing: boolean) {
     const row = this.threads.get(t.issue);
     return !!row && row.thread === t.thread && row.channel === t.channel &&

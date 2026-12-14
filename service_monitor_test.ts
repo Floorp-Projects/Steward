@@ -1,8 +1,10 @@
+import { DiscordInbox } from "./discord_inbox.ts";
+import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { DatabaseSync } from "node:sqlite";
 import { opened } from "./demo.ts";
 import { Queue, REPO } from "./queue.ts";
 import { monitorServices } from "./service_monitor.ts";
-import { TrackingFixture } from "./testing/services.ts";
+import { target, TrackingFixture } from "./testing/services.ts";
 import { TrackingLedger } from "./tracking_ledger.ts";
 import type { OpeningDecision } from "./github_openings.ts";
 
@@ -303,5 +305,83 @@ Deno.test("滞留の巡回はページを順に進め、監視再開後にも同
     db.close();
     q.close();
     Deno.removeSync(file);
+  }
+});
+
+Deno.test("配信キューが空でも実行途中の指示・未確定の投稿・引継ぎ中の返信を監視する", async () => {
+  const q = new Queue(), db = new DatabaseSync(":memory:");
+  const inbox = new DiscordInbox(db), store = inbox.delivery;
+  const n = {
+    messageId: "777",
+    accountId: target.accountId,
+    guildId: target.guildId,
+    channelId: target.threadId,
+    generation: 1,
+  };
+  const stop = new AbortController(), states: string[] = [];
+  let calls = 0;
+  const timer = setTimeout(() => stop.abort(), 3000);
+  try {
+    eq(store.threads.import(fixture.legacy, fixture.candidate).ok, true);
+    eq(store.threads.switchOwner(target.issue, "legacy", 0), true);
+    eq(inbox.claim(n, target.issue) && inbox.begin(n), true);
+    const intent = {
+      key: "Floorp/discord/900001/1",
+      serial: 1,
+      target,
+      fingerprint: "a".repeat(64),
+    };
+    await monitorServices(
+      q,
+      {
+        delivery: {
+          intervalMs: 1,
+          config: {
+            discord: {
+              store,
+              reviewed: () => null,
+              request: () => {
+                calls++;
+                throw Error("unexpected request");
+              },
+            },
+          },
+        },
+      },
+      stop.signal,
+      ({ state }) => {
+        states.push(state);
+        switch (states.length) {
+          case 1:
+            inbox.finish(n, "accepted");
+            break;
+          case 2:
+            store.begin(intent);
+            store.uncertain(intent);
+            break;
+          case 3:
+            store.confirm(intent, "discord/44/101");
+            break;
+          case 4: {
+            const next = { ...n, messageId: "778" };
+            inbox.claim(next, target.issue);
+            inbox.begin(next);
+            inbox.finish(next, "status", [], {
+              issue: target.issue,
+              payload: "{}",
+            });
+            break;
+          }
+          default:
+            stop.abort();
+        }
+      },
+    );
+    eq(states.join(), "waiting,idle,waiting,idle,waiting");
+    eq(calls, 0);
+  } finally {
+    clearTimeout(timer);
+    db.close();
+    q.close();
   }
 });
