@@ -55,6 +55,10 @@ disk(
     eq(s.tick(ready), "unconfirmed");
     eq(s.worker.reconcileOrphan("1/1"), false);
     eq(s.worker.reconcileOrphan("1/2"), false);
+    rejects(
+      () => s.worker.stop(job, "stale", { stage: "blocked", reason: "manual" }),
+      "Unconfirmed workspace owner",
+    );
     eq(q.stopPlan(job), null);
     rejects(() =>
       s.worker.runSession(
@@ -130,19 +134,25 @@ disk(
   },
 );
 
-for (const mode of ["before", "after", "mismatch", "unknown"]) {
+for (const mode of ["before", "after", "mismatch", "unknown", "stale-list"]) {
   disk(
     "作成結果が不明なら新規着手とセッション開始を止めて再起動後も照合 " + mode,
     (q, restart) => {
       const host = new MockGVisor(), s = new Supervisor(q, host);
       const start = host.start.bind(host);
+      const inventory = host.inventory.bind(host);
       host.start = (id, limits) => {
         if (mode !== "before") start(id, limits);
         if (mode === "mismatch") return { state: "started", generation: "1/9" };
         if (mode === "unknown") return { state: "unknown" };
+        if (mode === "stale-list") {
+          host.inventory = () => ({ state: "idle" });
+          return { state: "started", generation: id };
+        }
         throw Error("synthetic manager failure");
       };
       eq(s.tick(ready), "stopping");
+      host.inventory = inventory;
       const job = q.get(1)!;
       eq(q.stopPlan(job)?.next.stage, "blocked");
       rejects(() =>
@@ -177,6 +187,24 @@ for (const mode of ["before", "after", "mismatch", "unknown"]) {
     },
   );
 }
+
+disk("資源判定の応答消失で監視を中断せず削除確認後に保留", (q) => {
+  const host = new MockGVisor(), s = new Supervisor(q, host);
+  eq(s.tick(ready), "started");
+  host.permits = () => {
+    throw Error("policy unavailable");
+  };
+  host.confirm = false;
+  eq(
+    s.tick({ ...ready, sample: { generation: "1/1", usage: defaults } }),
+    "stopping",
+  );
+  eq(q.claim(), null);
+  host.confirm = true;
+  eq(s.tick(ready), "stopped");
+  eq(q.get(1)?.reason, "resource policy unconfirmed");
+  eq(q.get(2)?.attempt, 0);
+});
 
 disk("管理側の障害と別世代の稼働中は停止対象を変更しない", (q) => {
   const host = new MockGVisor(), s = new Supervisor(q, host);
@@ -217,7 +245,19 @@ disk(
       outcome: "exited",
       resourcesDeleted: true,
       startFenced: true,
+    } as const;
+    // A complete-looking receipt must not override a contradicting inventory.
+    host.retire = () => proof;
+    eq(w.recover(), false);
+    eq(host.active?.id, key(job));
+    host.retire = (id) => {
+      retire(id);
+      throw Error("reply lost");
     };
+    eq(w.recover(), false);
+    eq(host.active, undefined);
+    eq(q.claim(), null);
+    // With an empty inventory, each part of a durable receipt is still required.
     for (
       const invalid of [
         { generation: "2/1" },
@@ -232,13 +272,6 @@ disk(
       eq(q.get(1)?.stage, "working");
       eq(q.claim(), null);
     }
-    host.retire = (id) => {
-      retire(id);
-      throw Error("reply lost");
-    };
-    eq(w.recover(), false);
-    eq(host.active, undefined);
-    eq(q.claim(), null);
     q = restart();
     host.retire = retire;
     const s = new Supervisor(q, host);

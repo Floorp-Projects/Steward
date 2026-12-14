@@ -21,7 +21,7 @@ const quotaHold = {
 // A single local observation. Reuse this worker for ACP and control commands.
 export class Supervisor {
   readonly worker: Worker;
-  constructor(private q: Queue, private host: Sandbox) {
+  constructor(private q: Queue, host: Sandbox) {
     this.worker = new Worker(q, host);
   }
 
@@ -35,18 +35,20 @@ export class Supervisor {
       }
       const generation = key(current);
       if (!this.worker.owns(generation)) return "unconfirmed";
-      if (
-        sample?.generation === generation &&
-        !this.host.permits(sample.usage, sample.network)
-      ) {
+      const permitted = sample?.generation === generation
+        ? this.worker.permits(sample.usage, sample.network)
+        : true;
+      if (permitted !== true) {
         const stopped = this.worker.stop(
           current,
           current.checkpoint ?? generation,
           {
             stage: "blocked",
-            reason: sample.network
+            reason: sample?.network
               ? "network not permitted"
-              : "resource limit exceeded",
+              : permitted === false
+              ? "resource limit exceeded"
+              : "resource policy unconfirmed",
           },
         );
         return stopped ? "stopped" : "stopping";

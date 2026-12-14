@@ -131,10 +131,15 @@ export class Worker {
   inventory() {
     return observe(() => this.host.inventory());
   }
-  owns(generation: string) {
+  permits(usage: Limits, network?: boolean) {
+    return observe(() => this.host.permits(usage, network));
+  }
+  private active(generation: string) {
     const inventory = this.inventory();
-    return this.owner === generation && inventory.state === "active" &&
-      inventory.generation === generation;
+    return inventory.state === "active" && inventory.generation === generation;
+  }
+  owns(generation: string) {
+    return this.owner === generation && this.active(generation);
   }
   start() {
     if (this.inventory().state !== "idle") return null;
@@ -142,13 +147,15 @@ export class Worker {
     if (!j) return null;
     const id = key(j);
     const receipt = observe(() => this.host.start(id, { ...defaults }));
+    const started = receipt.state === "started" && receipt.generation === id &&
+      this.active(id);
     const current = this.q.get(j.issue);
     if (
       current?.stage === "working" && current.attempt === j.attempt &&
       !this.q.stopPlan(j)
     ) {
       if (this.q.mode() === "emergency") this.prepareInterrupt(j);
-      else if (receipt.state === "started" && receipt.generation === id) {
+      else if (started) {
         this.owner = id;
         return j;
       } else {
@@ -208,6 +215,7 @@ export class Worker {
     return connect(this.q, job, role, acp, input);
   }
   stop(j: Job, ref: string, next: Next) {
+    if (this.owner !== key(j)) throw Error("Unconfirmed workspace owner");
     this.q.prepareStop(j, ref, next);
     return this.recover(key(j));
   }
@@ -264,7 +272,8 @@ export class Worker {
     if (
       proof.state !== "retired" || proof.generation !== generation ||
       (proof.outcome !== "exited" && proof.outcome !== "never-started") ||
-      proof.startFenced !== true || proof.resourcesDeleted !== true
+      proof.startFenced !== true || proof.resourcesDeleted !== true ||
+      this.inventory().state !== "idle"
     ) return false;
     if (
       JSON.stringify(this.q.stopPlan(j)) !== JSON.stringify(plan) ||
