@@ -141,12 +141,32 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
   let db = open();
   let approved: Publication | null = null;
   let pull: object | undefined, writes = 0;
+  let branchWrites = 0, visible = false, wrong = true;
+  let sent: import("./github_branch.ts").BranchIntent | undefined;
   const reviews = new Map<number, InvestigationApproval>();
   const services = (): Services => ({
     ...config(db.q, db.ledger, db.store, cloud, discord, reviews),
     github: {
       botId: bot.id,
-      drafts: { reviewed: () => approved },
+      drafts: {
+        reviewed: () => approved,
+        branches: {
+          guarantee: "atomic-fast-forward",
+          approval: () =>
+            approved && ({
+              digest: approved.approvedDigest,
+              baseSha: "b".repeat(40),
+              sha: wrong ? "c".repeat(40) : sha,
+              botId: bot.id,
+            }),
+          publishIfUnchanged(intent) {
+            branchWrites++;
+            sent = intent;
+            throw Error("Lost branch response");
+          },
+          lookup: () => Promise.resolve(visible ? sent! : null),
+        },
+      },
       request: async (r) => {
         eq(r.headers.has("authorization"), false);
         if (r.url === api + "/issues/" + issue) return Response.json(state);
@@ -329,6 +349,29 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     }
     await approve(doc);
     await pass();
+    eq(branchWrites, 0);
+    wrong = false;
+    await Promise.all([pass(), pass()]);
+    eq(branchWrites, 1);
+    eq(sent?.expected, null);
+    eq(sent?.head, "steward/" + issue);
+    eq(sent?.sha, sha);
+    eq(writes, 0);
+    restart();
+    const disabled = services();
+    delete disabled.github!.drafts!.branches;
+    await deliverServices(db.q, disabled, signal);
+    await pass();
+    eq(db.q.outbox.pending("github")[0].tries, 0);
+    eq(writes, 0);
+    visible = true;
+    const saved = approved;
+    approved = null;
+    await pass();
+    eq(writes, 0);
+    approved = saved;
+    await pass();
+    eq(branchWrites, 1);
     eq(writes, 1);
     eq(db.q.outbox.pending().length, 1);
     eq(db.q.outbox.pending()[0].uncertain, true);

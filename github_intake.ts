@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { TransitionStore } from "./github_transition_store.ts";
 import { type OpeningProof, OpeningStore } from "./github_opening_store.ts";
+import { BranchStore } from "./github_branch_store.ts";
 import { PublicationStore } from "./github_publication_store.ts";
 import { type AnswerCandidate, GitHubAnswers } from "./github_answer_store.ts";
 import type { Job } from "./queue.ts";
@@ -69,6 +70,7 @@ export class GitHubIntake {
   readonly openingClaims: OpeningStore;
   readonly stateWrites: TransitionStore;
   readonly publications: PublicationStore;
+  readonly branches: BranchStore;
   readonly answers: GitHubAnswers;
   constructor(
     private db: DatabaseSync,
@@ -78,6 +80,7 @@ export class GitHubIntake {
   ) {
     this.stateWrites = new TransitionStore(db, tx);
     this.publications = new PublicationStore(db);
+    this.branches = new BranchStore(db);
     db.exec(`CREATE TABLE IF NOT EXISTS github_intake(
       issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
       updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);

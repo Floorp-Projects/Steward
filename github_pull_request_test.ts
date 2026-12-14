@@ -1,3 +1,9 @@
+import { DatabaseSync } from "node:sqlite";
+import {
+  type BranchIntent,
+  type BranchPolicy,
+  prepareBranches,
+} from "./github_branch.ts";
 import {
   recordBaseline,
   recordProposal,
@@ -683,5 +689,125 @@ Deno.test("作成応答や読み戻しが別リポジトリ・作成者・本文
     eq(unknown, true);
     eq((await adapter.lookup(key, op)).kind, "unknown");
     eq(remote.writes.length, 1);
+  }
+});
+Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停止競合・異なる照合結果では進めない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path),
+    peer = new Queue(path),
+    db = new DatabaseSync(path);
+  try {
+    const prior = {
+      repo: REPO,
+      issue: 1,
+      id: 8,
+      number: 43,
+      sha: "b".repeat(40),
+      base: "main",
+      head: "steward/1",
+      digest: "d".repeat(64),
+    };
+    const receipt = JSON.stringify(prior);
+    db.prepare("INSERT INTO jobs(issue,stage,backlog,sha) VALUES(1,'qa',0,?)")
+      .run(sha);
+    db.prepare(
+      "INSERT INTO operations(id,issue,target,event,payload,tries,receipt) VALUES(8,1,'github','qa','{}',1,?)",
+    ).run(receipt);
+    db.prepare(
+      "INSERT INTO operations(id,issue,target,event,payload) VALUES(10,1,'github','qa',?)",
+    ).run(op.payload);
+    const writes: BranchIntent[] = [];
+    let doc = await approve(op, { ...target, previousReceipt: receipt });
+    let result: BranchIntent | null = null, pause = false;
+    const policy: BranchPolicy = {
+      guarantee: "atomic-fast-forward",
+      approval: () => ({
+        digest: doc.approvedDigest,
+        botId: 8,
+        sha,
+        baseSha: "c".repeat(40),
+      }),
+      publishIfUnchanged(intent) {
+        writes.push(intent);
+        return Promise.resolve();
+      },
+      lookup: () => Promise.resolve(result),
+    };
+    const run = (queue: Queue) =>
+      prepareBranches(
+        queue,
+        policy,
+        8,
+        () => {
+          if (pause) {
+            q.requestMode("emergency");
+            q.requestMode("running");
+          }
+          return Promise.resolve(
+            Response.json({
+              number: 1,
+              state: "open",
+              assignees: [],
+              user: { type: "User" },
+              repository_url: api,
+              updated_at: target.issueUpdatedAt,
+            }),
+          );
+        },
+        () => doc,
+        () => true,
+        undefined,
+        new AbortController().signal,
+      );
+    await run(q);
+    eq(writes.length, 0);
+    db.prepare("INSERT INTO github_publication_writes VALUES(8,0,1,?)").run(
+      JSON.stringify({ ...prior, botId: 9 }),
+    );
+    await run(q);
+    eq(writes.length, 0);
+    db.prepare("UPDATE github_publication_writes SET intent=?").run(
+      JSON.stringify({ ...prior, botId: 8 }),
+    );
+    doc = await approve(op, {
+      ...target,
+      previousReceipt: JSON.stringify({ ...prior, number: 44 }),
+    });
+    await run(q);
+    eq(writes.length, 0);
+    doc = await approve(op, { ...target, previousReceipt: receipt });
+    pause = true;
+    await run(q);
+    eq(writes.length, 0);
+    pause = false;
+    await Promise.all([run(q), run(peer)]);
+    eq(writes.length, 1);
+    eq(writes[0].expected, prior.sha);
+    const pending = q.outbox.pending("github")[0];
+    for (
+      const change of [
+        { botId: 9 },
+        { sha: prior.sha },
+        { baseSha: sha },
+        { expected: null },
+        { key: "wrong" },
+        { head: "other" },
+      ]
+    ) {
+      result = { ...writes[0], ...change };
+      await run(peer);
+      eq(q.github.branches.ready(pending, doc, 8, policy), false);
+    }
+    result = writes[0];
+    await run(peer);
+    eq(q.github.branches.ready(pending, doc, 8, policy), true);
+    eq(q.github.branches.ready(pending, doc, 8), false);
+    eq(writes.length, 1);
+  } finally {
+    db.close();
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
   }
 });

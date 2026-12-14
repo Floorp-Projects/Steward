@@ -10,6 +10,7 @@ import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
 import type { FormalInputs } from "./formal_sources.ts";
 import { discordDelivery } from "./discord_delivery.ts";
 import type { DiscordDeliveryStore } from "./discord_delivery_store.ts";
+import { type BranchPolicy, prepareBranches } from "./github_branch.ts";
 import { githubQuestions } from "./github_questions.ts";
 import {
   githubTransitions,
@@ -44,10 +45,12 @@ type GitHub =
     questions?: boolean;
     candidate?: (operationId: number) => number | undefined;
     transitions?: TransitionPolicy;
-    drafts?: Pick<
-      Parameters<typeof githubPullRequests>[0],
-      "reviewed" | "updates"
-    >;
+    drafts?:
+      & Pick<
+        Parameters<typeof githubPullRequests>[0],
+        "reviewed" | "updates"
+      >
+      & { branches?: BranchPolicy };
   };
 type Discord =
   & Omit<
@@ -120,7 +123,7 @@ export async function deliverServices(
     const job = q.get(issue);
     return !!job && job.hold !== "security" && !q.github.get(issue);
   };
-  const ready: DispatchCheck = (op) => {
+  const eligible: DispatchCheck = (op) => {
     if (op.target === "discord") {
       if (
         op.event === "result" &&
@@ -181,6 +184,29 @@ export async function deliverServices(
     return op.event === "qa" && !!doc && doc.issue === op.issue &&
       (j.stage === "qa" || j.stage === "review") && doc.sha === j.sha &&
       current === doc.issueUpdatedAt && matchesCase(doc, tracking, scope);
+  };
+  const drafts = github?.drafts;
+  if (
+    (target === undefined || target === "github") && github && drafts?.branches
+  ) {
+    await prepareBranches(
+      q,
+      drafts.branches,
+      github.botId,
+      github.request,
+      drafts.reviewed,
+      eligible,
+      services.readOpening,
+      signal,
+    );
+    if (signal.aborted || mode !== q.modeRevision()) return;
+  }
+  const ready: DispatchCheck = (op) => {
+    if (!eligible(op)) return false;
+    if (op.target !== "github" || op.event !== "qa") return true;
+    const doc = drafts?.reviewed(op.id);
+    return !!doc && !!github &&
+      q.github.branches.ready(op, doc, github.botId, drafts?.branches);
   };
   await deliverConfigured(
     q,
