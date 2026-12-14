@@ -1,0 +1,539 @@
+import { recordBaseline, recordProposal } from "./case_record.ts";
+import { opened } from "./demo.ts";
+import {
+  assessFormalQA,
+  formalContext,
+  type Review,
+  sameFormalReview,
+  type Verification,
+} from "./formal_qa.ts";
+import {
+  type Definition,
+  type Execution,
+  type FormalInputs,
+  formalSources,
+  syncFormalPlan,
+} from "./formal_sources.ts";
+import { Queue, REPO } from "./queue.ts";
+
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+}
+const issue = 52, sha = "a".repeat(40), base = "b".repeat(40);
+const target = {
+  repo: REPO,
+  issue,
+  pr: 48,
+  sha,
+  base,
+  diffDigest: "sha256:" + "d".repeat(64),
+};
+const regression = "_qa/fixture.yaml";
+const cases = [
+  { os: "windows", name: "restore" },
+  { os: "linux", name: "restore" },
+] as const;
+const digest =
+  "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const artifact = { id: 9, digest, version: "fixture-1", build: "11" };
+
+function setup(q = new Queue()) {
+  q.receive(opened(issue));
+  const job = q.claim()!;
+  eq(
+    recordBaseline(q, job, {
+      os: "Windows",
+      version: "1",
+      steps: ["reload"],
+      actual: "missing",
+      expected: "saved",
+      reproduced: true,
+      impact: "lost setting",
+      before: "failed",
+      criteria: ["visible", "retained"],
+    }),
+    true,
+  );
+  eq(
+    recordProposal(q, job, {
+      sha,
+      cause: "missing save",
+      fix: "persist",
+      after: "saved",
+      risks: "upgrades",
+      regression,
+      approaches: [{
+        plan: "persist",
+        accepted: true,
+        reason: "local",
+        decidedBy: "operator",
+      }],
+    }),
+    true,
+  );
+  q.release(job, "saved", { stage: "qa", sha });
+  const definition: Definition = {
+    ...target,
+    enabled: true,
+    revision: "policy-1",
+    version: artifact.version,
+    build: artifact.build,
+    qa: { workflow: "synthetic-qa", authority: "qa-operator" },
+    checks: [{ name: "build", workflow: "build-tests", authority: "builder" }, {
+      name: "test",
+      workflow: "unit-tests",
+      authority: "independent",
+    }],
+    cases: cases.map((c) => ({ ...c, source: regression })),
+    criteria: [{ criterion: "visible", caseIndex: 0 }, {
+      criterion: "retained",
+      caseIndex: 1,
+    }],
+    regression: { reference: regression, caseIndex: 1 },
+    excluded: { macos: "feature unavailable" },
+  };
+  const verify: Verification = {
+    id: "verification-1",
+    actor: "verifier",
+    context: "",
+    criteria: [{ caseIndex: 0, outcome: "passed" }, {
+      caseIndex: 1,
+      outcome: "passed",
+    }],
+    regression: { caseIndex: 1, outcome: "passed" },
+  };
+  const review: Review = {
+    id: "approval-1",
+    actor: "reviewer",
+    context: "",
+    verdict: "approved",
+    unresolvedMajor: 0,
+  };
+  const qa = { runId: 22, attempt: 2 };
+  const ci = {
+    build: { runId: 31, attempt: 3 },
+    test: { runId: 49, attempt: 1 },
+  };
+  const reads = { runs: 0, originals: 0, index: 0 };
+  const source: FormalInputs = {
+    change: () => Promise.resolve({ ...target, implementers: ["author"] }),
+    definition: () => Promise.resolve(definition),
+    runs(selector) {
+      reads.runs++;
+      const run = selector.check === null
+        ? qa
+        : ci[selector.check as keyof typeof ci];
+      const current: Execution = {
+        ...selector,
+        ...run,
+        mode: "enforce",
+        status: "passed",
+      };
+      return Promise.resolve({
+        complete: true,
+        executions: [
+          current,
+          { ...current, runId: run.runId - 1, attempt: 32, status: "failed" },
+          ...(run.attempt > 1
+            ? [{ ...current, attempt: run.attempt - 1 }]
+            : []),
+        ],
+      });
+    },
+    results: (run) =>
+      Promise.resolve({
+        ...run,
+        artifacts: cases.map((c) => ({
+          ...c,
+          ...artifact,
+          sha,
+          runId: run.runId,
+          attempt: run.attempt,
+          status: "passed",
+        })),
+      }),
+    index(run) {
+      reads.index++;
+      return Promise.resolve({
+        ...run,
+        entries: [{ ...artifact, cases: cases.map((c) => ({ ...c })) }],
+      });
+    },
+    original(run) {
+      reads.originals++;
+      return Promise.resolve({
+        ...run,
+        ...artifact,
+        bytes: new TextEncoder().encode("abc"),
+      });
+    },
+    review: () => Promise.resolve(review),
+    verification: () => Promise.resolve(verify),
+  };
+  const stop = new AbortController();
+  const sources = formalSources(q, issue, source, stop.signal);
+  const sync = () => syncFormalPlan(q, issue, source, stop.signal);
+  const assess = () => assessFormalQA(q, issue, sources);
+  async function decide() {
+    const [change, qa, checks] = await Promise.all([
+      sources.change(issue),
+      sources.latestQA(issue),
+      sources.requiredChecks(issue),
+    ]);
+    const context = (await formalContext(q, issue, { change, qa, checks }))!;
+    verify.context = review.context = context.digest;
+  }
+  return {
+    q,
+    definition,
+    source,
+    sources,
+    verify,
+    review,
+    qa,
+    ci,
+    reads,
+    stop,
+    sync,
+    assess,
+    decide,
+  };
+}
+type Fixture = ReturnType<typeof setup>;
+
+Deno.test("運用定義で QA と複数の必須 CI を個別に固定し、共有原本を一度実測して復旧後に再照合", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    const { sync, assess, reads, decide, sources, source, stop, definition } =
+      setup(q);
+    eq(await sources.archive(9), null);
+    eq(await sync(), "scheduled");
+    eq(reads.runs, 3);
+    eq(reads.index, 0);
+    eq(await sync(), "current");
+    const plan = q.plan(issue, "22/2");
+    eq(plan.checkRuns.build.attempt, 3);
+    eq(plan.checkRuns.test.runId, 49);
+    eq(plan.definitionDigest.startsWith("sha256:"), true);
+    await decide();
+    eq(await sources.archive(74), null);
+    eq(reads.originals, 0);
+    eq(await assess(), "review");
+    eq(reads.originals, 1);
+    eq(reads.index, 3);
+    const result = JSON.parse(
+      String(q.history().find((r) => r.event === "result")?.detail),
+    );
+    eq(result.evidence.artifacts.length, 2);
+    eq(result.evidence.artifacts[0].actualDigest, digest);
+    eq(JSON.stringify(result).includes("bytes"), false);
+    q.close();
+    q = new Queue(path);
+    const next = formalSources(q, issue, source, stop.signal);
+    eq(await sameFormalReview(q, issue, next), true);
+    eq(reads.originals, 1);
+    definition.cases[0].source = "_qa/replaced.yaml";
+    eq(await sameFormalReview(q, issue, next), false);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("履歴の不完全・未承認定義・対応の曖昧さ・実行元違いでは予定を確定しない", async () => {
+  const changes: ((f: Fixture) => void)[] = [
+    ({ source }) => source.definition = () => Promise.resolve(null),
+    ({ definition }) => definition.base = "c".repeat(40),
+    ({ definition }) => definition.issue++,
+    ({ definition }) => definition.repo = "other",
+    ({ definition }) => definition.pr++,
+    ({ definition }) => definition.criteria[0].criterion = "other",
+    ({ definition }) => definition.criteria[0].caseIndex = 5,
+    ({ definition }) => definition.regression.reference = "other",
+    ({ definition }) => definition.regression.caseIndex = -1,
+    ({ definition }) => definition.cases[0].source = "",
+    ({ definition }) => definition.cases.push(definition.cases[0]),
+    ({ definition }) => delete definition.excluded.macos,
+    ({ definition }) => definition.excluded.windows = "ambiguous",
+    ({ definition }) => definition.checks.splice(0),
+    ({ definition }) => definition.checks[0].authority = "",
+    ({ definition }) => definition.checks[1].name = "build",
+    ...([
+      (h) => h.complete = false,
+      (h) => h.executions.splice(0),
+      (h) => h.executions[0].attempt = 0,
+      (h) => h.executions.push({ ...h.executions[0], status: "failed" }),
+      (h) => h.executions[0].authority = "other",
+      (h) => h.executions[0].workflow = "other",
+      (h) => h.executions[0].revision = "other",
+      (h) => h.executions[0].sha = "f".repeat(40),
+      (h) => h.executions[0].mode = "shadow",
+    ] as ((h: Awaited<ReturnType<FormalInputs["runs"]>>) => void)[]).map(
+      (edit) => ({ source }: Fixture) => {
+        const runs = source.runs;
+        source.runs = async (...args) => {
+          const h = await runs(...args);
+          if (args[0].check === "build") edit(h);
+          return h;
+        };
+      },
+    ),
+  ];
+  for (const edit of changes) {
+    const f = setup();
+    try {
+      edit(f);
+      eq(await f.sync(), "unavailable");
+      eq(f.q.get(issue)?.expected, null);
+      eq(await f.assess(), "ignored");
+      eq(f.reads.originals, 0);
+    } finally {
+      f.q.close();
+    }
+  }
+});
+
+Deno.test("結果読取は予定を動かさず、再実行の最新試行だけを独立した同期で採用", async () => {
+  const { q, source, sync, assess, decide, ci, qa } = setup();
+  try {
+    eq(await sync(), "scheduled");
+    await decide();
+    ci.build.attempt++;
+    eq(await assess(), "qa");
+    eq(q.plan(issue, "22/2").checkRuns.build.attempt, 3);
+    eq(await sync(), "scheduled");
+    eq(q.plan(issue, "22/2").checkRuns.build.attempt, 4);
+    eq(await assess(), "qa");
+    await decide();
+    eq(await assess(), "review");
+    qa.attempt++;
+    eq(await sync(), "scheduled");
+    eq(q.get(issue)?.expected, "22/3");
+    eq(q.get(issue)?.stage, "qa");
+    const runs = source.runs;
+    source.runs = async (...args) => {
+      const h = await runs(...args);
+      if (args[0].check === "test") h.executions[0].status = "failed";
+      return h;
+    };
+    eq(await assess(), "queued");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("新しいQAが確定して必須CIを取得できない間も旧レビューを取り消し、未完成の予定は使わせない", async () => {
+  for (const rerun of ["qa", "build"]) {
+    const { q, source, sync, assess, decide, qa, ci } = setup();
+    try {
+      eq(await sync(), "scheduled");
+      await decide();
+      eq(await assess(), "review");
+      if (rerun === "qa") qa.attempt++;
+      else ci.build.attempt++;
+      const runs = source.runs;
+      source.runs = (...args) =>
+        args[0].check === "test"
+          ? Promise.reject(Error("missing history"))
+          : runs(...args);
+      eq(await sync(), "unavailable");
+      eq(q.get(issue)?.stage, "qa");
+      eq(q.reviewProof(issue), undefined);
+      eq(q.get(issue)?.expected, rerun === "qa" ? null : "22/2");
+      eq(q.plan(issue, "22/3"), undefined);
+      eq((await assess()) === "review", false);
+      source.runs = runs;
+      eq(await sync(), rerun === "qa" ? "scheduled" : "current");
+      eq(await assess(), "qa");
+      await decide();
+      eq(await assess(), "review");
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("原本確認中に必須CIやQAの再実行、版変更が入ると確定しない", async () => {
+  for (
+    const advance of [
+      (f: Fixture) => f.qa.attempt++,
+      (f: Fixture) => f.ci.test.runId++,
+      (f: Fixture) => f.definition.revision = "policy-2",
+    ]
+  ) {
+    const f = setup();
+    try {
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      const download = f.source.original;
+      f.source.original = async (...args) => {
+        const original = await download(...args);
+        advance(f);
+        return original;
+      };
+      eq(await f.assess(), "ignored");
+      eq(f.q.get(issue)?.stage, "qa");
+    } finally {
+      f.q.close();
+    }
+  }
+});
+
+type Result = NonNullable<Awaited<ReturnType<FormalInputs["results"]>>>;
+type Index = NonNullable<Awaited<ReturnType<FormalInputs["index"]>>>;
+type Original = NonNullable<Awaited<ReturnType<FormalInputs["original"]>>>;
+
+Deno.test("QA報告と独立した目録で対象、版、ケースの所属を照合し、不一致なら原本を取得しない", async () => {
+  const invalidReports: ((r: Result) => void)[] = [
+    (r) => r.issue++,
+    (r) => r.artifacts[0].attempt--,
+    (r) => r.artifacts[0].sha = base,
+    (r) => r.artifacts[0].id++,
+    (r) => r.artifacts[0].build = "wrong",
+    (r) => r.artifacts[0].version = "wrong",
+    (r) => r.artifacts[0].digest = "sha256:" + "0".repeat(64),
+    (r) => r.artifacts.push(r.artifacts[0]),
+  ];
+  const invalidIndexes: ((i: Index) => void)[] = [
+    (i) => i.authority = "other",
+    (i) => i.attempt--,
+    (i) => i.entries[0].id++,
+    (i) => i.entries[0].version = "wrong",
+    (i) => i.entries[0].cases.pop(),
+    (i) => i.entries.push(i.entries[0]),
+    (i) => i.entries.push({ ...i.entries[0], id: 103 }),
+    (i) => i.entries[0].cases[0].os = "macos",
+  ];
+  for (
+    const change of [
+      ...invalidReports.map((edit) => (s: FormalInputs) => {
+        const load = s.results;
+        s.results = async (...args) => {
+          const r = (await load(...args))!;
+          edit(r);
+          return r;
+        };
+      }),
+      ...invalidIndexes.map((edit) => (s: FormalInputs) => {
+        const load = s.index;
+        s.index = async (...args) => {
+          const r = (await load(...args))!;
+          edit(r);
+          return r;
+        };
+      }),
+    ]
+  ) {
+    const f = setup();
+    try {
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      change(f.source);
+      eq(await f.assess(), "qa");
+      eq(f.reads.originals, 0);
+    } finally {
+      f.q.close();
+    }
+  }
+});
+
+Deno.test("目録に一致しても原本が別経路・別試行・異なるバイト・取得不能なら合格しない", async () => {
+  const edits: ((original: Original) => void)[] = [
+    (x) => x.id++,
+    (x) => x.attempt++,
+    (x) => x.workflow = "wrong",
+    (x) => x.authority = "other",
+    (x) => x.repo = "other",
+    (x) => x.build = "other",
+    (x) => x.version = "different",
+    (x) => x.bytes = new Uint8Array(),
+    (x) => x.bytes = new Uint8Array([1]),
+    (x) => x.digest = "sha256:" + "b".repeat(64),
+    () => {
+      throw Error("synthetic private failure");
+    },
+  ];
+  for (const edit of edits) {
+    const f = setup();
+    try {
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      const download = f.source.original;
+      f.source.original = async (...args) => {
+        const r = (await download(...args))!;
+        edit(r);
+        return r;
+      };
+      eq(await f.assess(), "qa");
+      eq(f.reads.originals, 1);
+      eq(
+        JSON.stringify(f.q.history()).includes("synthetic private failure"),
+        false,
+      );
+    } finally {
+      f.q.close();
+    }
+  }
+});
+
+Deno.test("正式なケース対応を入れ替えた判定、欠損、旧成功と新たな保留が併存しても通さない", async () => {
+  const changes: ((f: Fixture) => void)[] = [
+    (f) => f.verify.regression.caseIndex = 0,
+    (f) => f.verify.criteria[0].caseIndex = 1,
+    (f) => f.source.index = () => Promise.resolve(null),
+    (f) => f.source.results = () => Promise.resolve(null),
+    (f) => f.source.original = () => Promise.resolve(null),
+    (f) => f.definition.cases[0].source = "different",
+    (f) => f.definition.checks[0].authority = "changed",
+    (f) => f.definition.regression.caseIndex = 0,
+    (f) => {
+      const runs = f.source.runs;
+      f.source.runs = async (...args) => {
+        const history = await runs(...args);
+        if (args[0].check === null) history.executions[0].status = "pending";
+        return history;
+      };
+    },
+  ];
+  for (const change of changes) {
+    const f = setup();
+    try {
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      change(f);
+      eq(await f.assess(), "qa");
+      eq(f.q.get(issue)?.stage, "qa");
+    } finally {
+      f.q.close();
+    }
+  }
+});
+
+Deno.test("予定の取得途中に中断・運転状態・対象が変化したら、予定登録と原本取得を見送る", async () => {
+  for (
+    const interrupt of [
+      (f: Fixture) => f.stop.abort(),
+      (f: Fixture) => {
+        f.q.requestMode("emergency");
+        f.q.requestMode("running");
+      },
+      (f: Fixture) => f.q.changeHead(issue, sha, "f".repeat(40)),
+    ]
+  ) {
+    const f = setup();
+    try {
+      const runs = f.source.runs;
+      f.source.runs = (...args) => {
+        if (args[0].check === "test") interrupt(f);
+        return runs(...args);
+      };
+      eq((await f.sync()) === "scheduled", false);
+      eq(f.q.get(issue)?.expected, null);
+      eq(f.reads.originals, 0);
+    } finally {
+      f.q.close();
+    }
+  }
+});
