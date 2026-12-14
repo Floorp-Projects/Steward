@@ -82,6 +82,7 @@ function observation(req: Request) {
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Options = {
+  contractScope?: import("./contract_quota.ts").ContractScope;
   failureReview?: import("./failure_review.ts").FailureReview;
   origin: string;
   queue: Queue;
@@ -105,6 +106,7 @@ export function dashboardApi(
     sample,
     tracking,
     failureReview,
+    contractScope,
     demo = false,
   }: Options,
 ) {
@@ -114,6 +116,9 @@ export function dashboardApi(
   ) {
     throw Error("Invalid dashboard origin");
   }
+  const contract = !demo && contractScope
+    ? { contract: contractScope.contract, unit: contractScope.unit }
+    : undefined;
   const headers = { "Cache-Control": "no-store" };
   const destination = tracking && !demo ? { ...tracking.site } : undefined;
   if (
@@ -291,6 +296,7 @@ export function dashboardApi(
           references,
         ),
         demo,
+        quota: contract ? queue.contracts.report(contract) : undefined,
         ...result,
       }, {
         headers,

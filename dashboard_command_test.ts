@@ -1,3 +1,4 @@
+import { ContractQuota } from "./contract_quota.ts";
 import type { Principal } from "./controls.ts";
 import { dashboardApi } from "./dashboard.ts";
 import { opened } from "./demo.ts";
@@ -562,5 +563,102 @@ Deno.test("失敗保留は独立した変更証拠、直近の案件と運転の
       }
     } finally {
       q.close();
+    }
+  }));
+Deno.test("管理画面は指定した契約の最終観測のみを返し、再起動後の利用許可に転用しない", async () =>
+  await shared(async (path) => {
+    const scope = {
+      contract: "fixture-private-contract",
+      unit: "fixture-private-unit",
+    };
+    const q = new Queue(path);
+    let peer = new Queue(path);
+    const build = (contractScope = scope) =>
+      dashboardApi({
+        origin,
+        contractScope,
+        queue: peer,
+        worker: "supervised",
+        identify: () => admin,
+      });
+    const read = async (api = build()) => {
+      const response = await api(request());
+      check(response.status === 200);
+      const data = await response.json();
+      const raw = JSON.stringify(data);
+      check(
+        !raw.includes(scope.contract) && !raw.includes(scope.unit) &&
+          !raw.includes('"remaining"') && !raw.includes('"nonce"'),
+      );
+      return data.quota;
+    };
+    let asOf = Date.now() - 30000,
+      remaining = 8765432,
+      active = true,
+      paidFallback = false;
+    const gate = () =>
+      new ContractQuota({
+        ...scope,
+        maxAgeMs: 10000,
+        read: (nonce) =>
+          Promise.resolve({
+            ...scope,
+            nonce,
+            remaining,
+            active,
+            paidFallback,
+            asOf,
+            expires: asOf + 60000,
+          }),
+      }, q.contracts);
+    const signal = new AbortController().signal;
+    try {
+      check(await read() === null);
+      check(!await gate().refresh(signal));
+      const expired = await read();
+      check(
+        expired.expired && expired.expires === asOf + 10000 &&
+          expired.outcome === "positive",
+      );
+      asOf = Date.now() - 500;
+      check(await gate().refresh(signal));
+      peer.close();
+      peer = new Queue(path);
+      check(!gate().available());
+      const report = await read();
+      check(
+        !report.expired && report.observed === asOf &&
+          report.outcome === "positive" && Object.keys(report).length === 4,
+      );
+      check(await read(build({ ...scope, unit: "other" })) === null);
+      check(
+        (await (await endpoint(peer)(request())).json()).quota === undefined,
+      );
+      remaining = 0;
+      check(
+        !await gate().refresh(signal) && (await read()).outcome === "exhausted",
+      );
+      remaining = 1;
+      check(
+        !await gate().refresh(signal) && (await read()).outcome === "exhausted",
+      );
+      asOf++;
+      paidFallback = true;
+      check(!await gate().refresh(signal) && (await read()).outcome === "paid");
+      asOf++;
+      active = false;
+      check(
+        !await gate().refresh(signal) && (await read()).outcome === "inactive",
+      );
+      asOf++;
+      active = true;
+      paidFallback = false;
+      remaining = NaN;
+      check(
+        !await gate().refresh(signal) && (await read()).outcome === "invalid",
+      );
+    } finally {
+      q.close();
+      peer.close();
     }
   }));

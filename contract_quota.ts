@@ -18,18 +18,80 @@ export type ContractPolicy = {
   maxAgeMs: number;
   read: (nonce: string, signal: AbortSignal) => Promise<Entitlement | null>;
 };
+export type ContractScope = Pick<ContractPolicy, "contract" | "unit">;
+function fingerprint({ contract, unit }: ContractScope) {
+  return createHash("sha256").update(JSON.stringify([contract, unit])).digest(
+    "hex",
+  );
+}
+const outcomes = [
+  "positive",
+  "exhausted",
+  "inactive",
+  "paid",
+  "invalid",
+] as const;
+type Outcome = typeof outcomes[number];
+function assess(e: Entitlement, now: number): Outcome {
+  if (e.active === false) return "inactive";
+  if (e.paidFallback === true) return "paid";
+  if (
+    e.active !== true || e.paidFallback !== false ||
+    !Number.isFinite(e.remaining) || e.remaining < 0 ||
+    !Number.isSafeInteger(e.expires) || e.expires <= now
+  ) return "invalid";
+  return e.remaining === 0 ? "exhausted" : "positive";
+}
 // Shared ordering evidence only. Never restore an allowance from SQLite.
 export class ContractObservations {
-  constructor(private db: DatabaseSync) {
+  constructor(private db: DatabaseSync, private tx: <T>(fn: () => T) => T) {
     db.exec(
       "CREATE TABLE IF NOT EXISTS contract_observations(scope TEXT PRIMARY KEY, observed INTEGER NOT NULL, available INTEGER NOT NULL)",
     );
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS contract_reports(scope TEXT PRIMARY KEY, observed INTEGER NOT NULL, outcome TEXT NOT NULL, expires INTEGER NOT NULL)",
+    );
   }
-  accept(scope: string, at: number, available: boolean) {
-    return this.db.prepare(`INSERT INTO contract_observations VALUES(?,?,?)
+  // A historical observation is not a live entitlement. Never expose the
+  // contract name, balance, unit, challenge or a provider error.
+  report(scope: ContractScope) {
+    try {
+      const row = this.db.prepare(
+        `SELECT r.observed,r.outcome,r.expires,o.available FROM contract_reports r
+        JOIN contract_observations o ON o.scope=r.scope AND o.observed=r.observed WHERE r.scope=?`,
+      ).get(fingerprint(scope));
+      if (!row) return null;
+      const observed = Number(row.observed),
+        expires = Number(row.expires),
+        outcome = row.outcome as Outcome;
+      const now = Date.now();
+      if (
+        !Number.isSafeInteger(observed) || observed <= 0 || observed > now ||
+        !Number.isSafeInteger(expires) || expires < observed ||
+        expires > 8640000000000000 ||
+        !outcomes.includes(outcome) ||
+        row.available !== Number(outcome === "positive")
+      ) return null;
+      return { observed, expires, outcome, expired: now >= expires };
+    } catch {
+      return null;
+    }
+  }
+  accept(scope: string, at: number, outcome: Outcome, expires: number) {
+    return this.tx(() => {
+      const available = outcome === "positive";
+      const accepted =
+        this.db.prepare(`INSERT INTO contract_observations VALUES(?,?,?)
       ON CONFLICT(scope) DO UPDATE SET observed=excluded.observed,available=excluded.available
       WHERE excluded.observed>observed OR (excluded.observed=observed AND available=1)`)
-      .run(scope, at, Number(available)).changes === 1;
+          .run(scope, at, Number(available)).changes === 1;
+      if (accepted) {
+        this.db.prepare(
+          "INSERT OR REPLACE INTO contract_reports VALUES(?,?,?,?)",
+        ).run(scope, at, outcome, expires);
+      }
+      return accepted;
+    });
   }
   current(scope: string, at: number) {
     return !!this.db.prepare(
@@ -56,9 +118,7 @@ export class ContractQuota {
       policy.maxAgeMs > 2147483647
     ) throw Error("Invalid quota policy");
     this.policy = Object.freeze({ ...policy });
-    this.scope = createHash("sha256").update(
-      JSON.stringify([policy.contract, policy.unit]),
-    ).digest("hex");
+    this.scope = fingerprint(this.policy);
   }
   remainingMs() {
     const now = Date.now();
@@ -97,18 +157,19 @@ export class ContractQuota {
       entry.asOf > now || entry.asOf <= this.unavailableAt
     ) return false;
     this.asOf = entry.asOf;
-    const permitted = entry.active === true && entry.paidFallback === false &&
-      Number.isFinite(entry.remaining) && entry.remaining > 0 &&
-      Number.isSafeInteger(entry.expires) && entry.expires > now;
+    const outcome = assess(entry, now), permitted = outcome === "positive";
+    const until = Number.isSafeInteger(entry.expires)
+      ? Math.max(entry.asOf, Math.min(entry.expires, entry.asOf + maxAgeMs))
+      : entry.asOf;
     if (
       this.observations &&
-      !this.observations.accept(this.scope, this.asOf, permitted)
+      !this.observations.accept(this.scope, this.asOf, outcome, until)
     ) return false;
     if (!permitted) {
       this.unavailableAt = entry.asOf;
       return false;
     }
-    this.expires = Math.min(entry.expires, entry.asOf + maxAgeMs);
+    this.expires = until;
     // A backwards wall-clock jump cannot lengthen a grant.
     this.deadline = Math.min(
       start + maxAgeMs,

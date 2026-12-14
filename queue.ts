@@ -176,7 +176,7 @@ export class Queue {
         (j.stage IN ('queued','closed') OR j.hold IN ('limit','unchanged')))
         OR EXISTS(SELECT 1 FROM operations later WHERE later.issue=o.issue
           AND later.target='github' AND later.event='qa' AND later.id>o.id))`);
-    this.contracts = new ContractObservations(this.db);
+    this.contracts = new ContractObservations(this.db, (fn) => this.tx(fn));
     this.agingAlerts = new AgingAlerts(
       this.db,
       this.outbox,
