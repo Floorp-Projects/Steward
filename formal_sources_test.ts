@@ -652,6 +652,34 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
         } else observe(3);
         eq(q.finish(issue, sha, "en", confirmation), false);
         eq(q.get(issue)?.stage, "review");
+        if (point === "lost-origin") {
+          eq(
+            q.invalidateFormalReview(
+              issue,
+              "22/2",
+              q.revision(issue),
+              q.modeRevision(),
+              "formal evidence unavailable",
+            ),
+            true,
+          );
+          eq(await assess(), "ignored");
+          const bind = (workflowId: number) =>
+            q.bindArtifactOrigins({ ...key, headRepositoryId: 9, workflowId }, {
+              runId: 22,
+              attempt: 2,
+            }, new Map([[9, { digest, size: 3 }]]));
+          eq(bind(102), true);
+          eq(await assess(), "ignored");
+          const db = new DatabaseSync(path);
+          try {
+            db.exec("DELETE FROM github_artifact_origins");
+          } finally {
+            db.close();
+          }
+          eq(bind(101), true);
+          eq(await assess(), "review");
+        }
       }
     } finally {
       peer.close();
@@ -1499,6 +1527,13 @@ for (
           } else {
             eq(q.get(issue)?.stage, "qa");
             eq(pending(), undefined);
+            if (kind.startsWith("origin-")) {
+              eq(await f.sync(), "current");
+              await f.decide();
+              eq(await f.assess(), "ignored");
+              eq(q.get(issue)?.stage, "qa");
+              eq(pending(), undefined);
+            }
           }
         }
       } finally {

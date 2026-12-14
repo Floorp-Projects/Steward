@@ -64,36 +64,19 @@ export function inspectArchivedArtifacts(
       }
       // Older queues retain measurements but may predate origin binding.
       // Never label such measurements as corroborated by the origin ledger.
-      const origins = new Map<number, number>();
+      let origins = new Map<number, number>();
       if (
         db.prepare(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_artifact_origins'",
         ).get()
       ) {
-        const { rows, digest } = artifactOrigins(db, files.keys());
+        const bound = artifactOrigins(db, files, plan);
         if (
-          result.originDigest !== undefined && result.originDigest !== digest
+          !bound ||
+          (result.originDigest !== undefined &&
+            result.originDigest !== bound.digest)
         ) return null;
-        let scope: string | undefined;
-        for (const row of rows) {
-          const id = Number(row.artifact);
-          const key = JSON.stringify([
-            row.repository,
-            row.workflow,
-            row.head_repository,
-          ]);
-          if (
-            ![row.repository, row.workflow, row.head_repository, row.bytes]
-              .every((n) => typeof n === "number" && positive(n)) ||
-            origins.has(id) || (scope !== undefined && scope !== key) ||
-            row.sha !== plan.sha ||
-            row.run !== plan.runId || row.attempt !== plan.attempt ||
-            row.digest !== files.get(id)
-          ) return null;
-          scope = key;
-          origins.set(id, Number(row.bytes));
-        }
-        if (origins.size && origins.size !== files.size) return null;
+        origins = bound.origins;
       } else if (result.originDigest !== undefined) return null;
       for (const [id, digest] of files) {
         if (

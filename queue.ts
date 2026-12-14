@@ -2567,6 +2567,7 @@ export class Queue {
         ? r.mode
         : r.holdReason ?? "verification incomplete";
       const originDigest = resultOriginDigest(this.db, r.evidence);
+      if (originDigest === null) return "ignored";
       const detail = (stage: Stage) =>
         JSON.stringify({ stage, ...r, originDigest });
       if (
@@ -2587,6 +2588,19 @@ export class Queue {
         r.reviewClear === true
       ) stage = "review";
       if (stage !== "qa") {
+        // A previously corroborated review cannot be restored from a
+        // different or missing origin ledger on the same execution.
+        if (stage === "review") {
+          const prior = this.db.prepare(
+            `SELECT json_extract(detail,'$.originDigest') AS digest
+            FROM history WHERE issue=? AND event='result'
+            AND json_extract(detail,'$.stage')='review'
+            AND json_extract(detail,'$.run')=? AND json_extract(detail,'$.sha')=?
+            AND json_extract(detail,'$.originDigest') IS NOT NULL
+            ORDER BY id DESC LIMIT 1`,
+          ).get(issue, r.run, r.sha);
+          if (prior && prior.digest !== originDigest) return "ignored";
+        }
         const pr = managedPublication(this.db, issue, r.sha);
         const evidence = r.evidence as
           | { provenance?: { pr?: unknown } }
