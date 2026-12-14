@@ -9,9 +9,10 @@ export const lastProposal =
 export const readyFollowups =
   `SELECT f.comment,f.issue,f.intake,f.reporter,f.created,f.updated,f.seen,f.version
        FROM github_followups f JOIN github_intake g ON g.issue=f.issue AND g.revision=f.intake
+       LEFT JOIN github_followup_closures c ON c.issue=g.issue AND c.intake=g.revision
        JOIN jobs j ON j.issue=f.issue WHERE f.eligible=1 AND f.deleted=0 AND j.stage='closed'
        AND (j.hold IS NULL OR (j.hold='human-closed' AND (${lastProposal}) IS NOT 'reopen-proposed')) AND g.tracked=1 AND g.pending=0
-       AND g.assigned=0 AND g.state='closed' AND f.created>=g.updatedAt
+       AND g.assigned=0 AND g.state='closed' AND f.created>=coalesce(c.closed_at,g.updatedAt)
        AND (SELECT mode FROM settings WHERE id=1)='running'`;
 
 export type Followup =
@@ -29,9 +30,28 @@ export class Followups {
        comment INTEGER PRIMARY KEY,issue INTEGER NOT NULL,intake INTEGER NOT NULL,
        reporter INTEGER NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL,seen TEXT NOT NULL,
        version INTEGER NOT NULL,eligible INTEGER NOT NULL,deleted INTEGER NOT NULL);
+       CREATE TABLE IF NOT EXISTS github_followup_closures(
+          issue INTEGER PRIMARY KEY,intake INTEGER NOT NULL,closed_at TEXT NOT NULL);
+       CREATE TABLE IF NOT EXISTS github_early_followups(
+          comment INTEGER PRIMARY KEY,issue INTEGER NOT NULL,prior INTEGER NOT NULL,closed_at TEXT NOT NULL);
+       CREATE INDEX IF NOT EXISTS early_by_issue ON github_early_followups(issue,prior);
        CREATE INDEX IF NOT EXISTS followups_by_issue ON github_followups(issue,intake);`);
   }
-  observe(n: CommentNotice, closed: boolean) {
+  // Called inside the signed Issue notice transaction. Zero is reserved for
+  // comments that cannot be reviewed until the immediately following close.
+  bindClosure(issue: number, intake: number, closedAt: string) {
+    this.db.prepare(
+      "INSERT OR REPLACE INTO github_followup_closures VALUES(?,?,?)",
+    ).run(issue, intake, closedAt);
+    this.db.prepare(
+      `UPDATE github_followups SET intake=? WHERE issue=? AND intake=0
+     AND comment IN (SELECT comment FROM github_early_followups WHERE issue=? AND prior=? AND closed_at=?)`,
+    ).run(intake, issue, issue, intake - 1, closedAt);
+    this.db.prepare(
+      "DELETE FROM github_early_followups WHERE issue=? AND prior<?",
+    ).run(issue, intake);
+  }
+  observe(n: CommentNotice, closed: boolean, closedAt?: string) {
     return this.tx(() => {
       if (
         this.db.prepare("SELECT 1 FROM github_answers WHERE comment=?").get(
@@ -39,16 +59,23 @@ export class Followups {
         )
       ) return undefined;
       const row = this.db.prepare(
-        `SELECT g.revision,g.updatedAt FROM github_intake g JOIN jobs j USING(issue)
-       WHERE g.issue=? AND g.tracked=1 AND g.state='closed' AND j.hold IS NOT 'security'`,
+        `SELECT g.revision,g.updatedAt,g.state,c.closed_at FROM github_intake g JOIN jobs j USING(issue)
+       LEFT JOIN github_followup_closures c ON c.issue=g.issue AND c.intake=g.revision
+       WHERE g.issue=? AND g.tracked=1 AND j.hold IS NOT 'security'`,
       ).get(n.issue);
       const earlier = this.db.prepare(
         "SELECT intake FROM github_followups WHERE comment=? AND issue=?",
       ).get(n.comment, n.issue);
+      const early = row?.state === "open";
+      const boundary = early ? closedAt : row?.closed_at ?? row?.updatedAt;
       if (
         !earlier &&
-        (!closed || !row || typeof row.updatedAt !== "string" ||
-          n.created < row.updatedAt)
+        (!closed || !row || typeof boundary !== "string" ||
+          n.created < boundary ||
+          (early &&
+            (typeof row.updatedAt !== "string" || boundary < row.updatedAt ||
+              n.seen < n.updated)) ||
+          (closedAt !== undefined && closedAt !== boundary))
       ) return undefined;
       if (
         !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
@@ -56,7 +83,7 @@ export class Followups {
           n.issue,
         ).changes
       ) return false;
-      return !!this.db.prepare(`INSERT INTO github_followups
+      const changed = !!this.db.prepare(`INSERT INTO github_followups
        (comment,issue,intake,reporter,created,updated,seen,version,eligible,deleted)
        VALUES(?,?,?,?,?,?,?,1,?,?)
        ON CONFLICT(comment) DO UPDATE SET updated=excluded.updated,seen=max(seen,excluded.seen),
@@ -66,7 +93,7 @@ export class Followups {
         .run(
           n.comment,
           n.issue,
-          earlier?.intake ?? row!.revision,
+          earlier?.intake ?? (early ? 0 : row!.revision),
           n.reporter,
           n.created,
           n.updated,
@@ -75,6 +102,11 @@ export class Followups {
           Number(n.action === "deleted"),
           Number(n.action === "edited"),
         ).changes;
+      if (changed && !earlier && early) {
+        this.db.prepare("INSERT INTO github_early_followups VALUES(?,?,?,?)")
+          .run(n.comment, n.issue, row!.revision, closedAt!);
+      }
+      return changed;
     });
   }
   list(after = 0) {

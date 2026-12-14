@@ -1067,3 +1067,93 @@ for (const interrupt of [false, true]) {
     },
   );
 }
+for (
+  const order of [
+    "normal",
+    "edited",
+    "deleted",
+    "different-close",
+    "intervening",
+    "rollback",
+  ]
+) {
+  disk(
+    "終了通知より先に追記を受け取り再起動後に同じ終了だけに結び付ける " + order,
+    async (q, path) => {
+      const f = await fixture(q);
+      const issue = {
+        ...f.issue,
+        state: "closed",
+        closed_at: replied,
+        updated_at: edited,
+      };
+      const comment = { ...f.comment, created_at: edited, updated_at: edited };
+      const post = (id: string, patch: object = {}) =>
+        f.send(q, id, { issue, comment, ...patch });
+      eq(await post("early"), 202);
+      eq(await post("early"), 204);
+      eq(q.github.followups.list().length, 0);
+      eq(q.github.answers.list().length, 0);
+      eq(q.get(1)?.stage, "reporter");
+      if (order === "edited" || order === "deleted") {
+        eq(await post("changed", { action: order }), 202);
+        eq(await post("late-create"), 204);
+      }
+      const peer = new Queue(path);
+      try {
+        if (order === "intervening") {
+          eq(
+            await f.send(peer, "reopened", {
+              action: "reopened",
+              issue: f.issue,
+            }, "issues"),
+            202,
+          );
+        }
+        const closeTime = order === "different-close" ? edited : replied;
+        const close = () =>
+          f.send(peer, "close", {
+            action: "closed",
+            issue: { ...issue, closed_at: closeTime, updated_at: closeTime },
+          }, "issues");
+        if (order === "rollback") {
+          const db = new DatabaseSync(path);
+          try {
+            db.exec(
+              "CREATE TRIGGER fail_binding BEFORE UPDATE OF intake ON github_followups BEGIN SELECT RAISE(ABORT,'interrupt'); END;",
+            );
+            eq(await close(), 503);
+            eq(peer.github.get(1), undefined);
+            eq(peer.github.followups.waiting(), false);
+            db.exec("DROP TRIGGER fail_binding");
+          } finally {
+            db.close();
+          }
+        }
+        eq(await close(), 202);
+        eq(peer.github.followups.waiting(), false);
+        eq(
+          peer.github.confirm(1, peer.github.get(1)!.revision, "normal", {
+            ...current,
+            state: "closed",
+            updatedAt: edited,
+          }),
+          "closed",
+        );
+        const show = ["normal", "edited", "rollback"].includes(order);
+        const candidates = peer.github.followups.list();
+        eq(candidates.length, show ? 1 : 0);
+        if (show) {
+          eq(candidates[0].comment, 51);
+          eq(candidates[0].version, order === "edited" ? 2 : 1);
+          eq(peer.dashboardJobs(true)[0].followupPending, true);
+        }
+        eq(peer.get(1)?.hold, "human-closed");
+        eq(peer.outbox.pending("github").length, 0);
+        eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+}

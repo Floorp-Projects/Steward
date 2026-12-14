@@ -154,6 +154,10 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
       (i.assignee != null &&
         (typeof i.assignee !== "object" || Array.isArray(i.assignee)))
     ) return reply(400);
+    if (
+      i.state === "closed" && i.closed_at != null &&
+      (!timestamp(i.closed_at) || i.closed_at > i.updated_at)
+    ) return reply(400);
     const assigned = i.assignee != null || i.assignees.length > 0;
     if (e.action === "assigned" && !assigned) return reply(400);
     try {
@@ -198,6 +202,7 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
         const followup = q.github.followups.observe(
           notice,
           i.state === "closed",
+          i.closed_at ?? undefined,
         );
         if (followup !== undefined) return reply(followup ? 202 : 204);
         if (i.state === "closed" && e.action === "created") return reply(204);
@@ -215,6 +220,7 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
         delivery: id,
         action: e.action,
         updatedAt: i.updated_at,
+        closedAt: i.state === "closed" ? i.closed_at ?? undefined : undefined,
         state: i.state,
         assigned,
       });

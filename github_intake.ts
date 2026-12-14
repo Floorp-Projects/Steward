@@ -30,6 +30,7 @@ export const pendingActions = [
 type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
   delivery: string;
   senderBot?: number;
+  closedAt?: string;
   action: typeof actions[number];
 };
 export type Pending = {
@@ -387,6 +388,8 @@ export class GitHubIntake {
     const { issue, delivery, action, updatedAt, state, assigned } = n;
     if (
       !Number.isSafeInteger(issue) || issue <= 0 || !actions.includes(action) ||
+      (n.closedAt !== undefined &&
+        (!timestamp(n.closedAt) || n.closedAt > updatedAt)) ||
       !timestamp(updatedAt) || !delivery.trim() || delivery.length > 128 ||
       typeof assigned !== "boolean" || !["open", "closed"].includes(state)
     ) return false;
@@ -452,6 +455,9 @@ export class GitHubIntake {
           Number(tracked),
         );
       if (!tracked) return true;
+      if (!retain && action === "closed" && state === "closed") {
+        this.followups.bindClosure(issue, revision, n.closedAt ?? updatedAt);
+      }
       if (
         !retain && old?.pending === 0 && current && !assigned &&
         (action === "closed" || action === "reopened") && n.senderBot &&
