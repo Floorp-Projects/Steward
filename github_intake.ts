@@ -1,3 +1,4 @@
+import { Followups } from "./github_followups.ts";
 import { PrivateHandoffs } from "./private_handoff.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { TransitionStore } from "./github_transition_store.ts";
@@ -73,6 +74,7 @@ export class GitHubIntake {
   readonly stateWrites: TransitionStore;
   readonly publications: PublicationStore;
   readonly branches: BranchStore;
+  readonly followups: Followups;
   readonly answers: GitHubAnswers;
   constructor(
     private db: DatabaseSync,
@@ -105,6 +107,7 @@ export class GitHubIntake {
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
     this.referrals = new PrivateHandoffs(db);
+    this.followups = new Followups(db, tx);
     this.answers = new GitHubAnswers(db, tx);
     this.openingClaims = new OpeningStore(db, tx);
     tx(() => {

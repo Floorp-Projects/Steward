@@ -737,3 +737,56 @@ for (const outcome of ["missing", "changed", "same"]) {
     eq(result.state, outcome === "same" ? "started" : "held");
   });
 }
+async function closedFixture(q: Queue) {
+  const f = await fixture(q);
+  const issue = { ...f.issue, state: "closed", updated_at: replied };
+  eq(await f.send(q, "closed", { action: "closed", issue }, "issues"), 202);
+  eq(
+    q.github.confirm(1, q.github.get(1)!.revision, "normal", {
+      ...current,
+      state: "closed",
+      updatedAt: replied,
+    }),
+    "closed",
+  );
+  const comment = { ...f.comment, created_at: edited, updated_at: edited };
+  issue.updated_at = edited;
+  const post = (id: string, patch: object = {}) =>
+    f.send(q, id, { issue, comment, ...patch });
+  return { issue, comment, post };
+}
+
+disk(
+  "終了後の報告者の追記を一度だけ受け付け、編集と削除を再起動後も反映する",
+  async (q, path) => {
+    const { post, comment } = await closedFixture(q);
+    eq(await post("candidate"), 202);
+    eq(await post("candidate"), 204);
+    eq(await post("redelivery"), 204);
+    eq(q.github.answers.list().length, 0);
+    eq(q.get(1)?.hold, "human-closed");
+    const peer = new Queue(path);
+    try {
+      const notices = peer.github.followups.list();
+      eq(notices.length, 1);
+      eq(notices[0].comment, 51);
+      eq(JSON.stringify(notices).includes("synthetic"), false);
+      eq(await post("edit", { action: "edited" }), 202);
+      eq(peer.github.followups.list()[0].version, 2);
+      eq(
+        await post("moderator", {
+          action: "edited",
+          sender: { type: "User", id: 92 },
+        }),
+        202,
+      );
+      eq(peer.github.followups.list().length, 0);
+      eq(await post("delete", { action: "deleted" }), 202);
+      eq(await post("late", { action: "edited", comment }), 204);
+      eq(peer.github.followups.list().length, 0);
+      eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
+    } finally {
+      peer.close();
+    }
+  },
+);

@@ -182,9 +182,9 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
         // Moderator edits and deletions invalidate outstanding reviews. Only
         // a fresh comment or edit made by the reporter can authorize a retry.
         const eligible = e.action !== "deleted" && e.sender.type === "User" &&
-          e.sender.id === i.user.id && i.state === "open" && !assigned;
+          e.sender.id === i.user.id && !assigned;
         if (!eligible && e.action === "created") return reply(204);
-        const stored = q.github.answers.observe({
+        const notice = {
           issue: i.number,
           comment: c.id,
           reporter: i.user.id,
@@ -194,6 +194,16 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
           delivery: id,
           action: e.action,
           eligible,
+        };
+        const followup = q.github.followups.observe(
+          notice,
+          i.state === "closed",
+        );
+        if (followup !== undefined) return reply(followup ? 202 : 204);
+        if (i.state === "closed" && e.action === "created") return reply(204);
+        const stored = q.github.answers.observe({
+          ...notice,
+          eligible: eligible && i.state === "open",
         });
         return reply(stored ? 202 : 204);
       }
