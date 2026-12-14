@@ -140,6 +140,97 @@ for (const lose of [false, true]) {
   );
 }
 
+Deno.test("質問の受領喪失と100件を超える一覧は候補 ID の直接照合だけで復旧し、再送しない", async () => {
+  const q = new Queue(), worker = new Worker(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    askReporter(worker, worker.start()!, "saved", "ja", "steps");
+    const operation = q.outbox.pending().find((o) => o.target === "github")!;
+    const issue = root + "/issues/1";
+    const comment = {
+      id: 50,
+      issue_url: issue,
+      user: { id: 7, type: "Bot" },
+      created_at: created,
+      body: "",
+    };
+    let writes = 0, lists = 0, reads = 0;
+    let candidate: number | undefined, patch: object = {}, revoke = false;
+    const send = () =>
+      deliverConfigured(q, (canPublish) => ({
+        question: githubQuestions({
+          botId: 7,
+          canPublish,
+          version: () => at,
+          candidate: (id) => id === operation.id ? candidate : undefined,
+          request: async (r) => {
+            if (r.method === "POST") {
+              writes++;
+              comment.body = (await r.json()).body;
+              throw Error("receipt lost");
+            }
+            if (r.url === issue) {
+              return Response.json({
+                number: 1,
+                repository_url: root,
+                state: "open",
+                assignees: [],
+                updated_at: at,
+              });
+            }
+            if (r.url === issue + "/comments?per_page=100") {
+              lists++;
+              return Response.json(Array(100).fill(comment), {
+                headers: {
+                  link: "<" + issue + '/comments?page=2>; rel="next"',
+                },
+              });
+            }
+            if (r.url !== root + "/issues/comments/50") {
+              throw Error("unexpected");
+            }
+            reads++;
+            if (revoke) candidate = undefined;
+            return Response.json({ ...comment, ...patch });
+          },
+        }),
+      }), new AbortController().signal);
+    await send();
+    await send();
+    eq(lists, 1);
+    for (candidate of [0, -1, 1.5, 1e20]) await send();
+    eq(reads, 0);
+    candidate = 50;
+    for (
+      patch of [
+        { id: 51 },
+        { issue_url: issue + "2" },
+        { user: { id: 8, type: "Bot" } },
+        { user: { id: 7, type: "User" } },
+        { body: comment.body + " " },
+        { created_at: "invalid" },
+      ]
+    ) {
+      await send();
+      eq(q.outbox.questionReceipt(1, 1), null);
+    }
+    patch = {};
+    revoke = true;
+    await send();
+    eq(q.outbox.questionReceipt(1, 1), null);
+    revoke = false;
+    candidate = 50;
+    await send();
+    eq(reads, 8);
+    eq(lists, 1);
+    eq(writes, 1);
+    eq(q.outbox.questionReceipt(1, 1)?.id, operation.id);
+    eq(receiveAnswer(q, response), true);
+  } finally {
+    q.close();
+  }
+});
+
 Deno.test("質問送信前に担当または版が変化したら本文を送信しない", async () => {
   const q = new Queue(), worker = new Worker(q, new MockGVisor());
   try {

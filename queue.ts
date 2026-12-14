@@ -1,6 +1,7 @@
 import { Outbox, type Target } from "./outbox.ts";
 import { RoleLedger } from "./role_ledger.ts";
-import { GitHubIntake } from "./github_intake.ts";
+import { GitHubIntake, timestamp } from "./github_intake.ts";
+import type { AnswerProof } from "./github_answer_store.ts";
 import type { IssueState } from "./github_reader.ts";
 import {
   type Locale,
@@ -1314,14 +1315,19 @@ export class Queue {
       { revision },
     );
   }
-  reporterResponse(issue: number, commentId: number, question: number) {
+  reporterResponse(
+    issue: number,
+    commentId: number,
+    question: number,
+    proof?: AnswerProof,
+  ) {
     return this.continueJob(
       issue,
       "github/comment/" + commentId,
       "reporter response",
       "reporter",
       undefined,
-      { question },
+      { question, proof },
     );
   }
   private continueJob(
@@ -1330,7 +1336,7 @@ export class Queue {
     reason: string,
     from: "blocked" | "reporter" | "closed",
     expected?: Pick<Job, "attempt" | "hold" | "reason">,
-    evidence?: { revision: number } | { question: number },
+    evidence?: { revision: number } | { question: number; proof?: AnswerProof },
   ) {
     changeId = changeId.trim();
     if (!changeId || !reason.trim()) throw Error("Change required");
@@ -1349,9 +1355,22 @@ export class Queue {
         ) return false;
       } else if (j.hold === "assigned") return false;
       if (evidence && "question" in evidence) {
+        // Legacy fixture questions have no GitHub intake. A tracked Issue
+        // requires a reviewed signed notice, never an asserted reporter ID.
+        if (!evidence.proof && this.github.approvedVersion(issue)) return false;
         if (
           !this.outbox.confirmedQuestion(issue, j.attempt, evidence.question)
         ) return false;
+        if (evidence.proof) {
+          const { candidate, updatedAt } = evidence.proof;
+          if (
+            candidate.issue !== issue || candidate.attempt !== j.attempt ||
+            changeId !== "github/comment/" + candidate.comment ||
+            !timestamp(updatedAt) || updatedAt < candidate.approvedAt ||
+            updatedAt < candidate.seen || updatedAt < candidate.updated ||
+            !this.github.answers.matches(candidate)
+          ) return false;
+        }
       } else if (from === "reporter" && j.reason?.startsWith("ask/")) {
         return false;
       }
@@ -1379,6 +1398,9 @@ export class Queue {
           JSON.stringify({ changeId, reason }),
         );
         return false;
+      }
+      if (evidence && "question" in evidence && evidence.proof) {
+        this.github.answers.complete(evidence.proof);
       }
       this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
       this.db.prepare(

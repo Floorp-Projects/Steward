@@ -1,4 +1,5 @@
 import type { DispatchCheck } from "./delivery.ts";
+import type { AnswerProof } from "./github_answer_store.ts";
 import { githubJson, type GitHubTransport } from "./github_http.ts";
 import { timestamp } from "./github_intake.ts";
 import { readIssue } from "./github_reader.ts";
@@ -13,6 +14,8 @@ type QuestionPolicy = {
   canPublish: DispatchCheck;
   // Last classified version, bound to this operation by the control plane.
   version: (op: Readonly<Operation>) => string | null;
+  // An independently observed ID is a lookup hint, never a receipt.
+  candidate?: (operationId: number) => number | undefined;
 };
 const api = "https://api.github.com/repos/" + REPO + "/issues/";
 const positive = (n: unknown): n is number =>
@@ -30,12 +33,20 @@ function question(key: string, op: Readonly<Operation>) {
     job?.issue === op.issue && job.stage === "reporter" && !job.hold &&
       positive(job.attempt),
   );
-  const message = questionText(job.reason);
+  return questionBody(key, op.issue, job.attempt, job.reason);
+}
+function questionBody(
+  key: string,
+  issue: number,
+  attempt: number,
+  reason: string,
+) {
+  const message = questionText(reason);
   check(message);
   const marker = "<!-- " + key + " -->";
   return {
-    issue: op.issue,
-    attempt: Number(job.attempt),
+    issue,
+    attempt,
     body: message + "\n\n" + marker,
     marker,
   };
@@ -70,7 +81,7 @@ function receipt(
   });
 }
 export function githubQuestions(
-  { request, botId, canPublish, version }: QuestionPolicy,
+  { request, botId, canPublish, version, candidate }: QuestionPolicy,
 ): AsyncAdapter {
   check(positive(botId));
   const comment = (id: number, send: GitHubTransport) =>
@@ -79,6 +90,13 @@ export function githubQuestions(
     async lookup(key, op) {
       try {
         const q = question(key, op);
+        const hint = candidate?.(op.id);
+        if (hint !== undefined) {
+          check(positive(hint));
+          const value = await comment(hint, request);
+          check(candidate?.(op.id) === hint);
+          return { kind: "confirmed", receipt: receipt(value, botId, q, hint) };
+        }
         // Never infer absence, including truncated pages and unavailable comments.
         const list = await githubJson(
           request,
@@ -137,6 +155,38 @@ export function githubQuestions(
   };
 }
 
+export function publishedQuestion(q: Queue, issue: number) {
+  const job = q.get(issue);
+  if (job?.stage !== "reporter" || job.hold || !job.reason) return;
+  const row = q.outbox.questionReceipt(issue, job.attempt);
+  if (!row) return;
+  try {
+    const sent = JSON.parse(row.receipt);
+    if (
+      sent?.kind !== "question" || !positive(sent.comment) ||
+      !positive(sent.botId) || sent.attempt !== job.attempt ||
+      sent.issue !== issue || !timestamp(sent.created)
+    ) return;
+    const expected = questionBody(
+      "Floorp/github/" + issue + "/" + row.id,
+      issue,
+      job.attempt,
+      job.reason,
+    );
+    return {
+      id: row.id,
+      comment: sent.comment,
+      botId: sent.botId,
+      created: sent.created,
+      body: expected.body,
+      matches: (value: unknown) =>
+        receipt(value, sent.botId, expected, sent.comment) === row.receipt,
+    };
+  } catch {
+    return;
+  }
+}
+
 // A trusted classifier supplies the explicit relationship to the published
 // comment. A more recent comment by itself does not answer the question.
 export function receiveAnswer(
@@ -145,25 +195,15 @@ export function receiveAnswer(
     replyTo: number;
     created: string;
   },
+  proof?: AnswerProof,
 ) {
-  const job = q.get(answer.issue);
+  const sent = publishedQuestion(q, answer.issue);
   if (
-    job?.stage !== "reporter" || !positive(answer.replyTo) ||
-    !timestamp(answer.created)
+    !sent || sent.comment !== answer.replyTo || !timestamp(answer.created) ||
+    sent.created > answer.created || sent.botId === answer.authorId ||
+    answer.commentId === answer.replyTo ||
+    (proof && (proof.candidate.reporter !== answer.authorId ||
+      proof.candidate.created !== answer.created))
   ) return false;
-  const row = q.outbox.questionReceipt(answer.issue, job.attempt);
-  if (!row) return false;
-  try {
-    const sent = JSON.parse(row.receipt);
-    if (
-      sent?.kind !== "question" || sent.comment !== answer.replyTo ||
-      sent.attempt !== job.attempt ||
-      sent.issue !== job.issue || !timestamp(sent.created) ||
-      sent.created > answer.created ||
-      sent.botId === answer.authorId || answer.commentId === answer.replyTo
-    ) return false;
-  } catch {
-    return false;
-  }
-  return answerReporter(q, { ...answer, question: row.id });
+  return answerReporter(q, { ...answer, question: sent.id }, proof);
 }

@@ -1,0 +1,577 @@
+import { deliverConfigured } from "./delivery.ts";
+import { receiver } from "./github.ts";
+import { reviewAnswer } from "./github_answers.ts";
+import { githubQuestions, publishedQuestion } from "./github_questions.ts";
+import { startVerified } from "./github_scheduling.ts";
+import { askReporter } from "./issue_events.ts";
+import { Queue, REPO } from "./queue.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+
+function eq(a: unknown, b: unknown) {
+  if (a !== b) throw Error(`Expected ${b}, got ${a}`);
+}
+
+const at = "2026-12-01T00:00:00Z",
+  posted = "2026-12-01T00:00:01Z",
+  replied = "2026-12-01T00:00:02Z",
+  edited = "2026-12-01T00:00:03Z";
+const api = "https://api.github.com/repos/" + REPO;
+const issueUrl = api + "/issues/1";
+const reporter = { type: "User", id: 23, login: "synthetic-name" };
+const bot = { type: "Bot", id: 88 };
+const decision = { classification: "normal", replyTo: 50 } as const;
+const current = {
+  issue: 1,
+  state: "open",
+  assigned: false,
+  author: "User",
+  updatedAt: at,
+} as const;
+
+async function fixture(q: Queue, lost = false) {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify", "sign"],
+  );
+  const issue = {
+    number: 1,
+    state: "open",
+    assignees: [] as object[],
+    user: reporter,
+    repository_url: api,
+    updated_at: at,
+    title: "synthetic-title",
+    body: "synthetic-report",
+  };
+  const question = {
+    id: 50,
+    issue_url: issueUrl,
+    user: bot,
+    created_at: posted,
+    body: "",
+  };
+  const comment = {
+    id: 51,
+    issue_url: issueUrl,
+    user: reporter,
+    created_at: replied,
+    updated_at: replied,
+    body: "synthetic-answer",
+  };
+  async function send(
+    db: Queue,
+    id: string,
+    patch: object = {},
+    event = "issue_comment",
+    tamper = false,
+  ) {
+    const body = JSON.stringify({
+      installation: { id: 7 },
+      repository: { full_name: REPO },
+      issue,
+      sender: reporter,
+      ...(event === "issue_comment"
+        ? { action: "created", comment }
+        : { action: "opened" }),
+      ...patch,
+    });
+    const signature = new Uint8Array(
+      await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)),
+    ).toHex();
+    const response = await receiver(db, key, 7)(
+      new Request("https://fixture.invalid/hooks/github", {
+        method: "POST",
+        body: tamper ? body + " " : body,
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": "sha256=" + signature,
+          "x-github-delivery": id,
+          "x-github-event": event,
+        },
+      }),
+    );
+    return response.status;
+  }
+  let writes = 0;
+  const request = async (r: Request) => {
+    if (r.url === issueUrl + "/comments" && r.method === "POST") {
+      writes++;
+      question.body = (await r.json()).body;
+      if (lost) throw Error("lost");
+      return Response.json(question, { status: 201 });
+    }
+    eq(r.method, "GET");
+    eq(r.credentials, "omit");
+    eq(r.redirect, "error");
+    if (r.url === issueUrl) return Response.json(issue);
+    if (r.url === issueUrl + "/comments?per_page=100") {
+      return Response.json([question]);
+    }
+    if (r.url === api + "/issues/comments/50") return Response.json(question);
+    if (r.url === api + "/issues/comments/51") return Response.json(comment);
+    throw Error("Unexpected request");
+  };
+  const publish = (db: Queue) =>
+    deliverConfigured(db, (check) => ({
+      question: githubQuestions({
+        botId: bot.id,
+        request,
+        version: () => at,
+        canPublish: check,
+      }),
+    }), new AbortController().signal);
+  eq(await send(q, "opened", {}, "issues"), 202);
+  eq(q.github.confirm(1, 1, "normal", current), "queued");
+  const worker = new Worker(q, new MockGVisor());
+  eq(askReporter(worker, worker.start()!, "checkpoint", "ja", "steps"), true);
+  await publish(q);
+  eq(writes, 1);
+  issue.updated_at = replied;
+  const policy = { botId: bot.id, request, classify: () => decision };
+  return {
+    send,
+    publish,
+    policy,
+    issue,
+    question,
+    comment,
+    writes: () => writes,
+  };
+}
+
+function disk(name: string, run: (q: Queue, path: string) => Promise<void>) {
+  Deno.test(name, async () => {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const q = new Queue(path);
+    try {
+      await run(q, path);
+    } finally {
+      q.close();
+      try {
+        const data = new TextDecoder().decode(Deno.readFileSync(path));
+        for (
+          const marker of [
+            "synthetic-name",
+            "synthetic-report",
+            "synthetic-title",
+            "synthetic-answer",
+            "synthetic-error",
+            "synthetic-edit",
+          ]
+        ) {
+          eq(data.includes(marker), false);
+        }
+      } finally {
+        Deno.removeSync(path);
+      }
+    }
+  });
+}
+
+disk(
+  "署名付き本人回答を質問の受領喪失中に保存、再接続後の照合で一度だけ再開し着手。本文と氏名は残さない",
+  async (q, path) => {
+    const f = await fixture(q, true);
+    eq(await f.send(q, "first"), 202);
+    eq(await f.send(q, "first"), 204);
+    eq(await f.send(q, "repeat"), 204);
+    eq(q.github.answers.list().join(), "51");
+    eq(await reviewAnswer(q, 51, f.policy), "unconfirmed");
+    eq(q.get(1)?.stage, "reporter");
+    const other = new Queue(path);
+    try {
+      await f.publish(other);
+      eq(f.writes(), 1);
+      const sent = publishedQuestion(other, 1)!;
+      eq(other.reporterResponse(1, 51, sent.id), false);
+      const results = await Promise.all(
+        [q, other].map((db) =>
+          reviewAnswer(db, 51, {
+            ...f.policy,
+            classify(input) {
+              eq(input.question, 50);
+              eq(input.comment, 51);
+              eq(input.attempt, 1);
+              eq(input.answer, f.comment.body);
+              eq(input.report, f.issue.body);
+              return decision;
+            },
+          })
+        ),
+      );
+      eq(results.sort().join(), "resumed,stale");
+      eq(q.github.answers.list().length, 0);
+      eq(q.get(1)?.stage, "queued");
+      eq(q.github.approvedVersion(1), replied);
+      eq(q.history().filter((h) => h.event === "resumed").length, 1);
+      const worker = new Worker(other, new MockGVisor());
+      const started = await startVerified(other, worker, {
+        request: (url, init) => f.policy.request(new Request(url, init)),
+        signal: new AbortController().signal,
+        quotaAvailable: () => true,
+      });
+      eq(started.state, "started");
+      eq(other.get(1)?.attempt, 2);
+      eq(askReporter(worker, other.get(1)!, "next", "en", "version"), true);
+      eq(await f.send(other, "old-edit", { action: "edited" }), 204);
+      eq(await f.send(other, "older"), 204);
+      eq(other.github.answers.list().length, 0);
+      eq(await reviewAnswer(other, 51, f.policy), "stale");
+    } finally {
+      other.close();
+    }
+  },
+);
+
+Deno.test("署名、App、宛先、発言者、発言 ID、本人、PR、配信 ID とイベント種別を照合", async () => {
+  const q = new Queue();
+  try {
+    const { send, issue, comment } = await fixture(q);
+    eq(await send(q, "tampered", {}, "issue_comment", true), 401);
+    eq(await send(q, "other", { installation: { id: 8 } }), 403);
+    eq(await send(q, "missing", { comment: null }), 400);
+    eq(await send(q, "opened"), 204);
+    eq(await send(q, "wrong", { comment, action: "edited" }, "issues"), 400);
+    for (
+      const part of [
+        { id: 0 },
+        { id: "51" },
+        { id: 1e20 },
+        { created_at: edited },
+        { updated_at: "invalid" },
+        { issue_url: issueUrl + "1" },
+      ]
+    ) {
+      eq(await send(q, "bad", { comment: { ...comment, ...part } }), 400);
+    }
+    for (
+      const patch of [
+        { repository: { full_name: "other/repo" } },
+        { sender: bot },
+        { sender: { ...reporter, id: 22 } },
+        { issue: { ...issue, pull_request: {} } },
+        { issue: { ...issue, assignees: [{}] } },
+        { issue: { ...issue, state: "closed" } },
+        { issue: { ...issue, user: bot } },
+        { comment: { ...comment, user: bot } },
+        { comment: { ...comment, user: { ...reporter, id: 22 } } },
+      ]
+    ) eq(await send(q, "skip", patch), 204);
+    eq(q.github.answers.list().length, 0);
+    const observe = q.github.answers.observe.bind(q.github.answers);
+    q.github.answers.observe = () => {
+      throw Error("synthetic-error");
+    };
+    eq(await send(q, "retry"), 503);
+    q.github.answers.observe = observe;
+    eq(await send(q, "retry"), 202);
+  } finally {
+    q.close();
+  }
+});
+
+disk(
+  "照合不能と一時障害では保留し、回答と質問と Issue の最新状態が一致した場合だけ再開",
+  async (q) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    const { policy, question, comment, issue } = f;
+    for (
+      const change of [
+        { botId: 9 },
+        { classify: () => null },
+        { classify: () => ({ ...decision, replyTo: 49 }) },
+        {
+          classify: () => {
+            throw Error("synthetic-error");
+          },
+        },
+        { request: () => Promise.resolve(new Response(null, { status: 404 })) },
+      ]
+    ) eq(await reviewAnswer(q, 51, { ...policy, ...change }), "unconfirmed");
+    for (
+      const [row, patches] of [
+        [issue, [
+          { state: "closed" },
+          { assignees: [{}] },
+          { user: { ...reporter, id: 24 } },
+          { updated_at: at },
+          { number: 2 },
+          { repository_url: "other" },
+        ]],
+        [question, [
+          { user: { ...bot, id: 89 } },
+          { body: "other" },
+          { id: 52 },
+          { issue_url: issueUrl + "1" },
+        ]],
+        [comment, [
+          { id: 52 },
+          { body: "" },
+          { user: bot },
+          { user: { ...reporter, id: 24 } },
+          { updated_at: edited },
+          { issue_url: issueUrl + "1" },
+        ]],
+      ] as const
+    ) {
+      const original = { ...row };
+      for (const patch of patches) {
+        Object.assign(row, patch);
+        eq(await reviewAnswer(q, 51, policy), "unconfirmed");
+        Object.assign(row, original);
+      }
+    }
+    for (const row of [comment, issue]) {
+      const original = row.body;
+      eq(
+        await reviewAnswer(q, 51, {
+          ...policy,
+          classify() {
+            row.body = "synthetic-edit";
+            return decision;
+          },
+        }),
+        "unconfirmed",
+      );
+      row.body = original;
+    }
+    eq(q.get(1)?.stage, "reporter");
+    eq(await reviewAnswer(q, 51, policy), "resumed");
+  },
+);
+
+disk(
+  "編集・削除・本人以外の編集が回答判定を失効させ、古い通知では復活しない",
+  async (q, path) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    const other = new Queue(path);
+    try {
+      // A same-second edit from the reporter must invalidate the ongoing review.
+      eq(
+        await reviewAnswer(q, 51, {
+          ...f.policy,
+          async classify() {
+            eq(await f.send(other, "edit", { action: "edited" }), 202);
+            return decision;
+          },
+        }),
+        "stale",
+      );
+      eq(
+        await reviewAnswer(q, 51, {
+          ...f.policy,
+          classify: () => ({ classification: "unrelated" }),
+        }),
+        "unrelated",
+      );
+      eq(await f.send(other, "older"), 204);
+      eq(q.github.answers.list().length, 0);
+      Object.assign(f.comment, { body: "synthetic-edit", updated_at: edited });
+      f.issue.updated_at = edited;
+      eq(
+        await f.send(other, "moderator", { action: "edited", sender: bot }),
+        202,
+      );
+      eq(q.github.answers.list().length, 0);
+      eq(await f.send(other, "new-edit", { action: "edited" }), 202);
+      eq(
+        await f.send(other, "older-edit", {
+          action: "edited",
+          comment: { ...f.comment, updated_at: replied },
+        }),
+        204,
+      );
+      eq(
+        await reviewAnswer(q, 51, {
+          ...f.policy,
+          async classify() {
+            eq(
+              await f.send(other, "delete", { action: "deleted", sender: bot }),
+              202,
+            );
+            return decision;
+          },
+        }),
+        "stale",
+      );
+      eq(await f.send(other, "late", { action: "edited" }), 204);
+      eq(q.github.answers.list().length, 0);
+      eq(q.get(1)?.stage, "reporter");
+    } finally {
+      other.close();
+    }
+  },
+);
+
+disk(
+  "緊急停止と再開、Issue 本文の再分類を別接続で挟むと適用直前でも旧判定を失効",
+  async (q, path) => {
+    const f = await fixture(q);
+    const other = new Queue(path);
+    try {
+      q.setMode("emergency");
+      eq(await f.send(other, "during-stop"), 202);
+      eq(q.github.answers.list().length, 0);
+      eq(await reviewAnswer(q, 51, f.policy), "stale");
+      q.setMode("running");
+      const apply = q.reporterResponse.bind(q);
+      q.reporterResponse = (...args) => {
+        other.setMode("emergency");
+        other.setMode("running");
+        return apply(...args);
+      };
+      eq(await reviewAnswer(q, 51, f.policy), "stale");
+      q.reporterResponse = apply;
+      eq(
+        await reviewAnswer(q, 51, {
+          ...f.policy,
+          async classify() {
+            eq(
+              await f.send(other, "edit", { action: "edited" }, "issues"),
+              202,
+            );
+            eq(q.github.answers.list().length, 0);
+            eq(await f.send(other, "reply-edit", { action: "edited" }), 202);
+            eq(
+              other.github.confirm(1, other.github.get(1)!.revision, "normal", {
+                ...current,
+                updatedAt: replied,
+              }),
+              "held",
+            );
+            return decision;
+          },
+        }),
+        "stale",
+      );
+      eq(q.get(1)?.stage, "reporter");
+      eq(await reviewAnswer(q, 51, f.policy), "resumed");
+    } finally {
+      other.close();
+    }
+  },
+);
+
+for (const action of ["edited", "deleted"]) {
+  disk(
+    "質問の最終 GET 後でも同じ Bot の質問変更通知で旧判定を破棄 " + action,
+    async (q, path) => {
+      const f = await fixture(q);
+      const other = new Queue(path);
+      try {
+        eq(await f.send(q, "answer"), 202);
+        const comment = { ...f.question, updated_at: replied };
+        eq(
+          await f.send(other, "another", {
+            action,
+            comment: { ...comment, user: { ...bot, id: 10 } },
+          }),
+          204,
+        );
+        let reads = 0;
+        const result = await reviewAnswer(q, 51, {
+          ...f.policy,
+          async request(req) {
+            const response = await f.policy.request(req);
+            if (req.url === issueUrl && ++reads === 2) {
+              eq(await f.send(other, "question", { action, comment }), 202);
+            }
+            return response;
+          },
+        });
+        eq(result, "stale");
+        eq(reads, 2);
+        eq(q.get(1)?.stage, "reporter");
+        eq(q.github.answers.list().length, 0);
+        eq(publishedQuestion(q, 1), undefined);
+        await f.publish(q);
+        eq(f.writes(), 1);
+      } finally {
+        other.close();
+      }
+    },
+  );
+}
+
+for (const source of ["issue", "answer"]) {
+  disk(
+    "機密への再分類で処理中の回答も隔離、画面と未送信の配信から除外 " + source,
+    async (q, path) => {
+      const f = await fixture(q);
+      eq(await f.send(q, "reply"), 202);
+      const other = new Queue(path);
+      try {
+        if (source === "issue") {
+          eq(
+            await reviewAnswer(q, 51, {
+              ...f.policy,
+              async classify() {
+                eq(
+                  await f.send(other, "edit", { action: "edited" }, "issues"),
+                  202,
+                );
+                eq(
+                  other.github.confirm(
+                    1,
+                    other.github.get(1)!.revision,
+                    "security",
+                  ),
+                  "security",
+                );
+                return decision;
+              },
+            }),
+            "stale",
+          );
+        } else {
+          eq(
+            await reviewAnswer(q, 51, {
+              ...f.policy,
+              classify: () => ({ classification: "security" }),
+            }),
+            "security",
+          );
+        }
+        eq(q.get(1)?.hold, "security");
+        eq(q.github.answers.list().length, 0);
+        eq(q.dashboardJobs().length, 0);
+        eq(q.outbox.pending().length, 0);
+        eq(await f.send(q, "late", { action: "edited" }), 204);
+        eq(await reviewAnswer(q, 51, f.policy), "stale");
+      } finally {
+        other.close();
+      }
+    },
+  );
+}
+
+Deno.test("再起動後も回答の版を復元し、配信予約の記録失敗時は再開と確認済み版をまとめて取り消す", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    q.close();
+    q = new Queue(path);
+    eq(await f.send(q, "reply"), 204);
+    eq(q.github.answers.list().join(), "51");
+    q.outbox.reserve = () => {
+      throw Error("synthetic-error");
+    };
+    eq(await reviewAnswer(q, 51, f.policy), "unconfirmed");
+    q.close();
+    q = new Queue(path);
+    eq(q.github.approvedVersion(1), at);
+    eq(q.get(1)?.stage, "reporter");
+    eq(await reviewAnswer(q, 51, f.policy), "resumed");
+    eq(q.history().filter((h) => h.event === "resumed").length, 1);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

@@ -2,6 +2,10 @@ import { actions, timestamp } from "./github_intake.ts";
 import { parseIssue, Queue, REPO } from "./queue.ts";
 import { readWebhookBody } from "./webhook_body.ts";
 
+const positive = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+const comments = ["created", "edited", "deleted"];
+
 function signed(
   key: CryptoKey,
   raw: Uint8Array<ArrayBuffer>,
@@ -83,7 +87,8 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     const raw = await readWebhookBody(req);
     if (typeof raw === "number") return reply(raw);
     if (!await signed(key, raw, headers)) return reply(401);
-    if (headers.get("x-github-event") !== "issues") return reply(204);
+    const event = headers.get("x-github-event");
+    if (event !== "issues" && event !== "issue_comment") return reply(204);
     let e;
     try {
       e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
@@ -92,9 +97,13 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     }
     if (!e || typeof e !== "object" || Array.isArray(e)) return reply(400);
     if (e.installation?.id !== installation) return reply(403);
-    if (e.repository?.full_name !== REPO || !actions.includes(e.action)) {
+    if (
+      e.repository?.full_name !== REPO ||
+      !(event === "issues" ? actions : comments).includes(e.action)
+    ) {
       return reply(204);
     }
+    if (event === "issues" && Object.hasOwn(e, "comment")) return reply(400);
     const i = e.issue;
     if (!i || !Number.isSafeInteger(i.number) || i.number <= 0) {
       return reply(400);
@@ -114,6 +123,46 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     const assigned = i.assignee != null || i.assignees.length > 0;
     if (e.action === "assigned" && !assigned) return reply(400);
     try {
+      if (event === "issue_comment") {
+        const c = e.comment;
+        if (
+          !positive(c?.id) || !positive(c.user?.id) || !positive(i.user?.id) ||
+          !positive(e.sender?.id) || !timestamp(c.created_at) ||
+          !timestamp(c.updated_at) || c.created_at > c.updated_at ||
+          c.issue_url !==
+            "https://api.github.com/repos/" + REPO + "/issues/" + i.number
+        ) return reply(400);
+        if (c.user.type === "Bot" && e.action !== "created") {
+          const withdrawn = q.github.answers.withdrawQuestion(
+            i.number,
+            c.id,
+            c.user.id,
+            id,
+          );
+          return reply(withdrawn ? 202 : 204);
+        }
+        if (
+          i.user.type !== "User" || c.user.type !== "User" ||
+          c.user.id !== i.user.id
+        ) return reply(204);
+        // Moderator edits and deletions invalidate outstanding reviews. Only
+        // a fresh comment or edit made by the reporter can authorize a retry.
+        const eligible = e.action !== "deleted" && e.sender.type === "User" &&
+          e.sender.id === i.user.id && i.state === "open" && !assigned;
+        if (!eligible && e.action === "created") return reply(204);
+        const stored = q.github.answers.observe({
+          issue: i.number,
+          comment: c.id,
+          reporter: i.user.id,
+          created: c.created_at,
+          updated: c.updated_at,
+          seen: i.updated_at,
+          delivery: id,
+          action: e.action,
+          eligible,
+        });
+        return reply(stored ? 202 : 204);
+      }
       const changed = q.github.observe({
         issue: i.number,
         delivery: id,

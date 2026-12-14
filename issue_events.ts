@@ -1,4 +1,5 @@
 import { type Locale, questionText, type Topic } from "./public_reply.ts";
+import type { AnswerProof } from "./github_answer_store.ts";
 import { type Job, type Queue, REPO } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 
@@ -52,7 +53,7 @@ export function answerReporter(q: Queue, event: {
   commentId: number;
   question: number;
   classification: "normal" | "security" | "assigned";
-}) {
+}, proof?: AnswerProof) {
   if (
     event.repo !== REPO || event.actor !== "human" ||
     event.classification !== "normal" ||
@@ -61,7 +62,12 @@ export function answerReporter(q: Queue, event: {
       Number.isSafeInteger(n) && n > 0
     )
   ) return false;
-  return q.reporterResponse(event.issue, event.commentId, event.question);
+  return q.reporterResponse(
+    event.issue,
+    event.commentId,
+    event.question,
+    proof,
+  );
 }
 
 // A trusted fresh Issue snapshot must show that the original human owner left.

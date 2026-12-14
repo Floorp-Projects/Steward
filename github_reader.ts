@@ -33,7 +33,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function issueState(issue: number, data: unknown): IssueState {
+export function issueState(issue: number, data: unknown): IssueState {
   if (!record(data)) throw new IssueReadError("invalid_response");
   if (data.number !== issue || data.repository_url !== repository) {
     throw new IssueReadError("mismatch");

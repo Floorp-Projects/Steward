@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { type AnswerCandidate, GitHubAnswers } from "./github_answer_store.ts";
 import type { Job } from "./queue.ts";
 import type { IssueState } from "./github_reader.ts";
 
@@ -17,6 +18,7 @@ export const pendingActions = [
   "legacy",
   "backlog",
   "preflight",
+  "answer",
 ] as const;
 type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
   delivery: string;
@@ -46,6 +48,7 @@ export function timestamp(v: unknown): v is string {
 // The revision is local to this issue. Delivery IDs are only deduplication keys.
 // No network or user callbacks run under the SQLite write lock.
 export class GitHubIntake {
+  readonly answers: GitHubAnswers;
   constructor(
     private db: DatabaseSync,
     private tx: <T>(fn: () => T) => T,
@@ -62,6 +65,7 @@ export class GitHubIntake {
         issue INTEGER PRIMARY KEY,stage TEXT NOT NULL,hold TEXT,reason TEXT,expected TEXT);
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
+    this.answers = new GitHubAnswers(db, tx);
     tx(() => {
       const columns = db.prepare("PRAGMA table_info(inbox)").all();
       if (!columns.some((c) => c.name === "backlog")) {
@@ -98,6 +102,24 @@ export class GitHubIntake {
   restricted(issue: number) {
     return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
       AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);
+  }
+  // Stop publications before handing a suspect reply to the existing intake
+  // quarantine. A crash between these commits leaves the issue hidden.
+  quarantineAnswer(candidate: AnswerCandidate) {
+    const { issue } = candidate;
+    const revision = this.tx(() => {
+      if (!this.answers.matches(candidate)) return;
+      GitHubIntake.rememberWait(this.db, this.job(issue)!);
+      this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
+        reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
+      return Number(
+        this.db.prepare(`UPDATE github_intake SET pending=1,
+        revision=revision+1,action='answer' WHERE issue=? RETURNING revision`)
+          .get(issue)!.revision,
+      );
+    });
+    return revision !== undefined &&
+      this.confirm(issue, revision, "security") === "security";
   }
   // A listing does not classify or publish issues. Replaying a page after a
   // crash does not replace a newer notice, reopen a job, or create deliveries.

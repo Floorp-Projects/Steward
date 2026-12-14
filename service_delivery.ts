@@ -21,6 +21,7 @@ type GitHub =
   & Pick<Parameters<typeof githubQuestions>[0], "request" | "botId">
   & {
     questions?: boolean;
+    candidate?: (operationId: number) => number | undefined;
     drafts?: Pick<
       Parameters<typeof githubPullRequests>[0],
       "reviewed" | "updates"
