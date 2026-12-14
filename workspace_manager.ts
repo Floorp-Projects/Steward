@@ -120,6 +120,7 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
         measurement_pending INTEGER NOT NULL DEFAULT 0 CHECK(measurement_pending IN (0,1)),
         profile_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(profile_mismatch IN (0,1)),
         observed INTEGER NOT NULL DEFAULT 0,
+        retirement_revision INTEGER NOT NULL DEFAULT 0,
         revoked INTEGER NOT NULL DEFAULT 0,
         contradiction INTEGER NOT NULL DEFAULT 0,
         outcome TEXT CHECK(outcome IN ('exited','never-started')));
@@ -164,10 +165,16 @@ export class WorkspaceManager {
     const missing = (names: Set<string>) =>
       !names.has("elapsed") || !names.has("profile_mismatch") ||
       !names.has("measurement_pending");
-    if (missing(columns())) {
+    const initial = columns();
+    if (missing(initial) || !initial.has("retirement_revision")) {
       db.exec("BEGIN IMMEDIATE");
       try {
         const previous = columns();
+        if (!previous.has("retirement_revision")) {
+          db.exec(
+            "ALTER TABLE manager_slots ADD COLUMN retirement_revision INTEGER NOT NULL DEFAULT 0",
+          );
+        }
         if (!previous.has("elapsed")) {
           db.exec(
             `ALTER TABLE manager_slots ADD COLUMN elapsed REAL NOT NULL DEFAULT 0 CHECK(elapsed>=0);
@@ -212,11 +219,14 @@ export class WorkspaceManager {
     // A workspace seen after deletion invalidates even a previously confirmed
     // exit. Do not accept an old receipt again just because the list clears.
     this.db.prepare(
-      `UPDATE manager_slots SET observed=1, revoked=MAX(revoked,?),profile_mismatch=MAX(profile_mismatch,?), contradiction=CASE
+      `UPDATE manager_slots SET observed=1,
+        retirement_revision=retirement_revision+(phase='retiring' AND ?=1),
+        revoked=MAX(revoked,?),profile_mismatch=MAX(profile_mismatch,?), contradiction=CASE
         WHEN phase='retired' AND (?=1 OR outcome='never-started') THEN 1
         ELSE contradiction END
-        WHERE generation=? AND (observed=0 OR phase='retired' OR revoked<? OR profile_mismatch<?)`,
+        WHERE generation=? AND (observed=0 OR phase IN ('retired','retiring') OR revoked<? OR profile_mismatch<?)`,
     ).run(
+      Number(listed),
       Number(revoked),
       Number(mismatch),
       Number(listed),
@@ -252,7 +262,8 @@ export class WorkspaceManager {
     if (!row) return unknown;
     const mismatch = !sameProfile(profile, this.binding.profile);
     if (
-      !row.observed || row.phase === "retired" || accessRevoked === true ||
+      !row.observed || row.phase === "retired" || row.phase === "retiring" ||
+      accessRevoked === true ||
       mismatch
     ) {
       this.observed(generation, true, accessRevoked === true, mismatch);
@@ -320,7 +331,7 @@ export class WorkspaceManager {
     if (receipt.state !== "started" || receipt.generation !== generation) {
       return unknown;
     }
-    this.observed(generation);
+    this.observed(generation, true);
     const actual = this.inspect();
     if (
       actual.state !== "active" || actual.generation !== generation ||
@@ -386,10 +397,12 @@ export class WorkspaceManager {
         proof.workspaceDeleted !== true || proof.homeDeleted !== true ||
         proof.limitsReleased !== true || this.inspect().state !== "idle"
       ) return unknown;
+      // A peer may have seen a new start or listing while we waited for
+      // deletion or for the final empty inventory. Require fresh proof.
       this.db.prepare(
         `UPDATE manager_slots SET phase='retired',outcome=?,contradiction=0 WHERE generation=?
-         AND phase='retiring' AND (observed=0 OR ?='exited')`,
-      ).run(proof.outcome, generation, proof.outcome);
+         AND phase='retiring' AND retirement_revision=? AND (observed=0 OR ?='exited')`,
+      ).run(proof.outcome, generation, row.retirement_revision, proof.outcome);
     }
     const saved = this.row(generation);
     if (

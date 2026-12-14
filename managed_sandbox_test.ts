@@ -468,6 +468,54 @@ Deno.test("完了直後に管理応答を失っても削除を再発行せず、
   }
 });
 
+Deno.test("削除証明の取得後に別監視が再出現を検出したら、再起動後も新しい証明が必要", () => {
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { db, client, binding, runtime, active, calls } = setup(path);
+  const second = new DatabaseSync(path);
+  let reopened: DatabaseSync | undefined;
+  try {
+    db.exec("ALTER TABLE manager_slots DROP COLUMN retirement_revision");
+    const control = client(),
+      peer = new WorkspaceManager(second, runtime, binding);
+    eq(control.start("1/1", defaults).state, "started");
+    const retire = runtime.retire, list = runtime.list;
+    let interleave = false;
+    runtime.retire = (id) => {
+      const receipt = retire(id);
+      interleave = true;
+      return receipt;
+    };
+    runtime.list = () => {
+      const snapshot = list();
+      if (interleave) {
+        interleave = false;
+        active.set("1/1", profile);
+        eq(peer.inventory().state, "unknown");
+        active.clear();
+      }
+      return snapshot;
+    };
+    eq(control.retire("1/1").state, "unknown");
+    db.close();
+    second.close();
+    reopened = new DatabaseSync(path);
+    const restart = new WorkspaceManager(reopened, runtime, binding);
+    runtime.retire = () => unknown;
+    eq(restart.retire("1/1").state, "unknown");
+    eq(restart.start("2/1").state, "unknown");
+    eq(calls.creates, 1);
+    runtime.retire = retire;
+    eq(restart.retire("1/1").state, "retired");
+    eq(calls.retires, 2);
+    eq(restart.start("2/1").state, "started");
+  } finally {
+    if (db.isOpen) db.close();
+    if (second.isOpen) second.close();
+    reopened?.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("一覧に残留する間は完了証明を保存せず、稼働の遅着と未作成の矛盾も拒否", () => {
   const { db, runtime, active, client } = setup();
   try {
