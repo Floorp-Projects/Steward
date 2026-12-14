@@ -165,6 +165,14 @@ if (
   }, "410")
 ) throw Error("Unexpected grant");
 const now = Date.now();
+const openingEcho = queue.observations.begin(
+  "transitions",
+  3600000,
+  now - 6000,
+);
+queue.observations.finish(openingEcho, "processed", now - 5000);
+const recheck = queue.observations.begin("reassessments", 3600000, now - 6000);
+queue.observations.finish(recheck, "waiting", now - 5000);
 const observedWorker = queue.observations.begin("worker", 3600000, now - 6000);
 queue.observations.finish(observedWorker, "idle", now - 5000);
 const backlog = queue.observations.begin("backlog", 60000, now - 180000);

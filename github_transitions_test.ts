@@ -1,3 +1,4 @@
+import { monitorServices } from "./service_monitor.ts";
 import {
   reassessClosed,
   type ReassessmentSource,
@@ -340,7 +341,13 @@ async function echo(s: ReturnType<typeof setup>, botId = bot.id) {
   eq(result.status, 202);
 }
 function certify(s: ReturnType<typeof setup>, event: number) {
-  return confirmOwnTransition(s.q, 1, {
+  return confirmOwnTransition(s.q, 1, confirmation(s, event));
+}
+function confirmation(
+  s: ReturnType<typeof setup>,
+  event: number,
+): Parameters<typeof confirmOwnTransition>[2] {
+  return {
     botId: bot.id,
     request: () =>
       Promise.resolve(
@@ -362,7 +369,7 @@ function certify(s: ReturnType<typeof setup>, event: number) {
         event,
         updatedAt: s.at,
       }),
-  });
+  };
 }
 scenario(
   "署名付きの自 Bot の開閉通知を最新の受領と照合し、再起動後に再発を引き継ぐ",
@@ -662,6 +669,183 @@ scenario(
     }, stop.signal);
     eq(result, "held");
     eq(cancelled, true);
+    eq(reads, 0);
+    eq(s.pending().length, 0);
+  },
+);
+async function cycle(
+  q: Queue,
+  schedule: Parameters<typeof monitorServices>[1],
+) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 3000);
+  const results: string[] = [];
+  try {
+    await monitorServices(q, schedule, stop.signal, ({ service, state }) => {
+      results.push(service + "/" + state);
+      stop.abort();
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+  return results.join();
+}
+scenario(
+  "巡回で自身の開閉を照合し、審査記録の保留と再起動を越えて再開する",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    const transitions = (event: number) => ({
+      transitions: { config: confirmation(s, event), intervalMs: 10 },
+    });
+    eq(await cycle(s.q, transitions(31)), "transitions/processed");
+    const { source } = sourceFor(s);
+    const positions: number[] = [];
+    const reviews = {
+      reassessments: {
+        config: {
+          ...source,
+          next: (after: number) => {
+            positions.push(after);
+            return Promise.resolve(
+              after === 17 ? null : { issue: 1, record: after === 0 ? 12 : 17 },
+            );
+          },
+        },
+        intervalMs: 10,
+      },
+    };
+    eq(await cycle(s.q, reviews), "reassessments/waiting");
+    eq(s.pending().length, 0);
+    s.restart();
+    eq(await cycle(s.q, reviews), "reassessments/processed");
+    eq(s.pending().length, 1);
+    s.restart();
+    eq(await cycle(s.q, reviews), "reassessments/idle");
+    eq(positions.join(), "0,12,17");
+    eq(s.q.claimCandidate(), null);
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await cycle(s.q, transitions(32)), "transitions/idle");
+    eq(s.q.claimCandidate(), null);
+    eq(await cycle(s.q, transitions(32)), "transitions/processed");
+    eq(s.q.claimCandidate()?.issue, 1);
+    eq(s.writes.length, 2);
+  },
+);
+scenario(
+  "審査台帳が応答しなくても開閉確認を続け、終了時は未処理位置を保持",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    let aborted = false;
+    const result = await cycle(s.q, {
+      transitions: { config: confirmation(s, 31), intervalMs: 10 },
+      reassessments: {
+        config: {
+          botId: bot.id,
+          reviewed: () => null,
+          request: () => Promise.reject(),
+          latest: () => Promise.resolve(null),
+          next: (_, signal) => {
+            signal.addEventListener("abort", () => aborted = true);
+            return new Promise<never>(() => {});
+          },
+        },
+        intervalMs: 10,
+      },
+    });
+    eq(result, "transitions/processed");
+    eq(aborted, true);
+    eq(s.q.progress.read("reassessments")?.position, 0);
+    eq(s.q.closedTarget(1)?.ownedEvent, 31);
+  },
+);
+scenario(
+  "開閉の受領照合中に監視を止めたら遅い成功を採用せず次回に回す",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    const stop = new AbortController();
+    const original = confirmation(s, 31);
+    await monitorServices(
+      s.q,
+      {
+        transitions: {
+          intervalMs: 10,
+          config: {
+            ...original,
+            latest: (i, signal) => {
+              stop.abort();
+              return original.latest(i, signal);
+            },
+          },
+        },
+      },
+      stop.signal,
+      () => stop.abort(),
+    );
+    eq(s.q.progress.read("transitions")?.position, 0);
+    eq(s.q.closedTarget(1), undefined);
+    eq(s.q.github.stateWrites.nextNotice(0, bot.id), 1);
+    s.restart();
+    eq(
+      await cycle(s.q, { transitions: { intervalMs: 10, config: original } }),
+      "transitions/processed",
+    );
+  },
+);
+scenario(
+  "再評価巡回は逆行する記録、運転切替前の一覧、異なる Bot の設定で進まない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 31), true);
+    const { source } = sourceFor(s);
+    const q = s.q;
+    eq(q.progress.advance(q.progress.read("reassessments")!, 12), true);
+    const run = (next: () => Promise<{ issue: number; record: number }>) =>
+      cycle(q, {
+        reassessments: { intervalMs: 10, config: { ...source, next } },
+      });
+    eq(
+      await run(() => Promise.resolve({ issue: 1, record: 12 })),
+      "reassessments/unavailable",
+    );
+    eq(
+      await run(() => {
+        q.setMode("paused");
+        q.setMode("running");
+        return Promise.resolve({ issue: 1, record: 17 });
+      }),
+      "reassessments/waiting",
+    );
+    eq(q.progress.read("reassessments")?.position, 12);
+    let error = false, reads = 0;
+    try {
+      await cycle(q, {
+        transitions: { config: confirmation(s, 31), intervalMs: 10 },
+        reassessments: {
+          intervalMs: 10,
+          config: {
+            ...source,
+            botId: 9,
+            next: () => {
+              reads++;
+              return Promise.resolve(null);
+            },
+          },
+        },
+      });
+    } catch (e) {
+      error = e instanceof Error && e.message === "Inconsistent GitHub bot";
+    }
+    eq(error, true);
     eq(reads, 0);
     eq(s.pending().length, 0);
   },

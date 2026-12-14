@@ -259,6 +259,25 @@ Deno.test("隔離コピーの巡回位置は件数だけを返し、未導入と
         db.close();
       }
     };
+    change(
+      "DELETE FROM service_progress WHERE service IN ('transitions','reassessments')",
+    );
+    check(inspect() === null);
+    const upgraded = new Queue(path);
+    try {
+      check(upgraded.progress.read("answers")?.position === 871234);
+      for (const service of ["transitions", "reassessments"] as const) {
+        const initial = upgraded.progress.read(service)!;
+        check(initial.position === 0 && initial.revision === 0);
+        check(upgraded.progress.advance(initial, 914357));
+      }
+    } finally {
+      upgraded.close();
+    }
+    const after = inspect();
+    check(
+      after?.partialSweeps === 4 && !JSON.stringify(after).includes("914357"),
+    );
     change("UPDATE service_progress SET position=0 WHERE service='backlog'");
     check(inspect() === null);
     change(

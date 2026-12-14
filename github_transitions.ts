@@ -1,3 +1,4 @@
+import { deliveryTransport } from "./delivery_transport.ts";
 import type { DispatchCheck } from "./delivery.ts";
 import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
 import { timestamp } from "./github_intake.ts";
@@ -67,14 +68,20 @@ export async function confirmOwnTransition(q: Queue, issue: number, input: {
       updatedAt: string;
     } | null
   >;
-}) {
+}, stop?: AbortSignal) {
   const revision = q.modeRevision();
   const pending = q.github.stateWrites.pending(issue);
   if (!pending || q.mode() === "emergency" || pending.botId !== input.botId) {
     return false;
   }
   try {
-    const raw = await githubJson(input.request, "/issues/" + issue) as {
+    const current = () =>
+      !stop?.aborted && q.modeRevision() === revision &&
+      q.mode() !== "emergency";
+    const request = stop
+      ? deliveryTransport(input.request, stop, current)
+      : input.request;
+    const raw = await githubJson(request, "/issues/" + issue) as {
       closed_by?: { id: number; type: string };
     };
     const snapshot = issueState(issue, raw);
@@ -85,9 +92,10 @@ export async function confirmOwnTransition(q: Queue, issue: number, input: {
       (closed &&
         (raw.closed_by?.type !== "Bot" || raw.closed_by.id !== pending.botId))
     ) return false;
-    const event = await bounded((signal) => input.latest(issue, signal));
+    if (!current()) return false;
+    const event = await bounded((signal) => input.latest(issue, signal), stop);
     if (
-      event?.repo !== REPO || event.issue !== issue ||
+      !current() || event?.repo !== REPO || event.issue !== issue ||
       event.botId !== pending.botId ||
       event.action !== pending.action || event.event !== pending.event ||
       event.updatedAt !== pending.updatedAt

@@ -466,6 +466,8 @@ Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号で
         "formal",
         "openings",
         "answers",
+        "transitions",
+        "reassessments",
         "discordThreads",
       ] as const
     ) {

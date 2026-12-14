@@ -53,6 +53,16 @@ export class TransitionStore {
       "INSERT OR REPLACE INTO github_own_events VALUES(?,?,?,NULL)",
     ).run(issue, revision, bot);
   }
+  // Include echoes still waiting for a write receipt. They remain pending
+  // and are revisited after wraparound without blocking later issues.
+  nextNotice(after: number, botId: number) {
+    const row = this.db.prepare(`SELECT g.issue FROM github_intake g
+      JOIN github_own_events n USING(issue,revision)
+      WHERE g.issue>? AND n.bot=? AND n.event IS NULL AND g.pending=1
+        AND g.tracked=1 AND g.assigned=0 AND g.action IN ('closed','reopened')
+      ORDER BY g.issue LIMIT 1`).get(after, botId);
+    return row ? Number(row.issue) : null;
+  }
   pending(issue: number): Echo | undefined {
     const row = this.db.prepare(
       `SELECT g.issue,g.action,g.revision,g.updatedAt noticeAt,n.bot botId,

@@ -4,6 +4,8 @@ const initial = {
   backlog: 1,
   aging: 0,
   answers: 0,
+  transitions: 0,
+  reassessments: 0,
   discordThreads: 0,
   openings: 0,
   formal: 0,

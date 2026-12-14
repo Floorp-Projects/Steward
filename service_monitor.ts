@@ -1,3 +1,9 @@
+import { confirmOwnTransition } from "./github_transitions.ts";
+import {
+  reassessClosed,
+  type ReassessmentSource,
+} from "./github_reassessment.ts";
+import { bounded } from "./github_http.ts";
 import type { ThreadAuthority } from "./discord_creation.ts";
 import type { SweepResult } from "./service_observations.ts";
 import type { Sweep } from "./service_progress.ts";
@@ -14,6 +20,14 @@ type ServicesByName = {
   aging: { thresholdSeconds: number; limit: number };
   backlog: { request: typeof fetch };
   openings: Omit<OpeningOptions, "after">;
+  transitions: Parameters<typeof confirmOwnTransition>[2];
+  reassessments: ReassessmentSource & {
+    // Next active review in increasing record order, or null to wrap.
+    next(
+      after: number,
+      signal: AbortSignal,
+    ): Promise<{ record: number; issue: number } | null>;
+  };
   answers: Omit<Parameters<typeof reviewAnswer>[2], "signal">;
   formal: Omit<Parameters<typeof reviewFormalPage>[1], "after">;
   delivery: Services;
@@ -126,6 +140,62 @@ export async function monitorServices(
       return {
         next: comment,
         state: r === "unconfirmed" || r === "stale" ? "waiting" : "processed",
+      };
+    });
+  }
+  const { transitions, reassessments } = schedule;
+  if (transitions || reassessments) {
+    const bots = new Set<number>();
+    for (
+      const config of [
+        transitions?.config,
+        reassessments?.config,
+        answers?.config,
+        delivery?.config.github,
+      ]
+    ) {
+      if (!config) continue;
+      if (!Number.isSafeInteger(config.botId) || config.botId < 1) {
+        throw Error("Invalid GitHub bot");
+      }
+      bots.add(config.botId);
+    }
+    if (bots.size !== 1) throw Error("Inconsistent GitHub bot");
+  }
+  if (transitions) {
+    sweep("transitions", transitions.intervalMs, async (after) => {
+      const issue = q.github.stateWrites.nextNotice(
+        after,
+        transitions.config.botId,
+      );
+      if (issue === null) return { next: null, state: "idle" };
+      const confirmed = await confirmOwnTransition(
+        q,
+        issue,
+        transitions.config,
+        signal,
+      );
+      return { next: issue, state: confirmed ? "processed" : "waiting" };
+    });
+  }
+  if (reassessments) {
+    const source = reassessments.config;
+    sweep("reassessments", reassessments.intervalMs, async (after) => {
+      const mode = q.modeRevision();
+      const entry = await bounded((stop) => source.next(after, stop), signal);
+      if (entry === null) return { next: null, state: "idle" };
+      const { record, issue } = entry;
+      if (
+        !Number.isSafeInteger(record) || record <= after ||
+        !Number.isSafeInteger(issue) || issue < 1
+      ) throw Error("Invalid review position");
+      if (signal.aborted || mode !== q.modeRevision()) {
+        return { next: null, state: "waiting", stopped: true };
+      }
+      const result = await reassessClosed(q, issue, record, source, signal);
+      return {
+        next: record,
+        state: result === "held" ? "waiting" : "processed",
       };
     });
   }

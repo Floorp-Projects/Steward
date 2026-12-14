@@ -6,6 +6,8 @@ export const monitorKeys = [
   "formal",
   "aging",
   "github",
+  "transitions",
+  "reassessments",
   "discord",
   "discordInbox",
   "discordThreads",

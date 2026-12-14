@@ -4,6 +4,8 @@ const labels: Record<MonitorKey, string> = {
   worker: "作業監視",
   backlog: "既存案件の取込",
   openings: "新着の審査",
+  transitions: "GitHub 開閉通知の照合",
+  reassessments: "終了案件の再評価",
   answers: "報告者の回答",
   formal: "正式 QA",
   aging: "滞留の確認",

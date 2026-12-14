@@ -82,8 +82,10 @@ def exercise(browser, base, width):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(12)
+        expect(monitors.get_by_role("listitem")).to_have_count(14)
         for service, phase, result in (
+            ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
+            ("終了案件の再評価", "次回待ち", "確認待ちあり"),
             ("作業監視", "次回待ち", "今回の処理なし"),
             ("既存案件の取込", "次回予定超過", "処理あり"),
             ("Discord 配信", "監視終了", "巡回エラー"),
