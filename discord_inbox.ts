@@ -15,7 +15,7 @@ export type Envelope = {
 type Outcome = "accepted" | "status" | "denied" | "clarify" | "unconfirmed";
 
 // Share the Discord migration database, not a second copy of its ownership.
-// IDs only: no message text, URLs, file names or downloaded attachments.
+// IDs and pending template replies only. No incoming text, URLs, file names or files.
 export class DiscordInbox {
   readonly delivery: DiscordDeliveryStore;
   constructor(private db: DatabaseSync) {
@@ -25,6 +25,9 @@ export class DiscordInbox {
         message TEXT PRIMARY KEY, account TEXT NOT NULL,guild TEXT NOT NULL,
         channel TEXT NOT NULL,generation INTEGER NOT NULL, issue INTEGER,
         outcome TEXT NOT NULL,attachments TEXT
+      );
+      CREATE TABLE IF NOT EXISTS discord_reply_queue(
+        message TEXT PRIMARY KEY,issue INTEGER NOT NULL,payload TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS discord_questions ON discord_incoming(issue,generation)
         WHERE outcome='clarify';
@@ -95,7 +98,34 @@ export class DiscordInbox {
       .run(n.messageId, n.accountId, n.guildId, n.channelId, n.generation)
       .changes;
   }
-  finish(n: Envelope, result: Outcome, attachments: string[] = []) {
+  finish(
+    n: Envelope,
+    result: Outcome,
+    attachments: string[] = [],
+    reply?: { issue: number; payload: string },
+  ) {
+    if (reply) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (
+          (result !== "status" && result !== "clarify") ||
+          !this.recordOutcome(n, result, attachments)
+        ) return false;
+        const staged = this.db.prepare(
+          `INSERT INTO discord_reply_queue(message,issue,payload)
+          SELECT message,issue,? FROM discord_incoming WHERE message=? AND issue=? AND outcome=?`,
+        )
+          .run(reply.payload, n.messageId, reply.issue, result);
+        if (!staged.changes) return false;
+        this.db.exec("COMMIT");
+        return true;
+      } finally {
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      }
+    }
+    return this.recordOutcome(n, result, attachments);
+  }
+  private recordOutcome(n: Envelope, result: Outcome, attachments: string[]) {
     return !!this.db.prepare(
       `UPDATE discord_incoming SET outcome=?,attachments=?
       WHERE message=? AND account=? AND guild=? AND channel=? AND generation=?
@@ -110,6 +140,26 @@ export class DiscordInbox {
         n.channelId,
         n.generation,
       ).changes;
+  }
+  // These may be different SQLite files. Replaying the reservation after
+  // either commit never replays a command or an external write.
+  flushReplies(q: Queue) {
+    const page = this.db.prepare(
+      `SELECT r.*,i.outcome FROM discord_reply_queue r
+      JOIN discord_incoming i USING(message) ORDER BY r.rowid LIMIT 100`,
+    ).all();
+    for (const row of page) {
+      if (row.outcome === "status" || row.outcome === "clarify") {
+        q.outbox.reserveReply(
+          Number(row.issue),
+          String(row.message),
+          String(row.payload),
+        );
+      }
+      this.db.prepare(
+        "DELETE FROM discord_reply_queue WHERE message=? AND payload=?",
+      ).run(row.message, row.payload);
+    }
   }
   // Internal review queue. Re-read the current message before reviewing a
   // candidate. These IDs alone never authorize an operation or a reply.

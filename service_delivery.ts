@@ -106,6 +106,13 @@ export async function deliverServices(
     : undefined;
   const scope = tracking && await trackingScope(tracking.site);
   if (signal.aborted || mode !== q.modeRevision()) return;
+  if (
+    (target === undefined || target === "discord") &&
+    discord?.replies?.inputs.respond &&
+    discord.replies.inbox.delivery === discord.store && q.mode() !== "emergency"
+  ) {
+    discord.replies.inbox.flushReplies(q);
+  }
   const version = (op: Readonly<Operation>) =>
     q.github.approvedVersion(op.issue);
   const canRetain = (issue: number) => {

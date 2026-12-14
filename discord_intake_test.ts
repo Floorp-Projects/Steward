@@ -541,3 +541,61 @@ for (
     },
   );
 }
+
+for (const point of ["before", "after"]) {
+  Deno.test(
+    "受信確定と返信予約の間の停止から自動復旧、受信コマンドの再実行なし " +
+      point,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let s = setup(path);
+      const remote = new DiscordFixture(), n = { messageId: "987" };
+      const deliver = () =>
+        deliverServices(
+          s.q,
+          {
+            discord: {
+              store: s.inbox.delivery,
+              reviewed: () => target,
+              request: (r) => remote.request(r),
+              replies: { inbox: s.inbox, inputs: s.options },
+            },
+          },
+          new AbortController().signal,
+          "discord",
+        );
+      try {
+        await deliver();
+        s.options.respond = true;
+        const reserve = s.q.outbox.reserveReply.bind(s.q.outbox);
+        s.q.outbox.reserveReply = (...args) => {
+          if (point === "after") reserve(...args);
+          throw Error("synthetic interruption");
+        };
+        check((await s.send("/status", n)).kind === "unconfirmed");
+        check(s.inbox.outcome({ ...initial, ...n }) === "status");
+        check(
+          s.q.outbox.pending("discord").length === (point === "after" ? 1 : 0),
+        );
+        s.close();
+        s = setup(path);
+        s.options.respond = true;
+        s.fake.text = "/status";
+        const audit = s.q.audits().length;
+        await deliver();
+        await deliver();
+        check(s.q.audits().length === audit);
+        check(
+          remote.posts.filter((p) => p.message_reference?.message_id === "987")
+            .length === 1,
+        );
+        check(!s.q.outbox.pending("discord").length);
+        check(!s.db.prepare("SELECT 1 FROM discord_reply_queue").get());
+      } finally {
+        s.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

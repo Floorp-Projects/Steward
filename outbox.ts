@@ -129,6 +129,9 @@ export class Outbox {
       db.exec(
         "CREATE INDEX IF NOT EXISTS discord_results ON operations(issue,id) WHERE target='discord' AND event='result'",
       );
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS discord_reply_source
+        ON operations(json_extract(payload,'$.reply.messageId'))
+        WHERE target='discord' AND event='reply'`);
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -163,6 +166,22 @@ export class Outbox {
       SELECT issue,?,'tracking-link',? FROM jobs WHERE issue=? AND hold IS NOT 'security'
       AND NOT EXISTS(SELECT 1 FROM operations WHERE issue=jobs.issue AND target=? AND event='tracking-link')`)
       .run(target, payload, issue, target);
+  }
+  reserveReply(issue: number, message: string, payload: string) {
+    const input = JSON.parse(payload);
+    if (input.job?.issue !== issue || input.reply?.messageId !== message) {
+      throw Error("Invalid reply reservation");
+    }
+    this.db.prepare(
+      "INSERT OR IGNORE INTO operations(issue,target,event,payload) VALUES(?,'discord','reply',?)",
+    ).run(issue, payload);
+    const row = this.db.prepare(
+      `SELECT issue,payload FROM operations WHERE target='discord' AND event='reply'
+      AND json_extract(payload,'$.reply.messageId')=?`,
+    ).get(message);
+    if (!row || row.issue !== issue || row.payload !== payload) {
+      throw Error("Conflicting reply reservation");
+    }
   }
   withdrawReply(op: Readonly<Operation>) {
     this.db.prepare(

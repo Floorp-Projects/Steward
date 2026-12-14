@@ -266,7 +266,6 @@ async function handle(
         }
         : undefined,
     });
-    if (!inbox.finish(n, result.kind, attachments)) return unavailable;
     if (target && (result.kind === "clarify" || result.kind === "status")) {
       const response = attachments.length
         ? { kind: "clarify" as const, text: prompts.attachments }
@@ -292,15 +291,17 @@ async function handle(
           kind: response.kind,
           answer: response.text,
         };
-        q.outbox.reserve(
-          issue,
-          "reply",
-          ["discord"],
-          JSON.stringify({ job: { issue }, reply }),
-        );
-      }
+        if (
+          !inbox.finish(n, result.kind, attachments, {
+            issue,
+            payload: JSON.stringify({ job: { issue }, reply }),
+          })
+        ) return unavailable;
+        inbox.flushReplies(q);
+      } else if (!inbox.finish(n, result.kind, attachments)) return unavailable;
       return response;
     }
+    if (!inbox.finish(n, result.kind, attachments)) return unavailable;
     return result;
   } catch {
     inbox.finish(n, "unconfirmed");
