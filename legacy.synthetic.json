@@ -1,0 +1,60 @@
+{
+  "legacy": {
+    "version": 1,
+    "repository": "Floorp-Projects/Floorp",
+    "account": "bot-1",
+    "scope": "confirmed",
+    "delivery": "settled",
+    "threads": [
+      {
+        "issue": 900001,
+        "channel": "channel-1",
+        "thread": "thread-1",
+        "owner": "legacy",
+        "report": "report-1",
+        "request": "request-1",
+        "state": "pending",
+        "replies": ["reply-1", "reply-2"]
+      },
+      {
+        "issue": 900002,
+        "channel": "channel-1",
+        "thread": "thread-2",
+        "owner": "legacy",
+        "report": "report-2",
+        "request": "request-2",
+        "state": "done",
+        "replies": []
+      }
+    ]
+  },
+  "candidate": {
+    "version": 1,
+    "repository": "Floorp-Projects/Floorp",
+    "account": "bot-1",
+    "scope": "confirmed",
+    "delivery": "settled",
+    "threads": [
+      {
+        "issue": 900002,
+        "channel": "channel-1",
+        "thread": "thread-2",
+        "owner": "legacy",
+        "report": "report-2",
+        "request": "request-2",
+        "state": "done",
+        "replies": []
+      },
+      {
+        "issue": 900001,
+        "channel": "channel-1",
+        "thread": "thread-1",
+        "owner": "legacy",
+        "report": "report-1",
+        "request": "request-1",
+        "state": "pending",
+        "replies": ["reply-1", "reply-2"]
+      }
+    ]
+  }
+}
