@@ -297,7 +297,7 @@ export function reviewNoticeTarget(q: Queue, issue: number, payload: string) {
   const { job, detail } = JSON.parse(payload);
   const current = q.get(issue), proof = q.reviewProof(issue);
   if (
-    !proof || !current || q.mode() !== "running" ||
+    !proof || proof.originsChanged || !current || q.mode() !== "running" ||
     q.github.restricted(issue) ||
     current.attempt !== job.attempt || job.issue !== issue ||
     job.stage !== "review" ||
@@ -307,6 +307,7 @@ export function reviewNoticeTarget(q: Queue, issue: number, payload: string) {
   const result = JSON.parse(detail);
   if (
     result.run !== proof.run || result.sha !== proof.sha ||
+    result.originDigest !== proof.originDigest ||
     JSON.stringify(result.evidence?.provenance) !==
       JSON.stringify(proof.provenance)
   ) return;
@@ -318,6 +319,20 @@ export function reviewNoticeTarget(q: Queue, issue: number, payload: string) {
   };
 }
 
+export function withdrawChangedOrigins(q: Queue, issue: number, mode: number) {
+  const revision = q.revision(issue);
+  const proof = q.reviewProof(issue);
+  if (!proof?.originsChanged) return false;
+  q.invalidateFormalReview(
+    issue,
+    proof.run,
+    revision,
+    mode,
+    "formal evidence unavailable",
+  );
+  return true;
+}
+
 export async function confirmReviewNotice(
   q: Queue,
   issue: number,
@@ -326,6 +341,7 @@ export async function confirmReviewNotice(
   signal: AbortSignal,
 ) {
   if (signal.aborted) return false;
+  if (withdrawChangedOrigins(q, issue, q.modeRevision())) return false;
   const target = reviewNoticeTarget(q, issue, payload);
   if (!target) return false;
   const revision = q.revision(issue), run = q.get(issue)?.expected;

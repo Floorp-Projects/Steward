@@ -9,7 +9,11 @@ import { type JiraWorkflow, reconcileWorkflow } from "./jira_workflow.ts";
 import { deliveryTransport } from "./delivery_transport.ts";
 import { approvedPriority } from "./tracking_priority.ts";
 import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
-import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
+import {
+  confirmReviewNotice,
+  reviewNoticeTarget,
+  withdrawChangedOrigins,
+} from "./formal_monitor.ts";
 import type { FormalInputs } from "./formal_sources.ts";
 import { discordDelivery } from "./discord_delivery.ts";
 import type { DiscordDeliveryStore } from "./discord_delivery_store.ts";
@@ -163,13 +167,17 @@ async function deliverPass(
     const job = q.get(issue);
     return !!job && job.hold !== "security" && !q.github.get(issue);
   };
+  const checkOrigins = new Set<number>();
   const eligible: DispatchCheck = (op) => {
     if (op.target === "discord") {
       if (
         op.event === "result" &&
         JSON.parse(op.payload)?.job?.stage === "review" &&
         (!formal || !reviewNoticeTarget(q, op.issue, op.payload))
-      ) return false;
+      ) {
+        if (formal) checkOrigins.add(op.issue);
+        return false;
+      }
       if (
         op.event === "closed" ||
         (op.event === "reopened" && JSON.parse(op.payload).priorClose !== null)
@@ -345,6 +353,14 @@ async function deliverPass(
     services.readOpening,
     target,
   );
+  // Eligibility may run inside a dispatch transaction. Recheck after it
+  // completes before retracting a review whose archive ledger changed.
+  for (const issue of checkOrigins) {
+    if (signal.aborted || q.modeRevision() !== mode || q.mode() !== "running") {
+      break;
+    }
+    withdrawChangedOrigins(q, issue, mode);
+  }
   if (
     (target === undefined || target === "jira") && tracking?.workflow &&
     scope && !signal.aborted && mode === q.modeRevision()

@@ -333,6 +333,7 @@ export async function formalReviewState(
   try {
     const proof = q.reviewProof(issue);
     if (!proof || changed()) return "stale";
+    if (proof.originsChanged) return "changed";
     const p = q.plan(issue, proof.run) as Plan | undefined;
     if (!p || !pinned(p)) return "unavailable";
     const latest = await collect(sources, issue);
@@ -341,7 +342,13 @@ export async function formalReviewState(
     const context = await formalContext(q, issue, latest.facts);
     if (changed()) return "stale";
     if (!context) return "unavailable";
-    if (q.workflowAdvanced(issue, proof.run, proof.sha, proof.pr)) {
+    const confirmed = q.reviewProof(issue);
+    if (!confirmed) return "stale";
+    if (
+      confirmed.originsChanged ||
+      confirmed.originDigest !== proof.originDigest ||
+      q.workflowAdvanced(issue, proof.run, proof.sha, proof.pr)
+    ) {
       return "changed";
     }
     const decision = decisions(latest, context);

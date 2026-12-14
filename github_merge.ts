@@ -49,7 +49,9 @@ export async function confirmHumanMerge(
     q.modeRevision() !== modeRevision ||
     q.revision(issue) !== revision || q.github.restricted(issue) ||
     q.get(issue)?.stage !== "review";
-  if (!proof || !policy.targetBranch.trim() || changed()) return false;
+  if (
+    !proof || proof.originsChanged || !policy.targetBranch.trim() || changed()
+  ) return false;
   try {
     const pull = await readPublicGitHub(
       `pulls/${proof.pr}`,

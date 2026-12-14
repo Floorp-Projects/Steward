@@ -581,7 +581,9 @@ Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片
 
 Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測した新試行を上書きしない", async () => {
   Deno.mkdirSync(".test", { recursive: true });
-  for (const point of ["result", "merge", "new-ci", "lost-page"]) {
+  for (
+    const point of ["result", "merge", "new-ci", "lost-page", "lost-origin"]
+  ) {
     const path = Deno.makeTempFileSync({ dir: ".test" });
     const { q, source, sync, decide, assess } = setup(new Queue(path));
     const peer = new Queue(path);
@@ -596,9 +598,18 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
           point === "lost-page" && attempt === 3 ? 101 : undefined,
         );
       eq(observe(2), true);
+      if (point === "lost-origin") {
+        eq(
+          q.bindArtifactOrigins({ ...key, headRepositoryId: 9 }, {
+            runId: 22,
+            attempt: 2,
+          }, new Map([[9, { digest, size: 3 }]])),
+          true,
+        );
+      }
       eq(await sync(), "scheduled");
       await decide();
-      if (point !== "merge") {
+      if (point !== "merge" && point !== "lost-origin") {
         const index = source.index;
         let calls = 0;
         source.index = (...args) => {
@@ -620,7 +631,25 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
           mergedAt: "2026-12-10T00:00:00Z",
           authority: "human",
         };
-        observe(3);
+        if (point === "lost-origin") {
+          eq(q.reviewProof(issue)?.originsChanged, false);
+          const db = new DatabaseSync(path);
+          try {
+            db.exec("DELETE FROM github_artifact_origins");
+          } finally {
+            db.close();
+          }
+          eq(q.reviewProof(issue)?.originsChanged, true);
+          eq(
+            await sameFormalReview(
+              q,
+              issue,
+              formalSources(q, issue, source, new AbortController().signal),
+            ),
+            false,
+          );
+          eq(q.finish(issue, sha), false);
+        } else observe(3);
         eq(q.finish(issue, sha, "en", confirmation), false);
         eq(q.get(issue)?.stage, "review");
       }
@@ -1386,6 +1415,8 @@ for (
     "disabled",
     "merged",
     "observed-ci",
+    "origin-change",
+    "origin-channel",
   ]
 ) {
   Deno.test(
@@ -1406,12 +1437,27 @@ for (
         eq(await f.sync(), "scheduled");
         await f.decide();
         acknowledge(q);
+        const recordOrigin = (repositoryId: number) =>
+          q.bindArtifactOrigins(
+            { repositoryId, headRepositoryId: 9, workflowId: 101, sha },
+            f.qa,
+            new Map([[9, { digest, size: 3 }]]),
+          );
+        if (kind.startsWith("origin-")) eq(recordOrigin(7), true);
         eq(await f.assess(), "review");
         const pending = () =>
           q.outbox.pending().find((o) =>
             o.target === "discord" && o.event === "result"
           );
         remote.duringChannel = () => {
+          if (kind === "origin-channel") eq(recordOrigin(8), true);
+          if (kind === "origin-change") {
+            const review = source.review;
+            source.review = (...args) => {
+              eq(recordOrigin(8), true);
+              return review(...args);
+            };
+          }
           if (kind === "merged") {
             source.pullState = () =>
               Promise.resolve({ ...target, complete: true, status: "merged" });

@@ -812,6 +812,9 @@ export class Queue {
       sha: job.sha,
       run: job.expected,
       pr: proof.pr as number,
+      originDigest: result.originDigest as string | undefined,
+      originsChanged: result.originDigest !== undefined &&
+        result.originDigest !== resultOriginDigest(this.db, result.evidence),
       provenance: proof as Record<string, unknown>,
     };
   }
@@ -843,7 +846,7 @@ export class Queue {
       if (this.suspendChoice(issue)) return false;
       if (
         confirmation
-          ? (!proof || confirmation.pr !== proof.pr ||
+          ? (!proof || proof.originsChanged || confirmation.pr !== proof.pr ||
             confirmation.run !== proof.run ||
             this.workflowAdvanced(issue, proof.run, proof.sha, proof.pr) ||
             confirmation.parents[0] !== proof.provenance.base ||
