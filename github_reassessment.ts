@@ -24,6 +24,7 @@ export interface ReassessmentSource {
         followup?: FollowupProof;
         actor: number;
         reason:
+          | "unrelated"
           | "recurrence"
           | "additional-info"
           | "regression"
@@ -192,6 +193,11 @@ export async function reassessClosed(
       confirmed.reason !== review.reason ||
       !sameProof(proof, confirmed.followup)
     ) return "held";
+    if (confirmed.reason === "unrelated") {
+      return proof && q.dismissFollowup(target, record, proof.comment)
+        ? "dismissed"
+        : "held";
+    }
     if (!q.applyReassessment(target, record, review.reason, state.updatedAt)) {
       return "held";
     }

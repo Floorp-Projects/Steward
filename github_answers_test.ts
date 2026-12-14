@@ -1,3 +1,4 @@
+import { monitorServices } from "./service_monitor.ts";
 import {
   followupProof,
   reassessClosed,
@@ -862,6 +863,7 @@ disk(
     }
     eq(q.history().some((h) => h.event === "reopen-proposed"), false);
     eq(await run(), "proposed");
+    eq(q.github.followups.waiting(), false);
     eq(q.history().filter((h) => h.event === "reopen-proposed").length, 1);
     eq(q.outbox.pending("github").length, 0);
     eq(q.claimCandidate(), null);
@@ -913,6 +915,74 @@ disk(
       );
       eq(reads, 2);
       eq(peer.github.followups.list().length, 0);
+      eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
+    } finally {
+      peer.close();
+    }
+  },
+);
+disk(
+  "未審査の追記を監視し無関係と確認した版だけを外す。編集されれば再度確認する",
+  async (q, path) => {
+    const { post, issue, comment } = await closedFixture(q);
+    eq(await post("followup"), 202);
+    const target = q.closedTarget(1)!;
+    const request = (req: Request) =>
+      Promise.resolve(
+        Response.json(
+          req.url === issueUrl
+            ? { ...issue, closed_by: { type: "User", id: 41 } }
+            : comment,
+        ),
+      );
+    const proof = await followupProof(q, target, 51, request);
+    if (!proof) throw Error("Missing comparison");
+    const review = {
+      ...target,
+      actor: 41,
+      record: 13,
+      event: 18,
+      repo: REPO,
+      reason: "unrelated" as const,
+      followup: proof,
+    };
+    const source = {
+      botId: 88,
+      request,
+      reviewed: () => review,
+      latest: () => Promise.resolve({ ...review, action: "closed" }),
+    };
+    const observe = async () => {
+      const stop = new AbortController();
+      let result = "";
+      await monitorServices(
+        q,
+        {
+          reassessments: {
+            intervalMs: 10,
+            config: { ...source, next: () => Promise.resolve(null) },
+          },
+        },
+        stop.signal,
+        ({ state }) => {
+          result = state;
+          stop.abort();
+        },
+      );
+      return result;
+    };
+    eq(await observe(), "waiting");
+    eq(await reassessClosed(q, 1, 13, source), "dismissed");
+    eq(await observe(), "idle");
+    eq(q.audits().filter((a) => a.action === "followup-unrelated").length, 1);
+    const peer = new Queue(path);
+    try {
+      eq(peer.github.followups.list().length, 0);
+      eq(await post("edit", { action: "edited" }), 202);
+      eq(await observe(), "waiting");
+      eq(await reassessClosed(peer, 1, 13, source), "held");
+      eq(peer.github.followups.list().length, 1);
+      eq(peer.get(1)?.hold, "human-closed");
       eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
     } finally {
       peer.close();

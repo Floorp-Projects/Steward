@@ -1,3 +1,4 @@
+import { lastProposal } from "./github_followups.ts";
 import type { WorkspaceStop } from "./ui/workspace_stop.ts";
 import { FormalWaits, qaWait } from "./formal_wait.ts";
 import {
@@ -116,9 +117,6 @@ function pendingTransition(event: "closed" | "reopened") {
            WHERE o.issue=j.issue AND o.target='github' AND o.event='${event}'
            AND o.receipt IS NULL AND o.withdrawn=0))`;
 }
-const lastProposal = `SELECT event FROM history WHERE issue=j.issue AND event IN
-        ('human-closed','human-reopened','reopen-proposed')
-        ORDER BY id DESC LIMIT 1`;
 // Never expose the raw stop plan, checkpoint or an arbitrary driver error.
 function workspaceStop(reason: unknown): WorkspaceStop | undefined {
   switch (reason) {
@@ -854,6 +852,36 @@ export class Queue {
         Number(row.revision),
       ),
     };
+  }
+  dismissFollowup(target: ClosedTarget, record: number, comment: number) {
+    return this.tx(() => {
+      const current = this.closedTarget(target.issue);
+      const candidate = this.github.followups.get(comment);
+      if (
+        !current || !sameClosedTarget(current, target) ||
+        candidate?.issue !== target.issue ||
+        !Number.isSafeInteger(record) || record < 1
+      ) return false;
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
+          target.issue,
+          "reassessment/" + record,
+        ).changes
+      ) return false;
+      if (
+        !this.db.prepare(
+          "UPDATE github_followups SET eligible=0,version=version+1 WHERE comment=? AND version=? AND eligible=1 AND deleted=0",
+        ).run(comment, candidate.version).changes
+      ) throw Error("Stale followup");
+      this.audit(
+        "github/review",
+        "followup-unrelated",
+        JSON.stringify({ issue: target.issue, revision: target.revision }),
+        JSON.stringify({ record }),
+        true,
+      );
+      return true;
+    });
   }
   applyReassessment(
     target: ClosedTarget,

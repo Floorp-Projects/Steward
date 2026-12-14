@@ -183,7 +183,12 @@ export async function monitorServices(
     sweep("reassessments", reassessments.intervalMs, async (after) => {
       const mode = q.modeRevision();
       const entry = await bounded((stop) => source.next(after, stop), signal);
-      if (entry === null) return { next: null, state: "idle" };
+      if (entry === null) {
+        return {
+          next: null,
+          state: q.github.followups.waiting() ? "waiting" : "idle",
+        };
+      }
       const { record, issue } = entry;
       if (
         !Number.isSafeInteger(record) || record <= after ||
