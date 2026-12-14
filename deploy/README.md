@@ -32,9 +32,10 @@ URL・個人情報を除く。認証情報ファイルは取り込まない。 �
 ## 受信サービス
 
 本番用ホストで Deno 2.9.4 と 1Password CLI を利用する。プロセス管理と TLS
-終端は配置先に合わせる。 GitHub App の購読は Issues、配信形式は
-application/json。受信 URL は https://steward.ex.invalid/hooks/github を想定。
-Caddyfile は単独ホスト用の例。既存リバースプロキシに重ねて起動しない。
+終端は配置先に合わせる。 GitHub App の対象は Issues と報告者の回答を扱う Issue
+comments。配信形式は application/json。受信 URL は
+https://steward.ex.invalid/hooks/github を想定。 Caddyfile
+は単独ホスト用の例。既存リバースプロキシに重ねて起動しない。
 
 ```sh
 umask 077
@@ -57,6 +58,14 @@ Bot の切り替えは自動では開始しない。 受信プロセスは `127.
   `deleted`、`transferred`
   は再確認のきっかけにする。新規受付より先に届いた変更は記録だけ残す。 受信版は
   Issue ごとに管理し、配信 ID から前後関係を推定しない。
+- `issue_comment`
+  は報告者と当該試行の照合に必要な識別子、時刻と版を保存する。編集・削除で古い回答や質問を無効化する。本人が書いた新着コメントだけで作業を再開しない。運用側から
+  `q.github.answers.list()` の候補ごとに `reviewAnswer`
+  を呼び出し、質問、回答、現在の担当、報告者、分類と内容の対応を確かめる。実際の購読と内容判定は未検証。
+- 自分の開閉通知は `confirmOwnTransition` で署名通知の
+  Bot、操作の受領、最新の状態変更イベント、現在の Issue
+  を照合する。実際のイベント台帳は未接続。人間の Close を Bot
+  の判断だけで再開しない。送信結果が不明なまま承認を作り直して再投稿しない。
 - 受信成功は 202、重複・対象外は
   204。署名や宛先の不一致、本文の形式・上限・時間違反は 4xx。 DB
   を更新できなければ 503。配信失敗は原因を確認し、GitHub 側の記録から再送する。
