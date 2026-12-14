@@ -2198,7 +2198,15 @@ export class Queue {
       const previous = this.db.prepare(
         "SELECT detail FROM history WHERE issue=? AND event='result' ORDER BY id DESC LIMIT 1",
       ).get(issue);
-      if (previous?.detail === JSON.stringify({ stage: "qa", ...r })) {
+      // A PR update can invalidate the last result without changing its run.
+      // Record the first fresh confirmation even when its payload is identical.
+      const waitReason = r.mode !== "enforce"
+        ? r.mode
+        : r.holdReason ?? "verification incomplete";
+      if (
+        job.reason === waitReason &&
+        previous?.detail === JSON.stringify({ stage: "qa", ...r })
+      ) {
         return "ignored";
       }
       let stage: Stage = "qa";
@@ -2222,9 +2230,7 @@ export class Queue {
       }
       if (stage === "qa") {
         this.db.prepare("UPDATE jobs SET reason=? WHERE issue=?").run(
-          r.mode !== "enforce"
-            ? r.mode
-            : r.holdReason ?? "verification incomplete",
+          waitReason,
           issue,
         );
       }

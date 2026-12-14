@@ -1737,3 +1737,32 @@ Deno.test("証拠の取得中に本人対応表が失効したら通常のQA待�
     q.close();
   }
 });
+Deno.test("PR更新後に同じ未承認を再確認したら更新待ちを解除し、その後の重複は抑える", async () => {
+  const { q, source, stop, sync, decide } = setup();
+  try {
+    acknowledge(q);
+    await sync();
+    await decide();
+    source.review = () => Promise.resolve(null);
+    const run = () =>
+      reviewFormalPage(
+        q,
+        { limit: 1, inputs: source, timeoutMs: 1000 },
+        stop.signal,
+      );
+    const reason = () => q.dashboardJobs()[0]?.qaWait;
+    eq((await run()).pending, 1);
+    eq(reason(), "review");
+    eq(q.observePullRequest(issue, target.pr, "fresh"), true);
+    eq(reason(), "head");
+    const before = q.revision(issue);
+    eq((await run()).pending, 1);
+    eq(reason(), "review");
+    const confirmed = q.revision(issue);
+    eq(confirmed > before, true);
+    eq((await run()).pending, 1);
+    eq(q.revision(issue), confirmed);
+  } finally {
+    q.close();
+  }
+});
