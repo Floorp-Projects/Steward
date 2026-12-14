@@ -33,7 +33,8 @@ URL・個人情報を除く。認証情報ファイルは取り込まない。 �
 
 本番用ホストで Deno 2.9.4 と 1Password CLI を利用する。プロセス管理と TLS
 終端は配置先に合わせる。 GitHub App の対象は Issues と報告者の回答を扱う Issue
-comments。配信形式は application/json。受信 URL は
+comments。公開済み PR の再確認には Pull requests と Pull request reviews
+も対象とする。実際の購読は未検証。配信形式は application/json。受信 URL は
 https://steward.ex.invalid/hooks/github を想定。 Caddyfile
 は単独ホスト用の例。既存リバースプロキシに重ねて起動しない。
 
