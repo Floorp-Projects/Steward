@@ -1,7 +1,11 @@
 import type { AsyncAdapter, Operation, Target } from "./outbox.ts";
 import type { Queue } from "./queue.ts";
 import { BeforeDispatch, NotSent } from "./outbox.ts";
-import { type OpeningReader, verifyOpening } from "./github_content.ts";
+import {
+  canVerify,
+  type OpeningReader,
+  verifyOpening,
+} from "./github_content.ts";
 
 export type DispatchCheck = (op: Readonly<Operation>) => boolean;
 export type Routes = {
@@ -65,7 +69,7 @@ export async function deliverConfigured(
       const adapter = route();
       if (!adapter || op.uncertain) return adapter;
       const proof = q.openingProof(op.issue);
-      if (proof && !readOpening) return;
+      if (proof && !canVerify(proof, readOpening)) return;
       return {
         lookup: (key, input) => adapter.lookup(key, input),
         async apply(key, input) {

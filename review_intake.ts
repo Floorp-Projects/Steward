@@ -132,7 +132,16 @@ export async function reviewIntake(
     }
     if (op.ref !== ref) return stale;
     // confirm checks the revision again inside the queue transaction.
-    return confirmed(q.github.confirm(issue, revision, "normal", state));
+    return confirmed(
+      q.github.confirm(
+        issue,
+        revision,
+        "normal",
+        state,
+        undefined,
+        contentDigest,
+      ),
+    );
   } catch (error) {
     if (error instanceof IssueReadError) {
       if (op.command === "accept" && error.code === "mismatch") return stale;

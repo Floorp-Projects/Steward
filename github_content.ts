@@ -1,3 +1,4 @@
+import { readReviewedIssue } from "./github_reader.ts";
 import type { OpeningDecision } from "./github_openings.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { type Queue, REPO } from "./queue.ts";
@@ -5,10 +6,30 @@ import { type Queue, REPO } from "./queue.ts";
 type Proof = NonNullable<ReturnType<Queue["openingProof"]>>;
 // A read-only authority must fetch the latest complete report before
 // returning its corresponding decision. Do not send the expected hash.
-export type OpeningReader = (
+type AutomaticReader = (
   issue: number,
   signal: AbortSignal,
 ) => Promise<OpeningDecision | null>;
+
+export type OpeningReader = AutomaticReader | {
+  manual: typeof fetch;
+  automatic?: AutomaticReader;
+};
+export function canVerify(proof: Proof, read: OpeningReader | undefined) {
+  return proof.source === "manual"
+    ? typeof read === "object" && typeof read?.manual === "function"
+    : typeof read === "function" || typeof read?.automatic === "function";
+}
+export function matchesManual(
+  proof: Extract<Proof, { source: "manual" }>,
+  current: Awaited<ReturnType<typeof readReviewedIssue>>,
+) {
+  return proof.issue === current.state.issue &&
+    proof.updatedAt === current.state.updatedAt &&
+    proof.state === current.state.state &&
+    proof.assigned === current.state.assigned &&
+    proof.contentDigest === current.contentDigest;
+}
 
 export async function verifyOpening(
   q: Queue,
@@ -21,8 +42,6 @@ export async function verifyOpening(
     revision,
     assigned,
     updatedAt,
-    authority,
-    record,
     contentDigest,
   } = proof;
   if (!read || signal.aborted || q.openingProof(issue)?.id !== proof.id) {
@@ -31,9 +50,27 @@ export async function verifyOpening(
   const controller = new AbortController();
   const combined = AbortSignal.any([controller.signal, signal]);
   try {
+    if (proof.source === "manual") {
+      if (typeof read === "function") return false;
+      const current = await readReviewedIssue(issue, combined, read.manual);
+      if (
+        combined.aborted || q.openingProof(issue)?.id !== proof.id ||
+        current.state.updatedAt < updatedAt
+      ) return false;
+      if (matchesManual(proof, current)) return true;
+      q.github.observe({
+        ...current.state,
+        action: "edited",
+        delivery: "preflight/" + crypto.randomUUID(),
+      }, revision);
+      return false;
+    }
+    const { authority, record } = proof;
+    const automatic = typeof read === "function" ? read : read.automatic;
+    if (!automatic) return false;
     const value = await beforeDeadline(
       performance.now() + 10000,
-      (s) => read(issue, s),
+      (s) => automatic(issue, s),
       combined,
     );
     if (combined.aborted || q.openingProof(issue)?.id !== proof.id) {
@@ -59,7 +96,7 @@ export async function verifyOpening(
       updatedAt,
       state: "open",
       delivery: "preflight/" + crypto.randomUUID(),
-    });
+    }, revision);
     return false;
   } catch {
     return false;

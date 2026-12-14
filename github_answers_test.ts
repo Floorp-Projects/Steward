@@ -1,3 +1,4 @@
+import { reviewIntake } from "./review_intake.ts";
 import { DatabaseSync } from "node:sqlite";
 import { deliverConfigured } from "./delivery.ts";
 import { receiver } from "./github.ts";
@@ -29,7 +30,7 @@ const current = {
   updatedAt: at,
 } as const;
 
-async function fixture(q: Queue, lost = false) {
+async function fixture(q: Queue, lost = false, manualReview = false) {
   const key = await crypto.subtle.generateKey(
     { name: "HMAC", hash: "SHA-256" },
     false,
@@ -113,17 +114,28 @@ async function fixture(q: Queue, lost = false) {
     if (r.url === api + "/issues/comments/51") return Response.json(comment);
     throw Error("Unexpected request");
   };
+  const manual: typeof fetch = (input, init) =>
+    request(new Request(input, init));
   const publish = (db: Queue) =>
-    deliverConfigured(db, (check) => ({
-      question: githubQuestions({
-        botId: bot.id,
-        request,
-        version: () => at,
-        canPublish: check,
+    deliverConfigured(
+      db,
+      (check) => ({
+        question: githubQuestions({
+          botId: bot.id,
+          request,
+          version: () => at,
+          canPublish: check,
+        }),
       }),
-    }), new AbortController().signal);
+      new AbortController().signal,
+      { manual },
+    );
   eq(await send(q, "opened", {}, "issues"), 202);
-  eq(q.github.confirm(1, 1, "normal", current), "queued");
+  if (manualReview) {
+    const seen = await reviewIntake(q, ["inspect", "1"], manual);
+    if (!seen.ok || !("ref" in seen)) throw Error("Expected reference");
+    eq((await reviewIntake(q, ["accept", seen.ref], manual)).ok, true);
+  } else eq(q.github.confirm(1, 1, "normal", current), "queued");
   const worker = new Worker(q, new MockGVisor());
   eq(askReporter(worker, worker.start()!, "checkpoint", "ja", "steps"), true);
   await publish(q);
@@ -660,3 +672,22 @@ for (const point of ["read", "classify"]) {
     },
   );
 }
+disk(
+  "回答受領で時刻と版が進んでも手動承認の原文と異なる場合は再開前に止まる",
+  async (q) => {
+    const f = await fixture(q, false, true);
+    const proof = q.openingProof(1)!;
+    eq(await f.send(q, "reply"), 202);
+    eq(await reviewAnswer(q, 51, f.policy), "resumed");
+    eq(q.openingProof(1)?.revision, proof.revision + 1);
+    eq(q.openingProof(1)?.contentDigest, proof.contentDigest);
+    eq(q.openingProof(1)?.updatedAt, replied);
+    f.issue.body = "edited";
+    const result = await startVerified(q, new Worker(q, new MockGVisor()), {
+      signal: new AbortController().signal,
+      quotaAvailable: () => true,
+      request: () => Promise.resolve(Response.json(f.issue)),
+    });
+    eq(result.state, "held");
+  },
+);

@@ -1,6 +1,15 @@
-import { IssueReadError, readIssue, readOpenIssues } from "./github_reader.ts";
+import {
+  IssueReadError,
+  readIssue,
+  readOpenIssues,
+  readReviewedIssue,
+} from "./github_reader.ts";
 import type { Queue } from "./queue.ts";
-import { type OpeningReader, verifyOpening } from "./github_content.ts";
+import {
+  matchesManual,
+  type OpeningReader,
+  verifyOpening,
+} from "./github_content.ts";
 import { StartUnconfirmed, type Worker } from "./worker.ts";
 
 type Input = { request: typeof fetch; signal: AbortSignal };
@@ -57,22 +66,31 @@ export async function startVerified(
     return { state: "unconfirmed" } as const;
   }
   try {
-    const current = await readIssue(candidate.issue, signal, request);
+    const proof = q.openingProof(candidate.issue);
+    const reviewed = proof?.source === "manual"
+      ? await readReviewedIssue(candidate.issue, signal, request)
+      : undefined;
+    const current = reviewed?.state ??
+      await readIssue(candidate.issue, signal, request);
     if (signal.aborted) return { state: "aborted" } as const;
     if (candidate.updatedAt && current.updatedAt < candidate.updatedAt) {
       return { state: "stale" } as const;
     }
     if (
       current.assigned || current.state !== "open" ||
-      current.updatedAt !== candidate.updatedAt
+      current.updatedAt !== candidate.updatedAt ||
+      (proof?.source === "manual" &&
+        (!reviewed || !matchesManual(proof, reviewed)))
     ) {
       // Older imports with no verified baseline must be reviewed once.
       return q.deferClaim(candidate, current)
         ? { state: "held" } as const
         : { state: "stale" } as const;
     }
-    const proof = q.openingProof(candidate.issue);
-    if (proof && !await verifyOpening(q, proof, readOpening, signal)) {
+    if (
+      proof?.source === "automatic" &&
+      !await verifyOpening(q, proof, readOpening, signal)
+    ) {
       if (signal.aborted) return { state: "aborted" } as const;
       if (q.github.get(candidate.issue)) return { state: "held" } as const;
       return q.deferClaim(candidate, current)

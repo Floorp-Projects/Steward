@@ -90,6 +90,10 @@ export class GitHubIntake {
       CREATE VIEW IF NOT EXISTS github_first_openings AS
         SELECT * FROM github_intake WHERE pending=1 AND tracked=1 AND state='open'
         AND ((action='opened' AND revision=1) OR (action='backlog-opened' AND revision=2));
+      CREATE TABLE IF NOT EXISTS github_manual_reviews(
+        issue INTEGER NOT NULL, revision INTEGER NOT NULL, updatedAt TEXT NOT NULL,
+        state TEXT NOT NULL, assigned INTEGER NOT NULL, contentDigest TEXT NOT NULL,
+        PRIMARY KEY(issue,revision));
       CREATE TABLE IF NOT EXISTS github_opening_reviews(
         id INTEGER PRIMARY KEY, issue INTEGER NOT NULL UNIQUE,
         revision INTEGER NOT NULL, updatedAt TEXT NOT NULL, assigned INTEGER NOT NULL,
@@ -331,7 +335,7 @@ export class GitHubIntake {
     ).run(paused.stage, paused.hold, paused.reason, paused.expected, issue);
     return true;
   }
-  observe(n: Notice) {
+  observe(n: Notice, expectedRevision?: number) {
     const { issue, delivery, action, updatedAt, state, assigned } = n;
     if (
       !Number.isSafeInteger(issue) || issue <= 0 || !actions.includes(action) ||
@@ -341,6 +345,12 @@ export class GitHubIntake {
     return this.tx(() => {
       const current = this.job(issue);
       if (current?.hold === "security") return false;
+      if (
+        expectedRevision !== undefined &&
+        !this.db.prepare(
+          "SELECT 1 FROM github_intake WHERE issue=? AND revision=? AND pending=0",
+        ).get(issue, expectedRevision)
+      ) return false;
       if (
         !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
           delivery,
@@ -448,6 +458,7 @@ export class GitHubIntake {
     decision: "normal" | "security",
     snapshot?: IssueState,
     opening?: OpeningProof,
+    manualDigest?: string,
   ): Result {
     return this.tx<Result>(() => {
       const row = this.db.prepare(
@@ -503,6 +514,23 @@ export class GitHubIntake {
                 Number(snapshot.assigned) !== row.assigned)))) ||
           ["deleted", "transferred"].includes(String(row.action))
         ) return "stale";
+      }
+      if (manualDigest !== undefined) {
+        if (
+          opening || confidential || !snapshot ||
+          typeof manualDigest !== "string" ||
+          !/^sha256:[a-f0-9]{64}$/.test(manualDigest)
+        ) return "stale";
+        this.db.prepare(`INSERT INTO github_manual_reviews
+          (issue,revision,updatedAt,state,assigned,contentDigest) VALUES(?,?,?,?,?,?)`)
+          .run(
+            issue,
+            revision,
+            snapshot.updatedAt,
+            snapshot.state,
+            Number(snapshot.assigned),
+            manualDigest,
+          );
       }
       if (opening) {
         if (

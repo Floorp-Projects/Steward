@@ -1,3 +1,4 @@
+import { canVerify } from "./github_content.ts";
 import {
   replyCurrent,
   type ReplyPolicy,
@@ -206,7 +207,7 @@ async function deliverPass(
         try {
           return knowledgePrefix(q, knowledge.ledger, op, knowledge).every((
             { proof },
-          ) => !proof || !!services.readOpening);
+          ) => !proof || canVerify(proof, services.readOpening));
         } catch {
           return false;
         }

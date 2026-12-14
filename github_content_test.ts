@@ -1,3 +1,4 @@
+import { reviewIntake } from "./review_intake.ts";
 import { opened } from "./demo.ts";
 import { KnowledgeLedger } from "./knowledge_delivery.ts";
 import { KnowledgeFixture } from "./testing/knowledge.ts";
@@ -218,6 +219,148 @@ Deno.test("初回掲載後の応答喪失は確認元の停止中でも照合だ
     eq(q.outbox.pending().some((o) => o.uncertain), false);
   } finally {
     ledger.close();
+    q.close();
+  }
+});
+const manual = (body = "local-only-report") => () =>
+  Promise.resolve(Response.json({
+    number: issue,
+    state: "open",
+    repository_url: "https://api.github.com/repos/" + REPO,
+    updated_at: updatedAt,
+    user: { id: 55, type: "User" },
+    assignees: [],
+    title: "local-only-title",
+    body,
+  }));
+async function approve(q: Queue, read = manual()) {
+  const result = await reviewIntake(q, ["inspect", String(issue)], read);
+  if (!result.ok || !("ref" in result)) {
+    throw Error("Expected manual reference");
+  }
+  eq((await reviewIntake(q, ["accept", result.ref], read)).ok, true);
+  eq(q.openingProof(issue)?.source, "manual");
+}
+const notice = {
+  issue,
+  updatedAt,
+  assigned: false,
+  state: "open",
+  action: "opened",
+  delivery: "new",
+} as const;
+
+Deno.test("手動承認の再起動後は同秒編集を保留し、再承認した版で一度だけ照合して着手", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    q.github.observe(notice);
+    await approve(q);
+    q.close();
+    if (
+      new TextDecoder().decode(Deno.readFileSync(path)).includes("local-only-")
+    ) throw Error("Report persisted");
+    q = new Queue(path);
+    const w = new Worker(q, new MockGVisor());
+    eq(
+      (await startVerified(q, w, { ...options, request: manual("edited") }))
+        .state,
+      "held",
+    );
+    eq(q.github.get(issue)?.revision, 2);
+    await approve(q, manual("edited"));
+    let count = 0;
+    eq(
+      (await startVerified(q, w, {
+        ...options,
+        request: () => {
+          count++;
+          return manual("edited")();
+        },
+      })).state,
+      "started",
+    );
+    eq(count, 1);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("手動承認は自動判定で代用せず、準備後の変更で書込みを止める", async () => {
+  const q = new Queue(), ledger = new TrackingLedger(":memory:");
+  try {
+    q.github.observe(notice);
+    await approve(q);
+    const cloud = new TrackingFixture(),
+      tracking = { ...cloud.options(q), ledger, spaceKey: "DEMO" };
+    for (
+      const readOpening of [undefined, () => Promise.resolve(approved), {
+        manual: () => Promise.reject(Error("offline")),
+      }]
+    ) {
+      await deliverServices(q, { tracking, readOpening }, signal);
+      eq(cloud.reads, 0);
+      eq(cloud.writes.length, 0);
+      eq(q.github.get(issue), undefined);
+    }
+    await deliverServices(q, {
+      tracking,
+      readOpening: {
+        manual: () => cloud.reads ? manual("edited")() : manual()(),
+      },
+    }, signal);
+    eq(cloud.writes.length, 0);
+    eq(q.github.get(issue)?.revision, 2);
+    eq(q.outbox.pending().every((o) => o.tries === 0), true);
+  } finally {
+    ledger.close();
+    q.close();
+  }
+});
+Deno.test("手動承認後の応答喪失は原本を取得できなくても受領照合だけ継続", async () => {
+  const q = new Queue(), ledger = new TrackingLedger(":memory:");
+  try {
+    q.github.observe(notice);
+    await approve(q);
+    const cloud = new TrackingFixture(),
+      tracking = { ...cloud.options(q), ledger, spaceKey: "DEMO" };
+    cloud.lose = true;
+    await deliverServices(
+      q,
+      { tracking, readOpening: { manual: manual() } },
+      signal,
+    );
+    eq(q.outbox.pending().some((o) => o.uncertain), true);
+    const writes = cloud.writes.length;
+    cloud.lose = false;
+    await deliverServices(q, { tracking }, signal);
+    eq(cloud.writes.length, writes);
+    eq(q.outbox.pending().some((o) => o.uncertain), false);
+  } finally {
+    ledger.close();
+    q.close();
+  }
+});
+Deno.test("古い照合結果で新たな同秒承認を保留に戻さない", async () => {
+  const q = new Queue();
+  try {
+    q.github.observe(notice);
+    await approve(q);
+    const previous = q.claimCandidate()!;
+    q.github.observe({ ...notice, action: "edited", delivery: "updated" });
+    await approve(q, manual("new"));
+    eq(
+      q.github.observe(
+        { ...notice, action: "edited", delivery: "late" },
+        previous.intakeRevision,
+      ),
+      false,
+    );
+    eq(q.claimCandidate(previous), null);
+    eq(q.github.get(issue), undefined);
+    eq(q.openingProof(issue)?.revision, 2);
+  } finally {
     q.close();
   }
 });

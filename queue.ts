@@ -46,6 +46,7 @@ export type Stage =
   | "reporter"
   | "closed";
 export interface ClaimCandidate {
+  intakeRevision: number;
   issue: number;
   revision: number;
   modeRevision: number;
@@ -1349,7 +1350,7 @@ export class Queue {
   // Selection and the comparison at claim time use exactly the same ordering.
   claimCandidate(expected?: ClaimCandidate) {
     const row = this.db.prepare(
-      `SELECT jobs.issue,github_intake.updatedAt,
+      `SELECT jobs.issue,github_intake.updatedAt,coalesce(github_intake.revision,0) AS intakeRevision,
         coalesce(r.generation,0) AS recheck,
         (SELECT revision FROM mode_revision WHERE id=1) AS modeRevision,
         coalesce((SELECT max(id) FROM history WHERE issue=jobs.issue),0) AS revision
@@ -1372,6 +1373,7 @@ export class Queue {
         (row.issue !== expected.issue || row.revision !== expected.revision ||
           row.modeRevision !== expected.modeRevision ||
           row.recheck !== expected.recheck ||
+          row.intakeRevision !== expected.intakeRevision ||
           row.updatedAt !== expected.updatedAt))
     ) {
       return null;
@@ -1396,9 +1398,27 @@ export class Queue {
       return true;
     });
   }
-  // Only the initial automatic classification is covered by this proof.
-  // Later intake revisions have their own explicit review path.
+  // Use the latest human decision if present, otherwise the opening decision.
   openingProof(issue: number) {
+    // Verified answers and our own lifecycle receipts can advance metadata
+    // without authorizing any change to the original report.
+    const manual = this.db.prepare(
+      `SELECT g.revision,g.updatedAt,g.state,g.assigned,r.contentDigest FROM github_manual_reviews r
+      JOIN github_intake g USING(issue) WHERE r.issue=? AND g.pending=0 AND r.revision<=g.revision ORDER BY r.revision DESC LIMIT 1`,
+    )
+      .get(issue);
+    if (manual) {
+      return {
+        source: "manual" as const,
+        id: "manual/" + issue + "/" + manual.revision,
+        issue,
+        revision: Number(manual.revision),
+        updatedAt: String(manual.updatedAt),
+        assigned: manual.assigned === 1,
+        state: String(manual.state),
+        contentDigest: String(manual.contentDigest),
+      };
+    }
     const row = this.db.prepare(
       `SELECT r.id,r.issue,r.revision,r.updatedAt,r.assigned,
           r.authority,r.record,r.contentDigest
@@ -1407,6 +1427,7 @@ export class Queue {
     ).get(issue);
     if (!row) return;
     return {
+      source: "automatic" as const,
       id: Number(row.id),
       issue,
       revision: Number(row.revision),
