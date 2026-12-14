@@ -614,3 +614,47 @@ scenario(
     eq(q.outbox.pending("discord").length, 0);
   },
 );
+for (const timing of ["before-post", "lost-response"]) {
+  scenario(
+    "再開提案の宛先確認と受領前後に人間が再開しても重複送信しない " + timing,
+    async (s) => {
+      const { q, remote } = s;
+      q.receive(opened(issue));
+      await q.outbox.drainAsync(s.adapter);
+      eq(q.observeHumanState(issue, "closed", 1), true);
+      await q.outbox.drainAsync(s.adapter);
+      eq(q.proposeReopen(issue, q.revision(issue), "misclassification"), true);
+      const deliver = () =>
+        deliverServices(s.q, {
+          discord: {
+            store: s.store,
+            reviewed: () => target,
+            request: (req) => remote.request(req),
+          },
+        }, new AbortController().signal);
+      const proposals = () =>
+        remote.posts.filter((p) => p.content.includes("再開の判断"));
+      if (timing === "before-post") {
+        remote.duringChannel = () => {
+          q.observeHumanState(issue, "open", 2);
+        };
+      } else remote.loseReply = true;
+      await deliver();
+      if (timing === "lost-response") {
+        eq(proposals().length, 1);
+        eq(proposals()[0].content.includes("misclassification"), false);
+        eq(q.outbox.pending("discord")[0]?.uncertain, true);
+        eq(q.observeHumanState(issue, "open", 2), true);
+      }
+      eq(q.get(issue)?.stage, "queued");
+      s.restart();
+      remote.duringChannel = () => {};
+      remote.loseReply = false;
+      await deliver();
+      await deliver();
+      eq(proposals().length, timing === "before-post" ? 0 : 1);
+      eq(s.q.outbox.pending("discord").length, 0);
+      eq(s.q.outbox.pending("github").length, 0);
+    },
+  );
+}

@@ -91,6 +91,9 @@ export function parseIssue(payload: unknown) {
   return n;
 }
 
+const lastProposal = `SELECT event FROM history WHERE issue=j.issue AND event IN
+        ('human-closed','human-reopened','reopen-proposed')
+        ORDER BY id DESC LIMIT 1`;
 // One database for one repository. Only trusted adapters may call mutations.
 export class Queue {
   private db: DatabaseSync;
@@ -749,14 +752,12 @@ export class Queue {
   reopen(issue: number, id: string, reason: string) {
     return this.resume(issue, id, reason, "closed");
   }
-  // Never delegate this command to reopen(), even if ownership changes.
-  proposed(issue: number) {
+  private proposed(issue: number) {
     return this.db.prepare(
-      `SELECT event FROM history WHERE issue=? AND event IN
-        ('human-closed','human-reopened','reopen-proposed')
-        ORDER BY id DESC LIMIT 1`,
+      `SELECT (${lastProposal}) AS event FROM jobs j WHERE j.issue=?`,
     ).get(issue)?.event === "reopen-proposed";
   }
+  // Never delegate this command to reopen(), even if ownership changes.
   proposeReopen(issue: number, revision: number, reason: string) {
     return this.tx(() => {
       const j = this.get(issue);
@@ -884,12 +885,14 @@ export class Queue {
     )
       .all() as unknown as Job[];
   }
-  dashboardJobs() {
+  dashboardJobs(showProposals = false) {
     // Batch revisions and roles. Only return roles for the current attempt,
     // preserving their original registration order without loading session IDs.
     const rows = this.db.prepare(
       `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,
+         CASE WHEN ? AND j.stage='closed' AND j.hold='human-closed'
+           THEN (${lastProposal}) IS 'reopen-proposed' END AS proposed,
          CASE WHEN retry.retry_at>? THEN retry.retry_at END AS retryAt,
          (j.stage='queued' AND EXISTS(SELECT 1 FROM operations o
            WHERE o.issue=j.issue AND o.target='github' AND o.event='reopened'
@@ -910,9 +913,10 @@ export class Queue {
            CASE WHEN retry.yielded=1 THEN retry.retry_at END,
            CASE WHEN j.stage='queued' AND j.manual IS NULL THEN j.backlog ELSE 0 END,
            CASE WHEN j.stage='queued' THEN coalesce(j.manual,j.priority) END, j.seq`,
-    ).all(Date.now());
+    ).all(Number(showProposals), Date.now());
     return rows.map((row) => ({
       issue: Number(row.issue),
+      proposed: row.proposed === null ? undefined : Boolean(row.proposed),
       revision: Number(row.revision),
       retryAt: row.retryAt === null ? null : Number(row.retryAt),
       reopening: Boolean(row.reopening),
