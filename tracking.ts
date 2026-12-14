@@ -29,6 +29,17 @@ export type TrackingOptions = {
   canWrite: (op: Operation, creating: boolean) => boolean;
 };
 
+export function trackingScope(site: CloudSite): Promise<string> {
+  return hash(JSON.stringify([
+    site.origin,
+    site.projectId,
+    site.issueTypeId,
+    site.spaceId,
+    site.parentId,
+    site.accountId,
+  ]));
+}
+
 // Handles case tracking only. Route Discord, GitHub and feature knowledge
 // separately. Site, stage names and authenticated HTTP transport are injected.
 export function trackingAdapter(
@@ -38,14 +49,7 @@ export function trackingAdapter(
   const location = structuredClone(site);
   const names = structuredClone(stages);
   const cloud = new CloudTracking(location, send);
-  const scopeHash = hash(JSON.stringify([
-    location.origin,
-    location.projectId,
-    location.issueTypeId,
-    location.spaceId,
-    location.parentId,
-    location.accountId,
-  ]));
+  const scopeHash = trackingScope(location);
 
   async function describe(key: string, op: Operation) {
     const service = op.target;

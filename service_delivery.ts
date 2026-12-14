@@ -1,0 +1,124 @@
+import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
+import { discordDelivery } from "./discord_delivery.ts";
+import type { DiscordDeliveryStore } from "./discord_delivery_store.ts";
+import { githubQuestions } from "./github_questions.ts";
+import { githubPullRequests, type Publication } from "./github_pull_request.ts";
+import type { Operation } from "./outbox.ts";
+import type { Queue } from "./queue.ts";
+import {
+  trackingAdapter,
+  type TrackingOptions,
+  trackingScope,
+} from "./tracking.ts";
+import type { TrackingLedger } from "./tracking_ledger.ts";
+
+type Tracking = Omit<TrackingOptions, "outbox"> & {
+  ledger: TrackingLedger;
+  // Approved key for the configured numeric space, never supplied by a job.
+  spaceKey: string;
+};
+type GitHub =
+  & Pick<Parameters<typeof githubQuestions>[0], "request" | "botId">
+  & {
+    questions?: boolean;
+    drafts?: Pick<
+      Parameters<typeof githubPullRequests>[0],
+      "reviewed" | "updates"
+    >;
+  };
+type Discord = Omit<Parameters<typeof discordDelivery>[1], "canPublish"> & {
+  store: DiscordDeliveryStore;
+};
+export type Services = {
+  tracking?: Tracking;
+  github?: GitHub;
+  discord?: Discord;
+};
+
+// Publishing a private tracker link requires both explicit approval of the
+// rendering and matching confirmed objects in the configured tenant.
+function matchesCase(
+  doc: Publication,
+  tracking: Tracking | undefined,
+  scope: string | undefined,
+) {
+  const links = doc.publicLinks;
+  if (
+    !links || !tracking || !scope || links.approved !== true ||
+    tracking.site.origin !== "https://" + links.site + ".atlassian.net" ||
+    tracking.spaceKey !== links.space
+  ) return false;
+  const jira = tracking.ledger.head("jira", doc.issue);
+  const page = tracking.ledger.head("confluence", doc.issue);
+  return jira?.intent.scope === scope && page?.intent.scope === scope &&
+    jira.result?.key === links.jira && page.result?.id === String(links.page) &&
+    jira.intent.peerId === page.result.id &&
+    page.intent.peerId === jira.result.id;
+}
+
+// One bounded pass. No network defaults or access to secrets. Transports are
+// injected per service and remain responsible for the authenticated identity.
+export async function deliverServices(
+  q: Queue,
+  services: Services,
+  signal: AbortSignal,
+) {
+  const mode = q.modeRevision();
+  const { github, discord } = services;
+  const tracking = services.tracking &&
+    {
+      ...services.tracking,
+      site: structuredClone(services.tracking.site),
+      stages: structuredClone(services.tracking.stages),
+    };
+  const scope = tracking && await trackingScope(tracking.site);
+  if (signal.aborted || mode !== q.modeRevision()) return;
+  const version = (op: Readonly<Operation>) =>
+    q.github.approvedVersion(op.issue);
+  const ready: DispatchCheck = (op) => {
+    if (op.target === "discord") {
+      const t = discord?.reviewed(op.id);
+      return !!(discord && t && op.issue === t.issue &&
+        discord.store.matches(t, true));
+    }
+    if (op.target !== "github") {
+      if (!tracking || op.event === "knowledge") return false;
+      if (op.event === "tracking-link") return true;
+      const stage = JSON.parse(op.payload)?.job?.stage;
+      return Object.hasOwn(tracking.stages, stage);
+    }
+    const j = q.get(op.issue), current = version(op);
+    if (!j || j.hold || !current) return false;
+    if (op.event === "reporter") {
+      return github?.questions === true && j.stage === "reporter" &&
+        j.attempt === JSON.parse(op.payload)?.job?.attempt;
+    }
+    const doc = github?.drafts?.reviewed(op.id);
+    return op.event === "qa" && !!doc && doc.issue === op.issue &&
+      (j.stage === "qa" || j.stage === "review") && doc.sha === j.sha &&
+      current === doc.issueUpdatedAt && matchesCase(doc, tracking, scope);
+  };
+  await deliverConfigured(q, (check) => {
+    const canPublish: DispatchCheck = (op) => ready(op) && check(op);
+    return {
+      ready,
+      tracking: tracking && trackingAdapter(tracking.ledger, {
+        ...tracking,
+        outbox: q.outbox,
+        canWrite: (op, creating) =>
+          tracking.canWrite({ ...op }, creating) === true && canPublish(op),
+      }),
+      discord: discord &&
+        discordDelivery(discord.store, { ...discord, canPublish }),
+      question: github?.questions
+        ? githubQuestions({ ...github, version, canPublish })
+        : undefined,
+      proposal: github?.drafts && githubPullRequests({
+        ...github.drafts,
+        request: github.request,
+        botId: github.botId,
+        canPublish,
+      }),
+    };
+  }, signal);
+}

@@ -285,7 +285,7 @@ async function match(
 // Route only public QA proposals here. No fallback transport, key or launcher.
 export function githubPullRequests(
   options: Options,
-  other: AsyncAdapter,
+  other?: AsyncAdapter,
 ): AsyncAdapter {
   const { botId, request, reviewed, canPublish, updates } = options;
   requireMatch(positive(botId) && typeof request === "function");
@@ -293,7 +293,9 @@ export function githubPullRequests(
     op.target === "github" && op.event === "qa";
   return {
     async lookup(key, op): Promise<Lookup> {
-      if (!proposal(op)) return await other.lookup(key, op);
+      if (!proposal(op)) {
+        return other ? await other.lookup(key, op) : { kind: "unknown" };
+      }
       try {
         const { draft } = await approvedDraft(key, op, reviewed(op.id));
         const receipt = await match(draft, await find(request, draft, botId));
@@ -304,7 +306,10 @@ export function githubPullRequests(
       return { kind: "unknown" };
     },
     async apply(key, input) {
-      if (!proposal(input)) return await other.apply(key, input);
+      if (!proposal(input)) {
+        if (!other) throw new NotSent("Draft route required");
+        return await other.apply(key, input);
+      }
       const op = Object.freeze({ ...input });
       let dispatched = false;
       try {

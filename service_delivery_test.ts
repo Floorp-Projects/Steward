@@ -1,0 +1,346 @@
+import { DatabaseSync } from "node:sqlite";
+import {
+  recordBaseline,
+  recordProposal,
+  submitProposal,
+} from "./case_record.ts";
+import { opened } from "./demo.ts";
+import { DiscordDeliveryStore } from "./discord_delivery_store.ts";
+import { receiver } from "./github.ts";
+import { startVerified } from "./github_scheduling.ts";
+import {
+  previewPublication,
+  type Publication,
+  type PublicationTarget,
+} from "./github_pull_request.ts";
+import { askReporter } from "./issue_events.ts";
+import data from "./legacy.synthetic.json" with { type: "json" };
+import { Queue, REPO } from "./queue.ts";
+import { deliverServices, type Services } from "./service_delivery.ts";
+import { TrackingLedger } from "./tracking_ledger.ts";
+import { DiscordFixture, target, TrackingFixture } from "./testing/services.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+
+const { issue } = target;
+const updatedAt = "2026-12-10T12:00:00Z", sha = "a".repeat(40);
+const api = "https://api.github.com/repos/" + REPO;
+const state = {
+  number: issue,
+  state: "open",
+  assignees: [],
+  user: { type: "User" },
+  repository_url: api,
+  updated_at: updatedAt,
+};
+const bot = { id: 8, type: "Bot" };
+const signal = new AbortController().signal;
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) {
+    throw Error("Expected " + expected + " got " + actual);
+  }
+}
+async function start(q: Queue) {
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  const body = new TextEncoder().encode(
+    JSON.stringify({ ...opened(issue), installation: { id: 7 }, issue: state }),
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
+    .toHex();
+  const result = await receiver(q, key, 7)(
+    new Request("http://localhost/hooks/github", {
+      method: "POST",
+      body,
+      headers: {
+        "x-github-event": "issues",
+        "x-github-delivery": "synthetic-08",
+        "x-hub-signature-256": "sha256=" + sig,
+      },
+    }),
+  );
+  eq(result.status, 202);
+  eq(q.github.approvedVersion(issue), null);
+  eq(
+    q.github.confirm(issue, q.github.get(issue)!.revision, "normal", {
+      issue,
+      updatedAt,
+      state: "open",
+      assigned: false,
+      author: "User",
+    }),
+    "queued",
+  );
+  eq(q.github.approvedVersion(issue), updatedAt);
+  const worker = new Worker(q, new MockGVisor());
+  const result2 = await startVerified(q, worker, {
+    quotaAvailable: () => true,
+    signal,
+    request: () => Promise.resolve(Response.json(state)),
+  });
+  if (result2.state !== "started") throw Error("Expected start");
+  return { job: result2.job, worker };
+}
+function config(
+  q: Queue,
+  ledger: TrackingLedger,
+  store: DiscordDeliveryStore,
+  cloud: TrackingFixture,
+  discord: DiscordFixture,
+): Services {
+  return {
+    tracking: {
+      ...cloud.options(q),
+      ledger,
+      spaceKey: "DEMO",
+      stages: {
+        queued: "受付",
+        working: "作業中",
+        qa: "確認中",
+        reporter: "回答待ち",
+      },
+    },
+    discord: {
+      store,
+      reviewed: () => discord.destination,
+      request: (r) => discord.request(r),
+    },
+  };
+}
+
+Deno.test("受入08（合成）署名受付・着手照合から相互参照・既存スレッド・PRまで、各応答喪失時は再起動後も一度だけ", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const cloud = new TrackingFixture(issue, "https://synthetic.atlassian.net"),
+    discord = new DiscordFixture();
+  const open = () => {
+    const q = new Queue(path),
+      db = new DatabaseSync(path),
+      ledger = new TrackingLedger(path);
+    const store = new DiscordDeliveryStore(db);
+    return {
+      q,
+      store,
+      ledger,
+      close: () => {
+        db.close();
+        ledger.close();
+        q.close();
+      },
+    };
+  };
+  let db = open();
+  let approved: Publication | null = null;
+  let pull: object | undefined, writes = 0;
+  const services = (): Services => ({
+    ...config(db.q, db.ledger, db.store, cloud, discord),
+    github: {
+      botId: bot.id,
+      drafts: { reviewed: () => approved },
+      request: async (r) => {
+        eq(r.headers.has("authorization"), false);
+        if (r.url === api + "/issues/" + issue) return Response.json(state);
+        const head = "steward/" + issue;
+        if (r.url === api + "/git/ref/heads/" + head) {
+          return Response.json({
+            ref: "refs/heads/" + head,
+            object: { type: "commit", sha },
+          });
+        }
+        if (r.url.startsWith(api + "/pulls?")) {
+          return Response.json(
+            pull ? [{ number: 42 }] : [],
+          );
+        }
+        if (r.url === api + "/pulls/42" && pull) return Response.json(pull);
+        if (r.method === "POST" && r.url === api + "/pulls") {
+          writes++;
+          const body = await r.json();
+          const repo = { full_name: REPO };
+          pull = {
+            ...body,
+            number: 42,
+            state: "open",
+            merged: false,
+            user: bot,
+            html_url: "https://github.com/" + REPO + "/pull/42",
+            head: { ref: body.head, sha, repo },
+            base: { ref: body.base, repo },
+          };
+          throw Error("Synthetic reply lost");
+        }
+        throw Error("Unexpected operation");
+      },
+    },
+  });
+  const pass = () => deliverServices(db.q, services(), signal);
+  const restart = () => {
+    db.close();
+    db = open();
+  };
+  try {
+    const { q, store } = db;
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    const { worker, job } = await start(q);
+    eq(
+      recordBaseline(q, job, {
+        os: "Windows",
+        version: "1.2",
+        actual: "消失",
+        expected: "維持",
+        steps: ["再起動"],
+        impact: "internal",
+        before: "消失",
+        criteria: ["維持"],
+        reproduced: true,
+      }),
+      true,
+    );
+    eq(
+      recordProposal(q, job, {
+        sha,
+        cause: "復元漏れ",
+        fix: "復元",
+        after: "維持",
+        regression: "タブ",
+        risks: "他 OS",
+        approaches: [{
+          plan: "internal",
+          reason: "internal",
+          accepted: true,
+          decidedBy: "internal",
+        }],
+      }),
+      true,
+    );
+    eq(submitProposal(q, worker, job, "branch"), true);
+    const op = q.outbox.pending().find((o) => o.target === "github")!;
+    const doc: PublicationTarget = {
+      repo: REPO,
+      issue,
+      sha,
+      base: "main",
+      issueUpdatedAt: updatedAt,
+      previousReceipt: null,
+      publicLinks: {
+        approved: true,
+        site: "synthetic",
+        jira: "DEMO-1",
+        space: "DEMO",
+        page: 25,
+      },
+    };
+    const approve = async (d: PublicationTarget) => {
+      approved = {
+        ...d,
+        approvedDigest: (await previewPublication(op, d)).digest,
+      };
+    };
+    await approve(doc);
+    cloud.lose = true;
+    await pass();
+    eq(q.outbox.pending().filter((o) => o.uncertain).length, 2);
+    eq(
+      q.outbox.pending().filter((o) =>
+        o.target === "discord" || o.target === "github"
+      ).every((o) => o.tries === 0),
+      true,
+    );
+    eq(writes, 0);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    restart();
+    cloud.lose = false;
+    discord.loseReply = true;
+    approved = null;
+    await pass();
+    eq(discord.posts.length, 1);
+    eq(writes, 0);
+    restart();
+    discord.loseReply = false;
+    await pass();
+    eq(cloud.pageIds.length, 1);
+    eq(cloud.tasks.length, 1);
+    eq(discord.posts.length, 3);
+    eq(cloud.page.includes("/browse/DEMO-1"), true);
+    eq(JSON.stringify(cloud.comments).includes("pageId=25"), true);
+    for (
+      const wrong of [{ site: "different" }, { space: "WRONG" }, {
+        jira: "DEMO-2",
+      }, { page: 26 }]
+    ) {
+      await approve({ ...doc, publicLinks: { ...doc.publicLinks!, ...wrong } });
+      await pass();
+      eq(writes, 0);
+      eq(db.q.outbox.pending().find((o) => o.id === op.id)?.tries, 0);
+    }
+    await approve(doc);
+    await pass();
+    eq(writes, 1);
+    eq(db.q.outbox.pending().length, 1);
+    eq(db.q.outbox.pending()[0].uncertain, true);
+    eq(JSON.stringify(pull).includes("internal"), false);
+    eq(JSON.stringify(pull).includes("/wiki/spaces/DEMO/pages/25"), true);
+    restart();
+    await pass();
+    eq(db.q.outbox.pending().length, 0);
+    await pass();
+    eq(writes, 1);
+    eq(discord.posts.length, 3);
+    eq(
+      db.store.threads.get(issue)?.replies.filter((r) => r.state === "pending")
+        .length,
+      2,
+    );
+  } finally {
+    db.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("報告者への質問は有効化した経路だけが扱い、停止・再開をまたいだ確認では送らない", async () => {
+  const q = new Queue();
+  try {
+    const { job, worker } = await start(q);
+    eq(askReporter(worker, job, "save", "ja", "version"), true);
+    let posts = 0, fresh = false;
+    let saved: unknown;
+    const github = {
+      botId: bot.id,
+      questions: false,
+      request: async (req: Request) => {
+        if (req.url === api + "/issues/" + issue) {
+          if (!fresh) {
+            q.requestMode("emergency");
+            q.requestMode("running");
+          }
+          return Response.json(state);
+        }
+        if (req.method === "POST") {
+          posts++;
+          saved = {
+            user: bot,
+            id: 98,
+            issue_url: api + "/issues/" + issue,
+            created_at: updatedAt,
+            body: (await req.json()).body,
+          };
+          return Response.json(saved, { status: 201 });
+        }
+        return Response.json(saved);
+      },
+    };
+    await deliverServices(q, { github }, signal);
+    eq(q.outbox.pending().every((o) => o.tries === 0), true);
+    github.questions = true;
+    await deliverServices(q, { github }, signal);
+    eq(posts, 0);
+    fresh = true;
+    await deliverServices(q, { github }, signal);
+    eq(posts, 1);
+    eq(q.outbox.pending().some((o) => o.target === "github"), false);
+  } finally {
+    q.close();
+  }
+});

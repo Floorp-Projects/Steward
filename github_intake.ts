@@ -87,6 +87,14 @@ export class GitHubIntake {
       WHERE issue=? AND pending=1 AND tracked=1`,
     ).get(issue) as Pending | undefined;
   }
+  approvedVersion(issue: number): string | null {
+    const row = this.db.prepare(
+      `SELECT g.updatedAt FROM github_intake g JOIN jobs j USING(issue)
+      WHERE issue=? AND g.tracked=1 AND g.pending=0 AND g.assigned=0
+        AND g.state='open' AND j.hold IS NOT 'security'`,
+    ).get(issue);
+    return timestamp(row?.updatedAt) ? row.updatedAt : null;
+  }
   restricted(issue: number) {
     return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
       AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);

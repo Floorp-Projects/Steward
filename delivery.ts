@@ -3,6 +3,9 @@ import type { Queue } from "./queue.ts";
 
 export type DispatchCheck = (op: Readonly<Operation>) => boolean;
 export type Routes = {
+  // Missing local evidence must not spend an attempt. An operation already
+  // dispatched still needs read-only reconciliation after losing approval.
+  ready?: DispatchCheck;
   tracking?: AsyncAdapter;
   knowledge?: AsyncAdapter;
   proposal?: AsyncAdapter;
@@ -27,6 +30,13 @@ export async function deliverConfigured(
   );
   await q.outbox.drainRoutes((op) => {
     if (stopped()) return;
+    if (!op.uncertain && routes.ready) {
+      try {
+        if (routes.ready(op) !== true || stopped()) return;
+      } catch {
+        return;
+      }
+    }
     switch (op.target) {
       case "jira":
         return routes.tracking;
