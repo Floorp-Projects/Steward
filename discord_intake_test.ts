@@ -43,11 +43,9 @@ const priority = "優先度 #" + issue + " 1";
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Discord intake contract mismatch");
 }
-function setup(path = ":memory:") {
+function setup(path = ":memory:", host = new MockGVisor()) {
   const db = new DatabaseSync(path), inbox = new DiscordInbox(db);
-  const q = new Queue(path),
-    host = new MockGVisor(),
-    worker = new Worker(q, host);
+  const q = new Queue(path), worker = new Worker(q, host);
   if (!inbox.delivery.threads.get(issue)) {
     check(inbox.delivery.threads.import(fixture.legacy, fixture.candidate).ok);
     check(inbox.delivery.threads.switchOwner(issue, "legacy", 0));
@@ -742,6 +740,174 @@ Deno.test("指示の実行と切り戻しを別接続で排他し、停止後は
     check(!s.inbox.claim(initial, issue));
   } finally {
     peer.close();
+    s.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("受入06 無応答の担当を専用窓口から停止し、再起動と配信照合を経て既存スレッドへ一度だけ返信", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" }),
+    host = new MockGVisor(),
+    remote = new DiscordFixture();
+  let s = setup(path, host);
+  const cancel = new AbortController(),
+    prompt = Promise.withResolvers<void>(),
+    finish = Promise.withResolvers<void>();
+  const timer = setTimeout(() => {
+    cancel.abort();
+    prompt.resolve();
+    finish.resolve();
+  }, 4000);
+  const deliver = () =>
+    deliverServices(
+      s.q,
+      {
+        discord: {
+          store: s.inbox.delivery,
+          reviewed: () => target,
+          request: (req) => remote.request(req),
+          replies: { inbox: s.inbox, inputs: s.options },
+        },
+      },
+      cancel.signal,
+      "discord",
+    );
+  const stopCommand = { ...room, messageId: "510" };
+  let opens = 0, stops = 0;
+  let pipe!: ReadableStreamDefaultController<Uint8Array>;
+  try {
+    await deliver();
+    check(remote.posts.length === 1);
+    const job = s.worker.start()!;
+    const result = s.worker.runACP(
+      job,
+      "implement",
+      () => {
+        opens++;
+        return {
+          output: new ReadableStream<Uint8Array>({
+            start(controller) {
+              pipe = controller;
+            },
+          }),
+          input: new WritableStream<Uint8Array>({
+            write(bytes) {
+              const { id, method } = JSON.parse(
+                new TextDecoder().decode(bytes),
+              );
+              if (method === "session/prompt") {
+                prompt.resolve();
+                return;
+              }
+              const result = method === "initialize"
+                ? { protocolVersion: 1 }
+                : { sessionId: "fixture-session" };
+              pipe.enqueue(
+                new TextEncoder().encode(
+                  JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n",
+                ),
+              );
+            },
+          }),
+          stop: async () => {
+            stops++;
+            await finish.promise;
+            pipe.close();
+          },
+        };
+      },
+      "/work",
+      { report: "fixture", criteria: "fixture", diff: "", evidence: "" },
+      cancel.signal,
+      true,
+    ).then(() => "unexpected", (error: Error) => error.name);
+    await prompt.promise;
+    check(!cancel.signal.aborted);
+    remote.loseReply = true;
+    await deliver();
+    check(
+      s.q.outbox.pending("discord").some((o) =>
+        o.uncertain && o.event === "claimed"
+      ),
+    );
+    host.confirm = false;
+    check((await s.send("/emergency", stopCommand)).kind === "accepted");
+    check(
+      await result === "AbortError" && opens === 1 && stops === 1 &&
+        !cancel.signal.aborted,
+    );
+    check(s.q.occupied() && s.q.mode() === "emergency" && !s.worker.start());
+    const count = remote.calls.length;
+    await deliver();
+    check(remote.calls.length === count);
+    finish.resolve();
+    s.close();
+    s = setup(path, host);
+    check((await s.send("/emergency", stopCommand)).kind === "duplicate");
+    check(!s.worker.recover() && s.q.occupied() && !s.worker.start());
+    host.confirm = true;
+    check(
+      s.worker.recover() && !s.q.occupied() &&
+        s.q.get(issue)?.hold === "interrupted",
+    );
+    check((await s.send("/resume", { messageId: "511" })).kind === "accepted");
+    check(!s.worker.start() && s.q.get(issue)?.attempt === 1);
+    remote.loseReply = false;
+    remote.hideRecent = true;
+    await deliver();
+    check(
+      remote.calls.length > count &&
+        remote.calls.slice(count).every((r) => r.method === "GET"),
+    );
+    check(
+      s.q.outbox.pending("discord").some((o) =>
+        o.uncertain && o.event === "claimed"
+      ),
+    );
+    remote.hideRecent = false;
+    await deliver();
+    await deliver();
+    check(!s.q.outbox.pending("discord").length);
+    s.options.respond = true;
+    check((await s.send("/status", { messageId: "512" })).kind === "status");
+    await deliver();
+    check((await s.send("/status", { messageId: "512" })).kind === "duplicate");
+    await deliver();
+    check(
+      remote.rows.filter((r) => r.message_reference?.message_id === "512")
+        .length === 1,
+    );
+    check(
+      remote.rows.filter((r) => r.content.includes("作業を開始しました"))
+        .length === 1,
+    );
+    check(
+      remote.rows.length === 4 &&
+        remote.rows.every((r) => r.channel_id === target.threadId),
+    );
+    check(remote.rows[2].content.includes("緊急停止しました"));
+    check(
+      remote.rows[3].content.includes(
+        "保留。添付 2 件、未処理の依頼 1 件、未処理の返信 2 件。",
+      ),
+    );
+    check(
+      s.q.audits().filter((a) => a.action === "emergency" && a.allowed === 1)
+        .length === 1,
+    );
+    const inherited = s.inbox.delivery.threads.get(issue);
+    check(
+      inherited?.reports.length === 2 && inherited.requests.filter((r) =>
+            r.state === "pending"
+          ).length === 1 &&
+        inherited.replies.filter((r) => r.state === "pending").length === 2,
+    );
+    check(opens === 1 && stops === 1 && !cancel.signal.aborted);
+  } finally {
+    clearTimeout(timer);
+    cancel.abort();
+    finish.resolve();
     s.close();
     Deno.removeSync(path);
   }
