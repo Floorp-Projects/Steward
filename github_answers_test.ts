@@ -1305,3 +1305,45 @@ disk(
     }
   },
 );
+
+disk(
+  "本人回答の適用直前に署名済みの終了後コメントが届いたら再開しない",
+  async (q, path) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "answer"), 202);
+    const other = new Queue(path);
+    try {
+      eq(
+        await reviewAnswer(q, 51, {
+          ...f.policy,
+          async classify() {
+            eq(
+              await f.send(other, "after-close", {
+                issue: {
+                  ...f.issue,
+                  state: "closed",
+                  closed_at: replied,
+                  updated_at: edited,
+                },
+                comment: {
+                  ...f.comment,
+                  id: 52,
+                  created_at: edited,
+                  updated_at: edited,
+                },
+              }),
+              202,
+            );
+            return decision;
+          },
+        }),
+        "stale",
+      );
+      eq(q.get(1)?.stage, "reporter");
+      eq(q.github.restricted(1), true);
+      eq(q.github.approvedVersion(1), null);
+    } finally {
+      other.close();
+    }
+  },
+);

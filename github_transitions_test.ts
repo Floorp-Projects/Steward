@@ -1101,3 +1101,58 @@ scenario(
     eq(s.q.github.stateWrites.ownedClose(1)?.updatedAt, second);
   },
 );
+
+function earlyClose(s: ReturnType<typeof setup>) {
+  eq(
+    s.q.github.followups.observe(
+      {
+        issue: 1,
+        comment: 51,
+        reporter: 23,
+        created: third,
+        updated: third,
+        seen: third,
+        delivery: "before-close",
+        action: "created",
+        eligible: true,
+      },
+      true,
+      second,
+    ),
+    true,
+  );
+}
+scenario(
+  "終了後の追記を受けた後は古い読戻しで承認済みの終了を送信しない",
+  async (s) => {
+    await s.approve();
+    s.onRead = () => {
+      s.onRead = () => {};
+      earlyClose(s);
+    };
+    await s.pass();
+    eq(s.writes.length, 0);
+    s.restart();
+    await s.pass();
+    eq(s.writes.length, 0);
+    eq(s.pending().length, 1);
+  },
+);
+scenario(
+  "終了後の追記を受けた後も応答消失した終了の照合は再起動後に継続する",
+  async (s) => {
+    await s.approve();
+    s.lose = true;
+    await s.pass();
+    eq(s.pending()[0].uncertain, true);
+    earlyClose(s);
+    s.restart();
+    s.missing = true;
+    await s.pass();
+    eq(s.pending()[0].uncertain, true);
+    s.missing = false;
+    await s.pass();
+    eq(s.pending().length, 0);
+    eq(s.writes.length, 1);
+  },
+);

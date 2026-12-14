@@ -1,5 +1,5 @@
 import { timestamp } from "./github_time.ts";
-import { Followups } from "./github_followups.ts";
+import { Followups, unconfirmedClosures } from "./github_followups.ts";
 import { PrivateHandoffs } from "./private_handoff.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { TransitionStore } from "./github_transition_store.ts";
@@ -202,13 +202,16 @@ export class GitHubIntake {
     const row = this.db.prepare(
       `SELECT g.updatedAt FROM github_intake g JOIN jobs j USING(issue)
       WHERE issue=? AND g.tracked=1 AND g.pending=0 AND g.assigned=0
-        AND g.state='open' AND j.hold IS NOT 'security'`,
+        AND g.state='open' AND j.hold IS NOT 'security'
+        AND NOT EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=g.issue)`,
     ).get(issue);
     return timestamp(row?.updatedAt) ? row.updatedAt : null;
   }
   restricted(issue: number) {
-    return !!this.db.prepare(`SELECT 1 FROM github_intake WHERE issue=?
-      AND (pending=1 OR assigned=1 OR state='closed')`).get(issue);
+    return !!this.db.prepare(`SELECT 1 FROM github_intake g WHERE issue=?
+      AND (pending=1 OR assigned=1 OR state='closed' OR
+        EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=g.issue))`)
+      .get(issue);
   }
   // Stop publications before handing a suspect reply to the existing intake
   // quarantine. A crash between these commits leaves the issue hidden.
