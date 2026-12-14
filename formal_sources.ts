@@ -32,7 +32,7 @@ export interface Definition extends Subject {
   build: string;
   qa: Origin;
   checks: (Origin & { name: string })[];
-  cases: (Case & { source: string })[];
+  cases: (Case & { source: string; sourceDigest: string })[];
   excluded: Plan["excluded"];
   criteria: { criterion: string; caseIndex: number }[];
   regression: { reference: string; caseIndex: number };
@@ -54,7 +54,12 @@ type PullState =
     status: "conflict" | "changes-requested";
     eventId: number;
   });
+export type CaseFileRef = Readonly<Subject & { path: string }>;
 export interface SchedulingInputs {
+  caseFile(
+    file: CaseFileRef,
+    signal: AbortSignal,
+  ): Promise<(CaseFileRef & { bytes: Uint8Array }) | null>;
   // A complete current observation, independent of webhook content. A closed,
   // unresolved or unreadable PR must not be reported as clear.
   pullState?(issue: number, signal: AbortSignal): Promise<PullState | null>;
@@ -232,12 +237,56 @@ function policy(q: Queue, issue: number, change: Change, d: Definition | null) {
     d.build,
     cases,
     excluded,
-    d.cases.map((c) => c.source),
+    d.cases.map((c) => [c.source, c.sourceDigest]),
     d.criteria.map((c) => [c.criterion, c.caseIndex]),
     d.regression.reference,
     d.regression.caseIndex,
   ]);
   return { d, qa, checks, cases, excluded, commitment };
+}
+
+class UnverifiedCase extends Error {}
+export function casePath(path: string) {
+  return typeof path === "string" && /^_qa\/[^/\\\p{Cc}]+\.yaml$/u.test(path);
+}
+async function verifyCases(
+  source: SchedulingInputs,
+  d: Definition,
+  signal: AbortSignal,
+) {
+  const files = new Map<string, string>();
+  try {
+    for (const c of d.cases) {
+      ensure(
+        casePath(c.source) && typeof c.sourceDigest === "string" &&
+          /^sha256:[a-f0-9]{64}$/.test(c.sourceDigest),
+      );
+      ensure(!files.has(c.source) || files.get(c.source) === c.sourceDigest);
+      files.set(c.source, c.sourceDigest);
+    }
+    for (const [path, digest] of files) {
+      const { repo, issue, pr, sha } = d;
+      const ref = Object.freeze({ repo, issue, pr, sha, path });
+      const file = await readBounded(
+        source,
+        signal,
+        (s) => source.caseFile(ref, s),
+      );
+      ensure(
+        file && sameSubject(file, ref) && file.path === path &&
+          file.bytes instanceof Uint8Array && file.bytes.length > 0,
+      );
+      const bytes = file.bytes.slice();
+      ensure(new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim());
+      ensure(
+        "sha256:" +
+            new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
+              .toHex() === digest,
+      );
+    }
+  } catch {
+    throw new UnverifiedCase();
+  }
 }
 
 async function latest(
@@ -329,6 +378,8 @@ async function readPlan(
   }
   const input = policy(q, issue, change, definition);
   const { d, cases, excluded } = input;
+  await verifyCases(source, d, signal);
+  bound();
   const [qa, required] = await Promise.all([
     latest(source, input.qa, signal).catch(() => null),
     Promise.all(
@@ -444,7 +495,22 @@ export async function syncFormalPlan(
     }
     if (!complete || stale) return "unavailable";
     return changes.length ? "scheduled" : "current";
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof UnverifiedCase && !signal.aborted &&
+      q.modeRevision() === mode && q.revision(issue) === revision
+    ) {
+      const expected = q.get(issue)?.expected;
+      if (expected) {
+        q.invalidateFormalReview(
+          issue,
+          expected,
+          revision,
+          mode,
+          "formal evidence unavailable",
+        );
+      }
+    }
     return signal.aborted ? "ignored" : "unavailable";
   }
 }

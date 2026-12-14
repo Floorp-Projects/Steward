@@ -91,7 +91,11 @@ function setup(q = new Queue()) {
       workflow: "unit-tests",
       authority: "independent",
     }],
-    cases: cases.map((c) => ({ ...c, source: regression })),
+    cases: cases.map((c) => ({
+      ...c,
+      source: regression,
+      sourceDigest: digest,
+    })),
     criteria: [{ criterion: "visible", caseIndex: 0 }, {
       criterion: "retained",
       caseIndex: 1,
@@ -123,6 +127,8 @@ function setup(q = new Queue()) {
   };
   const reads = { runs: 0, originals: 0, index: 0 };
   const source: FormalInputs = {
+    caseFile: (ref) =>
+      Promise.resolve({ ...ref, bytes: new TextEncoder().encode("abc") }),
     pullState: () =>
       Promise.resolve({ ...target, complete: true, status: "clear" }),
     change: () => Promise.resolve({ ...target, implementers: ["author"] }),
@@ -1179,5 +1185,68 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     eq(q.get(issue)?.stage, "closed");
   } finally {
     q.close();
+  }
+});
+Deno.test("QA ケース原本を共有ファイルごとに照合し、同名の内容変更でレビューを取り消す", async () => {
+  const { q, sync, source, decide, assess } = setup();
+  try {
+    let reads = 0;
+    const load = source.caseFile;
+    source.caseFile = (ref, s) => {
+      reads++;
+      return load(ref, s);
+    };
+    eq(await sync(), "scheduled");
+    eq(reads, 1);
+    await decide();
+    eq(await assess(), "review");
+    source.caseFile = (ref) =>
+      Promise.resolve({ ...ref, bytes: new TextEncoder().encode("def") });
+    eq(await sync(), "unavailable");
+    eq(q.reviewProof(issue), undefined);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.outbox.pending("discord").some((op) => op.event === "result"), false);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("QA ケースは別コミット・原本未取得・目録の矛盾・対象外パスで計画を確定しない", async () => {
+  for (
+    const fault of [
+      "commit",
+      "missing",
+      "path",
+      "digest",
+      "escaped",
+      "moved",
+      "late",
+    ]
+  ) {
+    const { q, source, sync, definition } = setup();
+    try {
+      let reads = 0;
+      source.timeoutMs = 50;
+      source.caseFile = (ref) => {
+        reads++;
+        if (fault === "late") return new Promise(() => {});
+        if (fault === "missing") return Promise.resolve(null);
+        return Promise.resolve({
+          ...ref,
+          sha: fault === "commit" ? base : sha,
+          path: fault === "moved" ? "_qa/other.yaml" : ref.path,
+          bytes: new TextEncoder().encode("abc"),
+        });
+      };
+      if (fault === "digest") {
+        definition.cases[1].sourceDigest = "sha256:" + "0".repeat(64);
+      }
+      if (fault === "path") definition.cases[0].source = "elsewhere.yaml";
+      if (fault === "escaped") definition.cases[0].source = "_qa/../other.yaml";
+      eq(await sync(), "unavailable");
+      eq(q.get(issue)?.expected, null);
+      if (["digest", "path", "escaped"].includes(fault)) eq(reads, 0);
+    } finally {
+      q.close();
+    }
   }
 });
