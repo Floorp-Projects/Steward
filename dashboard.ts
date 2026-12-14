@@ -9,7 +9,12 @@ import {
 import type { Queue } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 import { readBoundedBody } from "./webhook_body.ts";
-import { trackingScope } from "./tracking.ts";
+import {
+  investigationStatus,
+  type TrackingOptions,
+  trackingScope,
+} from "./tracking.ts";
+import type { Operation } from "./outbox.ts";
 import type { CloudSite } from "./tracking_cloud.ts";
 
 const local = "http://127.0.0.1:8787";
@@ -22,7 +27,10 @@ type Options = {
   // Resolve the current server-side session and directory on every request.
   identify: (req: Request) => Principal | null | Promise<Principal | null>;
   sample?: () => Sample | undefined;
-  tracking?: Omit<DashboardTracking, "origin" | "scope"> & { site: CloudSite };
+  tracking?:
+    & Omit<DashboardTracking, "origin" | "scope" | "investigation">
+    & Pick<TrackingOptions, "reviewedInvestigation">
+    & { site: CloudSite };
   demo?: boolean;
 };
 export function dashboardApi(
@@ -92,6 +100,11 @@ export function dashboardApi(
           scope: await scope,
           ledger: tracking.ledger,
           canView: tracking.canView,
+          investigation: (op: Readonly<Operation>) =>
+            investigationStatus(op, {
+              site: destination,
+              reviewedInvestigation: tracking.reviewedInvestigation,
+            }),
         }
         : undefined;
       const user = await identify(req);

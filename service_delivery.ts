@@ -17,6 +17,7 @@ import { githubPullRequests, type Publication } from "./github_pull_request.ts";
 import type { Operation } from "./outbox.ts";
 import { type Queue, REPO } from "./queue.ts";
 import {
+  investigationReady,
   trackingAdapter,
   type TrackingOptions,
   trackingScope,
@@ -115,7 +116,7 @@ export async function deliverServices(
         return !!knowledge &&
           knowledgeReady(knowledge.ledger, op, { ...knowledge, canRetain });
       }
-      if (!tracking) return false;
+      if (!tracking || !investigationReady(op, tracking)) return false;
       if (op.event === "tracking-link") return true;
       const stage = JSON.parse(op.payload)?.job?.stage;
       return Object.hasOwn(tracking.stages, stage);

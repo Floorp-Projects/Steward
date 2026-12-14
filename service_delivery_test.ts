@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { dashboardApi } from "./dashboard.ts";
 import {
   recordBaseline,
   recordProposal,
@@ -18,6 +19,10 @@ import data from "./legacy.synthetic.json" with { type: "json" };
 import { Queue, REPO } from "./queue.ts";
 import { deliverServices, type Services } from "./service_delivery.ts";
 import { TrackingLedger } from "./tracking_ledger.ts";
+import {
+  type InvestigationApproval,
+  previewInvestigation,
+} from "./tracking.ts";
 import { DiscordFixture, target, TrackingFixture } from "./testing/services.ts";
 import { MockGVisor, Worker } from "./worker.ts";
 
@@ -89,10 +94,12 @@ function config(
   store: DiscordDeliveryStore,
   cloud: TrackingFixture,
   discord: DiscordFixture,
+  reviews: ReadonlyMap<number, InvestigationApproval>,
 ): Services {
   return {
     tracking: {
       ...cloud.options(q),
+      reviewedInvestigation: (id) => reviews.get(id) ?? null,
       ledger,
       spaceKey: "DEMO",
       stages: {
@@ -134,8 +141,9 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
   let db = open();
   let approved: Publication | null = null;
   let pull: object | undefined, writes = 0;
+  const reviews = new Map<number, InvestigationApproval>();
   const services = (): Services => ({
-    ...config(db.q, db.ledger, db.store, cloud, discord),
+    ...config(db.q, db.ledger, db.store, cloud, discord, reviews),
     github: {
       botId: bot.id,
       drafts: { reviewed: () => approved },
@@ -257,12 +265,56 @@ Deno.test("受入08（合成）署名受付・着手照合から相互参照・�
     await pass();
     eq(discord.posts.length, 1);
     eq(writes, 0);
+    const pendingRecords = db.q.outbox.pending().filter((o) =>
+      o.target === "confluence" &&
+      ["baseline", "proposal"].includes(o.event)
+    );
+    eq(pendingRecords.length, 2);
+    const counts = async (access: boolean) => {
+      const api = dashboardApi({
+        origin: "https://dashboard.invalid",
+        queue: db.q,
+        worker: new Worker(db.q, new MockGVisor()),
+        identify: () => ({ id: "operator", grants: ["view"] }),
+        tracking: { ...services().tracking!, canView: () => access },
+      });
+      const response = await api(new Request("https://dashboard.invalid/api"));
+      const data = await response.json();
+      eq(JSON.stringify(data).includes("internal"), false);
+      return data.investigations;
+    };
+    eq((await counts(true)).waiting, 2);
+    eq((await counts(false)).waiting, 0);
+    const reviewer = "synthetic-editor";
+    reviews.set(pendingRecords[0].id, { reviewer, approvedDigest: "old" });
+    eq((await counts(true)).mismatch, 1);
+    for (const record of pendingRecords) {
+      eq(record.tries, 0);
+      const preview = previewInvestigation(
+        record,
+        services().tracking!.site,
+        reviewer,
+      );
+      eq(preview.coverage, "record");
+      reviews.set(record.id, { reviewer, approvedDigest: preview.digest });
+    }
+    eq((await counts(true)).waiting, 0);
+    eq((await counts(true)).mismatch, 0);
     restart();
     discord.loseReply = false;
     await pass();
     eq(cloud.pageIds.length, 1);
     eq(cloud.tasks.length, 1);
     eq(discord.posts.length, 3);
+    eq(cloud.page.includes(reviewer), true);
+    for (const record of pendingRecords) {
+      eq(
+        !!db.ledger.investigation(
+          "Floorp/confluence/" + issue + "/" + record.id,
+        ),
+        true,
+      );
+    }
     eq(cloud.page.includes("/browse/DEMO-1"), true);
     eq(JSON.stringify(cloud.comments).includes("pageId=25"), true);
     for (

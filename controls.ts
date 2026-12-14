@@ -1,5 +1,7 @@
 import { type Job, type Queue, REPO } from "./queue.ts";
 import type { Service, TrackingLedger } from "./tracking_ledger.ts";
+import type { Operation } from "./outbox.ts";
+import type { investigationStatus } from "./tracking_investigation.ts";
 import { queueMetrics } from "./metrics.ts";
 import { key, type Limits, type Worker } from "./worker.ts";
 type Action =
@@ -107,6 +109,9 @@ export type DashboardTracking = {
   scope: string;
   ledger: Pick<TrackingLedger, "confirmed">;
   canView: (actor: string, service: Service, issue: number) => boolean;
+  investigation?: (
+    op: Readonly<Operation>,
+  ) => ReturnType<typeof investigationStatus>;
 };
 
 type Link = {
@@ -192,6 +197,26 @@ function trackingLinks(
 }
 
 type Page = { historyBefore?: number; auditBefore?: number };
+function investigationCounts(
+  q: Queue,
+  actor: string,
+  tracking: DashboardTracking,
+) {
+  if (!tracking.investigation) return;
+  const counts = { waiting: 0, mismatch: 0, invalid: 0 };
+  for (const op of q.outbox.awaitingInvestigation()) {
+    try {
+      if (tracking.canView(actor, "confluence", op.issue) !== true) continue;
+      const status = tracking.investigation(op);
+      if (status === "pending-approval") counts.waiting++;
+      if (status === "approval-mismatch") counts.mismatch++;
+      if (status === "invalid") counts.invalid++;
+    } catch {
+      return null;
+    }
+  }
+  return counts;
+}
 export function snapshot(
   q: Queue,
   user: Principal,
@@ -239,6 +264,9 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
+    investigations: tracking
+      ? investigationCounts(q, user.id, tracking)
+      : undefined,
     metrics: queueMetrics(jobs, events),
     pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
