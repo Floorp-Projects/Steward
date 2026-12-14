@@ -1,5 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
-import { type Adapter, MockServices, type Operation } from "./outbox.ts";
+import {
+  type Adapter,
+  MockServices,
+  NotSent,
+  type Operation,
+} from "./outbox.ts";
 import { Queue } from "./queue.ts";
 
 function eq(actual: unknown, expected: unknown) {
@@ -144,3 +149,72 @@ Deno.test("別接続から送信途中の操作を再送しない。緊急停止
     Deno.removeSync(path);
   }
 });
+
+for (const result of ["absent", "confirmed"] as const) {
+  Deno.test(
+    "旧 DB の遅延照合で再試行後の同じ試行回数を上書きしない " + result,
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const db = new DatabaseSync(path);
+      db.exec(`CREATE TABLE operations(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, issue INTEGER, target TEXT, event TEXT,
+      payload TEXT, tries INTEGER DEFAULT 0, receipt TEXT, error TEXT);
+      INSERT INTO operations VALUES(1,1,'discord','opened','{}',3,NULL,NULL);
+      INSERT INTO operations VALUES(2,2,'discord','opened','{}',1,'done',NULL);`);
+      db.close();
+      let sends = 0, retried = 0;
+      const apply = () => {
+        if (++sends < 3) throw new NotSent();
+        throw Error("lost response");
+      };
+      try {
+        const a = new Queue(path), b = new Queue(path);
+        try {
+          a.outbox.drain({
+            lookup(_key, op) {
+              // While A awaits its answer, B starts a fresh budget and reaches try 3 again.
+              const worker: Adapter = {
+                lookup: () => ({ kind: "absent" }),
+                apply,
+              };
+              b.outbox.drain(worker);
+              retried = Number(b.outbox.retry(op.id));
+              for (let i = 0; i < 3; i++) b.outbox.drain(worker);
+              return result === "absent"
+                ? { kind: "absent" }
+                : { kind: "confirmed", receipt: "stale" };
+            },
+            apply,
+          });
+          eq(retried, 1);
+          eq(sends, 3);
+        } finally {
+          a.close();
+          b.close();
+        }
+        const q = new Queue(path);
+        try {
+          const pending = q.outbox.pending();
+          eq(pending.length, 1);
+          eq(pending[0].id, 1);
+          eq(pending[0].tries, 3);
+          eq(pending[0].uncertain, true);
+          eq(q.outbox.retry(1), 0);
+          q.outbox.drain({ lookup: () => ({ kind: "unknown" }), apply });
+          eq(q.outbox.pending().length, 1);
+          q.outbox.drain({
+            lookup: () => ({ kind: "confirmed", receipt: "current" }),
+            apply,
+          });
+          eq(q.outbox.pending().length, 0);
+          eq(sends, 3);
+        } finally {
+          q.close();
+        }
+      } finally {
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

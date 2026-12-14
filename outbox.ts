@@ -7,6 +7,8 @@ export interface Operation {
   event: string;
   payload: string;
   tries: number;
+  // Local retry budget generation. The external operation key never changes.
+  generation: number;
   uncertain: boolean;
 }
 
@@ -27,10 +29,24 @@ function operationKey(op: Operation) {
 
 export class Outbox {
   constructor(private db: DatabaseSync) {
-    db.exec(`CREATE TABLE IF NOT EXISTS operations(
+    // Serialize the column check and migration across simultaneous restarts.
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS operations(
  id INTEGER PRIMARY KEY AUTOINCREMENT,issue INTEGER,target TEXT,event TEXT,payload TEXT,
- tries INTEGER DEFAULT 0,receipt TEXT, error TEXT);
+ tries INTEGER DEFAULT 0,receipt TEXT, error TEXT,generation INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS pending ON operations(target,issue,id) WHERE receipt IS NULL;`);
+      const columns = db.prepare("PRAGMA table_info(operations)").all();
+      if (!columns.some((c) => c.name === "generation")) {
+        db.exec(
+          "ALTER TABLE operations ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+        );
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
   reserve(issue: number, event: string, targets: Target[], payload: string) {
     for (const t of targets) {
@@ -51,19 +67,22 @@ export class Outbox {
   }
   retry(id: number) {
     return this.db.prepare(
-      "UPDATE operations SET tries=0,error=NULL WHERE id=? AND receipt IS NULL AND tries>=3 AND error='not sent'",
+      `UPDATE operations SET tries=0,error=NULL,generation=generation+1
+       WHERE id=? AND receipt IS NULL AND tries>=3 AND error='not sent'`,
     ).run(id).changes;
   }
   private received(op: Operation, receipt: string) {
     if (!receipt.trim()) return false;
     return !!this.db.prepare(
-      "UPDATE operations SET receipt=?,error=NULL WHERE id=? AND receipt IS NULL AND tries=?",
-    ).run(receipt, op.id, op.tries).changes;
+      `UPDATE operations SET receipt=?,error=NULL
+       WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
+    ).run(receipt, op.id, op.tries, op.generation).changes;
   }
   private rejected(op: Operation) {
     this.db.prepare(
-      "UPDATE operations SET error='not sent' WHERE id=? AND receipt IS NULL AND tries=?",
-    ).run(op.id, op.tries);
+      `UPDATE operations SET error='not sent'
+       WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
+    ).run(op.id, op.tries, op.generation);
   }
   private deliver(adapter: Adapter, op: Operation) {
     const key = operationKey(op);
@@ -79,10 +98,10 @@ export class Outbox {
     // Persist uncertainty before crossing the boundary. Only one connection can claim this try.
     const claimed = this.db.prepare(
       `UPDATE operations SET tries=tries+1,error='delivery uncertain'
-       WHERE id=? AND tries=? AND tries<3 AND receipt IS NULL
+       WHERE id=? AND tries=? AND generation=? AND tries<3 AND receipt IS NULL
        AND (tries=0 OR error='not sent')
        AND (SELECT mode FROM settings)!='emergency'`,
-    ).run(op.id, op.tries).changes;
+    ).run(op.id, op.tries, op.generation).changes;
     if (!claimed) return false;
     const attempt = { ...op, tries: op.tries + 1, uncertain: true };
     try {
