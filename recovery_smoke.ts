@@ -11,6 +11,7 @@ import {
   tailLost,
 } from "./testing/sweep_recovery.ts";
 import { snapshotDigest } from "./snapshot.ts";
+import { mergeRepair } from "./testing/outcome.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
 import { monitorVerified } from "./loop.ts";
@@ -255,8 +256,72 @@ async function recoverCommandCopy(queue: string, inbox: string) {
   }
 }
 
+// Run after the producer has closed. No network, credentials or write
+// permission are available to the historical artifact inspector.
+async function exerciseArchiveInspection() {
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const path = dir + "/queue.sqlite", archive = dir + "/9.zip";
+  try {
+    const q = new Queue(path);
+    let event: string;
+    try {
+      q.receive(opened(91));
+      await mergeRepair(q, 91, "2026-01-01T00:00:00Z");
+      event = String(q.history().find((r) => r.event === "result")!.id);
+    } finally {
+      q.close();
+    }
+    const digest = snapshotDigest(path);
+    const run = () =>
+      new Deno.Command("deno", {
+        args: [
+          "run",
+          "--no-prompt",
+          "--cached-only",
+          "--deny-net",
+          "--allow-read=" + dir,
+          "artifact_snapshot.ts",
+          path,
+          digest,
+          "91",
+          event,
+          dir,
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+        stdin: "null",
+      }).output();
+    Deno.writeTextFileSync(archive, "abc");
+    const ok = await run();
+    check(ok.code === 0, "Historical archive unavailable");
+    const summary = JSON.parse(new TextDecoder().decode(ok.stdout));
+    check(
+      summary.releaseAllowed === false && summary.source === "local-history" &&
+        summary.files === 1 && summary.measuredCases === 1,
+      "Unexpected archive summary",
+    );
+    Deno.writeTextFileSync(archive, "abd");
+    const denied = await run();
+    check(
+      denied.code === 1 && !denied.stdout.length &&
+        new TextDecoder().decode(denied.stderr).trim() ===
+          "Historical artifacts unverified.",
+      "Changed archive accepted or data disclosed",
+    );
+    check(snapshotDigest(path) === digest, "History modified");
+  } finally {
+    removeExercise(archive);
+    removeExercise(path);
+    removeExercise(dir);
+  }
+}
+
 async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
+  await exerciseArchiveInspection();
+  console.log(
+    "Historical artifact inspection OK: read-only match and replacement rejection",
+  );
   const id = crypto.randomUUID();
   const [local, remote] = paths(id);
   const run = async (step: string, code: number) => {

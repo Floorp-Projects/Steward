@@ -41,7 +41,7 @@ const caseKey = (c: Case) => c.os + "/" + c.name;
 
 // Count all observations for this attempt before filtering malformed evidence.
 // One archive may cover multiple cases, but its digest must be consistent.
-function verifiedArtifacts(p: Plan, r: Report) {
+export function verifiedArtifacts(p: Plan, r: Pick<Report, "artifacts">) {
   type Artifact = Report["artifacts"][number];
   const cases = new Map<string, Artifact | null>();
   const digests = new Map<number, string | null>();
