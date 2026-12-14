@@ -1,3 +1,4 @@
+import { decodeCreation, matchesCreation } from "./discord_creation.ts";
 import { readDecision, storedReceipt } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Copy, inspectPair } from "./snapshot.ts";
@@ -106,12 +107,63 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
   };
 }
 
+function creationSummary(q: DatabaseSync, d: DatabaseSync) {
+  const count = { pending: 0, confirmed: 0 };
+  if (
+    !d.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_creations'",
+    ).get()
+  ) return count;
+  const opened = q.prepare(
+    "SELECT 1 FROM operations WHERE target='discord' AND issue=? AND event='opened'",
+  );
+  const attempted = q.prepare(
+    "SELECT 1 FROM operations WHERE target='discord' AND issue=? AND (tries<>0 OR generation<>0 OR receipt IS NOT NULL)",
+  );
+  const conflict = d.prepare(
+    `SELECT 1 WHERE EXISTS(SELECT 1 FROM legacy WHERE issue=? OR thread=?)
+ OR EXISTS(SELECT 1 FROM handoffs WHERE issue=?) OR EXISTS(SELECT 1 FROM discord_routes WHERE issue=?)
+ OR EXISTS(SELECT 1 FROM discord_posts WHERE issue=?)`,
+  );
+  const accounts = new Set<string>(), bots = new Set<string>();
+  for (const row of d.prepare("SELECT * FROM discord_creations").iterate()) {
+    const p = decodeCreation(row);
+    if (!p || !opened.get(p.issue)) throw Error("Missing Discord opening");
+    accounts.add(p.account);
+    bots.add(p.accountId);
+    if (row.thread === null) {
+      if (
+        attempted.get(p.issue) ||
+        conflict.get(p.issue, p.thread, p.issue, p.issue, p.issue)
+      ) throw Error("Conflicting Discord reservation");
+      count.pending++;
+    } else {
+      if (!matchesCreation(d, p, row.thread)) {
+        throw Error("Conflicting Discord receipt");
+      }
+      count.confirmed++;
+    }
+  }
+  for (
+    const row of d.prepare("SELECT DISTINCT account FROM handoffs").iterate()
+  ) accounts.add(String(row.account));
+  for (
+    const row of d.prepare("SELECT DISTINCT account FROM discord_routes")
+      .iterate()
+  ) bots.add(String(row.account));
+  if (accounts.size > 1 || bots.size > 1) {
+    throw Error("Conflicting Discord account");
+  }
+  return count;
+}
+
 // Read detached databases only. A consistent pair may still omit newer
 // traffic, or a whole thread absent from both inventories.
 async function compare(q: DatabaseSync, d: DatabaseSync) {
   const result = {
     releaseAllowed: false as const,
     inbox: inboxSummary(q, d),
+    creations: creationSummary(q, d),
     threads: 0,
     steward: 0,
     reports: 0,
@@ -141,8 +193,8 @@ async function compare(q: DatabaseSync, d: DatabaseSync) {
       t.replies.filter((r) => r.state === "pending").length;
   }
   if (
-    !threads.size || d.prepare(`SELECT 1 WHERE
- (SELECT count(DISTINCT account) FROM handoffs)<>1 OR
+    (!threads.size && !result.creations.pending) || d.prepare(`SELECT 1 WHERE
+ (SELECT count(DISTINCT account) FROM handoffs)>1 OR
  (SELECT count(DISTINCT account) FROM discord_routes)>1 OR
  EXISTS(SELECT 1 FROM legacy LEFT JOIN handoffs USING(issue) WHERE original IS NULL) OR
  EXISTS(SELECT 1 FROM inherited LEFT JOIN handoffs USING(issue) WHERE original IS NULL) OR

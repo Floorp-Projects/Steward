@@ -1,3 +1,4 @@
+import { ThreadRegistry } from "./discord_creation.ts";
 import { currentRendering } from "./discord_guidance.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { LegacyStore } from "./legacy_store.ts";
@@ -25,9 +26,11 @@ export type Intent = {
 // Use the very same SQLite database as LegacyStore. A durable claim precedes
 // the POST. No transaction spans a request and no messages are stored here.
 export class DiscordDeliveryStore {
+  readonly creations: ThreadRegistry;
   readonly threads: LegacyStore;
   constructor(private db: DatabaseSync) {
     this.threads = new LegacyStore(db);
+    this.creations = new ThreadRegistry(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS discord_routes(
         issue INTEGER PRIMARY KEY, account TEXT NOT NULL, guild TEXT NOT NULL,
@@ -67,6 +70,7 @@ export class DiscordDeliveryStore {
   // Inspect the durable registry even when replies are disabled or the
   // queue was restored from an earlier backup. Never flush on this path.
   waiting() {
+    if (this.creations.pending()) return true;
     if (
       this.db.prepare(
         "SELECT 1 FROM discord_posts WHERE receipt IS NULL LIMIT 1",

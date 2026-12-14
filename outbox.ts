@@ -289,6 +289,16 @@ export class Outbox {
       .get(id, issue, receipt);
     if (row) return { ...row, uncertain: false } as unknown as Operation;
   }
+  // Do not create a new thread against a delivery registry that has lost
+  // the destination of an earlier publication or attempted write.
+  pristineDiscordOpening(issue: number) {
+    return !!this.db.prepare(
+      `SELECT 1 FROM operations WHERE target='discord' AND issue=?
+       AND event='opened' AND withdrawn=0 AND tries=0 AND receipt IS NULL
+       AND NOT EXISTS (SELECT 1 FROM operations WHERE target='discord' AND issue=?
+       AND (tries<>0 OR receipt IS NOT NULL OR generation<>0))`,
+    ).get(issue, issue);
+  }
   pending(target?: Target): Operation[] {
     const rows = this.db.prepare(
       `SELECT * FROM operations WHERE ${outstanding} ${

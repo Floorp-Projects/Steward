@@ -1,3 +1,4 @@
+import { discordId as id } from "./discord_id.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { currentRendering, guidance } from "./discord_guidance.ts";
 import {
@@ -27,9 +28,6 @@ type Options = {
   candidate?: (operationId: number) => string | undefined;
 };
 const api = "https://discord.com/api/v10";
-const id = (n: unknown): n is string =>
-  typeof n === "string" &&
-  /^[1-9][0-9]{0,19}$/.test(n) && BigInt(n) <= 18_446_744_073_709_551_615n;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 function check(value: unknown): asserts value {
   if (!value) throw Error("Discord evidence unavailable");

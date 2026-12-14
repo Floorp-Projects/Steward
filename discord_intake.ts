@@ -1,3 +1,4 @@
+import { discordId } from "./discord_id.ts";
 import { matchesStatusPost } from "./discord_delivery.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { createHash } from "node:crypto";
@@ -48,9 +49,7 @@ type Result = ReturnType<typeof discordThread> | {
   kind: "duplicate" | "withdrawn" | "unconfirmed";
 };
 const api = "https://discord.com/api/v10";
-export const discordId = (value: unknown): value is string =>
-  typeof value === "string" &&
-  /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
+export { discordId };
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Discord intake unavailable");
 }

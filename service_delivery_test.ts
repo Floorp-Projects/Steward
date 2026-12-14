@@ -1,3 +1,6 @@
+import { inspectDiscord } from "./discord_snapshot.ts";
+import { snapshotDigest } from "./snapshot.ts";
+import type { Creation, ThreadAuthority } from "./discord_creation.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
 import {
@@ -477,5 +480,211 @@ Deno.test("報告者への質問は有効化した経路だけが扱い、停止
     eq(q.outbox.pending().some((o) => o.target === "github"), false);
   } finally {
     q.close();
+  }
+});
+Deno.test("受入01 新規スレッド作成直後の応答消失と再起動、再配達、切り戻しをまたいで一度だけ作成", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const open = () => {
+    const q = new Queue(path),
+      db = new DatabaseSync(path),
+      store = new DiscordDeliveryStore(db);
+    return {
+      q,
+      store,
+      close() {
+        db.close();
+        q.close();
+      },
+    };
+  };
+  const inspect = async () => {
+    const copy = { path, digest: snapshotDigest(path) };
+    return await inspectDiscord(copy, copy);
+  };
+  let local = open();
+  const deliver = await signedDelivery(), remote = new DiscordFixture();
+  let saved: Creation | undefined, writes = 0, visible = false;
+  const authority: ThreadAuthority = {
+    guarantee: "exclusive-conditional-create",
+    timeoutMs: 1000,
+    approved: () => ({ ...target, version: updatedAt }),
+    inspect: (p) =>
+      Promise.resolve(
+        visible && saved
+          ? { ...saved, state: "created", threadId: target.threadId }
+          : { ...p, state: "available" },
+      ),
+    createOnce: (p) => {
+      saved = p;
+      writes++;
+      throw Error("lost");
+    },
+  };
+  const run = () =>
+    local.store.creations.provision(local.q, issue, authority, signal);
+  const pass = () =>
+    deliverServices(
+      local.q,
+      {
+        discord: {
+          store: local.store,
+          reviewed: () => local.store.creations.target(issue),
+          request: (r) => remote.request(r),
+        },
+      },
+      signal,
+      "discord",
+    );
+  try {
+    await start(local.q, deliver);
+    eq(await run(), "uncertain");
+    eq(local.store.waiting(), true);
+    eq(local.store.threads.import(data.legacy, data.candidate).ok, false);
+    await pass();
+    eq(remote.calls.length, 0);
+    local.close();
+    eq((await inspect())?.creations.pending, 1);
+    local = open();
+    eq((await deliver(local.q, "fresh-delivery")).status, 204);
+    eq(await run(), "uncertain");
+    eq(writes, 1);
+    visible = true;
+    eq(await run(), "ready");
+    eq(local.store.waiting(), false);
+    eq(local.store.creations.target(issue)?.threadId, target.threadId);
+    await pass();
+    await pass();
+    eq(remote.posts.length, 2);
+    eq(local.store.threads.switchOwner(issue, "steward", 1), true);
+    eq(await run(), "held");
+    eq(local.store.creations.target(issue), null);
+    eq(local.store.threads.switchOwner(issue, "legacy", 2), true);
+    eq(local.store.creations.target(issue)?.generation, 3);
+    local.close();
+    eq((await inspect())?.creations.confirmed, 1);
+    local = open();
+    eq(await run(), "ready");
+    await pass();
+    eq(remote.posts.length, 2);
+    eq(writes, 1);
+  } finally {
+    local.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("新規スレッドは未確定の間は読み取りだけを許し、失効と未作成の確証を得た後だけ次の試行に進む", async () => {
+  const q = new Queue(),
+    db = new DatabaseSync(":memory:"),
+    store = new DiscordDeliveryStore(db);
+  const attempts: Creation[] = [];
+  let proof: "available" | "created" | "fenced" = "available";
+  const authority: ThreadAuthority = {
+    guarantee: "exclusive-conditional-create",
+    timeoutMs: 1000,
+    approved: () => ({ ...target, version: updatedAt }),
+    inspect: (p) =>
+      Promise.resolve(
+        proof === "created"
+          ? { ...p, state: "created", threadId: target.threadId }
+          : { ...p, state: proof },
+      ),
+    createOnce: (p) => {
+      attempts.push(p);
+      if (attempts.length === 2) proof = "created";
+      return Promise.resolve();
+    },
+  };
+  const run = () => store.creations.provision(q, issue, authority, signal);
+  try {
+    eq(await run(), "held");
+    await start(q);
+    eq(await run(), "uncertain");
+    eq(await run(), "uncertain");
+    eq(attempts.length, 1);
+    proof = "fenced";
+    eq(await run(), "fenced");
+    eq(attempts.length, 1);
+    proof = "available";
+    eq(await run(), "ready");
+    eq(attempts.length, 2);
+    eq(attempts[0].key, attempts[1].key);
+    eq(attempts[0].attempt !== attempts[1].attempt, true);
+  } finally {
+    q.close();
+    db.close();
+  }
+});
+Deno.test("新規スレッドの予約は競合する2接続で共有し、旧受領・別Bot・別宛先・同一ID・停止後の応答を採用しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(), a = new DatabaseSync(path), b = new DatabaseSync(path);
+  const first = new DiscordDeliveryStore(a),
+    second = new DiscordDeliveryStore(b);
+  let calls = 0;
+  const gate = Promise.withResolvers<void>();
+  const authority: ThreadAuthority = {
+    guarantee: "exclusive-conditional-create",
+    timeoutMs: 2000,
+    approved: () => ({ ...target, version: updatedAt }),
+    inspect: (p) => Promise.resolve({ ...p, state: "available" }),
+    createOnce: (p) => {
+      calls++;
+      eq(Object.isFrozen(p), true);
+      return gate.promise;
+    },
+  };
+  const run = (store = second) =>
+    store.creations.provision(q, issue, authority, signal);
+  try {
+    await start(q);
+    const pending = run(first);
+    eq(await run(), "held");
+    eq(calls, 1);
+    eq(second.waiting(), true);
+    eq(second.threads.import(data.legacy, data.candidate).ok, false);
+    gate.resolve();
+    eq(await pending, "uncertain");
+    for (
+      const patch of [
+        { accountId: "2" },
+        { guildId: "9" },
+        { channelId: "8" },
+        { threadId: target.channelId },
+        { threadId: "18446744073709551616" },
+        { attempt: "previous" },
+        { key: "other" },
+        { version: "other" },
+        { thread: "thread-2" },
+      ]
+    ) {
+      authority.inspect = (p) =>
+        Promise.resolve({
+          ...p,
+          state: "created",
+          threadId: target.threadId,
+          ...patch,
+        });
+      eq(await run(), "uncertain");
+      eq(first.creations.target(issue), null);
+    }
+    authority.inspect = (p) => {
+      q.requestMode("emergency");
+      return Promise.resolve({
+        ...p,
+        state: "created",
+        threadId: target.threadId,
+      });
+    };
+    eq(await run(), "uncertain");
+    eq(await run(), "held");
+    eq(first.waiting(), true);
+    eq(calls, 1);
+  } finally {
+    gate.resolve();
+    q.close();
+    a.close();
+    b.close();
+    Deno.removeSync(path);
   }
 });
