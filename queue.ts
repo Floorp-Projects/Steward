@@ -791,14 +791,57 @@ export class Queue {
     from: "blocked" | "reporter" | "closed" = "blocked",
     expected?: Pick<Job, "attempt" | "hold" | "reason">,
   ) {
+    return this.continueJob(issue, changeId, reason, from, expected);
+  }
+  assignmentReleased(issue: number, revision: number, changeId: number) {
+    return this.continueJob(
+      issue,
+      "github/unassigned/" + changeId,
+      "assignment released",
+      "blocked",
+      undefined,
+      { revision },
+    );
+  }
+  reporterResponse(issue: number, commentId: number, question: number) {
+    return this.continueJob(
+      issue,
+      "github/comment/" + commentId,
+      "reporter response",
+      "reporter",
+      undefined,
+      { question },
+    );
+  }
+  private continueJob(
+    issue: number,
+    changeId: string,
+    reason: string,
+    from: "blocked" | "reporter" | "closed",
+    expected?: Pick<Job, "attempt" | "hold" | "reason">,
+    evidence?: { revision: number } | { question: number },
+  ) {
     changeId = changeId.trim();
     if (!changeId || !reason.trim()) throw Error("Change required");
     return this.tx(() => {
       const j = this.get(issue);
       if (j?.stage !== from || j.hold === "security") return false;
+      if ((expected || evidence) && this.mode() === "emergency") return false;
+      if (evidence && "revision" in evidence) {
+        if (
+          j.hold !== "assigned" || this.revision(issue) !== evidence.revision
+        ) return false;
+      } else if (j.hold === "assigned") return false;
+      if (evidence && "question" in evidence) {
+        if (
+          !this.outbox.confirmedQuestion(issue, j.attempt, evidence.question)
+        ) return false;
+      } else if (from === "reporter" && j.reason?.startsWith("ask/")) {
+        return false;
+      }
       if (
         expected && (
-          this.mode() === "emergency" || j.attempt !== expected.attempt ||
+          j.attempt !== expected.attempt ||
           j.hold !== expected.hold || j.reason !== expected.reason
         )
       ) return false;

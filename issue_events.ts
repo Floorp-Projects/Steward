@@ -61,18 +61,27 @@ export function answerReporter(q: Queue, event: {
       Number.isSafeInteger(n) && n > 0
     )
   ) return false;
-  const job = q.get(event.issue);
+  return q.reporterResponse(event.issue, event.commentId, event.question);
+}
+
+// A trusted fresh Issue snapshot must show that the original human owner left.
+export function releaseAssignment(q: Queue, event: {
+  repo: string;
+  issue: number;
+  revision: number;
+  changeId: number;
+  state: "open" | "closed";
+  assigned: boolean;
+  classification: "normal" | "security" | "assigned";
+}) {
   if (
-    job?.stage !== "reporter" ||
-    !q.outbox.confirmedQuestion(job.issue, job.attempt, event.question)
+    event.repo !== REPO || event.state !== "open" || event.assigned !== false ||
+    event.classification !== "normal" ||
+    ![event.issue, event.revision, event.changeId].every((n) =>
+      Number.isSafeInteger(n) && n > 0
+    )
   ) return false;
-  return q.resume(
-    job.issue,
-    "github/comment/" + event.commentId,
-    "reporter response",
-    "reporter",
-    job,
-  );
+  return q.assignmentReleased(event.issue, event.revision, event.changeId);
 }
 
 // The trusted integration maps a review to the current PR and resolves conflicts

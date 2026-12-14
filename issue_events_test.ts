@@ -4,6 +4,7 @@ import {
   askReporter,
   observeHumanState,
   observeReview,
+  releaseAssignment,
 } from "./issue_events.ts";
 import { MockServices } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
@@ -137,6 +138,8 @@ Deno.test("質問の受領・報告者本人・現試行の回答を照合。別
       question: question.id,
       classification: "normal" as const,
     };
+    eq(q.answer(1, "legacy"), false);
+    eq(q.resume(1, "legacy", "unverified", "reporter"), false);
     eq(answerReporter(q, event), false);
     m.loseReply = "github";
     q.outbox.drain(m);
@@ -291,5 +294,47 @@ Deno.test("レビュー依頼の未送信は取り下げ、成否不明のもの
       q.close();
       m.close();
     }
+  }
+});
+
+Deno.test("担当者のいる案件は通常の再開指示で着手せず、担当解除と未解決の確認が必要", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1), false, "assigned", "assigned");
+    q.receive(opened(2), false, "private", "security");
+    const event = {
+      repo: REPO,
+      issue: 1,
+      revision: q.revision(1),
+      state: "open" as const,
+      assigned: false,
+      classification: "normal" as const,
+      changeId: 41,
+    };
+    eq(q.resume(1, "generic", "ok"), false);
+    eq(q.resume(1, "generic", "ok", "blocked", q.get(1)!), false);
+    for (
+      const patch of [
+        { assigned: true },
+        { state: "closed" as const },
+        { classification: "security" as const },
+        { repo: "other" },
+        { changeId: 0 },
+        { issue: 2, revision: q.revision(2) },
+      ]
+    ) eq(releaseAssignment(q, { ...event, ...patch }), false);
+    eq(q.claim(), null);
+    q.rank(1, 1, "important", "human");
+    eq(releaseAssignment(q, event), false);
+    const current = { ...event, revision: q.revision(1) };
+    q.setMode("emergency");
+    eq(releaseAssignment(q, current), false);
+    q.setMode("running");
+    eq(releaseAssignment(q, current), true);
+    eq(releaseAssignment(q, current), false);
+    eq(q.claim()?.issue, 1);
+    eq(q.history().filter((h) => h.event === "resumed").length, 1);
+  } finally {
+    q.close();
   }
 });
