@@ -88,9 +88,11 @@ export function snapshot(q: Queue, user: Principal) {
     ts: String(h.ts),
     event: String(h.event),
   }));
+  const delivery = q.outbox.deliverySummary();
   return {
     mode: q.mode(),
-    pending: q.outbox.pending().length,
+    delivery,
+    pending: delivery.reduce((n, service) => n + service.pending, 0),
     jobs,
     history,
     limit: q.limit,

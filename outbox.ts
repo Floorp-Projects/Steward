@@ -66,6 +66,22 @@ export class Outbox {
       uncertain: Number(row.tries) > 0 && row.error !== "not sent",
     } as unknown as Operation));
   }
+  // Dashboard aggregate only. Never load payloads, receipt keys or error text.
+  deliverySummary() {
+    return this.db.prepare(
+      `SELECT target, COUNT(*) AS pending,
+         SUM(CASE WHEN tries>0 AND error IS NOT 'not sent' THEN 1 ELSE 0 END) AS uncertain,
+         SUM(CASE WHEN tries>=3 AND error='not sent' THEN 1 ELSE 0 END) AS exhausted
+       FROM operations JOIN jobs USING(issue)
+       WHERE receipt IS NULL AND jobs.hold IS NOT 'security'
+       GROUP BY target ORDER BY target`,
+    ).all().map((row) => ({
+      target: String(row.target),
+      pending: Number(row.pending),
+      uncertain: Number(row.uncertain),
+      exhausted: Number(row.exhausted),
+    }));
+  }
   retry(id: number) {
     return this.db.prepare(
       `UPDATE operations SET tries=0,error=NULL,generation=generation+1

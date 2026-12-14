@@ -345,6 +345,33 @@ Deno.test("所属と操作別権限、緊急停止中の復帰拒否、監査", 
   eq(q.audits().length, 5);
   q.close();
 });
+Deno.test("管理 API は未送信と照合待ちを分け、配信内容や機密案件を含めない", () => {
+  const q = new Queue(), m = new MockServices();
+  const view = () => snapshot(q, { id: "viewer", grants: ["view"] });
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    q.receive(opened(3), false, "private", "security");
+    m.importThread(2, "mock", "report", "request");
+    m.loseReceipt = "discord";
+    q.outbox.reserve(1, "follow-up", ["discord"], "synthetic-content");
+    eq(view().pending, 7);
+    for (let i = 0; i < 4; i++) q.outbox.drain(m);
+    // Simulate a pre-existing reservation that must not affect visible counts.
+    q.outbox.reserve(3, "held", ["discord"], "private-content");
+    const state = view();
+    eq(state.pending, 3);
+    const counts = state.delivery.find((r) => r.target === "discord")!;
+    eq(counts.pending, 3);
+    eq(counts.uncertain, 1);
+    eq(counts.exhausted, 1);
+    eq(JSON.stringify(state).includes("-content"), false);
+    eq(JSON.stringify(state).includes("Floorp/discord/"), false);
+  } finally {
+    m.close();
+    q.close();
+  }
+});
 Deno.test("管理APIは外部Originと未定義コマンドを拒否", async () => {
   const { handler, q } = demoServer();
   const url = "http://127.0.0.1:8787";
