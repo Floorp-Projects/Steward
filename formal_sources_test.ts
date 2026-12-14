@@ -1372,3 +1372,25 @@ Deno.test("承認の最終照合が巡回上限を越えたら合格を取り消
     q.close();
   }
 });
+
+Deno.test("回帰試験が指定した原本とケースの原本が別なら、同一内容でも実行を採用しない", async () => {
+  const { q, sync, definition, reads, decide, assess } = setup();
+  try {
+    const item = definition.cases[definition.regression.caseIndex];
+    item.source = "_qa/unrelated.yaml";
+    eq(await sync(), "unavailable");
+    eq(reads.runs, 0);
+    eq(q.get(issue)?.expected, null);
+    item.source = regression;
+    eq(await sync(), "scheduled");
+    await decide();
+    eq(await assess(), "review");
+    item.source = "_qa/unrelated.yaml";
+    eq(await sync(), "unavailable");
+    eq(q.reviewProof(issue), undefined);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.outbox.pending("discord").some((o) => o.event === "result"), false);
+  } finally {
+    q.close();
+  }
+});

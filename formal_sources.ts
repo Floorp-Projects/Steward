@@ -266,6 +266,12 @@ async function verifyCases(
 ) {
   const files = new Map<string, string>();
   try {
+    // An explicit regression path is part of the approved proposal.
+    // A byte-identical sibling file is not evidence for that case.
+    const { reference, caseIndex } = d.regression;
+    if (reference.trim().startsWith("_qa/")) {
+      ensure(casePath(reference) && d.cases[caseIndex].source === reference);
+    }
     for (const c of d.cases) {
       ensure(
         casePath(c.source) && typeof c.sourceDigest === "string" &&
