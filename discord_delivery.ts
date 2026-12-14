@@ -275,13 +275,22 @@ export function discordDelivery(
       return other ? await other.lookup(key, op) : { kind: "unknown" };
     }
     try {
-      const intent = await prepare(key, op, reviewed);
       const prior = store.get(key);
+      check(prior);
+      const saved = store.original(key);
+      check(!saved || saved.rendering === 1);
+      const intent = await prepare(
+        key,
+        op,
+        saved ? () => saved.target : reviewed,
+      );
       check(prior?.fingerprint === intent.fingerprint);
       if (typeof prior.receipt === "string") {
         return { kind: "confirmed", receipt: prior.receipt };
       }
       check(!("suppressed" in intent));
+      const bot = await json(request, "/users/@me");
+      check(bot?.id === intent.target.accountId && bot.bot === true);
       const receipt = await confirm(intent, candidate?.(op.id));
       return { kind: "confirmed", receipt };
     } catch {

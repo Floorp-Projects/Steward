@@ -37,6 +37,9 @@ export class DiscordDeliveryStore {
         UNIQUE(issue,serial));
       CREATE UNIQUE INDEX IF NOT EXISTS discord_waiting
         ON discord_posts(issue) WHERE receipt IS NULL;
+      CREATE TABLE IF NOT EXISTS discord_post_sources(
+        operation TEXT PRIMARY KEY REFERENCES discord_posts(operation),
+        generation INTEGER NOT NULL, rendering INTEGER NOT NULL);
       CREATE TRIGGER IF NOT EXISTS discord_busy BEFORE UPDATE OF owner ON legacy
       WHEN NEW.owner<>OLD.owner AND EXISTS(
         SELECT 1 FROM discord_posts WHERE issue=OLD.issue AND dispatching=1)
@@ -49,6 +52,30 @@ export class DiscordDeliveryStore {
       (writing
         ? row.owner === "steward" && row.generation === t.generation
         : row.generation >= t.generation);
+  }
+  // Only for read-only recovery. Reconstruct the original route from the
+  // inventory and verify it against the immutable fingerprint before any GET.
+  original(key: string) {
+    const saved = this.db.prepare(
+      `SELECT p.issue,r.account,r.guild,r.channel,r.thread,s.generation,s.rendering
+      FROM discord_post_sources s JOIN discord_posts p USING(operation)
+      JOIN discord_routes r ON r.issue=p.issue WHERE s.operation=?`,
+    ).get(key);
+    if (!saved) return null;
+    const issue = Number(saved.issue), thread = this.threads.get(issue);
+    if (!thread) throw Error("Missing Discord inventory");
+    const target: DiscordTarget = {
+      issue,
+      account: thread.account,
+      channel: thread.channel,
+      thread: thread.thread,
+      accountId: String(saved.account),
+      guildId: String(saved.guild),
+      channelId: String(saved.channel),
+      threadId: String(saved.thread),
+      generation: Number(saved.generation),
+    };
+    return { target, rendering: Number(saved.rendering) };
   }
   get(key: string) {
     return this.db.prepare(
@@ -93,6 +120,10 @@ export class DiscordDeliveryStore {
         serial,
       );
       if (!claimed.changes) return false;
+      this.db.prepare("INSERT INTO discord_post_sources VALUES(?,?,1)").run(
+        key,
+        t.generation,
+      );
       this.db.exec("COMMIT");
       return true;
     } finally {

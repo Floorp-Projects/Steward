@@ -229,7 +229,15 @@ scenario(
     eq(remote.posts.length, 1);
     eq(s.registry.switchOwner(issue, "steward", 1), true);
     s.restart();
+    remote.destination = null;
     const original = remote.rows[0];
+    remote.bot = { id: "99", bot: true };
+    const priorCalls = remote.calls.length;
+    await s.q.outbox.drainAsync(s.adapter);
+    eq(s.q.outbox.pending()[0].uncertain, true);
+    eq(remote.calls.length, priorCalls + 1);
+    eq(remote.calls.at(-1)?.url.endsWith("/users/@me"), true);
+    remote.bot = original.author;
     for (
       const rows of [
         [],
@@ -251,6 +259,7 @@ scenario(
     const operationKey = "Floorp/discord/" + issue + "/" + lost.id;
     eq(await s.adapter.apply(operationKey, lost), "discord/44/100");
     eq(s.registry.switchOwner(issue, "legacy", 2), true);
+    remote.destination = { ...target, generation: 3 };
     s.restart();
     eq(await s.adapter.apply(operationKey, lost), "discord/44/100");
     eq(remote.posts.length, 1);

@@ -68,7 +68,7 @@ export async function exerciseReply(
       {
         discord: {
           store,
-          reviewed: () => target,
+          reviewed: () => child ? target : null,
           ...child ? { replies: { inbox, inputs } } : {},
           request: async (req) => {
             check(child || req.method === "GET");
