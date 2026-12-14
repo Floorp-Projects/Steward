@@ -25,6 +25,12 @@ function bucket() {
   return { open: 0, oldestSeconds: null as number | null, unknownAge: 0 };
 }
 
+export function receivedSeconds(ts: unknown, detail: unknown) {
+  const time = seconds(ts);
+  const start = detail === "" ? time : seconds(field(detail, "received"));
+  return start <= time ? start : NaN;
+}
+
 // Current queue, lifetime counters. "now" is the observation time, not an
 // instruction to reconstruct historical queue membership.
 export function metrics(q: Queue, now = new Date()) {
@@ -60,8 +66,7 @@ export function metrics(q: Queue, now = new Date()) {
     const time = seconds(ts);
     if (event === "opened" || event === "backlog") {
       // Direct intake and pre-timestamp rows only record their queue entry.
-      const start = detail === "" ? time : seconds(field(detail, "received"));
-      row.received = start <= time ? start : NaN;
+      row.received = receivedSeconds(ts, detail);
       row.last = time;
       continue;
     }

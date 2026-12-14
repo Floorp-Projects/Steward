@@ -518,7 +518,10 @@ export class Queue {
     priority: number,
     reason: string,
     source: "human" | "agent",
-    messageId?: string,
+    { messageId, expectedRevision }: {
+      messageId?: string;
+      expectedRevision?: number;
+    } = {},
   ) {
     if (
       !Number.isInteger(priority) || priority < 0 || priority > 4 ||
@@ -529,6 +532,9 @@ export class Queue {
       if (
         !j || j.hold === "security" ||
         (source === "agent" && j.manual !== null) ||
+        (expectedRevision !== undefined &&
+          (this.revision(issue) !== expectedRevision || j.stage !== "queued" ||
+            j.hold || this.mode() !== "running")) ||
         !this.firstMessage(messageId)
       ) return false;
       const field = source === "human" ? "manual" : "priority";

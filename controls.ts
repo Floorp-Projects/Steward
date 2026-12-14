@@ -179,7 +179,7 @@ export function control(
         break;
       case "priority":
         ok = q.get(c.issue)?.hold !== "security" &&
-          q.rank(c.issue, c.priority, user.id, "human", messageId);
+          q.rank(c.issue, c.priority, user.id, "human", { messageId });
         break;
       case "decision":
         ok = q.resume(
