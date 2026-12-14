@@ -4,7 +4,8 @@
     "check": "deno fmt --check && deno lint && deno check *.ts && deno task test",
     "demo": "deno run demo.ts",
     "dashboard": "deno run --allow-net=127.0.0.1:8787 --allow-read=ui/dist server.ts",
-    "receive": "deno run --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite --allow-write=./steward.sqlite github.ts"
+    "intake-smoke": "deno run --unstable-no-legacy-abort --cached-only --no-prompt --allow-net=127.0.0.1 intake_smoke.ts",
+    "receive": "deno run --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite --allow-write=./steward.sqlite github.ts"
   },
   "exclude": ["ui/dist", "ui/node_modules", "ui/package-lock.json"]
 }

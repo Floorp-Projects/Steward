@@ -1,6 +1,7 @@
 import { actions, timestamp } from "./github_intake.ts";
 import { parseIssue, Queue, REPO } from "./queue.ts";
 import { readWebhookBody } from "./webhook_body.ts";
+import { intakeListener } from "./intake_listener.ts";
 
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
@@ -247,18 +248,20 @@ if (import.meta.main) {
   }
   const q = new Queue("steward.sqlite");
   try {
+    const listener = intakeListener(receiver(q, key, installation));
     const server = Deno.serve(
       {
         hostname: "127.0.0.1",
         port: 8788,
         onError: () => new Response(null, { status: 503 }),
       },
-      receiver(q, key, installation),
+      listener.handle,
     );
     let draining = false;
     const stop = () => {
       if (draining) return;
       draining = true;
+      void listener.drain();
       void server.shutdown();
     };
     Deno.addSignalListener("SIGINT", stop);
@@ -270,6 +273,7 @@ if (import.meta.main) {
       if (Deno.build.os !== "windows") {
         Deno.removeSignalListener("SIGTERM", stop);
       }
+      await listener.drain();
     }
   } finally {
     q.close();
