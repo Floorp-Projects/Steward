@@ -8,6 +8,10 @@ import { holdForConflict } from "./knowledge.ts";
 import type { Job, Queue } from "./queue.ts";
 import { type Question, type Role, sequence } from "./role_ledger.ts";
 import { defaults, key, type Worker } from "./worker.ts";
+import {
+  type WorkspaceHandoff,
+  workspaceHandoff,
+} from "./workspace_handoff.ts";
 
 interface Assignment {
   issue: number;
@@ -52,6 +56,7 @@ export interface RoleDriver {
   cwd: string;
   report: string;
   checkpoint: string;
+  handoff?: WorkspaceHandoff;
   signal: AbortSignal;
   // Bounds the whole flow, including providers that ignore cancellation.
   timeoutMs?: number;
@@ -112,7 +117,12 @@ export async function runRoleFlow(
 ): Promise<FlowState> {
   const job = { ...claim }, generation = key(job);
   const { issue, attempt } = job;
-  const { cwd, report, checkpoint } = driver;
+  const { cwd, handoff } = driver;
+  let report = driver.report;
+  // Never discard a prior reviewed checkpoint if preparation or restore fails.
+  let checkpoint = job.checkpoint?.startsWith("checkpoint/")
+    ? job.checkpoint
+    : driver.checkpoint;
   const timeoutMs = driver.timeoutMs ?? defaults.seconds * 1000;
   const actors = { ...driver.actors };
   const active = () => q.roles.active(job) && worker.owns(generation);
@@ -144,6 +154,9 @@ export async function runRoleFlow(
   if (!active()) return "inactive";
   const run = crypto.randomUUID();
   if (!q.roles.begin(job, run)) return active() ? "busy" : "inactive";
+  if (job.checkpoint?.startsWith("checkpoint/") && !handoff) {
+    return hold("workspace handoff unavailable");
+  }
   const prior = q.roles.latestQuestion(issue);
   if (prior && !prior.decision) return hold(prior.reason, "spec");
   if (
@@ -209,6 +222,15 @@ export async function runRoleFlow(
         signal.throwIfAborted();
         if (!active()) throw Error("Inactive generation");
       };
+      if (role === "triage" && handoff) {
+        const restore = workspaceHandoff(q, job, handoff, signal, guard);
+        const priorWork = await Promise.race([
+          restore.restore(),
+          cancelled.promise,
+        ]);
+        guard();
+        if (priorWork) report = JSON.stringify({ report, priorWork });
+      }
       const task = {
         report,
         criteria: JSON.stringify({ criteria, selected }),
@@ -299,6 +321,13 @@ export async function runRoleFlow(
           ) return hold("change unconfirmed");
           head = proof.sha;
           diff = proof.diff;
+          if (handoff) {
+            const save = workspaceHandoff(q, job, handoff, signal, guard);
+            const ref = await Promise.race([save.save(), cancelled.promise]);
+            if (!ref) return hold("workspace checkpoint unconfirmed");
+            checkpoint = ref;
+            guard();
+          }
           break;
         case "verify":
           if (

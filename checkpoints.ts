@@ -10,7 +10,8 @@ function active(q: Queue, job: Job, role: Role) {
       role,
     ) ||
     current?.stage !== "working" || current.attempt !== job.attempt ||
-    current.hold || q.mode() !== "running" || q.stopPlan(job)
+    current.hold || q.mode() !== "running" || q.stopPlan(job) ||
+    q.github.restricted(job.issue)
   ) throw Error("Inactive checkpoint");
   const entry = q.sessions().find((s) =>
     s.issue === job.issue && s.role === role
@@ -33,7 +34,7 @@ async function reference(
   }`;
 }
 
-// Trusted, reviewed fixture bytes only. Never store raw ACP output in this DB.
+// Trusted, reviewed bytes only. Never store raw ACP output in this DB.
 export class Checkpoints {
   private db: DatabaseSync;
   constructor(path = ":memory:") {
@@ -52,6 +53,7 @@ export class Checkpoints {
     role: Role,
     session: string,
     bytes: Uint8Array,
+    beforeCommit?: () => void,
   ) {
     const claim = { ...job };
     const { issue, attempt } = claim;
@@ -65,6 +67,8 @@ export class Checkpoints {
     }
     const copy = new Uint8Array(bytes);
     const ref = await reference(issue, attempt, role, copy);
+    // The digest calculation may have outlived a workspace or approval.
+    beforeCommit?.();
     const current = active(q, claim, role);
     if (
       current.session !== session ||
