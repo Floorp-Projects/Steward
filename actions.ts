@@ -30,7 +30,36 @@ export type Report = Identity & {
 const token = (x: Identity) => x.runId + "/" + x.attempt;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 const same = (a: Identity, b: Identity) =>
-  a.sha === b.sha && token(a) === token(b);
+  a.sha === b.sha && a.runId === b.runId && a.attempt === b.attempt;
+const caseKey = (c: Case) => c.os + "/" + c.name;
+
+// Count all observations for this attempt before filtering malformed evidence.
+// One archive may cover multiple cases, but its digest must be consistent.
+function verifiedArtifacts(p: Plan, r: Report) {
+  type Artifact = Report["artifacts"][number];
+  const cases = new Map<string, Artifact | null>();
+  const digests = new Map<number, string | null>();
+  for (const a of r.artifacts) {
+    if (!same(p, a)) continue;
+    const key = caseKey(a);
+    cases.set(key, cases.has(key) ? null : a);
+    const consistent = a.digest === a.actualDigest &&
+      (!digests.has(a.id) || digests.get(a.id) === a.digest);
+    digests.set(a.id, consistent ? a.digest : null);
+  }
+  const valid = new Map<string, Artifact>();
+  for (const c of p.cases) {
+    const key = caseKey(c);
+    const a = cases.get(key);
+    if (
+      a && positive(a.id) && /^sha256:[0-9a-f]{64}$/.test(a.digest) &&
+      digests.get(a.id) === a.digest && a.version === p.version &&
+      a.build === p.build
+    ) valid.set(key, a);
+  }
+  return [...valid.values()];
+}
+
 // Plan comes from trusted scheduling and branch policy, never from the report.
 export function schedule(q: Queue, issue: number, p: Plan) {
   if (!positive(p.runId) || !positive(p.attempt)) return false;
@@ -50,25 +79,19 @@ export function assess(q: Queue, issue: number, r: Report) {
       )
     ? "passed"
     : "pending";
-  const valid = r.artifacts.filter((a) =>
-    same(p, a) && positive(a.id) && /^sha256:[0-9a-f]{64}$/.test(a.digest) &&
-    a.actualDigest === a.digest && a.version === p.version &&
-    a.build === p.build
-  );
-  const matches = (c: Case) =>
-    valid.filter((a) => a.os === c.os && a.name === c.name);
+  const valid = verifiedArtifacts(p, r);
   const complete =
     !!(p.enabled && p.version.trim() && p.build.trim() && p.cases.length &&
       (["windows", "macos", "linux"] as const).every((os) =>
-        p.cases.some((c) => c.os === os) || p.excluded[os]?.trim()
+        p.cases.some((c) => c.os === os)
+          ? p.excluded[os] === undefined
+          : p.excluded[os]?.trim()
       ) &&
-      p.cases.every((c) => c.name.trim() && matches(c).length === 1));
-  const failed = p.cases.some((c) =>
-    matches(c).some((a) => a.status === "failed")
-  );
+      p.cases.every((c) => c.name.trim()) && valid.length === p.cases.length);
+  const failed = valid.some((a) => a.status === "failed");
   const qa = failed
     ? "failed"
-    : complete && p.cases.every((c) => matches(c)[0].status === "passed")
+    : complete && valid.every((a) => a.status === "passed")
     ? "passed"
     : "partial";
   return q.result(issue, {
