@@ -1,0 +1,111 @@
+import { DatabaseSync } from "node:sqlite";
+
+export type Service = "jira" | "confluence";
+export type RemoteVersion = {
+  id: string;
+  key: string;
+  version: number;
+  bodyHash: string;
+  receipt: string;
+};
+export type Intent = {
+  key: string;
+  service: Service;
+  issue: number;
+  serial: number;
+  scope: string;
+  fingerprint: string;
+  prior?: RemoteVersion;
+  expectedBodyHash: string;
+};
+
+type Step = { intent: Intent; result?: RemoteVersion };
+
+// May share the queue's SQLite file. Persist only identifiers and digests.
+// A crash between this commit and outbox acknowledgement requires no write
+// to either cloud service. A pending intent only allows read reconciliation.
+export class TrackingLedger {
+  private db: DatabaseSync;
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tracking_steps(
+        operation TEXT PRIMARY KEY, service TEXT NOT NULL, issue INTEGER NOT NULL,
+        serial INTEGER NOT NULL, intent TEXT NOT NULL, result TEXT,
+        UNIQUE(service, issue, serial)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS tracking_unconfirmed
+        ON tracking_steps(service, issue) WHERE result IS NULL;
+      CREATE INDEX IF NOT EXISTS tracking_remote
+        ON tracking_steps(service,json_extract(result,'$.id'),issue);
+    `);
+  }
+  close() {
+    this.db.close();
+  }
+  private parse(row: Record<string, unknown> | undefined): Step | undefined {
+    if (!row) return;
+    return {
+      intent: JSON.parse(String(row.intent)),
+      result: row.result === null ? undefined : JSON.parse(String(row.result)),
+    };
+  }
+  get(key: string) {
+    return this.parse(
+      this.db.prepare(
+        "SELECT intent,result FROM tracking_steps WHERE operation=?",
+      ).get(key),
+    );
+  }
+  head(service: Service, issue: number) {
+    return this.parse(
+      this.db.prepare(
+        "SELECT intent,result FROM tracking_steps WHERE service=? AND issue=? ORDER BY serial DESC LIMIT 1",
+      ).get(service, issue),
+    );
+  }
+  private write<T>(fn: () => T) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = fn();
+      this.db.exec("COMMIT");
+      return value;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  begin(intent: Intent) {
+    return this.write(() => {
+      const { service, issue, serial, key } = intent;
+      const last = this.head(service, issue);
+      if (
+        this.get(key) ||
+        (last && (!last.result || serial <= last.intent.serial ||
+          intent.scope !== last.intent.scope)) ||
+        JSON.stringify(intent.prior) !== JSON.stringify(last?.result)
+      ) return false;
+      return !!this.db.prepare(
+        "INSERT INTO tracking_steps(operation,service,issue,serial,intent) VALUES(?,?,?,?,?)",
+      ).run(key, service, issue, serial, JSON.stringify(intent)).changes;
+    });
+  }
+  confirm(intent: Intent, result: RemoteVersion) {
+    return this.write(() => {
+      const step = this.get(intent.key);
+      if (
+        !step || JSON.stringify(step.intent) !== JSON.stringify(intent) ||
+        (intent.prior && (intent.prior.id !== result.id ||
+          intent.prior.key !== result.key ||
+          intent.prior.version > result.version)) ||
+        this.db.prepare(
+          "SELECT 1 FROM tracking_steps WHERE service=? AND issue<>? AND json_extract(result,'$.id')=? LIMIT 1",
+        ).get(intent.service, intent.issue, result.id)
+      ) return false;
+      if (step.result) return step.result.receipt === result.receipt;
+      return !!this.db.prepare(
+        "UPDATE tracking_steps SET result=? WHERE operation=? AND result IS NULL",
+      ).run(JSON.stringify(result), intent.key).changes;
+    });
+  }
+}
