@@ -244,6 +244,22 @@ Deno.test("確認済み着手から同じ監視担当の5役と正式 QA まで�
       author: "User",
     });
     await monitorRoles(supervisor, {
+      contract: {
+        contract: "fixture",
+        unit: "included",
+        maxAgeMs: 5000,
+        read: (nonce) =>
+          Promise.resolve({
+            contract: "fixture",
+            unit: "included",
+            nonce,
+            active: true,
+            paidFallback: false,
+            remaining: 1,
+            asOf: Date.now(),
+            expires: Date.now() + 5000,
+          }),
+      },
       preparationMs: 1000,
       intervalMs: 5,
       observationMs: 1000,

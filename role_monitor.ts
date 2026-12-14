@@ -12,7 +12,7 @@ type Options = Omit<Monitor[1], "onStarted"> & {
     signal: AbortSignal,
   ): Promise<Omit<RoleDriver, "signal">>;
   preparationMs: number;
-  contract?: ContractPolicy;
+  contract: ContractPolicy;
 };
 
 // Own only generations started by this service. The passive monitor retains
@@ -30,12 +30,18 @@ export async function monitorRoles(
   ) throw new RangeError("Invalid preparation deadline");
   const shutdown = new AbortController();
   const active = new Set<Promise<void>>();
-  const contract = options.contract &&
-    supervisor.contractQuota(options.contract);
+  // Invalid runtime configuration must not disable recovery of an old worker.
+  const contract = (() => {
+    try {
+      return supervisor.contractQuota(options.contract);
+    } catch {
+      return null;
+    }
+  })();
   const quota = () => {
     try {
       return options.quotaAvailable() === true &&
-        (!contract || contract.available());
+        contract?.available() === true;
     } catch {
       return false;
     }
@@ -66,8 +72,9 @@ export async function monitorRoles(
       if (!contract || lifetime.aborted) return;
       try {
         const ms = contract.remainingMs();
-        if (ms > 0) expiry = setTimeout(enforceExpiry, Math.ceil(ms));
-        else hold("contract quota exhausted", "quota");
+        if (ms > 0) {
+          expiry = setTimeout(enforceExpiry, Math.min(250, Math.ceil(ms)));
+        } else hold("contract quota exhausted", "quota");
       } catch {
         timeout.abort();
         console.warn("Quota stop unconfirmed");

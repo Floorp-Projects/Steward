@@ -26,6 +26,12 @@ function setup() {
   q.github.confirm(1, 1, "normal", { ...state, author: "User" });
   const reports: string[] = [];
   const options: Options = {
+    contract: {
+      contract: "approved",
+      unit: "included",
+      maxAgeMs: 5000,
+      read: (n) => Promise.resolve(entitlement(n, 5000)),
+    },
     preparationMs: 1000,
     observationMs: 500,
     intervalMs: 2,
@@ -396,5 +402,73 @@ Deno.test("古い利用枠は別監視の枠切れと再起動を越えて有効
     q.close();
     second.close();
     Deno.removeSync(path);
+  }
+});
+for (const missing of [true, false]) {
+  Deno.test(
+    "契約確認元が未設定・無効なら従来の残量が正でも起動や保留解除をせず監視を続ける " +
+      missing,
+    async () => {
+      const { q, supervisor, options, stop, host, reports } = setup();
+      if (missing) Reflect.deleteProperty(options, "contract");
+      else options.contract = { ...options.contract, unit: "" };
+      if (!missing) {
+        const job = q.claim()!;
+        q.release(job, "fixture", {
+          stage: "blocked",
+          reason: "contract quota exhausted",
+          hold: "quota",
+        });
+        options.observe = () =>
+          Promise.resolve({
+            quotaAvailable: true,
+            restored: {
+              issue: 1,
+              attempt: job.attempt,
+              changeId: "fixture-restored",
+            },
+          });
+      }
+      let calls = 0;
+      options.request = () => {
+        calls++;
+        throw Error("Unexpected issue read");
+      };
+      try {
+        await monitorRoles(supervisor, options, async () => {
+          stop.abort();
+        });
+        eq(calls, 0);
+        eq(q.get(1)?.attempt, missing ? 0 : 1);
+        eq(q.get(1)?.hold, missing ? null : "quota");
+        eq(host.active, undefined);
+        eq(reports[0], "quota");
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+Deno.test("別担当が契約枠失効を記録したら準備中でも監視の次周期を待たず停止する", async () => {
+  const { q, supervisor, options, stop, host } = setup();
+  options.intervalMs = 10000;
+  options.preparationMs = 5000;
+  const peer = supervisor.contractQuota({
+    ...options.contract,
+    read: (n) => Promise.resolve({ ...entitlement(n), paidFallback: true }),
+  });
+  options.prepare = (_, signal) =>
+    new Promise(() => {
+      signal.addEventListener("abort", () => stop.abort(), { once: true });
+      void peer.refresh(new AbortController().signal);
+    });
+  const timer = setTimeout(() => stop.abort(), 1500);
+  try {
+    await monitorRoles(supervisor, options);
+    eq(q.get(1)?.hold, "quota");
+    eq(host.active, undefined);
+  } finally {
+    clearTimeout(timer);
+    q.close();
   }
 });
