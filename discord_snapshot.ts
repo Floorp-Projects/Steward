@@ -12,7 +12,7 @@ import {
 } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Copy, inspectPair, snapshotDigest } from "./snapshot.ts";
-import { readHandoff } from "./legacy_store.ts";
+import { readHandoff, registrationsMatch } from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
 
@@ -254,6 +254,7 @@ async function compare(
   source?: Copy,
 ) {
   const created = new Set<number>();
+  if (!registrationsMatch(d)) return null;
   const creations = creationSummary(q, d, created);
   // Separate post-import acknowledgements from old progress whose
   // original owner is unknown. Neither count confirms a Discord post.

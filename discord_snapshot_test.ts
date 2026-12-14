@@ -144,6 +144,18 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     } finally {
       incomplete.close();
     }
+    check(await inspect(queue, partial) === null);
+    check(await anchored(partial) === null);
+    // A detached copy predating registration receipts still needs an
+    // independent inventory to detect loss of a whole thread.
+    const preRegistration = new DatabaseSync(partial);
+    try {
+      preRegistration.exec(
+        "DROP TRIGGER record_handoff; DROP TABLE handoff_registrations",
+      );
+    } finally {
+      preRegistration.close();
+    }
     check((await inspect(queue, partial))?.threads === 1);
     check(await anchored(partial) === null);
     check((await anchored())?.verifiedLegacyThreads === 2);
@@ -180,6 +192,9 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
           "INSERT INTO inherited_completions VALUES('reply-4',900099,1)",
         ],
         [delivery, "DROP TABLE inherited_completions"],
+        [delivery, "DROP TABLE handoff_registrations"],
+        [delivery, "DROP TRIGGER record_handoff"],
+        [delivery, "DELETE FROM handoff_registrations WHERE issue=900002"],
         [delivery, "UPDATE discord_routes SET channel='87'"],
         [delivery, "UPDATE discord_posts SET receipt='discord/44/101'"],
         [delivery, "DELETE FROM discord_post_sources"],

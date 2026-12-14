@@ -331,6 +331,69 @@ Deno.test("別の取込で識別子が衝突したら先行行も取り消し、
   }
 });
 
+Deno.test("移行済みの案件が丸ごと欠落しても再登録で処理済み返信や依頼を復活させない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let db = new DatabaseSync(path);
+  try {
+    const store = new LegacyStore(db);
+    eq(store.import(legacy, candidate).ok, true);
+    eq(store.switchOwner(first.issue, "legacy", 0), true);
+    eq(store.complete(first.issue, "steward", 1, "reply-2"), true);
+    eq(store.complete(first.issue, "steward", 1, "request-1"), true);
+    db.exec(`DELETE FROM inherited_completions WHERE issue=900001;
+       DELETE FROM inherited WHERE issue=900001; DELETE FROM handoffs WHERE issue=900001;
+       DELETE FROM legacy WHERE issue=900001`);
+    db.close();
+    db = new DatabaseSync(path);
+    const reopened = new LegacyStore(db);
+    const other = { ...second, issue: 900003, thread: "thread-3" };
+    for (
+      const row of [first, { ...other, thread: first.thread }, {
+        ...other,
+        issue: first.issue,
+      }, { ...other, replies: first.replies }]
+    ) {
+      const batch = { ...legacy, threads: [row] };
+      eq(reopened.import(batch, batch).ok, false);
+    }
+    eq(reopened.import(legacy, candidate).ok, false);
+    eq(reopened.get(first.issue), null);
+    eq(reopened.get(other.issue), null);
+    eq(reopened.get(second.issue)?.generation, 0);
+  } finally {
+    db.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("登録台帳への初回移行は完了状態を保持し、以後は消失や整合した別名差し替えを拒否", () => {
+  for (
+    const mutation of [
+      "DELETE FROM handoff_registrations WHERE issue=900001",
+      "UPDATE handoffs SET original=replace(original,'thread-1','thread-9') WHERE issue=900001; UPDATE legacy SET thread='thread-9' WHERE issue=900001",
+    ]
+  ) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const old = new LegacyStore(db);
+      eq(old.import(legacy, candidate).ok, true);
+      eq(old.complete(first.issue, "legacy", 0, "reply-2"), true);
+      db.exec("DROP TRIGGER record_handoff;DROP TABLE handoff_registrations");
+      const upgraded = new LegacyStore(db);
+      eq(upgraded.get(first.issue)?.replies[1].state, "handled");
+      eq(upgraded.import(legacy, candidate).ok, true);
+      db.exec(mutation);
+      const reopened = new LegacyStore(db);
+      eq(reopened.get(first.issue), null);
+      eq(reopened.switchOwner(first.issue, "legacy", 0), false);
+      eq(reopened.import(legacy, candidate).ok, false);
+    } finally {
+      db.close();
+    }
+  }
+});
+
 Deno.test("既に新規 Discord 宛先がある場合は旧台帳の部分登録を残さない", () => {
   const m = new MockServices(), q = new Queue();
   try {

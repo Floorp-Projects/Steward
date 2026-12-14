@@ -109,6 +109,7 @@ export class ThreadRegistry {
   private clear(p: ThreadPlan) {
     return !this.db.prepare(`SELECT 1 WHERE
  EXISTS(SELECT 1 FROM legacy WHERE issue=? OR thread=?) OR
+ EXISTS(SELECT 1 FROM handoff_registrations WHERE issue=? OR thread=? OR account<>?) OR
  EXISTS(SELECT 1 FROM handoffs WHERE issue=? OR account<>?) OR
  EXISTS(SELECT 1 FROM discord_routes WHERE issue=? OR account<>?) OR
  EXISTS(SELECT 1 FROM objects WHERE ref=? OR ref=?) OR
@@ -119,6 +120,9 @@ export class ThreadRegistry {
       .get(
         p.issue,
         p.thread,
+        p.issue,
+        p.thread,
+        p.account,
         p.issue,
         p.account,
         p.issue,

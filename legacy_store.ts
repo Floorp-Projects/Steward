@@ -72,6 +72,41 @@ function initializeProgress(db: DatabaseSync) {
   });
 }
 
+// Keep the immutable registration separate from the operational rows.
+// A missing thread must not look like a first import or a free alias.
+function registrationSchema(db: DatabaseSync) {
+  const n = db.prepare(`SELECT count(*) AS n FROM sqlite_schema WHERE
+   (type='table' AND name='handoff_registrations') OR
+   (type='trigger' AND name='record_handoff' AND tbl_name='handoffs')`).get()
+    ?.n;
+  if (n !== 0 && n !== 2) throw Error("Incomplete handoff registration ledger");
+  return n === 2;
+}
+function initializeRegistrations(db: DatabaseSync) {
+  if (registrationSchema(db)) return;
+  const rows = `SELECT h.issue,l.thread,h.account,h.original FROM handoffs h
+    JOIN legacy l ON l.issue=h.issue`;
+  db.exec(`CREATE TABLE handoff_registrations(
+    issue INTEGER PRIMARY KEY, thread TEXT NOT NULL UNIQUE,
+    account TEXT NOT NULL, original TEXT NOT NULL);
+    INSERT INTO handoff_registrations ${rows};
+    CREATE TRIGGER record_handoff AFTER INSERT ON handoffs BEGIN
+      INSERT INTO handoff_registrations
+        VALUES(NEW.issue,(SELECT thread FROM legacy WHERE issue=NEW.issue),NEW.account,NEW.original);
+    END;`);
+}
+
+// Run only for whole-inventory operations inside a single SQLite snapshot.
+export function registrationsMatch(db: DatabaseSync) {
+  if (!registrationSchema(db)) return true; // Detached pre-upgrade copy.
+  return !db.prepare(`SELECT 1 WHERE EXISTS(
+    SELECT 1 FROM handoff_registrations r LEFT JOIN handoffs h USING(issue)
+      LEFT JOIN legacy l USING(issue)
+      WHERE h.original IS NOT r.original OR h.account IS NOT r.account OR l.thread IS NOT r.thread
+  ) OR EXISTS(SELECT 1 FROM handoffs h LEFT JOIN handoff_registrations r USING(issue)
+    WHERE r.issue IS NULL)`).get();
+}
+
 // Own the inventory schema even on an empty delivery database. Older local
 // inventories use objects and the two single-item columns for collision checks.
 export class LegacyStore {
@@ -93,6 +128,7 @@ export class LegacyStore {
     END;`,
     );
     initializeProgress(db);
+    atomic(db, () => initializeRegistrations(db));
   }
 
   import(legacy: unknown, candidate: unknown) {
@@ -101,6 +137,7 @@ export class LegacyStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (
+        !registrationsMatch(this.db) ||
         this.db.prepare("SELECT 1 FROM handoffs WHERE account<>? LIMIT 1").get(
           checked.account,
         )
@@ -135,6 +172,7 @@ export class LegacyStore {
         )
           .run(issue, checked.account, original);
         this.saveItems(issue, thread);
+        if (!this.get(issue)) throw new Conflict();
         inserted++;
       }
       this.db.exec("COMMIT");
@@ -246,6 +284,11 @@ function checkedThread(db: DatabaseSync, issue: number) {
     FROM handoffs JOIN legacy USING(issue) WHERE issue=?`,
   ).get(issue);
   if (!row) return null;
+  if (
+    registrationSchema(db) && !db.prepare(
+      "SELECT 1 FROM handoff_registrations WHERE issue=? AND thread=? AND account=? AND original=?",
+    ).get(issue, row.thread, row.account, row.original)
+  ) return null;
   const generation = Number(row.generation);
   const thread = restoredThread(issue, row.account, row.original);
   if (

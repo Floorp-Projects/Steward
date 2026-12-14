@@ -110,6 +110,46 @@ Deno.test("受入01 新規スレッド作成直後の応答消失と再起動、
     Deno.removeSync(path);
   }
 });
+Deno.test("登録済みスレッドの本体が欠落しても新規作成や別名への付け替えを許可しない", async () => {
+  const q = new Queue(),
+    db = new DatabaseSync(":memory:"),
+    store = new DiscordDeliveryStore(db);
+  try {
+    await start(q);
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    db.exec(
+      "DELETE FROM inherited WHERE issue=900001; DELETE FROM handoffs WHERE issue=900001; DELETE FROM legacy WHERE issue=900001",
+    );
+    let calls = 0;
+    for (const thread of ["thread-1", "thread-3"]) {
+      const result = await store.creations.provision(q, issue, {
+        guarantee: "exclusive-conditional-create",
+        timeoutMs: 1000,
+        approved: () => ({
+          ...target,
+          thread,
+          version: updatedAt,
+          intakeRevision: 1,
+        }),
+        inspect: (p) => {
+          calls++;
+          return Promise.resolve({ ...p, state: "available" });
+        },
+        createOnce: () => {
+          calls++;
+          return Promise.resolve();
+        },
+      }, signal);
+      eq(result, "held");
+    }
+    eq(calls, 0);
+    eq(store.creations.pending(), false);
+  } finally {
+    db.close();
+    q.close();
+  }
+});
+
 Deno.test("新規スレッドは未確定の間は読み取りだけを許し、失効と未作成の確証を得た後だけ次の試行に進む", async () => {
   const q = new Queue(),
     db = new DatabaseSync(":memory:"),
