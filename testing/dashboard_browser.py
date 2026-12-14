@@ -77,6 +77,15 @@ def exercise(browser, base, width):
         assert len(commands) == 3
         page.get_by_role("button", name=re.compile("再開")).click()
         expect(page.get_by_text("稼働中", exact=True)).to_be_visible()
+        reason = page.get_by_role("combobox", name="#900001 再開理由")
+        choice, label = {320: ("recurrence", "再発"), 390: ("other", "その他"),
+                         1366: ("misclassification", "誤判定")}[width]
+        reason.select_option(choice)
+        page.get_by_role("button", name="記録する" if width == 320 else "訂正する").click()
+        expect(page.get_by_text("再開理由 " + label, exact=True)).to_be_visible()
+        page.reload()
+        expect(page.get_by_text("再開理由 " + label, exact=True)).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.get_by_role("button", name="ログアウト").click()
         expect(login).to_be_visible()
         page.reload()

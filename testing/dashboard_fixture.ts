@@ -12,6 +12,12 @@ const origin = "https://dashboard.invalid";
 const fake = await issuer("local");
 const queue = new Queue();
 queue.receive(opened(900001));
+queue.resolve(900001, queue.revision(900001), {
+  kind: "duplicate",
+  identical: true,
+  tracker: 900002,
+}, "ja");
+queue.reopen(900001, "synthetic", "recheck");
 const worker = new Worker(queue, new MockGVisor());
 let nonce = "";
 const handle = workspaceDashboard({
@@ -28,7 +34,8 @@ const handle = workspaceDashboard({
   },
   provider: {
     audience: "synthetic",
-    directory: () => new Map([["fixture", ["view", "pause", "resume"]]]),
+    directory: () =>
+      new Map([["fixture", ["view", "pause", "resume", "decision"]]]),
     keys: () => [fake.key],
     exchange: async ({ code }) => {
       if (code !== "synthetic" || !nonce) throw Error();

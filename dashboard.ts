@@ -7,6 +7,7 @@ import {
   snapshot,
 } from "./controls.ts";
 import type { Queue } from "./queue.ts";
+import type { OutcomeDecision } from "./outcome_metrics.ts";
 import type { Worker } from "./worker.ts";
 import { readBoundedBody } from "./webhook_body.ts";
 import {
@@ -18,6 +19,20 @@ import type { Operation } from "./outbox.ts";
 import type { CloudSite } from "./tracking_cloud.ts";
 
 const local = "http://127.0.0.1:8787";
+// Only accept a closed vocabulary. The server supplies identity, time and
+// decision ID. Never include these generated fields in the retry intent.
+function outcomeCommand(text: string) {
+  const m =
+    /^\/outcome #([1-9]\d*) ([1-9]\d*) (recurrence|misclassification|other|regression|clear)$/
+      .exec(text);
+  if (!m || !Number.isSafeInteger(+m[2])) return null;
+  return {
+    action: "decision" as const,
+    issue: +m[1],
+    eventId: +m[2],
+    outcome: m[3] as OutcomeDecision["outcome"],
+  };
+}
 function observation(req: Request) {
   const month = req.headers.get("X-Steward-Month");
   if (month === null) return;
@@ -93,7 +108,8 @@ export function dashboardApi(
       ) return fail(403);
       const bytes = await readBoundedBody(req, 256, 3000, /^text\/plain$/);
       if (typeof bytes === "number") return fail(bytes);
-      command = parse(new TextDecoder().decode(bytes));
+      const text = new TextDecoder().decode(bytes);
+      command = outcomeCommand(text) ?? parse(text);
       if (!command || command.action === "view") return fail(403);
       if (
         "issue" in command &&
@@ -132,6 +148,9 @@ export function dashboardApi(
       const request = id && command
         ? { id, intent: JSON.stringify([command, revision ?? null]) }
         : undefined;
+      if (
+        command && "eventId" in command && (!request || revision === undefined)
+      ) return fail(428);
       if (!user.grants.includes("view")) {
         queue.auditedCommand(
           user.id,
@@ -142,10 +161,26 @@ export function dashboardApi(
         );
         return fail(403);
       }
-      if (
-        command &&
-        !control(queue, worker, user, command, undefined, revision, request)
-      ) {
+      const applied = command &&
+        ("eventId" in command
+          ? queue.outcomes.classify(user, {
+            issue: command.issue,
+            eventId: command.eventId,
+            outcome: command.outcome,
+            previous: revision,
+            decisionId: 1 + Number.parseInt(crypto.randomUUID().slice(-12), 16),
+            observedAt: new Date().toISOString().slice(0, 19) + "Z",
+          }, request)
+          : control(
+            queue,
+            worker,
+            user,
+            command,
+            undefined,
+            revision,
+            request,
+          ));
+      if (command && !applied) {
         const forbidden = !user.grants.includes(command.action) ||
           (request &&
             queue.commandResult(user.id, request.id, request.intent)?.reason ===

@@ -272,11 +272,19 @@ function readSnapshot(
     ? events.filter((e) => e.id < page.historyBefore!)
     : events;
   const rows = page ? filtered.slice(-limit) : filtered;
+  const decisions = page && user.grants.includes("decision")
+    ? q.outcomes.subjects(
+      rows.filter((r) =>
+        ["closed", "reopened", "human-reopened"].includes(r.event)
+      ).map((r) => r.id),
+    )
+    : undefined;
   const history = rows.map(({ id, issue, ts, event }) => ({
     id,
     issue,
     ts,
     event,
+    classification: decisions?.get(id),
   }));
   const auditRows = q.audits(page ? limit + 1 : undefined, page?.auditBefore);
   const auditPage = page ? auditRows.slice(-limit) : auditRows;

@@ -501,3 +501,17 @@ time {
 .outcomes .flow dl div {
   flex-wrap: wrap;
 }
+.classification {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.classification span {
+  margin-right: auto;
+  font-weight: 600;
+}
+.classification select {
+  padding: 6px;
+}

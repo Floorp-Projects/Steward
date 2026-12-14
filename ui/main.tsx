@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
+import { type Classification, Classify } from "./Classify.tsx";
 import { Outcomes } from "./Outcomes.tsx";
 import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
@@ -51,7 +52,7 @@ const labels: Record<string, string> = {
   head: "変更を検出",
   expect: "検証を予約",
   result: "検証結果を記録",
-  decision: "仕様判断",
+  decision: "判断の記録",
   view: "状況確認",
   triage: "分類",
   implement: "実装",
@@ -97,7 +98,13 @@ type State = summary.Summary & {
     allowed: boolean;
     reason: string;
   } | null;
-  history: { id: number; ts: string; issue: number; event: string }[];
+  history: {
+    id: number;
+    ts: string;
+    issue: number;
+    event: string;
+    classification?: Classification;
+  }[];
   audit: {
     id: number;
     ts: string;
@@ -516,6 +523,16 @@ function App() {
                     <time>{h.ts} UTC</time>
                     <b>#{h.issue}</b>
                     {name(h.event)}
+                    {h.classification && grants.includes("decision") && (
+                      <Classify
+                        key={h.classification.previous}
+                        value={h.classification}
+                        event={h.id}
+                        issue={h.issue}
+                        disabled={locked}
+                        send={load}
+                      />
+                    )}
                   </div>
                 ))}
                 {all && navigation("history", data.historyNext)}

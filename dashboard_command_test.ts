@@ -367,3 +367,76 @@ Deno.test("監査失敗時は ID も状態も取り消し、不正な ID は受�
     q.close();
   }
 });
+
+Deno.test("月次指標の分類は権限・対象・前回の判定・操作 ID を照合し、結果消失後も上書きしない", async () => {
+  const q = new Queue();
+  let who: Principal = admin;
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: new Worker(q, new MockGVisor()),
+    identify: () => who,
+  });
+  try {
+    q.receive(opened(1));
+    check(
+      q.resolve(1, q.revision(1), {
+        kind: "duplicate",
+        identical: true,
+        tracker: 72,
+      }, "ja"),
+    );
+    check(q.reopen(1, "reopen", "reason"));
+    const event = q.revision(1), id = crypto.randomUUID();
+    const command = "/outcome #1 " + event + " recurrence";
+    const last = async () =>
+      (await (await api(request())).json()).history.at(-1);
+    check(!(await last()).classification);
+    check((await api(request(crypto.randomUUID(), command, 0))).status === 403);
+    who = { ...admin, grants: ["view", "decision"] };
+    check((await last()).classification.previous === 0);
+    check((await api(request(undefined, command, 0))).status === 428);
+    check((await api(request(id, command))).status === 428);
+    check(
+      (await api(
+        request(crypto.randomUUID(), "/outcome #1 " + event + " clear", 0),
+      )).status === 409,
+    );
+    check(
+      (await api(request(crypto.randomUUID(), command.replace("#1", "#2"), 0)))
+        .status === 409,
+    );
+    check((await api(request(id, command, 0))).status === 200);
+    const first = (await last()).classification;
+    check(
+      first.kind === "reopen" && first.previous > 0 &&
+        first.outcome === "recurrence",
+    );
+    check((await result(api, id)).allowed);
+    check((await api(request(id, command, 0))).status === 200);
+    check((await last()).classification.previous === first.previous);
+    const correction = command.replace("recurrence", "other");
+    check((await api(request(id, correction, first.previous))).status === 409);
+    check(
+      (await api(request(crypto.randomUUID(), correction, 0))).status === 409,
+    );
+    check((await last()).classification.outcome === "recurrence");
+    who = { ...who, id: "other-operator" };
+    check(await result(api, id) === null);
+    q.github.observe({
+      issue: 1,
+      action: "edited",
+      delivery: "recheck",
+      state: "open",
+      assigned: false,
+      updatedAt: "2026-01-01T00:00:00Z",
+    });
+    check(
+      (await api(request(crypto.randomUUID(), correction, first.previous)))
+        .status === 409,
+    );
+    check(!(await last()));
+  } finally {
+    q.close();
+  }
+});
