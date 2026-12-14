@@ -1,0 +1,183 @@
+import { opened } from "./demo.ts";
+import { Queue } from "./queue.ts";
+import { site, TrackingFixture } from "./testing/services.ts";
+import { TrackingLedger } from "./tracking_ledger.ts";
+import { trackingScope } from "./tracking.ts";
+import { deliverServices } from "./service_delivery.ts";
+import type {
+  JiraApproval,
+  JiraIntent,
+  JiraReceipt,
+  JiraWorkflow,
+} from "./jira_workflow.ts";
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Unexpected workflow state");
+}
+const signal = new AbortController().signal;
+async function setup(path: string) {
+  const q = new Queue(path),
+    ledger = new TrackingLedger(path),
+    cloud = new TrackingFixture();
+  q.receive(opened(88));
+  const op = q.outbox.pending("jira")[0];
+  const approval: JiraApproval = {
+    issue: 88,
+    scope: await trackingScope(site),
+    task: "23",
+    key: "DEMO-1",
+    operation: op.id,
+    stage: "queued",
+    revision: q.revision(88),
+    receipt: "jira/23/issue/23",
+    from: "10",
+    to: "20",
+    transition: "30",
+    version: "v1",
+    approval: "review-1",
+  };
+  const writes: JiraIntent[] = [];
+  const state = {
+    approval: approval as JiraApproval | null,
+    result: null as JiraReceipt | null,
+    version: "v1",
+    reads: 0,
+  };
+  const workflow: JiraWorkflow = {
+    guarantee: "compare-and-transition",
+    reviewed: (issue) => issue === 88 ? state.approval : null,
+    read: (ref) => {
+      state.reads++;
+      return Promise.resolve({
+        ...ref,
+        status: "10",
+        version: state.version,
+        available: [{ id: "30", to: "20" }],
+      });
+    },
+    transitionIfUnchanged(intent) {
+      writes.push(intent);
+      throw Error("reply lost");
+    },
+    lookup: () => Promise.resolve(state.result),
+  };
+  const run = (queue = q, store = ledger, w = workflow) =>
+    deliverServices(
+      queue,
+      {
+        tracking: {
+          ...cloud.options(queue),
+          ledger: store,
+          spaceKey: "DEMO",
+          workflow: w,
+        },
+      },
+      signal,
+      "jira",
+    );
+  return { q, ledger, cloud, workflow, run, writes, state, approval };
+}
+Deno.test("Jira の進捗受領と遷移結果を分離し、別接続と再起動後にも旧承認で再送しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, state, writes, run, cloud } = await setup(path);
+  try {
+    const other = new Queue(path), peer = new TrackingLedger(path);
+    try {
+      cloud.lose = true;
+      await run();
+      check(!writes.length && q.outbox.pending("jira")[0]?.uncertain);
+      cloud.lose = false;
+      await Promise.all([run(), run(other, peer)]);
+      check(writes.length === 1 && !q.outbox.pending("jira").length);
+      check(q.jira.waiting() === 1);
+    } finally {
+      other.close();
+      peer.close();
+    }
+  } finally {
+    q.close();
+    ledger.close();
+  }
+  const reopened = new Queue(path), store = new TrackingLedger(path);
+  try {
+    state.approval = null;
+    const intent = writes[0];
+    const received: JiraReceipt = { intent, event: "event-1", version: "v2" };
+    for (
+      const bad of [
+        null,
+        { ...received, version: "v1" },
+        { ...received, event: "" },
+        { ...received, intent: { ...intent, to: "10" } },
+        { ...received, intent: { ...intent, task: "24" } },
+      ]
+    ) {
+      state.result = bad;
+      await run(reopened, store);
+      check(reopened.jira.waiting() === 1);
+    }
+    state.result = received;
+    await run(reopened, store);
+    check(
+      reopened.jira.waiting() === 0 && writes.length === 1 &&
+        cloud.writes.length === 1,
+    );
+  } finally {
+    reopened.close();
+    store.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("Jira の手動変更・承認撤回・別案件・別遷移・緊急停止を上書きしない", async () => {
+  const { q, ledger, workflow, state, run, writes, approval } = await setup(
+    ":memory:",
+  );
+  try {
+    for (
+      const change of [
+        { revision: 0 },
+        { operation: 21 },
+        { scope: "other" },
+        { key: "OTHER-1" },
+        { task: "22" },
+        { receipt: "other" },
+        { stage: "working" as const },
+        { from: "12" },
+        { to: "21" },
+        { transition: "31" },
+        { version: "old" },
+      ]
+    ) {
+      state.approval = { ...approval, ...change };
+      await run();
+      check(!writes.length);
+    }
+    state.approval = approval;
+    for (
+      const action of [() => {
+        state.approval = null;
+      }, () => {
+        q.requestMode("emergency");
+        q.requestMode("running");
+      }, () => {
+        q.claim();
+      }]
+    ) {
+      state.approval = approval;
+      await run(q, ledger, {
+        ...workflow,
+        read: async (...args) => {
+          const data = await workflow.read(...args);
+          action();
+          return data;
+        },
+      });
+      check(!writes.length && q.jira.waiting() === 0);
+    }
+    check(q.get(88)?.stage === "working");
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});

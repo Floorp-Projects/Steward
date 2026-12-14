@@ -137,6 +137,7 @@ export async function monitorServices(
         );
         return (target === "discord" && discord?.replies?.inputs.respond &&
             discord.replies.inbox.hasStagedReplies()) ||
+            (target === "jira" && q.jira.waiting() > 0) ||
             (target === "github" && q.github.branches.waiting() > 0) ||
             q.outbox.deliverySummary(target).some((r) => r.pending)
           ? "waiting"

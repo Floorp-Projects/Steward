@@ -1,0 +1,80 @@
+import type { Operation } from "./outbox.ts";
+import type { DatabaseSync } from "node:sqlite";
+import type { JiraIntent, JiraReceipt } from "./jira_workflow.ts";
+
+// Progress comments and workflow mutations have different crash boundaries.
+export class JiraWorkflowStore {
+  constructor(private db: DatabaseSync) {
+    db.exec(`CREATE TABLE IF NOT EXISTS jira_workflow_writes(
+     operation INTEGER PRIMARY KEY,issue INTEGER NOT NULL,scope TEXT NOT NULL,
+     intent TEXT NOT NULL,receipt TEXT,event TEXT,
+     UNIQUE(scope,event));
+     CREATE UNIQUE INDEX IF NOT EXISTS jira_unsure ON jira_workflow_writes(issue) WHERE receipt IS NULL;
+     CREATE INDEX IF NOT EXISTS jira_progress ON operations(issue,id) WHERE target='jira' AND event!='tracking-link';`);
+  }
+  waiting() {
+    return Number(
+      this.db.prepare(
+        "SELECT COUNT(*) AS n FROM jira_workflow_writes WHERE receipt IS NULL",
+      ).get()!.n,
+    );
+  }
+  pending(scope: string): JiraIntent[] {
+    return this.db.prepare(
+      "SELECT intent FROM jira_workflow_writes WHERE scope=? AND receipt IS NULL ORDER BY operation",
+    )
+      .all(scope).map((r) => Object.freeze(JSON.parse(String(r.intent))));
+  }
+  // Consider only the newest non-link event. Never replay historical stages.
+  candidates() {
+    return this.db.prepare(`SELECT o.issue,o.id,o.receipt,j.stage,
+      (SELECT MAX(id) FROM history WHERE issue=o.issue) AS revision
+      FROM operations o JOIN jobs j ON j.issue=o.issue
+      WHERE o.target='jira' AND o.event!='tracking-link' AND o.receipt IS NOT NULL AND o.withdrawn=0
+      AND j.hold IS NOT 'security' AND json_extract(o.payload,'$.job.stage')=j.stage
+      AND NOT EXISTS(SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)
+      AND NOT EXISTS(SELECT 1 FROM operations p WHERE p.issue=o.issue AND p.target='jira' AND p.event!='tracking-link' AND p.id>o.id)
+      AND NOT EXISTS(SELECT 1 FROM jira_workflow_writes w WHERE w.operation=o.id OR (w.issue=o.issue AND w.receipt IS NULL))
+      ORDER BY o.id`).all();
+  }
+  progress(issue: number, id: number) {
+    const row = this.db.prepare(
+      "SELECT id,issue,target,event,payload,tries,generation FROM operations WHERE issue=? AND id=? AND target='jira' AND receipt IS NOT NULL AND withdrawn=0",
+    ).get(issue, id);
+    return row ? { ...row, uncertain: false } as unknown as Operation : null;
+  }
+  claim(intent: JiraIntent, mode: number) {
+    return !!this.db.prepare(
+      `INSERT OR IGNORE INTO jira_workflow_writes(operation,issue,scope,intent)
+      SELECT o.id,o.issue,?,? FROM operations o JOIN jobs j ON j.issue=o.issue
+      WHERE o.id=? AND o.issue=? AND o.target='jira' AND o.event!='tracking-link'
+      AND o.withdrawn=0 AND o.receipt=? AND j.stage=? AND j.hold IS NOT 'security'
+      AND json_extract(o.payload,'$.job.stage')=j.stage
+      AND (SELECT MAX(id) FROM history WHERE issue=o.issue)=?
+      AND (SELECT mode FROM settings)='running'
+      AND (SELECT revision FROM mode_revision WHERE id=1)=?
+      AND NOT EXISTS(SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)
+      AND NOT EXISTS(SELECT 1 FROM operations p WHERE p.issue=o.issue AND p.target='jira' AND p.event!='tracking-link' AND p.id>o.id)`,
+    )
+      .run(
+        intent.scope,
+        JSON.stringify(intent),
+        intent.operation,
+        intent.issue,
+        intent.receipt,
+        intent.stage,
+        intent.revision,
+        mode,
+      ).changes;
+  }
+  confirm(intent: JiraIntent, receipt: JiraReceipt) {
+    return !!this.db.prepare(`UPDATE jira_workflow_writes SET receipt=?,event=?
+     WHERE operation=? AND intent=? AND receipt IS NULL`)
+      .run(
+        JSON.stringify({ event: receipt.event, version: receipt.version }),
+        receipt.event,
+        intent.operation,
+        JSON.stringify(intent),
+      ).changes;
+  }
+}

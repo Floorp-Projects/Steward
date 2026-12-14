@@ -4,6 +4,7 @@ import {
   replySuperseded,
   verifyReply,
 } from "./discord_intake.ts";
+import { type JiraWorkflow, reconcileWorkflow } from "./jira_workflow.ts";
 import { approvedPriority } from "./tracking_priority.ts";
 import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
 import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
@@ -35,6 +36,7 @@ import {
 import type { TrackingLedger } from "./tracking_ledger.ts";
 
 type Tracking = Omit<TrackingOptions, "outbox"> & {
+  workflow?: JiraWorkflow;
   ledger: TrackingLedger;
   // Approved key for the configured numeric space, never supplied by a job.
   spaceKey: string;
@@ -277,4 +279,18 @@ export async function deliverServices(
     services.readOpening,
     target,
   );
+  if (
+    (target === undefined || target === "jira") && tracking?.workflow &&
+    scope && !signal.aborted && mode === q.modeRevision()
+  ) {
+    await reconcileWorkflow(
+      q,
+      tracking.ledger,
+      scope,
+      tracking.workflow,
+      tracking.canWrite,
+      services.readOpening,
+      signal,
+    );
+  }
 }
