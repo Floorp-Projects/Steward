@@ -1,5 +1,6 @@
 import { snapshot } from "./controls.ts";
 import { githubCaseFiles } from "./github_case_file.ts";
+import { githubWorkflowRuns } from "./github_workflow_runs.ts";
 import { receiver } from "./github.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordFixture, target as destination } from "./testing/services.ts";
@@ -218,6 +219,79 @@ function setup(q = new Queue(), actors?: FormalInputs["actors"]) {
   };
 }
 type Fixture = ReturnType<typeof setup>;
+
+Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片側遅延や旧承認ではレビューに進めない", async () => {
+  const { q, source, definition, ci, sync, decide, assess, sources } = setup();
+  try {
+    const bindings = [definition.qa, ...definition.checks].map((origin, i) => ({
+      ...origin,
+      repo: REPO,
+      issue,
+      pr: target.pr,
+      sha,
+      revision: definition.revision,
+      check: i ? definition.checks[i - 1].name : null,
+      repositoryId: 7,
+      workflowId: 101 + i,
+      headRepositoryId: 9,
+    }));
+    const pins = [[22, 2], [31, 3], [49, 1]];
+    const seen = new Set<number>();
+    source.runs = githubWorkflowRuns(
+      (req) => {
+        const i = bindings.findIndex((b) =>
+          req.url ===
+            "https://api.github.com/repos/" + REPO + "/actions/workflows/" +
+              b.workflowId + "/runs?head_sha=" + sha +
+              "&event=pull_request&per_page=100"
+        );
+        if (
+          i < 0 || req.method !== "GET" || req.redirect !== "error" ||
+          req.cache !== "no-store"
+        ) throw Error("unexpected request");
+        seen.add(i);
+        const [id, attempt] = pins[i];
+        const common = {
+          workflow_id: 101 + i,
+          event: "pull_request",
+          head_sha: sha,
+          status: "completed",
+          repository: { id: 7, full_name: REPO },
+          head_repository: { id: 9 },
+          pull_requests: [{
+            number: target.pr,
+            head: { sha, repo: { id: 9 } },
+            base: { repo: { id: 7 } },
+          }],
+        };
+        return Promise.resolve(Response.json({
+          total_count: 2,
+          workflow_runs: [
+            { ...common, id: id - 1, run_attempt: 32, conclusion: "failure" },
+            { ...common, id, run_attempt: attempt, conclusion: "success" },
+          ],
+        }));
+      },
+      bindings,
+      source.runs,
+    );
+    eq(await sync(), "scheduled");
+    eq(seen.size, 3);
+    await decide();
+    pins[1][1]++;
+    eq(await sync(), "unavailable");
+    eq(await assess(), "qa");
+    ci.build.attempt++;
+    eq(await sync(), "scheduled");
+    eq(await assess(), "qa");
+    await decide();
+    eq(await assess(), "review");
+    pins[0][1]++;
+    eq(await sameFormalReview(q, issue, sources), false);
+  } finally {
+    q.close();
+  }
+});
 
 Deno.test("運用定義で QA と複数の必須 CI を個別に固定し、共有原本を一度実測して復旧後に再照合", async () => {
   Deno.mkdirSync(".test", { recursive: true });

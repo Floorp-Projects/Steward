@@ -157,7 +157,7 @@ function text(value: string) {
 const systems = ["windows", "macos", "linux"] as const;
 const sameSubject = (a: Subject, b: Subject) =>
   a.repo === b.repo && a.issue === b.issue && a.pr === b.pr && a.sha === b.sha;
-const sameSelector = (a: Selector, b: Selector) =>
+export const sameSelector = (a: Selector, b: Selector) =>
   sameSubject(a, b) && a.authority === b.authority &&
   a.workflow === b.workflow &&
   a.check === b.check && a.revision === b.revision;
