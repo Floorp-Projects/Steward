@@ -1,3 +1,4 @@
+import { publicationTitle, validDraft } from "./github_branch_evidence.ts";
 import { readIssue } from "./github_reader.ts";
 import type {
   PublicationStore,
@@ -15,8 +16,6 @@ import { bounded, githubJson as json } from "./github_http.ts";
 
 const web = "https://github.com/" + REPO;
 const owner = REPO.split("/")[0];
-const publicationTitle = (issue: number) =>
-  "Floorp Steward · Proposed fix for #" + issue;
 
 export type PublicationTarget = {
   repo: typeof REPO;
@@ -321,18 +320,10 @@ export function githubPullRequests(
     op: Readonly<Operation>,
     stored: PublishedDraft,
   ) {
-    const { issue, id, head, sha, digest: expected, number } = stored;
+    const { digest: expected, number } = stored;
     requireMatch(
-      stored.repo === REPO && stored.botId === botId &&
-        stored.key === key &&
-        key === "Floorp/github/" + op.issue + "/" + op.id &&
-        issue === op.issue && id === op.id && positive(issue) && positive(id) &&
-        head === "steward/" + issue && /^[0-9a-f]{40}$/.test(sha) &&
-        JSON.parse(op.payload)?.job?.sha === sha &&
-        stored.title === publicationTitle(issue) &&
-        /^sha256:[0-9a-f]{64}$/.test(stored.approvedDigest) &&
-        /^[0-9a-f]{64}$/.test(expected) &&
-        (number === null || positive(number)),
+      stored.botId === botId && stored.key === key &&
+        validDraft(stored, op.id, op.issue, JSON.parse(op.payload)?.job?.sha),
     );
     const found = await find(request, stored, botId);
     requireMatch(

@@ -883,8 +883,8 @@ function acknowledge(q: Queue, pinned = false) {
           ...draft,
           key,
           botId: 23,
-          title: "fixture",
-          approvedDigest: "c".repeat(64),
+          title: "Floorp Steward · Proposed fix for #" + issue,
+          approvedDigest: "sha256:" + "c".repeat(64),
         }),
         true,
       );

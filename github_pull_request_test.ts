@@ -23,6 +23,21 @@ import { MockServices, NotSent, type Operation } from "./outbox.ts";
 import { Queue, REPO } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
 
+function detachedSnapshot(db: DatabaseSync, path: string) {
+  const detached = path + ".copy";
+  // All synthetic writers are idle at these checkpoints.
+  eq(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy, 0);
+  Deno.copyFileSync(path, detached);
+  try {
+    const digest = snapshotDigest(detached);
+    const state = inspectSnapshot(detached, digest);
+    eq(snapshotDigest(detached), digest);
+    return state;
+  } finally {
+    Deno.removeSync(detached);
+  }
+}
+
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
@@ -722,8 +737,8 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     db.prepare("INSERT INTO jobs(issue,stage,backlog,sha) VALUES(1,'qa',0,?)")
       .run(sha);
     db.prepare(
-      "INSERT INTO operations(id,issue,target,event,payload,tries,receipt) VALUES(8,1,'github','qa','{}',1,?)",
-    ).run(receipt);
+      "INSERT INTO operations(id,issue,target,event,payload,tries,receipt) VALUES(8,1,'github','qa',?,1,?)",
+    ).run(JSON.stringify({ job: { sha: prior.sha } }), receipt);
     db.prepare(
       "INSERT INTO operations(id,issue,target,event,payload) VALUES(10,1,'github','qa',?)",
     ).run(op.payload);
@@ -775,14 +790,26 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
       );
     await run(q);
     eq(writes.length, 0);
-    db.prepare("INSERT INTO github_publication_writes VALUES(8,0,1,?)").run(
-      JSON.stringify({ ...prior, botId: 9 }),
+    const saved = {
+      ...prior,
+      botId: 8,
+      key: "Floorp/github/1/8",
+      title: "Floorp Steward · Proposed fix for #1",
+      approvedDigest: "sha256:" + "c".repeat(64),
+    };
+    const persist = db.prepare(
+      "INSERT OR REPLACE INTO github_publication_writes VALUES(8,0,1,?)",
     );
-    await run(q);
-    eq(writes.length, 0);
-    db.prepare("UPDATE github_publication_writes SET intent=?").run(
-      JSON.stringify({ ...prior, botId: 8 }),
-    );
+    for (
+      const changed of [{ botId: 9 }, { key: "Floorp/github/1/9" }, {
+        approvedDigest: null,
+      }]
+    ) {
+      persist.run(JSON.stringify({ ...saved, ...changed }));
+      await run(q);
+      eq(writes.length, 0);
+    }
+    persist.run(JSON.stringify(saved));
     doc = await approve(op, {
       ...target,
       previousReceipt: JSON.stringify({ ...prior, number: 44 }),
@@ -812,20 +839,7 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
       await run(peer);
       eq(q.github.branches.ready(pending, doc, 8, policy), false);
     }
-    const snapshot = () => {
-      const detached = path + ".copy";
-      // All synthetic writers are idle at these checkpoints.
-      eq(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy, 0);
-      Deno.copyFileSync(path, detached);
-      try {
-        const digest = snapshotDigest(detached);
-        const state = inspectSnapshot(detached, digest);
-        eq(snapshotDigest(detached), digest);
-        return state;
-      } finally {
-        Deno.removeSync(detached);
-      }
-    };
+    const snapshot = () => detachedSnapshot(db, path);
     const old = writes[0];
     eq(snapshot()?.branchChecks, 1);
     db.exec("DELETE FROM github_branch_writes");
@@ -1054,6 +1068,13 @@ Deno.test("作成済み PR 番号の保存失敗は照合待ち。再起動後�
     await q.outbox.drainAsync(adapter);
     eq(q.outbox.pending("github").length, 0);
     eq(remote.writes.length, 1);
+    eq(q.dashboardPublications(1)[0]?.publication, 19);
+    eq(detachedSnapshot(peer, path)?.branchConfirmed, 0);
+    peer.prepare(
+      "UPDATE operations SET receipt=json_set(receipt,'$.number',20) WHERE id=?",
+    ).run(lost.id);
+    eq(detachedSnapshot(peer, path), null);
+    eq(q.dashboardPublications(1)[0]?.publication, null);
   } finally {
     q.close();
     peer.close();

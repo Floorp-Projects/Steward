@@ -28,7 +28,7 @@ export function priorMatches(db: DatabaseSync, intent: BranchIntent) {
   if (intent.previousReceipt !== null) {
     const prior = JSON.parse(intent.previousReceipt);
     const row = db.prepare(
-      `SELECT w.intent FROM operations o JOIN github_publication_writes w
+      `SELECT w.intent,o.payload FROM operations o JOIN github_publication_writes w
         ON o.id=w.operation AND o.generation=w.generation AND o.tries=w.tries
         WHERE o.issue=? AND o.id=? AND o.receipt=? AND o.target='github' AND o.event='qa'`,
     )
@@ -36,10 +36,15 @@ export function priorMatches(db: DatabaseSync, intent: BranchIntent) {
     if (!row) return false;
     const saved = JSON.parse(String(row.intent));
     if (
+      !validDraft(
+        saved,
+        prior.id,
+        intent.issue,
+        JSON.parse(String(row.payload))?.job?.sha,
+      ) ||
       saved.botId !== intent.botId || saved.sha !== intent.expected ||
       saved.head !== intent.head ||
-      saved.repo !== intent.repo || saved.issue !== intent.issue ||
-      saved.id !== prior.id ||
+      saved.repo !== intent.repo ||
       saved.base !== intent.base || saved.digest !== prior.digest ||
       saved.number !== prior.number
     ) return false;
@@ -209,14 +214,40 @@ function hasBranch(db: DatabaseSync, operation: number) {
     .get(operation, operation, operation);
 }
 
+export const publicationTitle = (issue: number) =>
+  "Floorp Steward · Proposed fix for #" + issue;
+
+export function validDraft(
+  p: PublishedDraft,
+  operation: number,
+  issue: number,
+  sha: unknown,
+) {
+  return p.id === operation && p.issue === issue && p.repo === REPO &&
+    Number.isSafeInteger(operation) && operation > 0 &&
+    Number.isSafeInteger(issue) && issue > 0 &&
+    Number.isSafeInteger(p.botId) && p.botId > 0 &&
+    p.key === "Floorp/github/" + issue + "/" + operation &&
+    p.head === "steward/" + issue && p.title === publicationTitle(issue) &&
+    typeof p.base === "string" && p.base !== p.head &&
+    /^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$/.test(p.base) &&
+    typeof sha === "string" && p.sha === sha && /^[a-f0-9]{40}$/.test(sha) &&
+    typeof p.approvedDigest === "string" &&
+    /^sha256:[a-f0-9]{64}$/.test(p.approvedDigest) &&
+    typeof p.digest === "string" && /^[a-f0-9]{64}$/.test(p.digest) &&
+    (p.number === null || (Number.isSafeInteger(p.number) && p.number > 0));
+}
+
 function inspectPublications(
   db: DatabaseSync,
   operation: number,
   history?: ReturnType<typeof branchHistory>,
 ) {
   const op = db.prepare(
-    "SELECT issue,generation,tries,receipt FROM operations WHERE id=? AND target='github' AND event='qa'",
-  ).get(operation)!;
+    "SELECT issue,generation,tries,receipt,payload FROM operations WHERE id=? AND target='github' AND event='qa'",
+  ).get(operation);
+  if (!op) throw Error("Missing draft operation");
+  const sha = JSON.parse(String(op.payload)).job.sha;
   let matched: PublishedDraft | null = null;
   for (
     const row of db.prepare(
@@ -225,10 +256,7 @@ function inspectPublications(
   ) {
     const p: PublishedDraft = JSON.parse(String(row.intent));
     if (
-      p.id !== operation || p.issue !== op.issue || p.repo !== REPO ||
-      p.key !== "Floorp/github/" + p.issue + "/" + operation ||
-      p.head !== "steward/" + p.issue || typeof p.digest !== "string" ||
-      !/^[0-9a-f]{64}$/.test(p.digest) ||
+      !validDraft(p, operation, Number(op.issue), sha) ||
       (history &&
         (!history.confirmed || !history.intent ||
           !matchesDraft(history.intent, p)))
@@ -260,7 +288,7 @@ export function managedPublication(
   sha: string,
 ) {
   const op = db.prepare(
-    "SELECT id,payload,withdrawn FROM operations WHERE issue=? AND target='github' AND event='qa' ORDER BY id DESC LIMIT 1",
+    "SELECT id,withdrawn FROM operations WHERE issue=? AND target='github' AND event='qa' ORDER BY id DESC LIMIT 1",
   ).get(issue);
   if (!op) return undefined;
   const id = Number(op.id);
@@ -272,7 +300,7 @@ export function managedPublication(
     ).get(id)
   ) return undefined;
   try {
-    if (op.withdrawn !== 0 || JSON.parse(String(op.payload)).job.sha !== sha) {
+    if (op.withdrawn !== 0) {
       return null;
     }
     const draft = inspectPublications(
@@ -288,6 +316,15 @@ export function managedPublication(
 
 export function inspectBranches(db: DatabaseSync) {
   const counts = { pending: 0, confirmed: 0, rejected: 0 };
+  // A pre-provisioned branch still has a durable PR write ledger.
+  for (
+    const row of db.prepare(
+      `SELECT DISTINCT operation FROM github_publication_writes
+    EXCEPT SELECT operation FROM (${branchOperations})`,
+    ).iterate()
+  ) {
+    inspectPublications(db, Number(row.operation));
+  }
   for (
     const row of db.prepare(
       branchOperations,
