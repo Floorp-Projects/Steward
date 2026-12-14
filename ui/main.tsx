@@ -1,6 +1,8 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
+// deno-lint-ignore no-sloppy-imports -- UI tsconfig uses bundler resolution without .ts suffixes.
+import { flowSummary, serviceRows, type Summary } from "./summary";
 import "./style.css";
 const labels: Record<string, string> = {
   running: "稼働中",
@@ -26,11 +28,27 @@ const labels: Record<string, string> = {
   pause: "一時停止",
   resume: "再開",
   investigate: "原因調査",
+  "human-closed": "担当者がクローズ",
+  closing: "クローズ後の終了確認中",
+  "human-reopened": "担当者が再開",
+  "reopen-proposed": "再開を提案",
+  knowledge: "知識を記録",
+  backlog: "既存案件を受付",
+  resumed: "作業再開",
+  reopened: "完了後の再開",
+  failure: "作業失敗",
+  head: "変更を検出",
+  expect: "検証を予約",
+  result: "検証結果を記録",
+  decision: "仕様判断",
+  view: "状況確認",
+  triage: "分類",
+  implement: "実装",
+  verify: "検証判定",
 };
 const name = (s: string) => labels[s] ?? s;
-type State = {
+type State = Summary & {
   mode: string;
-  pending: number;
   limit: number;
   grants: string[];
   jobs: {
@@ -45,6 +63,65 @@ type State = {
   history: { ts: string; issue: number; event: string }[];
   audit: { ts: string; action: string; allowed: boolean }[];
 };
+function Flow({ metrics }: Pick<Summary, "metrics">) {
+  const { queues, review, activity } = flowSummary(metrics);
+  return (
+    <section className="flow">
+      <div>
+        <h2>未完了案件の滞留</h2>
+        <div className="scroll">
+          <table className="summary" aria-label="新規・既存別の未完了案件">
+            <thead>
+              <tr>
+                <th scope="col">区分</th>
+                <th scope="col">未完了</th>
+                <th scope="col">最長滞留</th>
+                <th scope="col">時間不明</th>
+              </tr>
+            </thead>
+            <tbody>
+              {queues.map((q) => (
+                <tr key={q.name}>
+                  <th scope="row">{q.name}</th>
+                  <td>{q.open} 件</td>
+                  <td>{q.oldest}</td>
+                  <td>{q.unknownAge} 件</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p>最長滞留は、受付時刻が分かる案件の経過時間です。</p>
+      </div>
+      <div>
+        <h2>
+          初回レビュー待ちまで<small>
+            平均・{metrics.firstReview.count} 件
+          </small>
+        </h2>
+        <dl className="review-times">
+          {review.map(({ label, value }) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <p>
+          作業枠の占有時間と待機時間を集計します。人の作業時間は計測していません。
+        </p>
+      </div>
+      <dl className="activity" aria-label="累計回数">
+        {activity.map(({ label, value }) => (
+          <div key={label}>
+            <dt>{label}（累計）</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+}
 function App() {
   const [data, set] = useState<State>(),
     [error, warn] = useState(""),
@@ -156,7 +233,11 @@ function App() {
                           ? "blue"
                           : "orange"}
                       >
-                        {name(j.hold ?? j.stage)}
+                        {name(
+                          j.stage === "working" && j.hold === "human-closed"
+                            ? "closing"
+                            : j.hold ?? j.stage,
+                        )}
                       </Badge>
                     </td>
                     <td>{j.roles.map(name).join(" · ") || "—"}</td>
@@ -181,6 +262,7 @@ function App() {
             </table>
           </div>
         </section>
+        <Flow metrics={data.metrics} />
         <div className="bottom">
           <section>
             <h2>
@@ -201,17 +283,40 @@ function App() {
               </div>
             ))}
           </section>
-          <section>
-            <h2>サービス状態</h2>
-            {["GitHub", "Jira", "Confluence", "Discord"].map((x) => (
-              <div className="row" key={x}>
-                {x}
-                <Badge>未接続</Badge>
-              </div>
-            ))}
-            <div className="row">
-              送信予約 <b>{data.pending} 件</b>
+          <section className="services">
+            <h2>
+              サービス別の配信<Badge>すべて未接続</Badge>
+            </h2>
+            <div className="scroll">
+              <table className="summary" aria-label="サービス別の送信予約件数">
+                <thead>
+                  <tr>
+                    <th scope="col">サービス</th>
+                    <th scope="col">送信予約</th>
+                    <th scope="col">照合待ち</th>
+                    <th scope="col">試行上限</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {serviceRows(data.delivery).map((s) => (
+                    <tr key={s.name}>
+                      <th scope="row">{s.name}</th>
+                      <td>{s.pending}</td>
+                      <td className={s.uncertain ? "attention" : ""}>
+                        {s.uncertain}
+                      </td>
+                      <td className={s.exhausted ? "attention" : ""}>
+                        {s.exhausted}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
+            <div className="row">
+              送信予約の合計 <b>{data.pending} 件</b>
+            </div>
+            <p>照合待ちと試行上限に達した分も送信予約に含みます。</p>
           </section>
         </div>
         {audit.length > 0 && (
