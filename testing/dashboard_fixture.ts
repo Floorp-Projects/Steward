@@ -150,14 +150,6 @@ await new ContractQuota({
     }),
 }, queue.contracts).refresh(new AbortController().signal);
 let nonce = "";
-queue.receive(opened(10));
-if (
-  !queue.resolve(10, queue.revision(10), {
-    kind: "duplicate",
-    identical: true,
-    tracker: 900002,
-  }, "ja")
-) throw Error("Missing pending close");
 const opening = {
   issue: 9,
   delivery: "open9",
@@ -166,6 +158,16 @@ const opening = {
   assigned: false,
   updatedAt: "2026-12-01T00:00:00Z",
 } as const;
+const ten = { ...opening, issue: 10, delivery: "open10" };
+queue.github.observe(ten);
+queue.github.confirm(10, 1, "normal", { ...ten, author: "User" });
+if (
+  !queue.resolve(10, queue.revision(10), {
+    kind: "duplicate",
+    identical: true,
+    tracker: 900002,
+  }, "ja")
+) throw Error("Missing pending close");
 const closed = {
   ...opening,
   delivery: "close9",
@@ -188,6 +190,24 @@ const payload = {
     assignees: [],
   },
 };
+for (const action of ["created", "deleted"]) {
+  const notify = await signedDelivery("issue_comment", {
+    ...payload,
+    issue: { ...payload.issue, number: 10 },
+    sender: user,
+    action,
+    comment: {
+      id: 5010,
+      user,
+      issue_url: githubApi + "/issues/10",
+      created_at: when,
+      updated_at: when,
+    },
+  });
+  if ((await notify(queue, "10-" + action)).status !== 202) {
+    throw Error("Missing notice");
+  }
+}
 const followup = await signedDelivery("issue_comment", {
   ...payload,
   sender: user,

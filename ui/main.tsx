@@ -7,12 +7,22 @@ import type { DecisionJob } from "./Decisions.tsx";
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
-import { type Classification, Classify } from "./Classify.tsx";
+import type { Classification } from "./Classify.tsx";
 import { Outcomes } from "./Outcomes.tsx";
 import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const Classify = lazy(() =>
+  import("./Classify.tsx").then(({ Classify }) => ({ default: Classify }))
+    .catch(() => ({
+      default: () => (
+        <p role="alert">
+          判定フォームを読み込めません。再読み込みしてください。
+        </p>
+      ),
+    }))
+);
 const MonitorReport = lazy(() =>
   import("./MonitorReport.tsx").catch(() => ({
     default: () => (
@@ -257,6 +267,7 @@ function SessionSummary(
   { job }: { job: State["jobs"][number] },
 ) {
   const early = job.earlyFollowups;
+  const pending = job.closurePending && job.stage !== "queued";
   const followup = job.stage === "closed" && job.followupPending === true;
   const stop = (job.stage === "blocked" || job.stopping) && job.workspaceStop &&
       Object.hasOwn(workspaceStopLabels, job.workspaceStop)
@@ -269,7 +280,12 @@ function SessionSummary(
   return (
     <>
       {job.roles.map(name).join(" · ") ||
-        (wait || stop || followup || early ? null : "—")}
+        (wait || stop || followup || early || pending ? null : "—")}
+      {pending && (
+        <span className="followup-notice attention">
+          GitHub の開閉状態を確認してください。
+        </span>
+      )}
       {early && early.awaitingClosure > 0 && (
         <span className="followup-notice">
           追記 {early.awaitingClosure} 件の終了通知待ち
@@ -290,8 +306,14 @@ function SessionSummary(
   );
 }
 
+function queuedHold(job: State["jobs"][number]) {
+  return job.stage === "queued" &&
+    !!(job.hold || job.reopening || job.closurePending || job.retryAt);
+}
 function countOther(jobs: State["jobs"]) {
-  return jobs.filter((j) => j.stage === "blocked" && j.hold !== "spec");
+  return jobs.filter((j) =>
+    queuedHold(j) || (j.stage === "blocked" && j.hold !== "spec")
+  );
 }
 function App() {
   const {
@@ -483,7 +505,9 @@ function App() {
             <section>
               <div className="metrics">
                 {Object.entries({
-                  "着手待ち": count("queued"),
+                  "着手待ち": jobs.filter((j) =>
+                    j.stage === "queued" && !queuedHold(j)
+                  ).length,
                   "作業枠": Number(data.occupied) + " / 1",
                   "回答・判断待ち": count("reporter") + decisions,
                   "QA・レビュー待ち": count("qa", "review"),
@@ -549,7 +573,7 @@ function App() {
                                 ? "クローズ受領待ち"
                                 : j.reopening
                                 ? "再開の受領待ち"
-                                : j.closurePending
+                                : j.closurePending && j.stage === "queued"
                                 ? "開閉の確認待ち"
                                 : j.retryAt
                                 ? "再照合待ち"
@@ -701,14 +725,16 @@ function App() {
                       ? "再調査を決定"
                       : name(h.event)}
                     {h.classification && grants.includes("decision") && (
-                      <Classify
-                        key={h.classification.previous}
-                        value={h.classification}
-                        event={h.id}
-                        issue={h.issue}
-                        disabled={locked}
-                        send={load}
-                      />
+                      <Suspense fallback="判定フォームを読み込み中…">
+                        <Classify
+                          key={h.classification.previous}
+                          value={h.classification}
+                          event={h.id}
+                          issue={h.issue}
+                          disabled={locked}
+                          send={load}
+                        />
+                      </Suspense>
                     )}
                   </div>
                 ))}

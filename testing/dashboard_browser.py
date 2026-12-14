@@ -113,6 +113,12 @@ def exercise(browser, base, width):
         history = page.locator(".row").filter(has=page.get_by_text("#10", exact=True))
         expect(history.filter(has_text="クローズを決定")).to_have_count(1)
         expect(history.filter(has_text="クローズを決定")).to_be_visible()
+        waiting = page.locator(".metrics > div").filter(has_text="着手待ち")
+        expect(waiting.locator("b")).to_have_text("0")
+        closing = page.locator(".jobs tr").filter(has=page.get_by_text("#10", exact=True))
+        expect(closing).to_contain_text("クローズ受領待ち")
+        expect(closing.locator(".followup-notice")).to_have_text("GitHub の開閉状態を確認してください。")
+        assert closing.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         for number, message in (("#13", "追記 2 件の終了通知待ち"),
                                 ("#14", "追記 1 件と終了記録が一致しません。GitHub の履歴を確認してください。")):
             early = page.locator(".jobs tr").filter(has=page.get_by_text(number, exact=True))

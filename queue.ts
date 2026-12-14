@@ -1066,7 +1066,7 @@ export class Queue {
          FROM (${visibleEarlyFollowups}) WHERE ? GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
          early.awaiting,early.unmatched,
-         (j.stage='queued' AND EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue)) AS closurePending,
+         EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue) AS closurePending,
          CASE WHEN ? AND j.stage='closed' THEN EXISTS(SELECT 1 FROM followups f WHERE f.issue=j.issue) END AS followup,
          CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
            CASE WHEN json_extract(stop.plan,'$.next.stage')='blocked'

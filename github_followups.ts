@@ -152,7 +152,7 @@ export class Followups {
       !!this.db.prepare(
         `SELECT 1 FROM (${unconfirmedClosures}) u JOIN jobs j USING(issue)
           JOIN github_intake g USING(issue)
-          WHERE (j.stage='queued' OR j.hold='github-check') AND j.hold IS NOT 'security' AND g.tracked=1 AND g.pending=0 LIMIT 1`,
+          WHERE j.hold IS NOT 'security' AND g.tracked=1 AND g.pending=0 LIMIT 1`,
       ).get();
   }
   active(issue: number) {

@@ -1269,6 +1269,7 @@ disk(
       eq(peer.dashboardJobs(true)[0].earlyFollowups?.unmatched, 0);
       eq(await post("delete", { action: "deleted" }), 202);
       eq(peer.dashboardJobs(true)[0].earlyFollowups?.awaitingClosure, 1);
+      eq(peer.dashboardJobs()[0].closurePending, true);
       eq(
         await f.send(q, "later", {
           issue: { ...issue, closed_at: edited },
@@ -1285,6 +1286,7 @@ disk(
         }),
         "closed",
       );
+      eq(peer.dashboardJobs()[0].closurePending, false);
       eq(peer.dashboardJobs(true)[0].earlyFollowups?.awaitingClosure, 0);
       eq(peer.dashboardJobs(true)[0].earlyFollowups?.unmatched, 1);
       eq(peer.dashboardJobs()[0].earlyFollowups, undefined);
