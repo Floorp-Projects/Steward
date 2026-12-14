@@ -1,4 +1,5 @@
-import type { Job, Queue } from "./queue.ts";
+import { type Job, type Queue, REPO } from "./queue.ts";
+import type { Service, TrackingLedger } from "./tracking_ledger.ts";
 import { queueMetrics } from "./metrics.ts";
 import { key, type Limits, type Worker } from "./worker.ts";
 type Action =
@@ -101,18 +102,121 @@ function measure(
   ) return null;
   return { issue: active.issue, usage, limits };
 }
+export type DashboardTracking = {
+  origin: string;
+  scope: string;
+  ledger: Pick<TrackingLedger, "confirmed">;
+  canView: (actor: string, service: Service, issue: number) => boolean;
+};
+
+type Link = {
+  kind: "pull" | "commit" | "qa" | Service;
+  href: string;
+};
+const positive = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+
+function publications(q: Queue) {
+  const links = new Map<number, Link[]>();
+  const base = "https://github.com/" + REPO;
+  for (const { issue, sha, publication, formal } of q.dashboardPublications()) {
+    if (
+      !positive(issue) || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)
+    ) continue;
+    const proof = typeof formal === "string" ? JSON.parse(formal) : null;
+    const verified = proof?.enabled === 1 && proof.sha === sha &&
+      positive(proof.pr) &&
+      positive(proof.id) && positive(proof.attempt) &&
+      proof.run === proof.id + "/" + proof.attempt &&
+      typeof proof.context === "string" &&
+      /^sha256:[0-9a-f]{64}$/.test(proof.context);
+    if (verified && positive(publication) && proof.pr !== publication) continue;
+    const pr = verified ? proof.pr : publication;
+    if (!positive(pr)) continue;
+    const refs: Link[] = [
+      { kind: "pull", href: base + "/pull/" + pr },
+      { kind: "commit", href: base + "/commit/" + sha },
+    ];
+    if (verified) {
+      refs.push({
+        kind: "qa",
+        href: base + "/actions/runs/" + proof.id + "/attempts/" + proof.attempt,
+      });
+    }
+    links.set(issue, refs);
+  }
+  return links;
+}
+
+function trackingLinks(
+  config: DashboardTracking,
+  actor: string,
+  issue: number,
+) {
+  const links: Link[] = [];
+  for (const service of ["jira", "confluence"] as const) {
+    try {
+      if (config.canView(actor, service, issue) !== true) continue;
+      const step = config.ledger.confirmed(service, issue);
+      if (!step?.result) continue;
+      const { intent, result } = step;
+      const { id, key, receipt, version } = result;
+      if (
+        intent.scope !== config.scope || intent.issue !== issue ||
+        intent.service !== service || !positive(intent.serial) ||
+        intent.key !==
+          "Floorp/" + service + "/" + issue + "/" + intent.serial ||
+        !/^[1-9][0-9]{0,29}$/.test(id) || !positive(version) ||
+        !/^[0-9a-f]{64}$/.test(result.bodyHash)
+      ) continue;
+      if (service === "jira") {
+        if (!/^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/.test(key)) continue;
+        const prefix = "jira/" + id + "/comment/";
+        if (
+          receipt !== "jira/" + id + "/issue/" + id &&
+          !(receipt.startsWith(prefix) &&
+            /^[1-9][0-9]{0,29}$/.test(receipt.slice(prefix.length)))
+        ) continue;
+        links.push({ kind: service, href: config.origin + "/browse/" + key });
+      } else if (key === id && receipt === "confluence/" + id + "/" + version) {
+        links.push({
+          kind: service,
+          href: config.origin + "/wiki/pages/viewpage.action?pageId=" + id,
+        });
+      }
+    } catch {
+      // Missing access or an unavailable tracking ledger cannot disable stop controls.
+    }
+  }
+  return links;
+}
+
 type Page = { historyBefore?: number; auditBefore?: number };
 export function snapshot(
   q: Queue,
   user: Principal,
   sample?: Sample,
   page?: Page,
+  tracking?: DashboardTracking | false,
 ) {
   if (!user.grants.includes("view")) throw Error("Forbidden");
-  return q.readView(() => readSnapshot(q, user, sample, page));
+  return q.readView(() => readSnapshot(q, user, sample, page, tracking));
 }
-function readSnapshot(q: Queue, user: Principal, sample?: Sample, page?: Page) {
-  const jobs = q.dashboardJobs();
+function readSnapshot(
+  q: Queue,
+  user: Principal,
+  sample?: Sample,
+  page?: Page,
+  tracking?: DashboardTracking | false,
+) {
+  const published = tracking === false ? undefined : publications(q);
+  const jobs = q.dashboardJobs().map((job) => ({
+    ...job,
+    links: [
+      ...(published?.get(job.issue) ?? []),
+      ...(tracking ? trackingLinks(tracking, user.id, job.issue) : []),
+    ],
+  }));
   const visible = new Set(jobs.map((j) => j.issue));
   const events = q.dashboardEvents();
   const limit = 25;

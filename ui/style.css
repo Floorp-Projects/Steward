@@ -106,6 +106,23 @@ a {
 a:hover {
   text-decoration: underline;
 }
+.case-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 14px;
+  max-width: 19rem;
+  margin-top: 4px;
+}
+.case-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  white-space: nowrap;
+  font-size: 14px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .bottom {
   display: grid;
   grid-template-columns: 1.2fr 1fr;
@@ -282,6 +299,12 @@ time {
     grid-column: 1 / -1;
     grid-row: 3;
     white-space: normal;
+  }
+  .case-links {
+    max-width: 100%;
+  }
+  .case-links a {
+    min-height: 40px;
   }
   .jobs td:nth-child(4) {
     grid-column: 1;

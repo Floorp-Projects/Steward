@@ -57,6 +57,13 @@ const labels: Record<string, string> = {
 };
 const name = (s: string) => labels[s] ?? s;
 const priorities = ["最優先", "高", "中", "通常", "低"];
+const referenceNames = {
+  pull: "PR",
+  commit: "コミット",
+  qa: "QA 実行",
+  jira: "Jira",
+  confluence: "調査ページ",
+};
 type State = summary.Summary & {
   mode: string;
   demo: boolean;
@@ -73,6 +80,7 @@ type State = summary.Summary & {
     hold: string | null;
     failures: number;
     roles: string[];
+    links: { kind: keyof typeof referenceNames; href: string }[];
     stopping: boolean;
   }[];
   historyNext: number | null;
@@ -326,7 +334,7 @@ function App() {
                       {[
                         "課題番号",
                         "ステータス",
-                        "セッション",
+                        "セッション・関連記録",
                         "試行回数",
                         "失敗 / 上限",
                         "優先度",
@@ -337,12 +345,16 @@ function App() {
                     {jobs.map((j) => (
                       <tr key={j.issue}>
                         <td>
-                          <a
-                            href={"https://github.com/Floorp-Projects/Floorp/issues/" +
-                              j.issue}
-                          >
-                            #{j.issue}
-                          </a>
+                          {data.demo || error ? <strong>#{j.issue}</strong> : (
+                            <a
+                              href={"https://github.com/Floorp-Projects/Floorp/issues/" +
+                                j.issue}
+                              rel="noopener noreferrer"
+                              target="_blank"
+                            >
+                              #{j.issue}
+                            </a>
+                          )}
                         </td>
                         <td>
                           <Badge
@@ -361,6 +373,25 @@ function App() {
                         </td>
                         <td data-label="セッション">
                           {j.roles.map(name).join(" · ") || "—"}
+                          {!data.demo && !error && !!j.links?.length && (
+                            <nav
+                              className="case-links"
+                              aria-label={"#" + j.issue + " 関連記録"}
+                            >
+                              {j.links.map(({ kind, href }) => (
+                                <a
+                                  key={kind}
+                                  href={href}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  aria-label={"#" + j.issue + " " +
+                                    referenceNames[kind] + "（新しいタブ）"}
+                                >
+                                  {referenceNames[kind]}
+                                </a>
+                              ))}
+                            </nav>
+                          )}
                         </td>
                         <td data-label="試行">{j.attempt}</td>
                         <td data-label="失敗 / 上限">

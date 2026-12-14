@@ -671,6 +671,56 @@ export class Queue {
       roles: JSON.parse(String(row.roles)) as string[],
     }));
   }
+  // Project identifiers from the latest matching receipt or formal result.
+  // A queued publication, a scheduled run or a bare working SHA is insufficient.
+  dashboardPublications() {
+    return this.db.prepare(`
+      WITH visible AS (
+        SELECT j.issue,j.sha,j.expected FROM jobs j
+        LEFT JOIN github_intake i ON i.issue=j.issue
+        WHERE j.stage IN ('qa','review','closed') AND j.hold IS NULL
+          AND i.pending IS NOT 1 AND j.sha IS NOT NULL
+      ), published AS (
+        SELECT o.issue,max(o.id) id FROM operations o JOIN visible USING(issue)
+        WHERE o.target='github' AND o.event='qa' GROUP BY o.issue
+      ), latest AS (
+        SELECT h.issue,max(h.id) id FROM history h JOIN visible USING(issue)
+        WHERE h.event='result' GROUP BY h.issue
+      )
+      SELECT v.issue,v.sha,
+        CASE WHEN o.withdrawn=0 AND json_valid(o.receipt) AND json_valid(o.payload) THEN
+          CASE WHEN json_extract(o.receipt,'$.repo')=?
+            AND json_extract(o.receipt,'$.issue')=v.issue
+            AND json_extract(o.receipt,'$.id')=o.id
+            AND json_extract(o.receipt,'$.head')='steward/'||v.issue
+            AND json_extract(o.receipt,'$.sha')=v.sha
+            AND json_extract(o.payload,'$.job.sha')=v.sha
+            AND json_type(o.receipt,'$.number')='integer'
+            AND length(json_extract(o.receipt,'$.digest'))=64
+            AND json_extract(o.receipt,'$.digest') NOT GLOB '*[^a-f0-9]*'
+          THEN json_extract(o.receipt,'$.number') END
+        END AS publication,
+        CASE WHEN json_valid(h.detail) AND p.plan IS NOT NULL THEN
+          CASE WHEN json_extract(h.detail,'$.mode')='enforce'
+            AND json_extract(h.detail,'$.sha')=v.sha
+            AND json_extract(h.detail,'$.run')=v.expected
+            AND json_extract(h.detail,'$.evidence.plan')=p.plan
+            AND json_type(h.detail,'$.evidence.provenance.pr')='integer'
+          THEN json_object('pr',json_extract(h.detail,'$.evidence.provenance.pr'),
+            'context',json_extract(h.detail,'$.evidence.provenance.context'),
+            'run',v.expected,'sha',json_extract(p.plan,'$.sha'),
+            'enabled',json_extract(p.plan,'$.enabled'),
+            'id',json_extract(p.plan,'$.runId'),'attempt',json_extract(p.plan,'$.attempt'))
+          END
+        END AS formal
+      FROM visible v
+      LEFT JOIN published pub ON pub.issue=v.issue
+      LEFT JOIN operations o ON o.id=pub.id
+      LEFT JOIN latest ON latest.issue=v.issue
+      LEFT JOIN history h ON h.id=latest.id
+      LEFT JOIN plans p ON p.issue=v.issue AND p.run=v.expected
+    `).all(REPO);
+  }
   dashboardEvents() {
     // Only these two detail fields participate in the metrics. Keep raw case
     // records, evidence and private notes out of the dashboard read path.

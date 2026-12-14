@@ -1,5 +1,6 @@
 import {
   control,
+  type DashboardTracking,
   parse,
   type Principal,
   type Sample,
@@ -8,6 +9,8 @@ import {
 import type { Queue } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 import { readBoundedBody } from "./webhook_body.ts";
+import { trackingScope } from "./tracking.ts";
+import type { CloudSite } from "./tracking_cloud.ts";
 
 const local = "http://127.0.0.1:8787";
 const uuidV4 =
@@ -19,10 +22,11 @@ type Options = {
   // Resolve the current server-side session and directory on every request.
   identify: (req: Request) => Principal | null | Promise<Principal | null>;
   sample?: () => Sample | undefined;
+  tracking?: Omit<DashboardTracking, "origin" | "scope"> & { site: CloudSite };
   demo?: boolean;
 };
 export function dashboardApi(
-  { origin, queue, worker, identify, sample, demo = false }: Options,
+  { origin, queue, worker, identify, sample, tracking, demo = false }: Options,
 ) {
   if (
     new URL(origin).origin !== origin ||
@@ -31,6 +35,15 @@ export function dashboardApi(
     throw Error("Invalid dashboard origin");
   }
   const headers = { "Cache-Control": "no-store" };
+  const destination = tracking && !demo ? { ...tracking.site } : undefined;
+  if (
+    destination &&
+    (!destination.origin.startsWith("https://") ||
+      new URL(destination.origin).origin !== destination.origin)
+  ) {
+    throw Error("Invalid tracking origin");
+  }
+  const scope = destination && trackingScope(destination);
   return async (req: Request) => {
     const fail = (status: number) => new Response(null, { status, headers });
     const url = new URL(req.url);
@@ -73,6 +86,14 @@ export function dashboardApi(
       }
     } else if (req.method !== "GET") return fail(405);
     try {
+      const references = demo ? false : tracking && destination && scope
+        ? {
+          origin: destination.origin,
+          scope: await scope,
+          ledger: tracking.ledger,
+          canView: tracking.canView,
+        }
+        : undefined;
       const user = await identify(req);
       if (!user?.id?.trim()) return fail(401);
       const id = req.headers.get("X-Steward-Command")?.toLowerCase();
@@ -105,7 +126,13 @@ export function dashboardApi(
         ? { commandResult: queue.commandResult(user.id, id) }
         : {};
       return Response.json({
-        ...snapshot(queue, user, sample?.(), { historyBefore, auditBefore }),
+        ...snapshot(
+          queue,
+          user,
+          sample?.(),
+          { historyBefore, auditBefore },
+          references,
+        ),
         demo,
         ...result,
       }, {
