@@ -218,3 +218,57 @@ for (const result of ["absent", "confirmed"] as const) {
     },
   );
 }
+
+Deno.test("取り下げた GitHub 予約は成否不明なら照合のみ、未送信確定後も再生しない", () => {
+  const q = new Queue();
+  let calls = 0, reads = 0;
+  const adapter: Adapter = {
+    lookup() {
+      reads++;
+      return { kind: "unknown" };
+    },
+    apply() {
+      calls++;
+      throw Error("no receipt");
+    },
+  };
+  try {
+    q.outbox.reserve(1, "reporter", ["github"], "{}");
+    q.outbox.reserve(1, "qa", ["github"], "{}");
+    q.outbox.drain(adapter);
+    q.outbox.withdrawGitHub(1);
+    eq(q.outbox.pending().length, 1);
+    q.outbox.drain(adapter);
+    eq(reads, 1);
+    eq(calls, 1);
+    adapter.lookup = () => ({ kind: "absent" });
+    q.outbox.drain(adapter);
+    q.outbox.drain(adapter);
+    eq(q.outbox.pending().length, 0);
+    eq(calls, 1);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("送信開始前に取り下げた予約は古い一覧から実行できない", () => {
+  const q = new Queue();
+  const sent: string[] = [];
+  try {
+    q.outbox.reserve(1, "progress", ["jira", "github", "discord"], "{}");
+    q.outbox.drain({
+      apply(_key, op) {
+        sent.push(op.target);
+        if (op.target === "jira") q.outbox.withdrawGitHub(1);
+        return "confirmed";
+      },
+      lookup() {
+        return { kind: "unknown" };
+      },
+    });
+    eq(sent.join(), "jira,discord");
+    eq(q.outbox.pending().length, 0);
+  } finally {
+    q.close();
+  }
+});

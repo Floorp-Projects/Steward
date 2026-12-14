@@ -28,6 +28,10 @@ function operationKey(op: Operation) {
   return "Floorp/" + op.target + "/" + op.issue + "/" + op.id;
 }
 
+// An obsolete post may still need a receipt check. Never retry it.
+const outstanding = `receipt IS NULL AND
+ (withdrawn=0 OR (tries>0 AND error IS NOT 'not sent'))`;
+
 export class Outbox {
   constructor(private db: DatabaseSync) {
     // Serialize the column check and migration across simultaneous restarts.
@@ -35,12 +39,18 @@ export class Outbox {
     try {
       db.exec(`CREATE TABLE IF NOT EXISTS operations(
  id INTEGER PRIMARY KEY AUTOINCREMENT,issue INTEGER,target TEXT,event TEXT,payload TEXT,
- tries INTEGER DEFAULT 0,receipt TEXT, error TEXT,generation INTEGER NOT NULL DEFAULT 0);
+ tries INTEGER DEFAULT 0,receipt TEXT, error TEXT,generation INTEGER NOT NULL DEFAULT 0,
+ withdrawn INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS pending ON operations(target,issue,id) WHERE receipt IS NULL;`);
       const columns = db.prepare("PRAGMA table_info(operations)").all();
       if (!columns.some((c) => c.name === "generation")) {
         db.exec(
           "ALTER TABLE operations ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+        );
+      }
+      if (!columns.some((c) => c.name === "withdrawn")) {
+        db.exec(
+          "ALTER TABLE operations ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0",
         );
       }
       db.exec("COMMIT");
@@ -56,9 +66,14 @@ export class Outbox {
       ).run(issue, t, event, payload);
     }
   }
+  withdrawGitHub(issue: number) {
+    this.db.prepare(
+      "UPDATE operations SET withdrawn=1 WHERE issue=? AND target='github' AND receipt IS NULL",
+    ).run(issue);
+  }
   pending(): Operation[] {
     const rows = this.db.prepare(
-      "SELECT * FROM operations WHERE receipt IS NULL ORDER BY id",
+      `SELECT * FROM operations WHERE ${outstanding} ORDER BY id`,
     ).all();
     return rows.map((row) => ({
       ...row,
@@ -73,7 +88,7 @@ export class Outbox {
          SUM(CASE WHEN tries>0 AND error IS NOT 'not sent' THEN 1 ELSE 0 END) AS uncertain,
          SUM(CASE WHEN tries>=3 AND error='not sent' THEN 1 ELSE 0 END) AS exhausted
        FROM operations JOIN jobs USING(issue)
-       WHERE receipt IS NULL AND jobs.hold IS NOT 'security'
+       WHERE ${outstanding} AND jobs.hold IS NOT 'security'
        GROUP BY target ORDER BY target`,
     ).all().map((row) => ({
       target: String(row.target),
@@ -85,7 +100,7 @@ export class Outbox {
   retry(id: number) {
     return this.db.prepare(
       `UPDATE operations SET tries=0,error=NULL,generation=generation+1
-       WHERE id=? AND receipt IS NULL AND tries>=3 AND error='not sent'`,
+       WHERE id=? AND receipt IS NULL AND withdrawn=0 AND tries>=3 AND error='not sent'`,
     ).run(id).changes;
   }
   private received(op: Operation, receipt: string) {
@@ -115,7 +130,7 @@ export class Outbox {
     // Persist uncertainty before crossing the boundary. Only one connection can claim this try.
     const claimed = this.db.prepare(
       `UPDATE operations SET tries=tries+1,error='delivery uncertain'
-       WHERE id=? AND tries=? AND generation=? AND tries<3 AND receipt IS NULL
+       WHERE id=? AND tries=? AND generation=? AND tries<3 AND receipt IS NULL AND withdrawn=0
        AND (tries=0 OR error='not sent')
        AND (SELECT mode FROM settings)!='emergency'`,
     ).run(op.id, op.tries, op.generation).changes;
