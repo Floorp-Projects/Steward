@@ -1,3 +1,4 @@
+import { ServiceObservations } from "./service_observations.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { DatabaseSync } from "node:sqlite";
@@ -569,5 +570,31 @@ Deno.test("巡回例外や一時停止を記録するが記録先の障害でも
     db.close();
     q.close();
     Deno.removeSync(file);
+  }
+});
+Deno.test("監視記録は他接続の書込終了を待たず、同じ接続の通常更新には元の待機時間を維持", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const db = new DatabaseSync(path), peer = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA busy_timeout=3000");
+    const records = new ServiceObservations(db);
+    const loop = records.watch("discord", 500);
+    const timeout = () => db.prepare("PRAGMA busy_timeout").get()?.timeout;
+    peer.exec("BEGIN IMMEDIATE");
+    const started = performance.now();
+    loop.start()("idle");
+    eq(performance.now() - started < 1000, true);
+    eq(timeout(), 3000);
+    peer.exec("ROLLBACK");
+    eq(records.report()?.find((r) => r.key === "discord")?.phase, "unobserved");
+    loop.start()("waiting");
+    loop.stop();
+    eq(records.report()?.find((r) => r.key === "discord")?.phase, "stopped");
+    eq(timeout(), 3000);
+  } finally {
+    peer.close();
+    db.close();
+    Deno.removeSync(path);
   }
 });

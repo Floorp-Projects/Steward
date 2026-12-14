@@ -174,23 +174,14 @@ export async function monitorServices(
     }
   }
   if (!tasks.length) throw Error("No service configured");
-  // Telemetry must never cause a write retry or suppress independent work.
-  function observe<T>(fn: () => T) {
-    try {
-      return fn();
-    } catch {
-      return undefined;
-    }
-  }
   await Promise.all(
     tasks.map(async ({ service, target, intervalMs, run }) => {
       let reporting = false;
       const key = service === "delivery" ? target! : service;
-      let latest: ReturnType<typeof q.observations.begin> | undefined;
+      const watch = q.observations.watch(key, intervalMs);
       try {
         while (!signal.aborted) {
-          const cycle = observe(() => q.observations.begin(key, intervalMs));
-          latest = cycle ?? latest;
+          const finish = watch.start();
           let suspended = false;
           let state: Status["state"] = "waiting";
           try {
@@ -204,11 +195,7 @@ export async function monitorServices(
             state = "unavailable";
           }
           if (signal.aborted) return;
-          if (cycle) {
-            observe(() =>
-              q.observations.finish(cycle, suspended ? "suspended" : state)
-            );
-          }
+          finish(suspended ? "suspended" : state);
           if (!reporting) {
             reporting = true;
             void Promise.resolve().then(() =>
@@ -229,8 +216,7 @@ export async function monitorServices(
           });
         }
       } finally {
-        const last = latest;
-        if (last) observe(() => q.observations.stop(last));
+        watch.stop();
       }
     }),
   );

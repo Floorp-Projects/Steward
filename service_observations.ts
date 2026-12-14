@@ -22,6 +22,41 @@ export class ServiceObservations {
       started INTEGER NOT NULL,finished INTEGER,stopped INTEGER,
       last_result TEXT,last_at INTEGER)`);
   }
+  // Telemetry must yield immediately to a queue writer. Only this synchronous
+  // statement uses the temporary connection-local lock policy.
+  private attempt<T>(fn: () => T) {
+    try {
+      if (this.db.isTransaction) return;
+      const previous = Number(
+        this.db.prepare("PRAGMA busy_timeout").get()?.timeout,
+      );
+      if (!Number.isSafeInteger(previous) || previous < 0) return;
+      this.db.exec("PRAGMA busy_timeout=0");
+      try {
+        return fn();
+      } finally {
+        this.db.exec("PRAGMA busy_timeout=" + previous);
+      }
+    } catch {
+      return;
+    }
+  }
+  watch(key: MonitorKey, intervalMs: number) {
+    let last: Cycle | undefined;
+    return {
+      start: () => {
+        const cycle = this.attempt(() => this.begin(key, intervalMs));
+        if (cycle) last = cycle;
+        return (result: Result) => {
+          if (cycle) this.attempt(() => this.finish(cycle, result));
+        };
+      },
+      stop: () => {
+        const cycle = last;
+        if (cycle) this.attempt(() => this.stop(cycle));
+      },
+    };
+  }
   begin(key: MonitorKey, intervalMs: number, now = Date.now()): Cycle {
     if (
       !monitorKeys.includes(key) || !instant(now) ||
