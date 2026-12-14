@@ -276,6 +276,10 @@ async function compare(
     confirmed: 0,
     suppressed: 0,
     unconfirmed: 0,
+    dispatching: 0,
+    lookupOnly: 0,
+    pendingUnsent: 0,
+    withdrawnUnsent: 0,
     unapplied: 0,
     missingClaims: 0,
   };
@@ -320,12 +324,26 @@ async function compare(
       id = Number(row.id),
       tries = Number(row.tries);
     const key = "Floorp/discord/" + issue + "/" + id;
+    if (
+      !Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(issue) ||
+      issue < 1 ||
+      !Number.isSafeInteger(tries) || tries < 0 || tries > 3 ||
+      row.tries !== tries ||
+      (tries === 0 || row.receipt !== null
+        ? row.error !== null
+        : row.error !== "not sent" && row.error !== "delivery uncertain") ||
+      (row.withdrawn !== 0 && row.withdrawn !== 1) ||
+      typeof row.generation !== "number" ||
+      !Number.isSafeInteger(row.generation) || row.generation < 0
+    ) return null;
     const p = post.get(key);
     const attempted = tries > 0 && row.error !== "not sent";
     if (!p) {
       if (row.receipt !== null) return null;
       // A crash before the adapter claim and a stale delivery DB are indistinguishable.
       if (attempted) result.missingClaims++;
+      else if (row.withdrawn) result.withdrawnUnsent++;
+      else result.pendingUnsent++;
       continue;
     }
     if (
@@ -374,8 +392,11 @@ async function compare(
     ) return null;
     matched++;
     if (!target) result.suppressed++;
-    else if (p.receipt === null) result.unconfirmed++;
-    else result.confirmed++;
+    else if (p.receipt === null) {
+      result.unconfirmed++;
+      if (p.dispatching === 1) result.dispatching++;
+      else result.lookupOnly++;
+    } else result.confirmed++;
     if (p.receipt !== null && row.receipt === null) result.unapplied++;
   }
   return d.prepare("SELECT count(*) AS n FROM discord_posts").get()?.n ===

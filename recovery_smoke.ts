@@ -646,13 +646,25 @@ async function exercise() {
     await run("receipt", receiptLost);
     await exerciseReceiptCopy(local + "-receipt");
     await run("reply", replyLost);
+    const interruptedPath = local + "-discord";
+    const interrupted = {
+      path: interruptedPath,
+      digest: snapshotDigest(interruptedPath),
+    };
+    const beforeLookup = await inspectDiscord(interrupted, interrupted);
+    check(
+      beforeLookup?.dispatching === 1 && beforeLookup.lookupOnly === 0 &&
+        beforeLookup.unconfirmed === 1,
+      "Missing interrupted dispatch",
+    );
     await exerciseReply(local + "-discord", remote + "-discord", false);
     const path = local + "-discord";
     const copy = { path, digest: snapshotDigest(path) };
     const recovered = await inspectDiscord(copy, copy);
     if (
       recovered?.inbox?.reserved !== 1 || recovered.confirmed !== 2 ||
-      recovered.unconfirmed !== 0 || recovered.inbox.applying !== 0 ||
+      recovered.unconfirmed !== 0 || recovered.dispatching !== 0 ||
+      recovered.lookupOnly !== 0 || recovered.inbox.applying !== 0 ||
       recovered.releaseAllowed
     ) throw Error("Discord backup mismatch");
     await run("delivery", lost);

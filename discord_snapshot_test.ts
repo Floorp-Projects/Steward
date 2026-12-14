@@ -48,6 +48,8 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     const lost = await inspect();
     check(
       lost?.unconfirmed === 1 && lost.pendingReplies === 1 &&
+        lost.dispatching === 0 && lost.lookupOnly === 1 &&
+        lost.pendingUnsent === 0 && lost.withdrawnUnsent === 0 &&
         lost.inheritedCompleted === 1 && lost.inheritedBaseline === 0 &&
         lost.pendingRequests === 1 && lost.reports === 2 &&
         lost.threads === 2 && lost.steward === 0 && !lost.releaseAllowed,
@@ -198,6 +200,13 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
         [delivery, "UPDATE discord_routes SET channel='87'"],
         [delivery, "UPDATE discord_posts SET receipt='discord/44/101'"],
         [delivery, "DELETE FROM discord_post_sources"],
+        [queue, "UPDATE operations SET tries=-1 WHERE target='discord'"],
+        [queue, "UPDATE operations SET generation=-1 WHERE target='discord'"],
+        [queue, "UPDATE operations SET withdrawn=2 WHERE target='discord'"],
+        [
+          queue,
+          "UPDATE operations SET error='delivery uncertain' WHERE target='discord'",
+        ],
         [
           queue,
           "UPDATE operations SET payload=payload||' ' WHERE target='discord'",
@@ -270,6 +279,27 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     } finally {
       local.close();
     }
+    const pending = await inspect();
+    const withdrawn = dir + "/withdrawn";
+    Deno.copyFileSync(queue, withdrawn);
+    const copyDb = new DatabaseSync(withdrawn);
+    try {
+      copyDb.exec(
+        "UPDATE operations SET withdrawn=1 WHERE target='discord' AND tries=0",
+      );
+      const retired = await inspect(withdrawn);
+      check(retired?.withdrawnUnsent === 1 && retired.pendingUnsent === 0);
+      copyDb.exec(
+        "UPDATE operations SET error='delivery uncertain' WHERE target='discord' AND tries=0",
+      );
+      check(await inspect(withdrawn) === null);
+    } finally {
+      copyDb.close();
+    }
+    check(
+      pending?.pendingUnsent === 1 && pending.lookupOnly === 0 &&
+        pending.dispatching === 0,
+    );
     await run(false);
     const counts = await inspect();
     check(
