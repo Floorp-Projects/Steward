@@ -19,6 +19,8 @@ export async function exerciseSweep(path: string, crash: boolean) {
         return save(from, next);
       };
     } else if (
+      q.observations.report()?.find((r) => r.key === "backlog")?.phase !==
+        "unfinished" ||
       q.progress.read("backlog")?.position !== 2 ||
       q.github.list().length !== 40
     ) {
@@ -59,7 +61,10 @@ export async function exerciseSweep(path: string, crash: boolean) {
       },
     );
     if (
-      crash || pages.join() !== "2,3,1" ||
+      crash || q.observations.report()?.find((r) =>
+          r.key === "backlog"
+        )?.phase !== "stopped" ||
+      pages.join() !== "2,3,1" ||
       states.join() !== "idle,processed,idle" ||
       q.github.list().length !== 41 || q.github.list().some((r) =>
         r.revision !== 1

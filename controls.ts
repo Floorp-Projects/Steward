@@ -330,6 +330,7 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
+    monitors: q.observations.report(),
     knowledge: page?.knowledge?.(),
     ...q.github.branches.dashboardCounts(),
     jiraWorkflow: tracking

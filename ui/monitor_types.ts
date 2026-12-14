@@ -1,0 +1,33 @@
+export const monitorKeys = [
+  "backlog",
+  "openings",
+  "answers",
+  "formal",
+  "aging",
+  "github",
+  "discord",
+  "jira",
+  "confluence",
+] as const;
+export const monitorResults = [
+  "idle",
+  "waiting",
+  "processed",
+  "unavailable",
+  "suspended",
+] as const;
+export type MonitorResult = typeof monitorResults[number];
+export type MonitorKey = typeof monitorKeys[number];
+export type MonitorRow =
+  & { key: MonitorKey }
+  & (
+    | { phase: "unobserved" | "unknown" }
+    | {
+      phase: "unfinished" | "overdue" | "scheduled" | "stopped";
+      started: number;
+      stopped: number | null;
+      intervalMs: number;
+      lastAt: number | null;
+      result: MonitorResult | null;
+    }
+  );

@@ -490,3 +490,84 @@ Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号で
     Deno.removeSync(path);
   }
 });
+
+function observed(row: import("./ui/monitor_types.ts").MonitorRow) {
+  if (!("started" in row)) throw Error("Missing service observation");
+  return row;
+}
+Deno.test("監視記録は別接続の遅い完了・停止で上書きせず、再起動後も前回の結果と今回の開始を区別", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const peer = new Queue(path);
+  const current = (at: number) =>
+    q.observations.report(at)!.find((r) => r.key === "jira")!;
+  try {
+    eq(current(10).phase, "unobserved");
+    const old = peer.observations.begin("jira", 100, 20);
+    const second = q.observations.begin("jira", 100, 20);
+    eq(peer.observations.finish(old, "processed", 30), false);
+    eq(q.observations.finish(second, "waiting", 40), true);
+    eq(peer.observations.stop(old, 50), false);
+    eq(current(30).phase, "unknown");
+    eq(current(140).phase, "scheduled");
+    eq(current(141).phase, "overdue");
+    const last = q.observations.begin("jira", 100, 180);
+    q.close();
+    q = new Queue(path);
+    const row = observed(current(500));
+    eq(row.phase, "unfinished");
+    eq(row.lastAt, 40);
+    eq(row.result, "waiting");
+    eq(row.started, 180);
+    eq(JSON.stringify(row).includes(last.id), false);
+    eq(q.observations.stop(last, 510), true);
+    eq(current(600).phase, "stopped");
+    eq(peer.observations.finish(last, "idle", 610), false);
+    eq(observed(current(620)).result, "waiting");
+  } finally {
+    q.close();
+    peer.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("巡回例外や一時停止を記録するが記録先の障害でも受信と次の巡回は維持", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(file), db = new DatabaseSync(file);
+  try {
+    const state = () =>
+      q.observations.report()!.find((s) => s.key === "backlog")!;
+    let reads = 0;
+    const schedule = {
+      backlog: {
+        intervalMs: 150,
+        config: {
+          request: () => {
+            if (++reads === 1) return Promise.reject(Error("private failure"));
+            return Promise.resolve(Response.json([item(99)]));
+          },
+        },
+      },
+    };
+    eq(await once(q, schedule), "unavailable");
+    eq(observed(state()).result, "unavailable");
+    eq(state().phase, "stopped");
+    eq(JSON.stringify(state()).includes("private"), false);
+    q.requestMode("paused");
+    eq(await once(q, schedule), "waiting");
+    eq(observed(state()).result, "suspended");
+    eq(reads, 1);
+    q.requestMode("running");
+    db.exec("DROP TABLE service_observations");
+    eq(await once(q, schedule), "processed");
+    eq(q.github.get(99)?.revision, 1);
+    eq(q.observations.report(), null);
+    eq(await once(q, schedule), "idle");
+    eq(reads, 3);
+  } finally {
+    db.close();
+    q.close();
+    Deno.removeSync(file);
+  }
+});

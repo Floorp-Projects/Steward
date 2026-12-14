@@ -1,3 +1,4 @@
+import type { SweepResult } from "./service_observations.ts";
 import type { Sweep } from "./service_progress.ts";
 import { validateAging } from "./aging_alerts.ts";
 import { reviewFormalPage } from "./formal_monitor.ts";
@@ -23,7 +24,7 @@ type Schedule = {
 type Status = {
   target?: Target;
   service: Name;
-  state: "processed" | "waiting" | "unavailable" | "idle";
+  state: SweepResult;
 };
 
 // Each loop has an independent cursor, deadline policy and wait. Never
@@ -173,36 +174,63 @@ export async function monitorServices(
     }
   }
   if (!tasks.length) throw Error("No service configured");
+  // Telemetry must never cause a write retry or suppress independent work.
+  function observe<T>(fn: () => T) {
+    try {
+      return fn();
+    } catch {
+      return undefined;
+    }
+  }
   await Promise.all(
     tasks.map(async ({ service, target, intervalMs, run }) => {
       let reporting = false;
-      while (!signal.aborted) {
-        let state: Status["state"] = "waiting";
-        try {
-          const mode = q.mode();
-          if (
-            mode === "running" || (service === "delivery" && mode === "paused")
-          ) state = await run();
-        } catch {
-          state = "unavailable";
-        }
-        if (signal.aborted) return;
-        if (!reporting) {
-          reporting = true;
-          void Promise.resolve().then(() => record({ service, state, target }))
-            .catch(
-              () => {},
-            ).finally(() => reporting = false);
-        }
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(done, intervalMs);
-          function done() {
-            clearTimeout(timer);
-            signal.removeEventListener("abort", done);
-            resolve();
+      const key = service === "delivery" ? target! : service;
+      let latest: ReturnType<typeof q.observations.begin> | undefined;
+      try {
+        while (!signal.aborted) {
+          const cycle = observe(() => q.observations.begin(key, intervalMs));
+          latest = cycle ?? latest;
+          let suspended = false;
+          let state: Status["state"] = "waiting";
+          try {
+            const mode = q.mode();
+            if (
+              mode === "running" ||
+              (service === "delivery" && mode === "paused")
+            ) state = await run();
+            else suspended = true;
+          } catch {
+            state = "unavailable";
           }
-          signal.addEventListener("abort", done, { once: true });
-        });
+          if (signal.aborted) return;
+          if (cycle) {
+            observe(() =>
+              q.observations.finish(cycle, suspended ? "suspended" : state)
+            );
+          }
+          if (!reporting) {
+            reporting = true;
+            void Promise.resolve().then(() =>
+              record({ service, state, target })
+            )
+              .catch(
+                () => {},
+              ).finally(() => reporting = false);
+          }
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(done, intervalMs);
+            function done() {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", done);
+              resolve();
+            }
+            signal.addEventListener("abort", done, { once: true });
+          });
+        }
+      } finally {
+        const last = latest;
+        if (last) observe(() => q.observations.stop(last));
       }
     }),
   );

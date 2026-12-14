@@ -1,0 +1,107 @@
+import type { DatabaseSync } from "node:sqlite";
+import {
+  type MonitorKey,
+  monitorKeys,
+  type MonitorResult as Result,
+  monitorResults,
+  type MonitorRow,
+} from "./ui/monitor_types.ts";
+export type SweepResult = Exclude<Result, "suspended">;
+type Cycle = Readonly<{ key: MonitorKey; id: string }>;
+const instant = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n >= 0 &&
+  n <= 8640000000000000;
+
+// One bounded observation per loop, independent of delivery and cursor truth.
+// The most recent start owns the row. A late result or shutdown in another
+// process cannot finalize it. No actor, case, exception or provider payload.
+export class ServiceObservations {
+  constructor(private db: DatabaseSync) {
+    db.exec(`CREATE TABLE IF NOT EXISTS service_observations(
+      service TEXT PRIMARY KEY,cycle TEXT NOT NULL,interval_ms INTEGER NOT NULL,
+      started INTEGER NOT NULL,finished INTEGER,stopped INTEGER,
+      last_result TEXT,last_at INTEGER)`);
+  }
+  begin(key: MonitorKey, intervalMs: number, now = Date.now()): Cycle {
+    if (
+      !monitorKeys.includes(key) || !instant(now) ||
+      !Number.isInteger(intervalMs) ||
+      intervalMs < 1 || intervalMs > 2147483647
+    ) throw Error("Invalid service observation");
+    const id = crypto.randomUUID();
+    this.db.prepare(
+      `INSERT INTO service_observations(service,cycle,interval_ms,started)
+      VALUES(?,?,?,?) ON CONFLICT(service) DO UPDATE SET
+      cycle=excluded.cycle,interval_ms=excluded.interval_ms,started=excluded.started,
+      finished=NULL,stopped=NULL`,
+    ).run(key, id, intervalMs, now);
+    return { key, id };
+  }
+  finish(cycle: Cycle, result: Result, now = Date.now()) {
+    if (!monitorResults.includes(result) || !instant(now)) {
+      throw Error("Invalid service result");
+    }
+    return !!this.db.prepare(`UPDATE service_observations SET
+      finished=?,last_at=?,last_result=? WHERE service=? AND cycle=? AND finished IS NULL AND stopped IS NULL`)
+      .run(now, now, result, cycle.key, cycle.id).changes;
+  }
+  stop(cycle: Cycle, now = Date.now()) {
+    if (!instant(now)) throw Error("Invalid shutdown time");
+    return !!this.db.prepare(`UPDATE service_observations SET stopped=?
+      WHERE service=? AND cycle=? AND stopped IS NULL`).run(
+      now,
+      cycle.key,
+      cycle.id,
+    ).changes;
+  }
+  report(now = Date.now()): MonitorRow[] | null {
+    try {
+      const rows = this.db.prepare(
+        `SELECT service,interval_ms,started,finished,stopped,last_result,last_at
+        FROM service_observations`,
+      ).all();
+      return monitorKeys.map((key) => {
+        const r = rows.find((row) => row.service === key);
+        if (!r) return { key, phase: "unobserved" as const };
+        const {
+          started,
+          finished,
+          stopped,
+          last_at: last,
+          interval_ms: interval,
+          last_result: result,
+        } = r;
+        if (
+          !instant(now) || !instant(started) || started > now ||
+          !instant(interval) || interval < 1 || interval > 2147483647 ||
+          (last === null ? result !== null : !instant(last) || last > now ||
+            !monitorResults.includes(result as Result)) ||
+          (finished !== null
+            ? !instant(finished) || finished < started || finished !== last
+            : last !== null && Number(last) > started) ||
+          (stopped !== null &&
+            (!instant(stopped) || stopped > now ||
+              stopped < Number(finished ?? started)))
+        ) return { key, phase: "unknown" as const };
+        const phase = stopped !== null
+          ? "stopped" as const
+          : finished === null
+          ? "unfinished" as const
+          : now > Number(finished) + interval
+          ? "overdue" as const
+          : "scheduled" as const;
+        return {
+          key,
+          phase,
+          started,
+          stopped: stopped as number | null,
+          intervalMs: interval,
+          lastAt: last as number | null,
+          result: result as Result | null,
+        };
+      });
+    } catch {
+      return null;
+    }
+  }
+}
