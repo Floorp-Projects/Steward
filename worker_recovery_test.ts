@@ -288,6 +288,32 @@ disk(
 );
 
 disk(
+  "一覧照合で削除応答が書き換わっても稼働記録との矛盾を保持",
+  (q, restart) => {
+    const host = new MockGVisor(), w = new Worker(q, host), job = w.start()!;
+    const retire = host.retire.bind(host),
+      inventory = host.inventory.bind(host);
+    host.retire = (id) => {
+      const receipt = retire(id);
+      if (receipt.state === "retired") {
+        receipt.outcome = "never-started";
+        host.inventory = () => {
+          receipt.outcome = "exited";
+          return inventory();
+        };
+      }
+      return receipt;
+    };
+    eq(w.stop(job, "saved", { stage: "blocked", reason: "manual" }), false);
+    q = restart();
+    eq(q.claim(), null);
+    host.retire = retire;
+    eq(new Worker(q, host).recover(key(job)), true);
+    eq(q.get(1)?.stage, "blocked");
+  },
+);
+
+disk(
   "稼働中の環境を削除して未作成と応答されても再起動をまたぎ QA に進めない",
   (q, restart) => {
     const host = new MockGVisor(), w = new Worker(q, host);

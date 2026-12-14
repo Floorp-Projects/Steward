@@ -386,7 +386,8 @@ export class WorkspaceManager {
     const row = this.row(generation);
     if (!row) return unknown;
     if (row.phase !== "retired") {
-      const proof = this.runtime.retire(generation);
+      // list() may reuse the runtime's response buffer.
+      const proof = { ...this.runtime.retire(generation) };
       if (proof.state !== "retired" || proof.generation !== generation) {
         return unknown;
       }

@@ -516,6 +516,31 @@ Deno.test("削除証明の取得後に別監視が再出現を検出したら、
   }
 });
 
+Deno.test("終了確認後の一覧取得で応答バッファが再利用されても未作成の証明を終了に変えない", () => {
+  const { db, runtime, client } = setup();
+  try {
+    const control = client(), list = runtime.list, retire = runtime.retire;
+    eq(control.start("1/1", defaults).state, "started");
+    runtime.retire = (id) => {
+      const proof = retire(id);
+      if (proof.state === "retired") {
+        proof.outcome = "never-started";
+        runtime.list = () => {
+          proof.outcome = "exited";
+          return list();
+        };
+      }
+      return proof;
+    };
+    eq(control.retire("1/1").state, "unknown");
+    eq(control.start("2/1", defaults).state, "unknown");
+    runtime.retire = retire;
+    eq(control.retire("1/1").state, "retired");
+  } finally {
+    db.close();
+  }
+});
+
 Deno.test("一覧に残留する間は完了証明を保存せず、稼働の遅着と未作成の矛盾も拒否", () => {
   const { db, runtime, active, client } = setup();
   try {

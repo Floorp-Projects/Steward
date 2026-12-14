@@ -433,7 +433,8 @@ export class Worker {
     if (!this.matchesInventory(generation)) {
       return this.q.noteRetirementWait(j, plan, "inventory");
     }
-    const proof = observe(() => this.host.retire(generation));
+    // Snapshot the receipt before inventory can reuse its response buffer.
+    const proof = observe(() => ({ ...this.host.retire(generation) }));
     if (
       proof.state === "retired" && proof.generation === generation &&
       proof.outcome === "exited"
