@@ -1,0 +1,351 @@
+import { readIssue } from "./github_reader.ts";
+import {
+  type AsyncAdapter,
+  type Lookup,
+  NotSent,
+  type Operation,
+} from "./outbox.ts";
+import { REPO } from "./queue.ts";
+import { readBoundedBody } from "./webhook_body.ts";
+
+const api = "https://api.github.com/repos/" + REPO;
+const web = "https://github.com/" + REPO;
+const owner = REPO.split("/")[0];
+const media = /^application\/(?:vnd\.github\+)?json(?:\s*;\s*charset=utf-8)?$/i;
+
+// The publication review is immutable per operation, including the previous
+// receipt. Retain it for read-only reconciliation after a withdrawal or restart.
+export type Publication = {
+  repo: typeof REPO;
+  issue: number;
+  issueUpdatedAt: string;
+  sha: string;
+  base: string;
+  previousReceipt: string | null;
+  publicLinks?: {
+    approved: true;
+    site: string;
+    jira: string;
+    space: string;
+    page: number;
+  };
+};
+type Options = {
+  botId: number;
+  request: (request: Request) => Promise<Response>;
+  reviewed: (operationId: number) => Publication | null;
+  // Check the live queue, ownership and withdrawal immediately before dispatch.
+  canPublish: (op: Readonly<Operation>) => boolean;
+};
+
+function requireMatch(value: unknown): asserts value {
+  if (!value) throw Error("GitHub publication not confirmed");
+}
+function record(value: unknown): asserts value is Record<string, unknown> {
+  requireMatch(value && typeof value === "object" && !Array.isArray(value));
+}
+function positive(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+// Only reviewed, single-line fields enter the public summary. Links are built
+// from approved identifiers, never from a free-form URL in the operation.
+function text(value: unknown) {
+  requireMatch(
+    typeof value === "string" && value.trim() && value.length <= 2048 &&
+      !/[\p{Cc}`<>@]|:\/\/|www\./iu.test(value),
+  );
+  return "`" + value + "`";
+}
+function items(value: unknown) {
+  requireMatch(Array.isArray(value) && value.length && value.length <= 64);
+  return value.map((line, i) => (i + 1) + ". " + text(line)).join("\n");
+}
+function content(key: string, op: Operation, publication: Publication | null) {
+  const { issue, id } = op;
+  requireMatch(
+    positive(issue) && positive(id) &&
+      key === "Floorp/github/" + issue + "/" + id &&
+      publication?.repo === REPO && publication.issue === issue,
+  );
+  const { base, sha, publicLinks, previousReceipt, issueUpdatedAt } =
+    publication;
+  const data: unknown = JSON.parse(op.payload);
+  record(data);
+  record(data.job);
+  const s = data.summary;
+  record(s);
+  requireMatch(
+    typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) &&
+      data.job.sha === sha && typeof base === "string" &&
+      /^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$/.test(base),
+  );
+  const head = "steward/" + issue;
+  requireMatch(base !== head);
+  const links = [
+    "[Issue #" + issue + "](" + web + "/issues/" + issue + ")",
+    "[Changes](" + web + "/compare/" + base + "..." + sha + ")",
+  ];
+  if (publicLinks) {
+    const { approved, site, jira, space, page } = publicLinks;
+    requireMatch(
+      approved === true && typeof site === "string" &&
+        /^[a-z0-9][a-z0-9-]{0,62}$/.test(site) &&
+        typeof jira === "string" && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(jira) &&
+        typeof space === "string" && /^[a-zA-Z0-9_-]+$/.test(space) &&
+        positive(page),
+    );
+    const origin = "https://" + site + ".atlassian.net";
+    links.push(
+      "[Jira](" + origin + "/browse/" + jira + ")",
+      "[Confluence](" + origin + "/wiki/spaces/" + space + "/pages/" + page +
+        ")",
+    );
+  }
+  const title = "Floorp Steward · Proposed fix for #" + issue;
+  const body = [
+    "Floorp Steward (Bot) · " + links.join(" · "),
+    "## Reproduction",
+    "Platform " + text(s.os) + " · Version " + text(s.version),
+    items(s.steps),
+    "Observed " + text(s.actual) + "\n\nExpected " + text(s.expected),
+    "## Proposed change",
+    "Cause " + text(s.cause) + "\n\nFix " + text(s.fix),
+    "## Acceptance criteria",
+    items(s.criteria),
+    "## Verification",
+    "Before " + text(s.before) + "\n\nAfter " + text(s.after),
+    "Regression " + text(s.regression) + "\n\nRisks " + text(s.risks),
+    "<!-- " + key + " -->",
+  ].join("\n\n");
+  requireMatch(new TextEncoder().encode(body).length <= 60_000);
+  return {
+    issue,
+    issueUpdatedAt,
+    id,
+    base,
+    head,
+    sha,
+    title,
+    body,
+    previousReceipt,
+  };
+}
+type Draft = ReturnType<typeof content>;
+
+async function json(
+  request: Options["request"],
+  path: string,
+  method: "GET" | "POST" | "PATCH" = "GET",
+  data?: object,
+) {
+  const url = api + path;
+  const controller = new AbortController();
+  const expired = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    controller.abort();
+    expired.reject(Error("GitHub response timed out"));
+  }, 10000);
+  let response: Response | undefined;
+  try {
+    const headers = new Headers({
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Floorp-Steward",
+    });
+    if (data) headers.set("Content-Type", "application/json");
+    const req = new Request(url, {
+      method,
+      headers,
+      body: data && JSON.stringify(data),
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    response = await Promise.race([request(req), expired.promise]);
+    requireMatch(
+      response.status === (method === "POST" ? 201 : 200) &&
+        !response.redirected && (!response.url || response.url === url) &&
+        !response.headers.has("link") && response.body &&
+        media.test(response.headers.get("content-type") ?? ""),
+    );
+    // Bound decoded bytes, including responses whose size is not announced.
+    const input = new Request(url, {
+      method: "POST",
+      body: response.body,
+      signal: controller.signal,
+    });
+    const bytes = await readBoundedBody(input, 2 ** 20, 10000, media);
+    requireMatch(typeof bytes !== "number");
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    ) as unknown;
+  } finally {
+    clearTimeout(timer);
+    if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});
+  }
+}
+
+function pull(data: unknown, draft: Draft, botId: number, number?: number) {
+  record(data);
+  record(data.user);
+  record(data.head);
+  record(data.head.repo);
+  record(data.base);
+  record(data.base.repo);
+  requireMatch(
+    positive(data.number) && (number === undefined || data.number === number) &&
+      data.html_url === web + "/pull/" + data.number &&
+      data.state === "open" && data.draft === true && data.merged === false &&
+      data.user.type === "Bot" && data.user.id === botId &&
+      data.head.repo.full_name === REPO && data.base.repo.full_name === REPO &&
+      data.head.ref === draft.head && data.head.sha === draft.sha &&
+      data.base.ref === draft.base && data.title === draft.title &&
+      typeof data.body === "string",
+  );
+  return { number: data.number, body: data.body };
+}
+
+async function find(request: Options["request"], draft: Draft, botId: number) {
+  // Search all states and base branches. A closed PR or ambiguity needs a human.
+  const query = new URLSearchParams({
+    state: "all",
+    head: owner + ":" + draft.head,
+    per_page: "2",
+  });
+  const list = await json(request, "/pulls?" + query);
+  requireMatch(Array.isArray(list) && list.length <= 1);
+  if (!list.length) return null;
+  const n = list[0]?.number;
+  requireMatch(positive(n));
+  return pull(await json(request, "/pulls/" + n), draft, botId, n);
+}
+
+async function digest(body: string) {
+  const hash = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(body),
+  );
+  return new Uint8Array(hash).toHex();
+}
+async function match(
+  draft: Draft,
+  found: Awaited<ReturnType<typeof find>>,
+) {
+  const { previousReceipt, issue, id, base, head, sha, body } = draft;
+  if (previousReceipt !== null) {
+    const prior: unknown = JSON.parse(previousReceipt);
+    record(prior);
+    requireMatch(
+      found && prior.repo === REPO && prior.issue === issue &&
+        prior.number === found.number && prior.base === base &&
+        prior.head === head &&
+        positive(prior.id) && prior.id < id,
+    );
+    if (found.body !== body) {
+      // Preserve manual edits. The new commit is prepared separately on this branch.
+      requireMatch(
+        found.body.endsWith(
+          "<!-- Floorp/github/" + issue + "/" + prior.id + " -->",
+        ) &&
+          prior.digest === await digest(found.body),
+      );
+      return null;
+    }
+  } else if (found) {
+    requireMatch(found.body === body);
+  }
+  if (!found) return null;
+  return JSON.stringify({
+    repo: REPO,
+    issue,
+    id,
+    number: found.number,
+    base,
+    head,
+    sha,
+    digest: await digest(body),
+  });
+}
+
+// Route only public QA proposals here. No fallback transport, key or launcher.
+export function githubPullRequests(
+  options: Options,
+  other: AsyncAdapter,
+): AsyncAdapter {
+  const { botId, request, reviewed, canPublish } = options;
+  requireMatch(positive(botId) && typeof request === "function");
+  const proposal = (op: Operation) =>
+    op.target === "github" && op.event === "qa";
+  return {
+    async lookup(key, op): Promise<Lookup> {
+      if (!proposal(op)) return await other.lookup(key, op);
+      try {
+        const draft = content(key, op, reviewed(op.id));
+        const receipt = await match(draft, await find(request, draft, botId));
+        if (receipt) return { kind: "confirmed", receipt };
+      } catch {
+        /* A missing or ambiguous result does not prove non-delivery. */
+      }
+      return { kind: "unknown" };
+    },
+    async apply(key, op) {
+      if (!proposal(op)) return await other.apply(key, op);
+      let dispatched = false;
+      const guarded = (req: Request) => {
+        requireMatch(canPublish(op) === true);
+        if (req.method !== "GET") dispatched = true;
+        return request(req);
+      };
+      try {
+        const draft = content(key, op, reviewed(op.id));
+        const issue = await readIssue(
+          draft.issue,
+          new AbortController().signal,
+          (input, init) => guarded(new Request(input, init)),
+        );
+        requireMatch(
+          issue.state === "open" && !issue.assigned &&
+            issue.updatedAt === draft.issueUpdatedAt,
+        );
+        const ref = await json(guarded, "/git/ref/heads/" + draft.head);
+        record(ref);
+        record(ref.object);
+        requireMatch(
+          ref.ref === "refs/heads/" + draft.head &&
+            ref.object.type === "commit" && ref.object.sha === draft.sha,
+        );
+        // Read the PR as the final preflight. A change after this observation
+        // still needs service-side concurrency control for live deployment.
+        const found = await find(guarded, draft, botId);
+        const receipt = await match(draft, found);
+        if (receipt) return receipt;
+        const { title, body, head, base } = draft;
+        const result = found
+          ? await json(guarded, "/pulls/" + found.number, "PATCH", { body })
+          : await json(guarded, "/pulls", "POST", {
+            title,
+            body,
+            head,
+            base,
+            draft: true,
+          });
+        const saved = pull(result, draft, botId, found?.number);
+        requireMatch(saved.body === body);
+        const latest = pull(
+          await json(guarded, "/pulls/" + saved.number),
+          draft,
+          botId,
+          saved.number,
+        );
+        const confirmed = await match(draft, latest);
+        requireMatch(confirmed);
+        return confirmed;
+      } catch {
+        // Even a transport exception labelled NotSent is ambiguous after dispatch.
+        if (!dispatched) throw new NotSent("GitHub publication withheld");
+        throw Error("GitHub publication needs reconciliation");
+      }
+    },
+  };
+}
