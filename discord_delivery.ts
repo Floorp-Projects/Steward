@@ -1,0 +1,317 @@
+import {
+  type AsyncAdapter,
+  type Lookup,
+  NotSent,
+  type Operation,
+} from "./outbox.ts";
+import type {
+  DiscordDeliveryStore,
+  DiscordTarget,
+  Intent,
+} from "./discord_delivery_store.ts";
+
+type Options = {
+  request: (request: Request) => Promise<Response>;
+  reviewed: (operationId: number) => DiscordTarget | null;
+  canPublish: (op: Readonly<Operation>) => boolean;
+  // A verified operator can locate an older message outside the recent window.
+  // An ID alone never confirms a post. Its contents are independently checked.
+  candidate?: (operationId: number) => string | undefined;
+};
+const api = "https://discord.com/api/v10";
+const id = (n: unknown): n is string =>
+  typeof n === "string" &&
+  /^[1-9][0-9]{0,19}$/.test(n) && BigInt(n) <= 18_446_744_073_709_551_615n;
+const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
+function check(value: unknown): asserts value {
+  if (!value) throw Error("Discord evidence unavailable");
+}
+
+// This is a public projection of Queue.log events, not an input text template.
+// In particular, a failed QA emits both failure and result. Notify only once.
+function notice(op: Operation) {
+  const { job } = JSON.parse(op.payload);
+  check(job?.issue === op.issue && job.hold !== "security");
+  switch (op.event) {
+    case "opened":
+    case "backlog":
+      return job.stage === "queued" ? "着手待ちです。" : null;
+    case "claimed":
+      check(job.stage === "working");
+      return "作業を開始しました。";
+    case "qa":
+      check(job.stage === "qa");
+      return "QA の結果を待っています。";
+    case "reporter":
+      check(job.stage === "reporter");
+      return "報告者からの回答を待っています。";
+    case "result":
+      if (job.stage !== "review") return null;
+      check(!job.hold);
+      return "検証が完了しました。レビューをお願いします。";
+    case "failure":
+      if (job.stage === "queued") return "再修正を待っています。";
+      check(
+        job.stage === "blocked" && ["limit", "unchanged"].includes(job.hold),
+      );
+      return job.hold === "limit"
+        ? "試行上限に達しました。再開条件の確認をお願いします。"
+        : "同じ条件で失敗が続いたため保留しました。確認をお願いします。";
+    case "blocked":
+      check(job.stage === "blocked");
+      if (job.hold === "github-check") return null;
+      if (job.hold === "spec") return "仕様の判断をお願いします。";
+      if (job.hold === "interrupted") return "緊急停止しました。";
+      return "作業を保留しました。";
+    case "closed":
+    case "human-closed":
+      check(job.stage === "closed");
+      return "Issue はクローズされました。";
+    case "reopened":
+    case "human-reopened":
+      return "Issue が再開されました。";
+    case "resumed":
+    case "review-change":
+    case "reinvestigate":
+      return job.stage === "queued" ? "再着手を待っています。" : null;
+    case "handoff":
+      return "人間への引き継ぎを受け付けました。";
+    case "reopen-proposed":
+      return "再開の判断をお願いします。";
+    case "session":
+    case "priority":
+    case "expect":
+    case "head":
+    case "check-rerun":
+    case "intake-reviewed":
+      return null;
+    default:
+      throw Error("Unknown event");
+  }
+}
+
+type Message = Intent & { content: string; nonce: string };
+function route(t: DiscordTarget | null) {
+  return t && JSON.stringify([
+    t.issue,
+    t.account,
+    t.channel,
+    t.thread,
+    t.generation,
+    t.accountId,
+    t.guildId,
+    t.channelId,
+    t.threadId,
+  ]);
+}
+async function digest(parts: unknown[]) {
+  const bytes = new TextEncoder().encode(JSON.stringify(parts));
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+}
+async function prepare(
+  key: string,
+  op: Operation,
+  source: Options["reviewed"],
+): Promise<Message | { suppressed: true; fingerprint: string }> {
+  check(
+    op.target === "discord" && positive(op.issue) && positive(op.id) &&
+      key === "Floorp/discord/" + op.issue + "/" + op.id,
+  );
+  const text = notice(op);
+  if (!text) {
+    return {
+      suppressed: true,
+      fingerprint: await digest([key, op.event, op.payload]),
+    };
+  }
+  const t = structuredClone(source(op.id));
+  check(
+    t && t.issue === op.issue && positive(t.generation) &&
+      [t.accountId, t.guildId, t.channelId, t.threadId].every(id) &&
+      new Set([t.accountId, t.guildId, t.channelId, t.threadId]).size === 4,
+  );
+  // The public nonce deliberately excludes private fields. The local binding
+  // still covers the original operation and the exact destination.
+  const nonce = (await digest([key, t.generation])).slice(0, 24);
+  const fingerprint = await digest([key, op.event, op.payload, text, route(t)]);
+  return {
+    key,
+    serial: op.id,
+    target: t,
+    fingerprint,
+    nonce,
+    content: "Floorp Steward (Bot) #" + op.issue + " · " + text + "\n`" +
+      nonce + "`",
+  };
+}
+
+async function json(send: Options["request"], path: string, body?: object) {
+  const abort = new AbortController();
+  const expired = Promise.withResolvers<never>();
+  const deadline = setTimeout(() => {
+    abort.abort();
+    expired.reject(Error("Discord deadline"));
+  }, 10000);
+  let res: Response | undefined;
+  try {
+    const req = new Request(api + path, {
+      method: body ? "POST" : "GET",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: body && JSON.stringify(body),
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      signal: abort.signal,
+    });
+    res = await Promise.race([send(req), expired.promise]);
+    check(
+      res.status === 200 && !res.redirected &&
+        (!res.url || res.url === req.url) &&
+        /^application\/json(?:;|$)/i.test(
+          res.headers.get("content-type") ?? "",
+        ) && res.body,
+    );
+    let size = 0;
+    const stream = res.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, destination) {
+          size += chunk.byteLength;
+          check(size <= 2 ** 20);
+          destination.enqueue(chunk);
+        },
+      }),
+      { signal: abort.signal },
+    );
+    return await Promise.race([new Response(stream).json(), expired.promise]);
+  } finally {
+    clearTimeout(deadline);
+    if (!res?.bodyUsed) void res?.body?.cancel().catch(() => {});
+  }
+}
+
+function matches(data: unknown, intent: Message): data is { id: string } {
+  const m = data as {
+    id?: string;
+    channel_id?: string;
+    author?: { id: string; bot: boolean };
+    content?: string;
+    webhook_id?: unknown;
+    nonce?: unknown;
+    type?: number;
+  };
+  return id(m?.id) && m.type === 0 && m.channel_id === intent.target.threadId &&
+    m.author?.id === intent.target.accountId && m.author.bot === true &&
+    m.webhook_id == null && m.content === intent.content &&
+    (m.nonce == null || m.nonce === intent.nonce);
+}
+
+// Only existing, operator-approved threads are eligible. Never create channels,
+// unarchive a thread, replay old replies, or transfer ownership here.
+export function discordDelivery(
+  store: DiscordDeliveryStore,
+  { request, reviewed, canPublish, candidate }: Options,
+  other?: AsyncAdapter,
+): AsyncAdapter {
+  async function confirm(intent: Message, hint?: string) {
+    check(store.matches(intent.target, false));
+    const path = "/channels/" + intent.target.threadId + "/messages";
+    if (!hint) {
+      // No match in a bounded recent window is inconclusive.
+      const page = await json(request, path + "?limit=100");
+      check(Array.isArray(page) && page.length <= 100);
+      const rows = page.filter((r) => matches(r, intent));
+      check(rows.length === 1);
+      hint = rows[0].id;
+    }
+    check(id(hint));
+    const row = await json(request, path + "/" + hint);
+    check(matches(row, intent) && row.id === hint);
+    const receipt = "discord/" + intent.target.threadId + "/" + hint;
+    check(store.confirm(intent, receipt));
+    return receipt;
+  }
+  async function lookup(key: string, op: Operation): Promise<Lookup> {
+    if (op.target !== "discord") {
+      return other ? await other.lookup(key, op) : { kind: "unknown" };
+    }
+    try {
+      const intent = await prepare(key, op, reviewed);
+      const prior = store.get(key);
+      check(prior?.fingerprint === intent.fingerprint);
+      if (typeof prior.receipt === "string") {
+        return { kind: "confirmed", receipt: prior.receipt };
+      }
+      check(!("suppressed" in intent));
+      const receipt = await confirm(intent, candidate?.(op.id));
+      return { kind: "confirmed", receipt };
+    } catch {
+      return { kind: "unknown" };
+    }
+  }
+  return {
+    lookup,
+    async apply(key, input) {
+      if (input.target !== "discord") {
+        if (!other) throw new NotSent("Discord route required");
+        return await other.apply(key, input);
+      }
+      const op = { ...input };
+      if (store.get(key)) {
+        const known = await lookup(key, op);
+        if (known.kind === "confirmed") return known.receipt;
+        throw Error("Discord reconciliation required");
+      }
+      let message: Message, path: string;
+      try {
+        const intent = await prepare(key, op, reviewed);
+        // Internal transitions do not generate public posts. Keep their local
+        // completion distinct from a remote message receipt.
+        if ("suppressed" in intent) {
+          return store.suppress(key, op.issue, op.id, intent.fingerprint);
+        }
+        message = intent;
+        const t = message.target;
+        const current = () =>
+          canPublish({ ...op }) === true &&
+          route(reviewed(op.id)) === route(t) &&
+          store.matches(t, true);
+        check(current());
+        const bot = await json(request, "/users/@me");
+        check(bot?.id === t.accountId && bot.bot === true && current());
+        path = "/channels/" + t.threadId;
+        const channel = await json(request, path);
+        check(
+          channel?.id === t.threadId && channel.parent_id === t.channelId &&
+            channel.guild_id === t.guildId &&
+            [10, 11, 12].includes(channel.type) &&
+            channel.thread_metadata?.archived === false &&
+            channel.thread_metadata.locked === false && current(),
+        );
+      } catch {
+        throw new NotSent("Discord publication withheld");
+      }
+      // The ownership check and claim share the same SQLite write lock.
+      // No await or callback intervenes between committing the claim and dispatch.
+      if (!store.begin(message)) {
+        if (store.get(key)) throw Error("Discord reconciliation required");
+        throw new NotSent("Discord route unavailable");
+      }
+      try {
+        const result = await json(request, path + "/messages", {
+          content: message.content,
+          nonce: message.nonce,
+          enforce_nonce: true,
+          allowed_mentions: { parse: [], replied_user: false },
+        });
+        check(matches(result, message));
+        return await confirm(message, result.id);
+      } catch {
+        store.uncertain(message);
+        throw Error("Discord reconciliation required");
+      }
+    },
+  };
+}

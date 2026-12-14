@@ -1,0 +1,115 @@
+import type { DatabaseSync } from "node:sqlite";
+import { LegacyStore } from "./legacy_store.ts";
+
+// The operator maps the migration inventory's aliases to a verified destination.
+// Keep the original binding for reconciliation, even after ownership changes.
+export type DiscordTarget = {
+  issue: number;
+  account: string;
+  channel: string;
+  thread: string;
+  generation: number;
+  accountId: string;
+  guildId: string;
+  channelId: string;
+  threadId: string;
+};
+export type Intent = {
+  key: string;
+  serial: number;
+  target: DiscordTarget;
+  fingerprint: string;
+};
+
+// Use the very same SQLite database as LegacyStore. A durable claim precedes
+// the POST. No transaction spans a request and no messages are stored here.
+export class DiscordDeliveryStore {
+  readonly threads: LegacyStore;
+  constructor(private db: DatabaseSync) {
+    this.threads = new LegacyStore(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS discord_routes(
+        issue INTEGER PRIMARY KEY, account TEXT NOT NULL, guild TEXT NOT NULL,
+        channel TEXT NOT NULL, thread TEXT NOT NULL UNIQUE);
+      CREATE TABLE IF NOT EXISTS discord_posts(
+        operation TEXT PRIMARY KEY, issue INTEGER NOT NULL, serial INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL, dispatching INTEGER NOT NULL, receipt TEXT UNIQUE,
+        UNIQUE(issue,serial));
+      CREATE UNIQUE INDEX IF NOT EXISTS discord_waiting
+        ON discord_posts(issue) WHERE receipt IS NULL;
+      CREATE TRIGGER IF NOT EXISTS discord_busy BEFORE UPDATE OF owner ON legacy
+      WHEN NEW.owner<>OLD.owner AND EXISTS(
+        SELECT 1 FROM discord_posts WHERE issue=OLD.issue AND dispatching=1)
+      BEGIN SELECT RAISE(IGNORE); END;`);
+  }
+  matches(t: DiscordTarget, writing: boolean) {
+    const row = this.threads.get(t.issue);
+    return !!row && row.thread === t.thread && row.channel === t.channel &&
+      row.account === t.account &&
+      (writing
+        ? row.owner === "steward" && row.generation === t.generation
+        : row.generation >= t.generation);
+  }
+  get(key: string) {
+    return this.db.prepare(
+      "SELECT fingerprint,receipt FROM discord_posts WHERE operation=?",
+    ).get(key);
+  }
+  suppress(key: string, issue: number, serial: number, fingerprint: string) {
+    const receipt = "discord/suppressed/" + serial;
+    this.db.prepare(
+      "INSERT OR IGNORE INTO discord_posts VALUES(?,?,?,?,0,?)",
+    ).run(key, issue, serial, fingerprint, receipt);
+    const row = this.get(key);
+    if (row?.fingerprint !== fingerprint || row.receipt !== receipt) {
+      throw Error("Discord decision conflict");
+    }
+    return receipt;
+  }
+  begin({ key, serial, target: t, fingerprint }: Intent) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.matches(t, true)) return false;
+      this.db.prepare(
+        `INSERT OR IGNORE INTO discord_routes VALUES(?,?,?,?,?)`,
+      ).run(t.issue, t.accountId, t.guildId, t.channelId, t.threadId);
+      const claimed = this.db.prepare(
+        `INSERT OR IGNORE INTO discord_posts
+           SELECT ?,issue,?,?,1,NULL FROM discord_routes
+           WHERE issue=? AND account=? AND guild=? AND channel=? AND thread=?
+           AND NOT EXISTS(SELECT 1 FROM discord_routes WHERE account<>?)
+           AND NOT EXISTS(SELECT 1 FROM discord_posts WHERE issue=? AND serial>=?)`,
+      ).run(
+        key,
+        serial,
+        fingerprint,
+        t.issue,
+        t.accountId,
+        t.guildId,
+        t.channelId,
+        t.threadId,
+        t.accountId,
+        t.issue,
+        serial,
+      );
+      if (!claimed.changes) return false;
+      this.db.exec("COMMIT");
+      return true;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+  // A missing response is not permission to resend. The operation remains
+  // the only outstanding post for this issue, including across a rollback.
+  uncertain(intent: Intent) {
+    this.db.prepare(
+      "UPDATE discord_posts SET dispatching=0 WHERE operation=? AND fingerprint=?",
+    ).run(intent.key, intent.fingerprint);
+  }
+  confirm(intent: Intent, receipt: string) {
+    return !!this.db.prepare(
+      `UPDATE discord_posts SET dispatching=0,receipt=?
+       WHERE operation=? AND fingerprint=? AND (receipt IS NULL OR receipt=?)`,
+    ).run(receipt, intent.key, intent.fingerprint, receipt).changes;
+  }
+}
