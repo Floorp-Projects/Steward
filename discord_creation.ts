@@ -210,6 +210,10 @@ export class ThreadRegistry {
       const latest = envelope(plan, intent.attempt);
       if (!same({ ...intent, version: latest.version }, latest)) return "held";
       const current = () => {
+        if (
+          signal.aborted || q.mode() !== "running" ||
+          q.modeRevision() !== mode || performance.now() >= expires
+        ) return false;
         const approval = authority.approved(issue);
         return !!approval && same(latest, approval) &&
           authority.guarantee === "exclusive-conditional-create" &&
@@ -220,8 +224,8 @@ export class ThreadRegistry {
           q.outbox.pristineDiscordOpening(issue) &&
           q.get(issue)?.stage !== "closed" && this.clear(intent);
       };
-      if (!current()) return "held";
       const inspect = async () => {
+        if (!current()) return null;
         const evidence = await beforeDeadline(
           expires,
           (s) => authority.inspect(intent, s),

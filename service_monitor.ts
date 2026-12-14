@@ -163,13 +163,7 @@ export async function monitorServices(
         : await store.creations.provision(q, issue, authority, signal);
       return {
         next: issue,
-        state: store.creations.pending()
-          ? "unconfirmed"
-          : result === "ready"
-          ? "processed"
-          : result
-          ? "waiting"
-          : "idle",
+        state: result === "ready" ? "processed" : result ? "waiting" : "idle",
       };
     });
   }
@@ -213,8 +207,24 @@ export async function monitorServices(
       const intake = inboxStore
         ? q.observations.watch("discordInbox", intervalMs)
         : undefined;
+      // A disabled creator can still have a pending claim from a prior run.
+      const offline = inboxStore && !creation
+        ? q.observations.watch("discordThreads", intervalMs)
+        : undefined;
+      let observedPending = false;
       try {
         while (!signal.aborted) {
+          if (offline && inboxStore) {
+            try {
+              const pending = inboxStore.creations.pending();
+              if (pending || observedPending) {
+                offline.start()(pending ? "unconfirmed" : "suspended");
+              }
+              observedPending = pending;
+            } catch {
+              offline.start()("unavailable");
+            }
+          }
           if (inboxStore && intake) {
             let result:
               | "unavailable"
@@ -236,6 +246,15 @@ export async function monitorServices(
               (service === "delivery" && mode === "paused")
             ) state = await run();
             else suspended = true;
+            // A mode transition may have invalidated the sweep cursor while
+            // a write was in flight. Read only the local ledger during stops.
+            if (
+              service === "discordThreads" &&
+              delivery?.config.discord?.store.creations.pending()
+            ) {
+              suspended = false;
+              state = "unconfirmed";
+            }
           } catch {
             state = "unavailable";
           }
@@ -261,6 +280,7 @@ export async function monitorServices(
           });
         }
       } finally {
+        offline?.stop();
         intake?.stop();
         watch.stop();
       }

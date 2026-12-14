@@ -772,3 +772,74 @@ Deno.test("受入01 常駐監視で新規案件を受け付け、作成中断と
     Deno.removeSync(path);
   }
 });
+Deno.test("新規スレッド作成中に緊急停止したら追加照会せず監視に未確認を残す", async () => {
+  const q = new Queue(),
+    db = new DatabaseSync(":memory:"),
+    store = new DiscordDeliveryStore(db);
+  let reads = 0, writes = 0;
+  const authority: ThreadAuthority = {
+    guarantee: "exclusive-conditional-create",
+    timeoutMs: 1000,
+    approved: () => ({ ...target, version: updatedAt }),
+    inspect: (p) => {
+      reads++;
+      return Promise.resolve({ ...p, state: "available" });
+    },
+    createOnce: () => {
+      writes++;
+      q.requestMode("emergency");
+      return Promise.resolve();
+    },
+  };
+  try {
+    await start(q);
+    eq(
+      await store.creations.provision(q, issue, authority, signal),
+      "uncertain",
+    );
+    eq(reads, 1);
+    eq(writes, 1);
+    for (const enabled of [false, true]) {
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), 2000);
+      try {
+        await monitorServices(
+          q,
+          {
+            discordThreads: enabled
+              ? { config: authority, intervalMs: 200 }
+              : undefined,
+            delivery: {
+              intervalMs: 200,
+              config: {
+                discord: {
+                  store,
+                  reviewed: () => null,
+                  request: () => {
+                    writes++;
+                    throw Error("Unexpected post");
+                  },
+                },
+              },
+            },
+          },
+          stop.signal,
+          ({ service }) => {
+            if (service === "delivery") stop.abort();
+          },
+        );
+        const row = q.observations.report()?.find((r) =>
+          r.key === "discordThreads"
+        );
+        eq(row && "result" in row ? row.result : null, "unconfirmed");
+        eq(reads, 1);
+        eq(writes, 1);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  } finally {
+    q.close();
+    db.close();
+  }
+});
