@@ -186,6 +186,11 @@ export class Queue {
       PRIMARY KEY(repository,workflow,pr,sha,run)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS workflow_pin ON workflow_attempts(pr,sha,run);
+    CREATE TABLE IF NOT EXISTS workflow_run_counts(
+      repository INTEGER, workflow INTEGER, pr INTEGER, sha TEXT,
+      total INTEGER NOT NULL CHECK(total>0),
+      PRIMARY KEY(repository,workflow,pr,sha)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS github_artifact_origins(
       repository INTEGER, artifact INTEGER, workflow INTEGER NOT NULL,
       head_repository INTEGER NOT NULL, sha TEXT NOT NULL, run INTEGER NOT NULL,
@@ -2194,10 +2199,18 @@ export class Queue {
       | undefined;
     if (!plan) return false;
     const newer = this.db.prepare(`SELECT 1 FROM workflow_attempts pin
-      JOIN workflow_attempts other ON other.repository=pin.repository
-        AND other.workflow=pin.workflow AND other.pr=pin.pr AND other.sha=pin.sha
       WHERE pin.pr=? AND pin.sha=? AND pin.run=? AND
-        (pin.attempt>? OR other.run>pin.run) LIMIT 1`);
+        (pin.attempt>? OR EXISTS(
+          SELECT 1 FROM workflow_attempts other WHERE other.repository=pin.repository
+          AND other.workflow=pin.workflow AND other.pr=pin.pr AND other.sha=pin.sha
+          AND other.run>pin.run
+        ) OR EXISTS(
+          SELECT 1 FROM workflow_run_counts c WHERE c.repository=pin.repository
+          AND c.workflow=pin.workflow AND c.pr=pin.pr AND c.sha=pin.sha
+          AND c.total>(SELECT count(*) FROM workflow_attempts a
+            WHERE a.repository=c.repository AND a.workflow=c.workflow
+            AND a.pr=c.pr AND a.sha=c.sha)
+        )) LIMIT 1`);
     return [plan, ...Object.values(plan.checkRuns ?? {})].some((p) =>
       p && newer.get(pr, sha, p.runId, p.attempt)
     );
@@ -2260,15 +2273,33 @@ export class Queue {
       sha: string;
     },
     attempts: ReadonlyMap<number, number>,
+    reportedCount = attempts.size,
   ) {
+    if (
+      !attempts.size || !Number.isSafeInteger(reportedCount) ||
+      reportedCount < attempts.size
+    ) return false;
     const key = [target.repositoryId, target.workflowId, target.pr, target.sha];
     return this.tx(() => {
+      // A lost next page may be the only evidence for a newer run.
+      this.db.prepare(`INSERT INTO workflow_run_counts VALUES(?,?,?,?,?)
+        ON CONFLICT(repository,workflow,pr,sha) DO UPDATE SET total=excluded.total
+        WHERE excluded.total>workflow_run_counts.total`).run(
+        ...key,
+        reportedCount,
+      );
       const save = this.db.prepare(
         `INSERT INTO workflow_attempts VALUES(?,?,?,?,?,?)
         ON CONFLICT(repository,workflow,pr,sha,run) DO UPDATE SET attempt=excluded.attempt
         WHERE excluded.attempt>workflow_attempts.attempt`,
       );
       for (const [id, attempt] of attempts) save.run(...key, id, attempt);
+      if (
+        attempts.size !== reportedCount || this.db.prepare(
+          `SELECT 1 FROM workflow_run_counts WHERE repository=? AND workflow=?
+         AND pr=? AND sha=? AND total>?`,
+        ).get(...key, reportedCount)
+      ) return false;
       const rows = this.db.prepare(`SELECT run,attempt FROM workflow_attempts
         WHERE repository=? AND workflow=? AND pr=? AND sha=?`).all(...key);
       return rows.length === attempts.size &&

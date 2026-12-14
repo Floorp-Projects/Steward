@@ -123,14 +123,14 @@ export function githubWorkflowRuns(
         "workflow_runs",
         limit,
         signal,
-        (page) => {
+        (page, count) => {
           const seen = new Map<number, number>();
           if (!page.every((run) => observed(run, p, seen))) {
             throw Error("Unbound execution");
           }
           // Persist a newer attempt even when a later page fails or changes.
           // This subset can only fence older attempts; never authorize from it.
-          q.observeWorkflowAttempts(p, seen);
+          q.observeWorkflowAttempts(p, seen, count);
         },
       );
       const observedAttempts = new Map<number, number>();

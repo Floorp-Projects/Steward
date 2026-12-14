@@ -319,3 +319,61 @@ Deno.test("QA 複数ページの再照合中に増えた試行を記録し、再
     Deno.removeSync(path);
   }
 });
+Deno.test("QA 途中の通信断後も既知の総数を下回る一覧を拒否し、全件一致で復旧する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const signal = new AbortController().signal;
+  const url = "https://api.github.com/repos/" + REPO +
+    "/actions/workflows/11/runs?head_sha=" + sha +
+    "&event=pull_request&per_page=100";
+  let phase = "lost", calls = 0;
+  const read = () =>
+    githubWorkflowRuns(
+      q,
+      (req) => {
+        calls++;
+        const second = req.url === url + "&page=2";
+        if (second && phase === "lost") {
+          return Promise.resolve(
+            new Response(null, { status: 503 }),
+          );
+        }
+        const count = phase === "stale" ? 100 : 101;
+        const link = second
+          ? "<" + url + '&page=1>; rel="prev"'
+          : "<" + url + '&page=2>; rel="next"';
+        return Promise.resolve(
+          Response.json({
+            total_count: count,
+            workflow_runs: Array.from(
+              { length: second ? 1 : 100 },
+              (_, i) => ({ ...row, id: second ? 101 : i + 1 }),
+            ),
+          }, { headers: count === 100 ? {} : { link } }),
+        );
+      },
+      [binding],
+      () =>
+        Promise.resolve({
+          complete: true,
+          executions: Array.from(
+            { length: phase === "recovered" ? 101 : 100 },
+            (_, i) => ({ ...current, runId: i + 1 }),
+          ),
+        }),
+      { maxPages: 2 },
+    )(binding, signal);
+  try {
+    check(!(await read()).complete && calls === 2);
+    q.close();
+    q = new Queue(path);
+    phase = "stale";
+    check(!(await read()).complete);
+    phase = "recovered";
+    check((await read()).complete);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

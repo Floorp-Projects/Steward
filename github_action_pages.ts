@@ -65,7 +65,7 @@ export function actionPages(
   field: "workflow_runs" | "artifacts",
   limit: number,
   signal: AbortSignal,
-  observe?: (rows: Record<string, unknown>[]) => void,
+  observe?: (rows: Record<string, unknown>[], total: number) => void,
 ) {
   pageLimit(limit);
   return bounded(async (stop) => {
@@ -86,17 +86,18 @@ export function actionPages(
         const count = data.total_count, items = data[field];
         check(
           typeof count === "number" && Number.isSafeInteger(count) &&
-            count > 0 && count <= 100 * limit && Array.isArray(items),
+            count > 0 && Array.isArray(items),
         );
         if (!pass && page === 1) {
           total = count;
           last = Math.ceil(total / 100);
         }
+        const reportedLast = Math.ceil(count / 100);
         check(
-          count === total &&
-            items.length === (page === last ? total - (last - 1) * 100 : 100),
+          page <= reportedLast && items.length ===
+              (page === reportedLast ? count - (page - 1) * 100 : 100),
         );
-        links(link, path, repo, page, last);
+        links(link, path, repo, page, reportedLast);
         for (const item of items) {
           check(
             item && typeof item === "object" && !Array.isArray(item) &&
@@ -105,7 +106,8 @@ export function actionPages(
           );
           seen.add(item.id);
         }
-        observe?.(items);
+        if (last > 1) observe?.(items, count);
+        check(count === total && count <= 100 * limit);
         if (!pass) {
           all.push(...items);
           if (last === 1) return all;
