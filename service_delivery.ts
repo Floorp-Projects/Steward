@@ -5,6 +5,7 @@ import {
   verifyReply,
 } from "./discord_intake.ts";
 import { type JiraWorkflow, reconcileWorkflow } from "./jira_workflow.ts";
+import { deliveryTransport } from "./delivery_transport.ts";
 import { approvedPriority } from "./tracking_priority.ts";
 import { deliverConfigured, type DispatchCheck } from "./delivery.ts";
 import { confirmReviewNotice, reviewNoticeTarget } from "./formal_monitor.ts";
@@ -102,10 +103,16 @@ export async function deliverServices(
   target?: Target,
 ) {
   const mode = q.modeRevision();
-  const { github, discord, knowledge, formal } = services;
+  const current = () => q.mode() !== "emergency" && mode === q.modeRevision();
+  const wrap = (send: Parameters<typeof deliveryTransport>[0]) =>
+    deliveryTransport(send, signal, current);
+  const github = services.github &&
+    { ...services.github, request: wrap(services.github.request) };
+  const { discord, knowledge, formal } = services;
   const tracking = target !== "discord" && services.tracking
     ? {
       ...services.tracking,
+      send: wrap(services.tracking.send),
       site: structuredClone(services.tracking.site),
       stages: structuredClone(services.tracking.stages),
     }
@@ -231,6 +238,7 @@ export async function deliverServices(
           (target === undefined || target === "confluence") && knowledge
             ? knowledgeDelivery(knowledge.ledger, {
               ...knowledge,
+              send: wrap(knowledge.send),
               canWrite: (op, creating) =>
                 knowledge.canWrite({ ...op }, creating) === true &&
                 canPublish(op),
@@ -248,6 +256,7 @@ export async function deliverServices(
         discord: (target === undefined || target === "discord") && discord
           ? discordDelivery(discord.store, {
             ...discord,
+            request: wrap(discord.request),
             canPublish,
             verifyReply: (op, t) =>
               discord.replies

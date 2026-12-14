@@ -65,13 +65,13 @@ export async function deliverConfigured(
       const adapter = route();
       if (!adapter || op.uncertain) return adapter;
       const proof = q.openingProof(op.issue);
-      if (!proof) return adapter;
-      if (!readOpening) return;
+      if (proof && !readOpening) return;
       return {
         lookup: (key, input) => adapter.lookup(key, input),
         async apply(key, input) {
           let withheld = false;
           const recheck = async () => {
+            if (!proof) return;
             if (
               stopped() ||
               !await verifyOpening(q, proof, readOpening, signal) ||
@@ -83,11 +83,11 @@ export async function deliverConfigured(
           };
           // Reject before any remote preparation, including custom adapters.
           // Built-in writers repeat the check after asynchronous preparation.
-          await recheck();
+          if (proof) await recheck();
           try {
-            return await adapter.apply(key, input, recheck);
+            return await adapter.apply(key, input, proof ? recheck : undefined);
           } catch (error) {
-            if (withheld && error instanceof NotSent) {
+            if ((withheld || stopped()) && error instanceof NotSent) {
               throw new BeforeDispatch();
             }
             throw error;
