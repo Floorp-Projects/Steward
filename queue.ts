@@ -1,0 +1,590 @@
+import { Outbox, type Target } from "./outbox.ts";
+import { DatabaseSync } from "node:sqlite";
+
+export const REPO = "Floorp-Projects/Floorp";
+export type Stage =
+  | "queued"
+  | "working"
+  | "qa"
+  | "blocked"
+  | "review"
+  | "reporter"
+  | "closed";
+export interface Job {
+  issue: number;
+  stage: Stage;
+  failures: number;
+  hold: string | null;
+  backlog: number;
+  priority: number;
+  manual: number | null;
+  attempt: number;
+  sha: string | null;
+  expected: string | null;
+  checkpoint: string | null;
+  reason: string | null;
+}
+export interface Result {
+  sha: string;
+  mode: "trial" | "shadow" | "enforce";
+  ci: "pending" | "passed" | "failed";
+  qa: "pending" | "partial" | "failed" | "passed";
+  evidenceVerified: boolean;
+  regressionVerified: boolean;
+  reviewClear: boolean;
+  run: string;
+  holdReason?: string;
+  evidence?: unknown;
+}
+export function parseIssue(payload: unknown) {
+  if (!payload || typeof payload !== "object") return null;
+  const e = payload as {
+    action?: unknown;
+    repository?: { full_name?: unknown };
+    issue?: { number?: unknown; state?: unknown; pull_request?: unknown };
+  };
+  const n = e.issue?.number;
+  if (
+    e.repository?.full_name !== REPO || e.action !== "opened" ||
+    e.issue?.state !== "open" || e.issue.pull_request !== undefined ||
+    typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0
+  ) return null;
+  return n;
+}
+
+// One database for one repository. Only trusted adapters may call mutations.
+export class Queue {
+  private db: DatabaseSync;
+  readonly outbox: Outbox;
+  constructor(path = ":memory:", readonly limit = 3) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw Error("Invalid failure limit");
+    }
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+    PRAGMA busy_timeout=3000;
+    CREATE TABLE IF NOT EXISTS jobs(
+      seq INTEGER PRIMARY KEY, issue INTEGER UNIQUE NOT NULL,
+      stage TEXT NOT NULL CHECK(stage IN ('queued','working','qa','blocked','review')),
+      backlog INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 3, manual INTEGER,
+      attempt INTEGER NOT NULL DEFAULT 0, sha TEXT, expected TEXT, checkpoint TEXT, reason TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS one_worker ON jobs(stage) WHERE stage='working';
+    CREATE TABLE IF NOT EXISTS history(
+      id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL,
+      ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS signals(issue INTEGER, token TEXT, PRIMARY KEY(issue,token));
+    CREATE TABLE IF NOT EXISTS inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,issue INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,mode TEXT NOT NULL);
+    INSERT OR IGNORE INTO settings VALUES(1,'running');
+    CREATE TABLE IF NOT EXISTS failure_signals(issue INTEGER,condition TEXT,PRIMARY KEY(issue,condition));
+    CREATE TABLE IF NOT EXISTS plans(issue INTEGER,run TEXT,plan TEXT,PRIMARY KEY(issue,run));
+    CREATE TABLE IF NOT EXISTS stops(issue INTEGER PRIMARY KEY,attempt INTEGER,plan TEXT);
+    CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
+    CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
+    CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
+    `);
+    this.tx(() => {
+      if (this.db.prepare("PRAGMA user_version").get()?.user_version === 0) {
+        this.db.exec(`
+          ALTER TABLE jobs RENAME TO initial_jobs;
+          CREATE TABLE jobs(
+            seq INTEGER PRIMARY KEY, issue INTEGER UNIQUE NOT NULL,
+            stage TEXT NOT NULL CHECK(stage IN ('queued','working','qa','blocked','review','reporter','closed')),
+            backlog INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 3, manual INTEGER,
+            attempt INTEGER NOT NULL DEFAULT 0, sha TEXT, expected TEXT, checkpoint TEXT, reason TEXT,
+            failures INTEGER NOT NULL DEFAULT 0, hold TEXT
+          );
+          INSERT INTO jobs SELECT *,0,NULL FROM initial_jobs;
+          DROP TABLE initial_jobs;
+          CREATE UNIQUE INDEX one_worker ON jobs(stage) WHERE stage='working';
+          PRAGMA user_version=1;
+        `);
+      }
+    });
+    this.outbox = new Outbox(this.db);
+  }
+  close() {
+    this.db.close();
+  }
+  private tx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = fn();
+      this.db.exec("COMMIT");
+      return value;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  private log(issue: number, event: string, detail = "") {
+    this.db.prepare("INSERT INTO history(issue,event,detail) VALUES(?,?,?)")
+      .run(issue, event, detail);
+    const j = this.get(issue)!;
+    if (j.hold === "security") return;
+    const targets: Target[] = ["jira", "confluence", "discord"];
+    if (["reporter", "qa", "closed", "reopened"].includes(event)) {
+      targets.push("github");
+    }
+    this.outbox.reserve(
+      issue,
+      event,
+      targets,
+      JSON.stringify({ job: j, detail }),
+    );
+  }
+  mode() {
+    return String(this.db.prepare("SELECT mode FROM settings").get()!.mode);
+  }
+  setMode(mode: "running" | "paused" | "emergency") {
+    this.db.prepare("UPDATE settings SET mode=?").run(mode);
+  }
+  sessions() {
+    return this.db.prepare("SELECT * FROM sessions").all();
+  }
+  saveSession(
+    job: Job,
+    role: "triage" | "investigate" | "implement" | "verify" | "review",
+    session: string,
+    ref: string,
+  ) {
+    return this.tx(() => {
+      const j = this.get(job.issue);
+      if (
+        j?.stage !== "working" || j.attempt !== job.attempt ||
+        this.mode() === "emergency" || this.stopPlan(job) || !session.trim() ||
+        !ref.trim()
+      ) throw Error("Inactive session");
+      this.db.prepare(
+        "INSERT INTO sessions VALUES(?,?,?,?,?) ON CONFLICT(issue,role) DO UPDATE SET session=excluded.session,ref=excluded.ref,attempt=excluded.attempt",
+      ).run(job.issue, role, session, ref, job.attempt);
+      this.log(job.issue, "session", JSON.stringify({ role, ref }));
+    });
+  }
+  audit(
+    actor: string,
+    action: string,
+    before: string,
+    after: string,
+    allowed: boolean,
+  ) {
+    this.db.prepare(
+      "INSERT INTO audit(actor,action,before,after,allowed) VALUES(?,?,?,?,?)",
+    ).run(actor, action, before, after, Number(allowed));
+  }
+  audits() {
+    return this.db.prepare("SELECT * FROM audit ORDER BY id").all();
+  }
+  finish(issue: number, mergedSha: string) {
+    return this.tx(() => {
+      if (
+        !this.db.prepare(
+          "UPDATE jobs SET stage='closed',reason='merged and verified' WHERE issue=? AND stage='review' AND sha=?",
+        ).run(issue, mergedSha).changes
+      ) return false;
+      this.log(issue, "closed", mergedSha);
+      return true;
+    });
+  }
+  reopen(issue: number, id: string, reason: string) {
+    return this.resume(issue, id, reason, "closed");
+  }
+  answer(issue: number, id: string) {
+    return this.resume(issue, id, "reporter response", "reporter");
+  }
+  private recordFailure(issue: number, reason: string, condition?: string) {
+    const repeated = condition &&
+      !this.db.prepare("INSERT OR IGNORE INTO failure_signals VALUES(?,?)").run(
+        issue,
+        condition,
+      ).changes;
+    const cap = repeated ? 1 : this.limit;
+    this.db.prepare(`UPDATE jobs SET failures=failures+1,reason=?,expected=NULL,
+      stage=CASE WHEN failures+1>=? THEN 'blocked' ELSE 'queued' END,
+      hold=CASE WHEN failures+1>=? THEN 'limit' ELSE NULL END WHERE issue=?`)
+      .run(reason, cap, cap, issue);
+    if (repeated) {
+      this.db.prepare("UPDATE jobs SET hold='unchanged' WHERE issue=?").run(
+        issue,
+      );
+    }
+    this.log(issue, "failure", reason);
+    return this.get(issue)!.stage;
+  }
+  list() {
+    return this.db.prepare("SELECT * FROM jobs ORDER BY seq")
+      .all() as unknown as Job[];
+  }
+  history() {
+    return this.db.prepare("SELECT * FROM history ORDER BY id").all();
+  }
+  get(issue: number) {
+    return this.db.prepare("SELECT * FROM jobs WHERE issue=?").get(
+      issue,
+    ) as unknown as Job | undefined;
+  }
+  // Unclassified deliveries never enter the worker or outbox.
+  intake(issue: number, delivery: string, assigned: boolean) {
+    if (!Number.isSafeInteger(issue) || issue <= 0 || !delivery.trim()) {
+      return false;
+    }
+    return this.tx(() => {
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
+          delivery,
+          issue,
+        ).changes || this.get(issue)
+      ) return false;
+      return !!this.db.prepare(
+        "INSERT OR IGNORE INTO inbox(issue,assigned) VALUES(?,?)",
+      ).run(issue, Number(assigned)).changes;
+    });
+  }
+  awaitingClassification() {
+    return this.db.prepare(
+      "SELECT issue,assigned,received FROM inbox ORDER BY received,issue",
+    ).all();
+  }
+  classify(issue: number, decision: "normal" | "security" | "assigned") {
+    if (!["normal", "security", "assigned"].includes(decision)) {
+      throw Error("Invalid classification");
+    }
+    return this.tx(() => {
+      const row = this.db.prepare(
+        "DELETE FROM inbox WHERE issue=? RETURNING assigned",
+      ).get(issue);
+      if (!row || this.get(issue)) return false;
+      const hold = decision === "security"
+        ? "security"
+        : row.assigned || decision === "assigned"
+        ? "assigned"
+        : null;
+      this.db.prepare(
+        "INSERT INTO jobs(issue,stage,backlog,hold,reason) VALUES(?,?,0,?,?)",
+      ).run(issue, hold ? "blocked" : "queued", hold, hold);
+      this.log(issue, "opened");
+      return true;
+    });
+  }
+  receive(
+    payload: unknown,
+    backlog = false,
+    delivery?: string,
+    hold: "security" | "assigned" | null = null,
+  ) {
+    const n = parseIssue(payload);
+    if (!n) return false;
+    return this.tx(() => {
+      if (
+        delivery !== undefined &&
+        (!delivery.trim() ||
+          !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
+            delivery,
+            n,
+          ).changes)
+      ) return false;
+      if (this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(n)) {
+        return false;
+      }
+      const ok = this.db.prepare(
+        "INSERT INTO jobs(issue,stage,backlog,hold,reason) VALUES(?,?,?,?,?) ON CONFLICT(issue) DO NOTHING",
+      ).run(n, hold ? "blocked" : "queued", Number(backlog), hold, hold)
+        .changes;
+      if (ok) this.log(n, backlog ? "backlog" : "opened");
+      return Boolean(ok);
+    });
+  }
+  rank(
+    issue: number,
+    priority: number,
+    reason: string,
+    source: "human" | "agent",
+  ) {
+    if (
+      !Number.isInteger(priority) || priority < 0 || priority > 4 ||
+      !reason.trim()
+    ) throw Error("Invalid ranking");
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (!j || (source === "agent" && j.manual !== null)) return false;
+      const field = source === "human" ? "manual" : "priority";
+      this.db.prepare("UPDATE jobs SET " + field + "=? WHERE issue=?").run(
+        priority,
+        issue,
+      );
+      this.log(issue, "priority", JSON.stringify({ priority, reason, source }));
+      return true;
+    });
+  }
+  claim() {
+    return this.tx(() => {
+      if (this.mode() !== "running") return null;
+      const row = this.db.prepare(`SELECT issue FROM jobs WHERE stage='queued'
+      AND NOT EXISTS(SELECT 1 FROM jobs WHERE stage='working')
+      ORDER BY CASE WHEN manual IS NULL THEN backlog ELSE 0 END,coalesce(manual,priority),seq LIMIT 1`)
+        .get();
+      if (!row) return null;
+      const n = Number(row.issue);
+      this.db.prepare(
+        "UPDATE jobs SET stage='working', attempt=attempt+1, reason=NULL WHERE issue=?",
+      ).run(n);
+      this.log(n, "claimed");
+      return this.get(n)!;
+    });
+  }
+  note(
+    issue: number,
+    feature: string,
+    status: "hypothesis" | "verified" | "approved" | "obsolete" | "conflict",
+    source: string,
+    actor: string,
+    summary: string,
+  ) {
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (
+        !j || j.hold === "security" ||
+        [feature, source, actor, summary].some((x) => !x.trim())
+      ) return false;
+      this.db.prepare(
+        "INSERT INTO knowledge(issue,feature,status,source,actor,summary) VALUES(?,?,?,?,?,?)",
+      ).run(issue, feature, status, source, actor, summary);
+      this.outbox.reserve(
+        issue,
+        "knowledge",
+        ["confluence"],
+        JSON.stringify({ issue, feature, status, source, actor, summary }),
+      );
+      return true;
+    });
+  }
+  knowledge(feature: string) {
+    return this.db.prepare(
+      "SELECT * FROM knowledge WHERE feature=? ORDER BY id",
+    ).all(feature);
+  }
+  prepareStop(job: Job, ref: string, next: Parameters<Queue["release"]>[2]) {
+    this.tx(() => {
+      const j = this.get(job.issue);
+      if (
+        j?.stage !== "working" || j.attempt !== job.attempt || !ref.trim() ||
+        (next.stage === "qa"
+          ? !/^[a-f0-9]{40}$/.test(next.sha)
+          : !next.reason.trim())
+      ) throw Error("Invalid stop");
+      if (
+        this.stopPlan(job) &&
+        !(next.stage === "blocked" && next.hold === "interrupted")
+      ) throw Error("Already stopping");
+      this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
+        job.issue,
+        job.attempt,
+        JSON.stringify({ ref, next }),
+      );
+    });
+  }
+  stopPlan(job: Job) {
+    const r = this.db.prepare(
+      "SELECT plan FROM stops WHERE issue=? AND attempt=?",
+    ).get(job.issue, job.attempt);
+    return r
+      ? JSON.parse(String(r.plan)) as {
+        ref: string;
+        next: Parameters<Queue["release"]>[2];
+      }
+      : null;
+  }
+  // The slot stays occupied until the caller has confirmed workspace cleanup.
+  release(
+    job: Job,
+    checkpoint: string,
+    next: { stage: "qa"; sha: string } | {
+      stage: "blocked" | "reporter" | "failed";
+      reason: string;
+      hold?: "spec" | "quota" | "interrupted";
+    },
+  ) {
+    if (
+      !checkpoint.trim() ||
+      (next.stage === "qa"
+        ? !/^[a-f0-9]{40}$/.test(next.sha)
+        : !next.reason.trim())
+    ) throw Error("Missing checkpoint, SHA or reason");
+    return this.tx(() => {
+      if (
+        this.mode() === "emergency" &&
+        !(next.stage === "blocked" && next.hold === "interrupted")
+      ) throw Error("Emergency stop");
+      this.db.prepare("DELETE FROM stops WHERE issue=? AND attempt=?").run(
+        job.issue,
+        job.attempt,
+      );
+      const changed = this.db.prepare(
+        `UPDATE jobs SET stage=?,expected=NULL,checkpoint=?,sha=coalesce(?,sha),reason=?,hold=?
+      WHERE issue=? AND stage='working' AND attempt=?`,
+      ).run(
+        next.stage === "failed" ? "blocked" : next.stage,
+        checkpoint,
+        next.stage === "qa" ? next.sha : null,
+        next.stage !== "qa" ? next.reason : null,
+        next.stage === "blocked" ? next.hold ?? null : null,
+        job.issue,
+        job.attempt,
+      ).changes;
+      if (!changed) throw Error("Stale claim");
+      if (next.stage === "failed") {
+        this.recordFailure(
+          job.issue,
+          next.reason,
+          "worker:" + next.reason.trim(),
+        );
+        return;
+      }
+      this.log(job.issue, next.stage, JSON.stringify({ checkpoint, ...next }));
+    });
+  }
+  resume(
+    issue: number,
+    changeId: string,
+    reason: string,
+    from: "blocked" | "reporter" | "closed" = "blocked",
+  ) {
+    changeId = changeId.trim();
+    if (!changeId || !reason.trim()) throw Error("Change required");
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (j?.stage !== from || j.hold === "security") return false;
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
+          issue,
+          changeId,
+        ).changes
+      ) return false;
+      this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
+      this.db.prepare(
+        "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=0,expected=NULL WHERE issue=?",
+      ).run(issue);
+      this.log(
+        issue,
+        from === "closed" ? "reopened" : "resumed",
+        JSON.stringify({ changeId, reason }),
+      );
+      return true;
+    });
+  }
+  // Called on a trusted PR synchronization event before processing further results.
+  changeHead(issue: number, previous: string, sha: string) {
+    if (!/^[a-f0-9]{40}$/.test(sha) || sha === previous) return false;
+    return this.tx(() => {
+      if (
+        !this.db.prepare(
+          "UPDATE jobs SET stage='qa',expected=NULL,reason=NULL,sha=? WHERE issue=? AND sha=? AND stage IN ('qa','review')",
+        ).run(sha, issue, previous).changes
+      ) return false;
+      this.log(issue, "head", sha);
+      return true;
+    });
+  }
+  // Bind each run/attempt once, on scheduling, never on receipt of a result.
+  plan(issue: number, run: string) {
+    const row = this.db.prepare(
+      "SELECT plan FROM plans WHERE issue=? AND run=?",
+    ).get(issue, run);
+    return row ? JSON.parse(String(row.plan)) : undefined;
+  }
+  expect(
+    issue: number,
+    sha: string,
+    run: string,
+    plan?: { runId: number; attempt: number },
+  ) {
+    if (!run.trim()) return false;
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (!j || j.sha !== sha || (j.stage !== "qa" && j.stage !== "review")) {
+        return false;
+      }
+      const old = j.expected && this.plan(issue, j.expected);
+      if (
+        plan && old &&
+        (old.runId > plan.runId ||
+          (old.runId === plan.runId && old.attempt >= plan.attempt))
+      ) return false;
+      if (
+        !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
+          issue,
+          "qa:" + run,
+        ).changes
+      ) return false;
+      if (plan) {
+        this.db.prepare("INSERT INTO plans VALUES(?,?,?)").run(
+          issue,
+          run,
+          JSON.stringify(plan),
+        );
+      }
+      this.db.prepare(
+        "UPDATE jobs SET expected=?,stage='qa',reason=NULL WHERE issue=?",
+      )
+        .run(run, issue);
+      this.log(issue, "expect", JSON.stringify({ sha, run }));
+      return true;
+    });
+  }
+  // A snapshot assembled by the control plane, never by issue text or PR code.
+  result(issue: number, r: Result) {
+    return this.tx(() => {
+      const job = this.get(issue);
+      if (
+        !job || job.stage !== "qa" || job.sha !== r.sha ||
+        job.expected !== r.run || !r.run.trim()
+      ) {
+        return "ignored";
+      }
+      const previous = this.db.prepare(
+        "SELECT detail FROM history WHERE issue=? AND event='result' ORDER BY id DESC LIMIT 1",
+      ).get(issue);
+      if (previous?.detail === JSON.stringify({ stage: "qa", ...r })) {
+        return "ignored";
+      }
+      let stage: Stage = "qa";
+      if (
+        r.ci === "failed" ||
+        (r.mode === "enforce" && r.qa === "failed" &&
+          r.evidenceVerified === true)
+      ) stage = "queued";
+      else if (
+        r.mode === "enforce" && r.ci === "passed" && r.qa === "passed" &&
+        r.evidenceVerified === true && r.regressionVerified === true &&
+        r.reviewClear === true
+      ) stage = "review";
+      if (stage === "queued") {
+        stage = this.recordFailure(
+          issue,
+          r.ci === "failed" ? "required CI" : "formal QA",
+          "qa:" + r.sha,
+        );
+      }
+      if (stage === "qa") {
+        this.db.prepare("UPDATE jobs SET reason=? WHERE issue=?").run(
+          r.mode !== "enforce"
+            ? r.mode
+            : r.holdReason ?? "verification incomplete",
+          issue,
+        );
+      }
+      if (stage === "review") {
+        this.db.prepare("UPDATE jobs SET stage=?,reason=NULL WHERE issue=?")
+          .run(
+            stage,
+            issue,
+          );
+      }
+      this.log(issue, "result", JSON.stringify({ stage, ...r }));
+      return stage;
+    });
+  }
+}

@@ -1,0 +1,152 @@
+body {
+  background: #eef2f8;
+  color: #112343;
+  font: 15px system-ui,sans-serif;
+}
+header,
+.bar,
+.row,
+h2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+header {
+  background: white;
+  padding: 15px 5%;
+  border-bottom: 1px solid #d8e0ec;
+  font-size: 25px;
+  letter-spacing: -.6px;
+}
+i {
+  display: inline-block;
+  background: currentColor;
+  transform: skew(-38deg);
+  width: 12px;
+  height: 18px;
+  margin: 0 20px 3px 6px;
+  box-shadow: 14px 5px;
+}
+main {
+  width: min(90%,1180px);
+  margin: auto;
+  padding: 34px 0;
+}
+h1 {
+  font-size: 32px;
+  font-weight: 750;
+}
+.bar span {
+  margin-right: auto;
+}
+section {
+  background: white;
+  border: 1px solid #dce3ed;
+  border-radius: 10px;
+  padding: 22px;
+  margin-top: 22px;
+  box-shadow: 0 3px 9px #11234305;
+  min-width: 0;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4,1fr);
+  margin-bottom: 22px;
+  gap: 12px;
+  font-weight: 600;
+}
+.metrics div {
+  border-left: 1px solid #dee5ed;
+  padding-left: 18px;
+}
+.metrics div:first-child {
+  border: 0;
+}
+.metrics b {
+  display: block;
+  font-size: 32px;
+  margin-top: 4px;
+}
+.scroll {
+  overflow: auto;
+}
+table {
+  width: 100%;
+  white-space: nowrap;
+  text-align: left;
+}
+th,
+td,
+.row {
+  padding: 10px 14px;
+  border-bottom: 1px solid #e3e9f0;
+}
+th {
+  background: #f3f5f9;
+  font-size: 14px;
+}
+select {
+  border: 1px solid #c2cada;
+  border-radius: 6px;
+  padding: 4px 14px;
+  min-width: 104px;
+}
+a {
+  color: #214b93;
+  font-weight: 650;
+}
+a:hover {
+  text-decoration: underline;
+}
+.bottom {
+  display: grid;
+  grid-template-columns: 3fr 2fr;
+  gap: 20px;
+}
+h2 {
+  font-weight: 700;
+  font-size: 21px;
+  height: 42px;
+  margin-bottom: 10px;
+}
+.row {
+  padding: 10px 0;
+  font-size: 14px;
+  min-height: 44px;
+}
+time {
+  color: #55637b;
+  font-size: 13px;
+}
+[role=alert] {
+  color: #af1b33;
+}
+@media (max-width:780px) {
+  .bottom {
+    display: block;
+  }
+  .metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+  .metrics div {
+    border: none;
+    padding: 0;
+  }
+  section {
+    padding: 14px;
+  }
+  .bar {
+    gap: 8px;
+  }
+  h1 {
+    font-size: 24px;
+  }
+  .bar span {
+    margin-right: 25%;
+  }
+  .row {
+    gap: 6px;
+  }
+}

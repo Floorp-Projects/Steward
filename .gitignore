@@ -1,0 +1,12 @@
+.test/
+*.sqlite*
+.env*
+ui/node_modules/
+ui/dist/
+*.env
+*.pem
+*.key
+*.pub
+*.conf
+flows*.json
+secrets/

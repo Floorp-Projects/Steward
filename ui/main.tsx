@@ -1,0 +1,235 @@
+import { createRoot } from "react-dom/client";
+import { useEffect, useState } from "react";
+import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
+import "./style.css";
+const labels: Record<string, string> = {
+  running: "稼働中",
+  paused: "一時停止中",
+  emergency: "緊急停止中",
+  working: "作業中",
+  queued: "着手待ち",
+  blocked: "保留",
+  reporter: "回答待ち",
+  qa: "QA 待ち",
+  review: "レビュー待ち",
+  closed: "完了",
+  opened: "新規受付",
+  claimed: "作業開始",
+  session: "セッション保存",
+  priority: "優先度変更",
+  spec: "仕様判断待ち",
+  interrupted: "中断",
+  limit: "上限到達",
+  quota: "利用枠待ち",
+  unchanged: "条件変化待ち",
+  assigned: "担当者対応中",
+  pause: "一時停止",
+  resume: "再開",
+  investigate: "原因調査",
+};
+const name = (s: string) => labels[s] ?? s;
+type State = {
+  mode: string;
+  pending: number;
+  limit: number;
+  grants: string[];
+  jobs: {
+    issue: number;
+    stage: string;
+    attempt: number;
+    priority: number;
+    hold: string | null;
+    failures: number;
+    roles: string[];
+  }[];
+  history: { ts: string; issue: number; event: string }[];
+  audit: { ts: string; action: string; allowed: boolean }[];
+};
+function App() {
+  const [data, set] = useState<State>(),
+    [error, warn] = useState(""),
+    [busy, lock] = useState(false),
+    [all, expand] = useState(false);
+  async function load(body?: string) {
+    lock(true);
+    try {
+      const res = await fetch(
+        "/api",
+        body
+          ? { method: "POST", headers: { "Content-Type": "text/plain" }, body }
+          : {},
+      );
+      if (!res.ok) throw Error();
+      set(await res.json());
+      warn("");
+    } catch {
+      warn("取得または操作に失敗しました。再読み込みしてください。");
+    } finally {
+      lock(false);
+    }
+  }
+  useEffect(() => {
+    void load();
+  }, []);
+  if (!data) return <main>{error || "読み込み中…"}</main>;
+  const { jobs, mode, history, audit, grants } = data;
+  const toggle = mode === "running" ? "pause" : "resume";
+  const count = (...states: string[]) =>
+    jobs.filter((j) => states.includes(j.stage)).length;
+  return (
+    <>
+      <header>
+        <strong>
+          <i /> Steward
+        </strong>
+        <Badge colorPalette="teal">● ローカルデモ</Badge>
+      </header>
+      <main>
+        <div className="bar">
+          <h1>作業キュー</h1>
+          <Badge colorPalette={mode === "running" ? "teal" : "orange"}>
+            {name(mode)}
+          </Badge>
+          <Button
+            variant="outline"
+            disabled={busy || !grants.includes(toggle)}
+            onClick={() => load("/" + toggle)}
+          >
+            {toggle === "pause" ? "Ⅱ" : "▶"} {name(toggle)}
+          </Button>
+          <Button
+            colorPalette="red"
+            disabled={busy || mode === "emergency" ||
+              !grants.includes("emergency")}
+            onClick={() => load("/emergency")}
+          >
+            ■ 緊急停止
+          </Button>
+        </div>
+        <p role="alert">{error}</p>
+        <section>
+          <div className="metrics">
+            {Object.entries({
+              "着手待ち": count("queued"),
+              "作業枠": count("working") + " / 1",
+              "回答・判断待ち": count("reporter", "blocked"),
+              "QA・レビュー待ち": count("qa", "review"),
+            }).map(([k, v]) => (
+              <div key={k}>
+                {k}
+                <b>{v}</b>
+              </div>
+            ))}
+          </div>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  {[
+                    "課題番号",
+                    "ステータス",
+                    "セッション",
+                    "試行回数",
+                    "失敗 / 上限",
+                    "優先度",
+                  ].map((x) => <th key={x}>{x}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {jobs.map((j) => (
+                  <tr key={j.issue}>
+                    <td>
+                      <a
+                        href={"https://github.com/Floorp-Projects/Floorp/issues/" +
+                          j.issue}
+                      >
+                        #{j.issue}
+                      </a>
+                    </td>
+                    <td>
+                      <Badge
+                        colorPalette={j.stage === "working"
+                          ? "teal"
+                          : j.stage === "qa"
+                          ? "purple"
+                          : j.stage === "queued"
+                          ? "blue"
+                          : "orange"}
+                      >
+                        {name(j.hold ?? j.stage)}
+                      </Badge>
+                    </td>
+                    <td>{j.roles.map(name).join(" · ") || "—"}</td>
+                    <td>{j.attempt}</td>
+                    <td>{j.failures} / {data.limit}</td>
+                    <td>
+                      <select
+                        aria-label={"#" + j.issue + " 優先度"}
+                        disabled={busy || !grants.includes("priority")}
+                        value={j.priority}
+                        onChange={(e) =>
+                          load("/priority #" + j.issue + " " + e.target.value)}
+                      >
+                        {["最優先", "高", "中", "通常", "低"].map((v, i) => (
+                          <option key={v} value={i}>{v}</option>
+                        ))}
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <div className="bottom">
+          <section>
+            <h2>
+              処理履歴{" "}
+              <Button
+                variant="plain"
+                colorPalette="teal"
+                onClick={() => expand(!all)}
+              >
+                {all ? "折りたたむ" : "すべて見る →"}
+              </Button>
+            </h2>
+            {history.slice(all ? 0 : -5).reverse().map((h, i) => (
+              <div className="row" key={i}>
+                <time>{h.ts} UTC</time>
+                <b>#{h.issue}</b>
+                {name(h.event)}
+              </div>
+            ))}
+          </section>
+          <section>
+            <h2>サービス状態</h2>
+            {["GitHub", "Jira", "Confluence", "Discord"].map((x) => (
+              <div className="row" key={x}>
+                {x}
+                <Badge>未接続</Badge>
+              </div>
+            ))}
+            <div className="row">
+              送信予約 <b>{data.pending} 件</b>
+            </div>
+          </section>
+        </div>
+        {audit.length > 0 && (
+          <section>
+            <h2>操作履歴</h2>
+            {audit.slice(-5).reverse().map((a, i) => (
+              <div className="row" key={i}>
+                {a.ts} UTC {name(a.action)} {a.allowed ? "実行" : "拒否"}
+              </div>
+            ))}
+          </section>
+        )}
+      </main>
+    </>
+  );
+}
+createRoot(document.getElementById("root")!).render(
+  <ChakraProvider value={defaultSystem}>
+    <App />
+  </ChakraProvider>,
+);
