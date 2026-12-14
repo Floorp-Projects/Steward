@@ -6,7 +6,9 @@ import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
 import {
   commandLost,
+  creationLost,
   exerciseCommand,
+  exerciseCreation,
   exerciseReply,
   queryLost,
   replyLost,
@@ -31,6 +33,13 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "creation") {
+    return await exerciseCreation(
+      local + "-creation",
+      remote + "-creation",
+      true,
+    );
+  }
   if (step === "query") {
     return await exerciseCommand(
       local + "-query",
@@ -182,6 +191,21 @@ async function exercise() {
     );
   };
   try {
+    await run("creation", creationLost);
+    const inspectCreation = () => {
+      const path = local + "-creation",
+        copy = { path, digest: snapshotDigest(path) };
+      return inspectDiscord(copy, copy);
+    };
+    check(
+      (await inspectCreation())?.creations.pending === 1,
+      "Missing pending creation",
+    );
+    await exerciseCreation(local + "-creation", remote + "-creation", false);
+    check(
+      (await inspectCreation())?.creations.confirmed === 1,
+      "Missing confirmed thread",
+    );
     await run("query", queryLost);
     await exerciseCommand(local + "-query", remote + "-query", false, "view");
     await run("command", commandLost);
@@ -318,6 +342,8 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-creation");
+    removeExercise(remote + "-creation");
     removeExercise(local + "-query");
     removeExercise(remote + "-query");
     removeExercise(local + "-command");
@@ -330,7 +356,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

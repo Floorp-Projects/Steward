@@ -1,3 +1,4 @@
+import type { ThreadAuthority } from "../discord_creation.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   DiscordInbox,
@@ -218,5 +219,91 @@ export async function exerciseReply(
     db.close();
     q.close();
     provider.close();
+  }
+}
+export const creationLost = 81;
+// The synthetic remote commits to a different file from the local delivery
+// registry. Terminate before returning, bypassing all in-process cleanup.
+export async function exerciseCreation(
+  local: string,
+  external: string,
+  child: boolean,
+) {
+  const q = new Queue(local),
+    db = new DatabaseSync(local),
+    provider = new DatabaseSync(external);
+  try {
+    const store = new DiscordInbox(db).delivery;
+    const updatedAt = "2026-12-01T12:00:00Z";
+    if (child) {
+      provider.exec("CREATE TABLE created(intent TEXT, thread TEXT)");
+      const event = {
+        issue,
+        assigned: false,
+        state: "open" as const,
+        updatedAt,
+      };
+      check(
+        q.github.observe({
+          ...event,
+          action: "opened",
+          delivery: "fixture-new",
+        }),
+      );
+      check(
+        q.github.confirm(issue, 1, "normal", { ...event, author: "User" }) ===
+          "queued",
+      );
+    }
+    let writes = 0;
+    const authority: ThreadAuthority = {
+      guarantee: "exclusive-conditional-create",
+      timeoutMs: 1500,
+      approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
+      inspect: (p) => {
+        const rows = provider.prepare("SELECT * FROM created").all();
+        check(rows.length <= 1);
+        return Promise.resolve(
+          rows.length
+            ? {
+              ...JSON.parse(String(rows[0].intent)),
+              state: "created",
+              threadId: rows[0].thread,
+            }
+            : { ...p, state: "available" },
+        );
+      },
+      createOnce: (p) => {
+        writes++;
+        check(child);
+        provider.prepare("INSERT INTO created VALUES(?,?)").run(
+          JSON.stringify(p),
+          target.threadId,
+        );
+        Deno.exit(creationLost);
+      },
+    };
+    const run = () =>
+      store.creations.provision(
+        q,
+        issue,
+        authority,
+        new AbortController().signal,
+      );
+    if (child) {
+      await run();
+      throw Error("Expected interruption after creation");
+    }
+    check(store.waiting() && !store.creations.target(issue));
+    check(await run() === "ready" && await run() === "ready");
+    check(
+      !writes && !store.waiting() &&
+        store.creations.target(issue)?.threadId === target.threadId,
+    );
+    check(provider.prepare("SELECT count(*) AS n FROM created").get()?.n === 1);
+  } finally {
+    provider.close();
+    db.close();
+    q.close();
   }
 }
