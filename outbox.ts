@@ -14,13 +14,17 @@ export interface Operation {
   uncertain: boolean;
 }
 
-type Lookup =
+export type Lookup =
   | { kind: "confirmed"; receipt: string }
   | { kind: "absent" | "unknown" };
-export interface Adapter {
+export interface AsyncAdapter {
   // Read only. "absent" requires proof that the previous attempt cannot commit.
-  lookup(key: string, op: Operation): Lookup;
+  lookup(key: string, op: Operation): Lookup | Promise<Lookup>;
   // Atomically apply once. Throw NotSent only for a definitive rejection.
+  apply(key: string, op: Operation): string | Promise<string>;
+}
+export interface Adapter extends AsyncAdapter {
+  lookup(key: string, op: Operation): Lookup;
   apply(key: string, op: Operation): string;
 }
 export class NotSent extends Error {}
@@ -140,16 +144,15 @@ export class Outbox {
        WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
     ).run(op.id, op.tries, op.generation);
   }
-  private deliver(adapter: Adapter, op: Operation) {
-    const key = operationKey(op);
+  private prepare(op: Operation) {
     if (op.uncertain) {
-      const evidence = adapter.lookup(key, op);
-      if (evidence.kind === "confirmed") {
-        return this.received(op, evidence.receipt);
-      }
-      if (evidence.kind === "absent") this.rejected(op);
-      // Even confirmed absence only enables a subsequent delivery pass.
-      return false;
+      // Another connection may have reconciled this row while an earlier call was pending.
+      const current = this.db.prepare(
+        `SELECT 1 FROM operations WHERE id=? AND tries=? AND generation=?
+         AND receipt IS NULL AND error IS NOT 'not sent'
+         AND (SELECT mode FROM settings)!='emergency'`,
+      ).get(op.id, op.tries, op.generation);
+      return current ? op : null;
     }
     // Persist uncertainty before crossing the boundary. Only one connection can claim this try.
     const claimed = this.db.prepare(
@@ -159,29 +162,61 @@ export class Outbox {
        AND (tries=0 OR error='not sent')
        AND (SELECT mode FROM settings)!='emergency'`,
     ).run(op.id, op.tries, op.generation).changes;
-    if (!claimed) return false;
-    const attempt = { ...op, tries: op.tries + 1, uncertain: true };
-    try {
-      return this.received(attempt, adapter.apply(key, attempt));
-    } catch (error) {
-      if (error instanceof NotSent) this.rejected(attempt);
-      return false;
-    }
+    return claimed ? { ...op, tries: op.tries + 1, uncertain: true } : null;
   }
-  drain(adapter: Adapter) {
+  // Both drivers use the same ordered pass. Each statement finishes before
+  // yielding to the adapter. An unresolved row blocks only its service and issue.
+  private *deliveries() {
     const blocked = new Set<string>();
-    for (const op of this.pending()) {
-      const stream = op.target + "/" + op.issue;
+    for (const candidate of this.pending()) {
+      const stream = candidate.target + "/" + candidate.issue;
       if (blocked.has(stream)) continue;
       if (
         this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
       ) break;
-      try {
-        if (this.deliver(adapter, op)) continue;
-      } catch {
-        // Lookup unavailable or receipt not saved. Never infer a failed send.
-      }
       blocked.add(stream);
+      const op = this.prepare(candidate);
+      if (!op) continue;
+      const lookup = candidate.uncertain;
+      yield {
+        method: lookup ? "lookup" : "apply",
+        key: operationKey(op),
+        op: { ...op },
+        complete: (result: Lookup | string) => {
+          if (lookup) {
+            if (typeof result === "string") return;
+            // Confirmed absence only enables a subsequent delivery pass.
+            if (result.kind === "absent") this.rejected(op);
+            if (result.kind !== "confirmed") return;
+            result = result.receipt;
+          }
+          if (typeof result === "string" && this.received(op, result)) {
+            blocked.delete(stream);
+          }
+        },
+        failed: (error: unknown) => {
+          // A failed lookup is never evidence of non-delivery.
+          if (!lookup && error instanceof NotSent) this.rejected(op);
+        },
+      } as const;
+    }
+  }
+  drain(adapter: Adapter) {
+    for (const call of this.deliveries()) {
+      try {
+        call.complete(adapter[call.method](call.key, call.op));
+      } catch (error) {
+        call.failed(error);
+      }
+    }
+  }
+  async drainAsync(adapter: AsyncAdapter) {
+    for (const call of this.deliveries()) {
+      try {
+        call.complete(await adapter[call.method](call.key, call.op));
+      } catch (error) {
+        call.failed(error);
+      }
     }
   }
 }
