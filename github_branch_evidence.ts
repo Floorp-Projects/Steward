@@ -41,7 +41,7 @@ export function priorMatches(db: DatabaseSync, intent: BranchIntent) {
       saved.repo !== intent.repo || saved.issue !== intent.issue ||
       saved.id !== prior.id ||
       saved.base !== intent.base || saved.digest !== prior.digest ||
-      (saved.number !== null && saved.number !== prior.number)
+      saved.number !== prior.number
     ) return false;
   }
 
@@ -236,7 +236,7 @@ function inspectPublications(
       receipt.base !== p.base || receipt.head !== p.head ||
       receipt.digest !== p.digest ||
       !Number.isSafeInteger(receipt.number) || receipt.number < 1 ||
-      (p.number !== null && receipt.number !== p.number)
+      receipt.number !== p.number
     ) throw Error("Draft receipt mismatch");
     matched = true;
   }

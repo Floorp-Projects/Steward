@@ -108,6 +108,15 @@ class GitHubFixture {
       this.attempts.set(id, structuredClone(draft));
       return true;
     },
+    pin: (op, draft, number) => {
+      const id = this.identity(op), saved = this.attempts.get(id);
+      if (
+        !saved || JSON.stringify(saved) !== JSON.stringify(draft) ||
+        (saved.number !== null && saved.number !== number)
+      ) return false;
+      this.attempts.set(id, { ...saved, number });
+      return true;
+    },
     saved: (op) => this.attempts.get(this.identity(op)),
   };
   calls: Request[] = [];
@@ -994,4 +1003,61 @@ Deno.test("投稿前の照合で同じ下書きを発見したら再投稿せず
   remote.approved = null;
   eq((await adapter.lookup(key, op)).kind, "confirmed");
   eq(remote.writes.length, 0);
+});
+
+Deno.test("作成済み PR 番号の保存失敗は照合待ち。再起動後は同じ番号だけを受領し再投稿しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const peer = new DatabaseSync(path),
+    remote = new GitHubFixture(),
+    other = new MockServices();
+  try {
+    q.receive(opened(1));
+    const worker = new Worker(q, new MockGVisor()), job = worker.start()!;
+    eq(recordBaseline(q, job, base), true);
+    eq(recordProposal(q, job, proposal), true);
+    eq(submitProposal(q, worker, job, "branch"), true);
+    const pending = q.outbox.pending("github")[0];
+    remote.approved = await approve(pending, target);
+    remote.publications = q.github.publications;
+    peer.exec(
+      "CREATE TRIGGER lost_number BEFORE UPDATE ON github_publication_writes BEGIN SELECT RAISE(IGNORE);END",
+    );
+    await q.outbox.drainAsync(remote.adapter(other));
+    eq(remote.writes.length, 1);
+    const lost = q.outbox.pending("github")[0];
+    eq(lost.uncertain, true);
+    eq(q.github.publications.saved(lost)?.number, null);
+    q.close();
+    q = new Queue(path);
+    remote.publications = q.github.publications;
+    remote.approved = null;
+    peer.exec("DROP TRIGGER lost_number");
+    const adapter = remote.adapter(other);
+    const key = "Floorp/github/1/" + lost.id;
+    eq((await adapter.lookup(key, lost)).kind, "confirmed");
+    const stored = q.github.publications.saved(lost)!;
+    eq(stored.number, 19);
+    eq(q.github.publications.pin(lost, stored, 20), false);
+    eq(
+      q.github.publications.pin(
+        { ...lost, generation: lost.generation + 1 },
+        stored,
+        19,
+      ),
+      false,
+    );
+    remote.change = { number: 20 };
+    eq((await adapter.lookup(key, lost)).kind, "unknown");
+    remote.change = {};
+    await q.outbox.drainAsync(adapter);
+    eq(q.outbox.pending("github").length, 0);
+    eq(remote.writes.length, 1);
+  } finally {
+    q.close();
+    peer.close();
+    other.close();
+    Deno.removeSync(path);
+  }
 });

@@ -66,7 +66,7 @@ export type AtomicDraftUpdates = {
 };
 type Options = {
   botId: number;
-  publications: Pick<PublicationStore, "save" | "saved">;
+  publications: Pick<PublicationStore, "save" | "saved" | "pin">;
   request: (request: Request) => Promise<Response>;
   reviewed: (operationId: number) => Publication | null;
   // Check the live queue, ownership and withdrawal immediately before dispatch.
@@ -340,6 +340,7 @@ export function githubPullRequests(
         found.body.endsWith("<!-- " + key + " -->") &&
         await digest(found.body) === expected,
     );
+    requireMatch(publications.pin(op, stored, found.number));
     return receiptFor(stored, found.number, expected);
   }
   return {
@@ -382,6 +383,7 @@ export function githubPullRequests(
           );
         };
         const bodyDigest = await digest(draft.body);
+        let recorded: PublishedDraft | undefined;
         const recordDraft = (number: number | null) => {
           allow();
           const { issue, id, head, base, sha, title } = draft;
@@ -403,6 +405,7 @@ export function githubPullRequests(
           // Leave failed reservations uncertain rather than authorizing replay.
           dispatched = true;
           requireMatch(publications.save(op, intent));
+          recorded = intent;
         };
         const guarded = (req: Request) => {
           if (req.method === "GET") allow();
@@ -486,7 +489,9 @@ export function githubPullRequests(
           saved.number,
         );
         const confirmed = await match(draft, latest);
-        requireMatch(confirmed);
+        requireMatch(
+          confirmed && recorded && publications.pin(op, recorded, saved.number),
+        );
         return confirmed;
       } catch {
         // Even a transport exception labelled NotSent is ambiguous after dispatch.

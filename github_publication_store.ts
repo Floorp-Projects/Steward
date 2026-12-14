@@ -44,6 +44,33 @@ export class PublicationStore {
       op.payload,
     ).changes;
   }
+  // Bind the number read back from GitHub before acknowledging the queue.
+  // A concurrent replacement or a different generation cannot inherit it.
+  pin(op: Readonly<Operation>, intent: PublishedDraft, number: number) {
+    if (
+      !Number.isSafeInteger(number) || number <= 0 ||
+      (intent.number !== null && intent.number !== number) ||
+      op.target !== "github" || op.event !== "qa" || !op.uncertain ||
+      !publicationBound(this.db, op.id, intent)
+    ) return false;
+    const bound = JSON.stringify({ ...intent, number });
+    return this.db.prepare(`UPDATE github_publication_writes SET intent=?
+      WHERE operation=? AND generation=? AND tries=? AND intent IN (?,?)
+      AND EXISTS(SELECT 1 FROM operations o WHERE o.id=github_publication_writes.operation
+       AND o.generation=github_publication_writes.generation AND o.tries=github_publication_writes.tries
+       AND o.issue=? AND o.payload=? AND o.target='github' AND o.event='qa'
+       AND o.receipt IS NULL AND o.error='delivery uncertain')`)
+      .run(
+        bound,
+        op.id,
+        op.generation,
+        op.tries,
+        JSON.stringify(intent),
+        bound,
+        op.issue,
+        op.payload,
+      ).changes === 1;
+  }
   saved(op: Readonly<Operation>): PublishedDraft | undefined {
     if (op.target !== "github" || op.event !== "qa" || !op.uncertain) return;
     const row = this.db.prepare(
