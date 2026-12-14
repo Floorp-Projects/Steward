@@ -1,0 +1,101 @@
+// Browser tests only. Localhost simulates the HTTPS entry point and replaces
+// the provider redirect with a signed, in-memory identity. Never deploy this.
+import { workspaceDashboard } from "../workspace_dashboard.ts";
+import { issuer } from "./workspace.ts";
+import { Queue } from "../queue.ts";
+import { MockGVisor, Worker } from "../worker.ts";
+import { opened } from "../demo.ts";
+import { TrackingLedger } from "../tracking_ledger.ts";
+import { site } from "./services.ts";
+let local = "";
+const origin = "https://dashboard.invalid";
+const fake = await issuer("local");
+const queue = new Queue();
+queue.receive(opened(900001));
+const worker = new Worker(queue, new MockGVisor());
+let nonce = "";
+const handle = workspaceDashboard({
+  origin,
+  queue,
+  worker,
+  timeoutMs: 2000,
+  sessionSeconds: 300,
+  loginSeconds: 60,
+  tracking: {
+    site,
+    ledger: new TrackingLedger(":memory:"),
+    canView: () => true,
+  },
+  provider: {
+    audience: "synthetic",
+    directory: () => new Map([["fixture", ["view", "pause", "resume"]]]),
+    keys: () => [fake.key],
+    exchange: async ({ code }) => {
+      if (code !== "synthetic" || !nonce) throw Error();
+      const t = Math.floor(Date.now() / 1000);
+      return await fake.sign({
+        iss: "https://accounts.google.com",
+        sub: "fixture",
+        hd: "floorp.app",
+        aud: "synthetic",
+        nonce,
+        email_verified: true,
+        iat: t - 1,
+        exp: t + 200,
+      });
+    },
+  },
+});
+Deno.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  onListen: ({ port }) => {
+    local = "http://127.0.0.1:" + port;
+    console.log(local);
+  },
+}, async (req) => {
+  const u = new URL(req.url);
+  if (u.origin !== local) return new Response(null, { status: 400 });
+  if (u.pathname === "/" || /^\/assets\/[\w-]+\.(css|js)$/.test(u.pathname)) {
+    const type = u.pathname === "/"
+      ? "text/html"
+      : u.pathname.endsWith(".js")
+      ? "text/javascript"
+      : "text/css";
+    return new Response(
+      await Deno.readFile(
+        "ui/dist" + (u.pathname === "/" ? "/index.html" : u.pathname),
+      ),
+      { headers: { "Content-Type": type + ";charset=UTF-8" } },
+    );
+  }
+  const headers = new Headers(req.headers);
+  if (req.method === "POST") {
+    if (headers.get("Origin") !== local) {
+      return new Response(null, { status: 403 });
+    }
+    headers.set("Origin", origin);
+  }
+  const res = await handle(
+    new Request(origin + u.pathname + u.search, {
+      method: req.method,
+      headers,
+      body: req.method === "POST" ? await req.arrayBuffer() : undefined,
+    }),
+  );
+  if (res.status === 303 && u.pathname === "/auth/login") {
+    const auth = new URL(res.headers.get("Location")!);
+    if (auth.origin !== "https://accounts.google.com") {
+      throw Error("Unexpected provider");
+    }
+    nonce = auth.searchParams.get("nonce")!;
+    res.headers.set(
+      "Location",
+      "/auth/callback?code=synthetic&state=" + auth.searchParams.get("state"),
+    );
+  }
+  if (res.headers.get("Location")?.startsWith("http")) {
+    return new Response(null, { status: 403 });
+  }
+  return res;
+});

@@ -22,6 +22,8 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
   const [data, set] = useState<T>();
   const [updated, stamp] = useState("");
   const [error, warn] = useState("");
+  const [workspace, showWorkspace] = useState(false);
+  const [needsLogin, requireLogin] = useState(false);
   const [busy, lock] = useState("");
   const [result, announce] = useState("");
   const [pending, updatePending] = useState(restored);
@@ -68,6 +70,7 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
         resolve(undefined);
         remember([...ids.current, id]);
       }
+      let denied = false;
       try {
         const headers = new Headers();
         if (id) headers.set("X-Steward-Command", id);
@@ -81,7 +84,7 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
         if (revision !== undefined) {
           headers.set("X-Steward-Revision", String(revision));
         }
-        const res = await fetch("/api", {
+        let res = await fetch("/api", {
           method: command ? "POST" : "GET",
           headers,
           body: command,
@@ -89,6 +92,22 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
           signal: request.controller.signal,
         });
         if (active.current !== request) return;
+        if (command && res.status === 403) {
+          // The operator may still have view access. Discard the old data
+          // while refreshing permissions. Never issue the command twice.
+          denied = true;
+          set(undefined);
+          remember(ids.current.filter((x) => x !== id));
+          res = await fetch("/api", {
+            cache: "no-store",
+            signal: request.controller.signal,
+          });
+          if (active.current !== request) return;
+        }
+        requireLogin(res.status === 401);
+        if (res.ok || res.status === 401 || res.status === 403) {
+          showWorkspace(res.headers.get("X-Steward-Workspace") === "1");
+        }
         if (
           !res.ok && command && [400, 401, 403, 409, 428].includes(res.status)
         ) remember(ids.current.filter((x) => x !== id));
@@ -115,17 +134,30 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
         if (command || (id && fresh.commandResult?.id === id)) {
           remember(ids.current.filter((x) => x !== id));
           if (!command && fresh.commandResult) resolve(fresh.commandResult);
+        } else if (id && ids.current.length > 1) {
+          // An earlier operation may have stopped before reaching the server.
+          // Keep its ID, but allow a later confirmed operation to be reconciled.
+          remember([...ids.current.slice(1), id]);
         }
         pages.current = desired;
         showPage(desired);
         set(fresh);
         stamp(new Date().toISOString().slice(11, 19) + " UTC");
         warn("");
-        announce(command ? description + "を受け付けました。" : "");
+        announce(
+          denied
+            ? "操作が拒否されました。最新の権限と状態を表示しています。"
+            : command
+            ? description + "を受け付けました。"
+            : "",
+        );
       } catch {
         if (active.current === request) {
+          requireLogin(false);
           warn(
-            command
+            denied
+              ? "操作が拒否されました。更新して現在の権限を確認してください。"
+              : command
               ? "操作結果が不明です。再送せず、更新して操作履歴を確認してください。"
               : "最新の状態を取得できません。更新して再確認してください。",
           );
@@ -159,6 +191,8 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
   return {
     data,
     updated,
+    workspace,
+    needsLogin,
     load,
     busy,
     error,

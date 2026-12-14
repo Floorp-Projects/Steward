@@ -1,8 +1,8 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
-import { useDashboard } from "./useDashboard";
+import { useDashboard } from "./useDashboard.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import * as summary from "./summary";
+import * as summary from "./summary.ts";
 import "./style.css";
 const labels: Record<string, string> = {
   "github-check": "GitHub 確認待ち",
@@ -67,6 +67,9 @@ const referenceNames = {
 type State = summary.Summary & {
   mode: string;
   demo: boolean;
+  investigations?:
+    | { waiting: number; mismatch: number; invalid: number }
+    | null;
   occupied: boolean;
   modeRevision: number;
   limit: number;
@@ -165,6 +168,8 @@ function countOther(jobs: State["jobs"]) {
 function App() {
   const {
     data,
+    workspace,
+    needsLogin,
     error,
     busy,
     updated,
@@ -203,6 +208,7 @@ function App() {
   );
   const refresh = (
     <Button
+      type="button"
       size="sm"
       variant="outline"
       disabled={!!busy}
@@ -212,6 +218,36 @@ function App() {
     </Button>
   );
   if (!data) {
+    if (workspace && error) {
+      return (
+        <main className="workspace-login">
+          <section>
+            <strong>
+              <i /> Steward
+            </strong>
+            <h1>作業キューにログイン</h1>
+            {!needsLogin && <p role="alert">{error}</p>}
+            <p>
+              floorp.app の Google Workspace
+              アカウントでログインしてください。操作できる範囲は担当者の権限によって変わります。
+            </p>
+            <form method="post" action="/auth/login">
+              <Button type="submit" colorPalette="teal" disabled={!!busy}>
+                Google でログイン
+              </Button>
+              {refresh}
+            </form>
+            {!needsLogin && (
+              <form method="post" action="/auth/logout">
+                <Button type="submit" size="sm" variant="outline">
+                  ログアウト
+                </Button>
+              </form>
+            )}
+          </section>
+        </main>
+      );
+    }
     return (
       <main>
         {error
@@ -244,6 +280,13 @@ function App() {
           {data.demo && <Badge colorPalette="teal">ローカルデモ</Badge>}
           <time>更新 {updated}</time>
           {refresh}
+          {workspace && (
+            <form method="post" action="/auth/logout">
+              <Button size="sm" type="submit" variant="outline">
+                ログアウト
+              </Button>
+            </form>
+          )}
         </div>
       </header>
       <main>
@@ -278,9 +321,9 @@ function App() {
         )}
         {!error && pending.length > 0 && !busy && (
           <p className="notice" role="alert">
-            操作結果を照合中です。再送せず、更新して確認してください。照合 ID
+            操作結果を照合中です。再送せず、更新して確認してください。未確認
             {" "}
-            {pending[0]}
+            {pending.length} 件・照合 ID {pending[0]}
           </p>
         )}
         {!error && resolved && (
@@ -511,6 +554,20 @@ function App() {
                   送信予約の合計 <b>{data.pending} 件</b>
                 </div>
                 <p>照合待ちと試行上限に達した分も送信予約に含みます。</p>
+                {data.investigations === null && (
+                  <p className="notice">調査記録の掲載状況を取得できません。</p>
+                )}
+                {data.investigations && (
+                  <div className="investigations">
+                    <h3>閲覧できる調査記録の掲載状況</h3>
+                    <p>
+                      承認待ち {data.investigations.waiting} 件 ・ 承認の不一致
+                      {" "}
+                      {data.investigations.mismatch} 件 ・ 記録の要確認{" "}
+                      {data.investigations.invalid} 件
+                    </p>
+                  </div>
+                )}
               </section>
             </div>
             {audit.length > 0 && (

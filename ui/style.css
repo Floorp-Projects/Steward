@@ -34,6 +34,42 @@ main {
   margin: auto;
   padding: 34px 0;
 }
+.workspace-login {
+  max-width: 520px;
+  padding-top: clamp(32px,14vh,140px);
+}
+.workspace-login section {
+  padding: clamp(20px,5vw,40px);
+}
+.workspace-login strong {
+  font-size: 22px;
+}
+.investigations {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #d8e0ec;
+  font-size: 14px;
+  line-height: 1.7;
+}
+.investigations h3 {
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+.workspace-login h1 {
+  font-size: clamp(20px,5vw,28px);
+  margin: 26px 0 12px;
+}
+.workspace-login p {
+  line-height: 1.7;
+  margin: 12px 0;
+}
+.workspace-login form {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 24px;
+}
 h1 {
   font-size: 32px;
   font-weight: 750;
