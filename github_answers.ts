@@ -59,7 +59,13 @@ async function readReport(send: GitHubTransport, c: AnswerCandidate) {
   };
 }
 
-async function readReply(send: GitHubTransport, c: AnswerCandidate) {
+export async function readReply(
+  send: GitHubTransport,
+  c: Pick<
+    AnswerCandidate,
+    "comment" | "issue" | "created" | "updated" | "reporter"
+  >,
+) {
   const raw = await githubJson(send, "/issues/comments/" + c.comment) as {
     id?: number;
     issue_url?: string;

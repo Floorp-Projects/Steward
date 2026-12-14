@@ -32,7 +32,7 @@ export function sameClosedTarget(a: ClosedTarget, b: ClosedTarget) {
   return a.issue === b.issue && a.revision === b.revision &&
     a.modeRevision === b.modeRevision &&
     a.intake === b.intake && a.updatedAt === b.updatedAt &&
-    a.ownedEvent === b.ownedEvent;
+    a.ownedEvent === b.ownedEvent && a.followupRevision === b.followupRevision;
 }
 type SessionPointer = { session: string; ref: string; attempt: number };
 type SessionWrite =
@@ -849,6 +849,10 @@ export class Queue {
       intake: Number(row.revision),
       updatedAt: row.updatedAt,
       ownedEvent: owned?.event ?? null,
+      followupRevision: this.github.followups.revision(
+        issue,
+        Number(row.revision),
+      ),
     };
   }
   applyReassessment(target: ClosedTarget, record: number, reason: string) {

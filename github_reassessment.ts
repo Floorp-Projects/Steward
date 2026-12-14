@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readReply } from "./github_answers.ts";
 import { deliveryTransport } from "./delivery_transport.ts";
 import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
 import { issueState } from "./github_reader.ts";
@@ -19,6 +21,7 @@ export interface ReassessmentSource {
         repo: string;
         record: number;
         event: number;
+        followup?: FollowupProof;
         actor: number;
         reason:
           | "recurrence"
@@ -41,6 +44,78 @@ export interface ReassessmentSource {
 }
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
+type FollowupProof = Readonly<
+  { comment: number; digest: string; updatedAt: string }
+>;
+type Report = {
+  closed_by?: { id: number; type: string };
+  title?: string;
+  body?: string | null;
+  user?: { id: number; type: string };
+};
+
+// Compute a comparison value for independent review. Neither the report nor
+// the comment is stored. Same-second changes still affect the digest.
+export async function followupProof(
+  q: Queue,
+  target: ClosedTarget,
+  comment: number,
+  send: GitHubTransport,
+) {
+  const candidate = q.github.followups.get(comment);
+  if (
+    !candidate || candidate.issue !== target.issue ||
+    candidate.intake !== target.intake
+  ) return;
+  const raw = await githubJson(send, "/issues/" + target.issue) as Report;
+  return await compareFollowup(q, target, comment, send, raw);
+}
+async function compareFollowup(
+  q: Queue,
+  target: ClosedTarget,
+  comment: number,
+  send: GitHubTransport,
+  raw: Report,
+) {
+  const c = q.github.followups.get(comment);
+  const state = issueState(target.issue, raw);
+  if (
+    !c || c.issue !== target.issue || c.intake !== target.intake ||
+    state.assigned || state.state !== "closed" || state.updatedAt < c.seen ||
+    state.updatedAt < c.updated ||
+    raw.user?.type !== "User" || raw.user.id !== c.reporter ||
+    typeof raw.title !== "string" || !raw.title.trim() ||
+    !(raw.body === null || typeof raw.body === "string")
+  ) return;
+  const body = await readReply(send, c);
+  const now = q.closedTarget(target.issue);
+  if (!now || !sameClosedTarget(now, target)) return;
+  const digest = "sha256:" + createHash("sha256").update(JSON.stringify([
+    "closed-comment-v1",
+    REPO,
+    target.issue,
+    target.intake,
+    c.reporter,
+    c.comment,
+    c.version,
+    c.created,
+    c.updated,
+    state.updatedAt,
+    raw.closed_by?.type,
+    raw.closed_by?.id,
+    raw.title,
+    raw.body,
+    body,
+  ])).digest("hex");
+  return { digest, comment, updatedAt: state.updatedAt };
+}
+function sameProof(a?: FollowupProof, b?: FollowupProof) {
+  return a === undefined
+    ? b === undefined
+    : !!b && a.comment === b.comment && a.updatedAt === b.updatedAt &&
+      a.digest === b.digest;
+}
+
 export async function reassessClosed(
   q: Queue,
   issue: number,
@@ -57,6 +132,12 @@ export async function reassessClosed(
     const original = source.reviewed(record);
     if (!original) return "held";
     const review = { ...original };
+    const proof = review.followup === undefined
+      ? undefined
+      : { ...review.followup };
+    if (proof ? !positive(proof.comment) : q.github.followups.active(issue)) {
+      return "held";
+    }
     const human = target.ownedEvent === null;
     if (
       review.repo !== REPO || review.record !== record ||
@@ -73,21 +154,31 @@ export async function reassessClosed(
     const send = stop
       ? deliveryTransport(source.request, stop, current)
       : source.request;
-    const raw = await githubJson(send, "/issues/" + issue) as {
-      closed_by?: { id: number; type: string };
-    };
+    const raw = await githubJson(send, "/issues/" + issue) as Report;
     const state = issueState(issue, raw);
     if (
       stop?.aborted || !current() || state.state !== "closed" ||
       state.assigned ||
-      state.updatedAt !== target.updatedAt ||
+      state.updatedAt !== (proof?.updatedAt ?? target.updatedAt) ||
       raw.closed_by?.id !== review.actor ||
       raw.closed_by.type !== (human ? "User" : "Bot")
+    ) return "held";
+    if (
+      proof &&
+      !sameProof(
+        proof,
+        await compareFollowup(q, target, proof.comment, send, raw),
+      )
     ) return "held";
     const latest = await bounded(
       (signal) => source.latest(issue, signal),
       stop,
     );
+    if (
+      proof &&
+      (!current() ||
+        !sameProof(proof, await followupProof(q, target, proof.comment, send)))
+    ) return "held";
     const confirmed = source.reviewed(record);
     if (
       stop?.aborted || latest?.repo !== REPO || latest.issue !== issue ||
@@ -98,7 +189,8 @@ export async function reassessClosed(
       !confirmed || !sameClosedTarget(confirmed, target) ||
       confirmed.record !== record || confirmed.repo !== REPO ||
       confirmed.actor !== review.actor || confirmed.event !== review.event ||
-      confirmed.reason !== review.reason
+      confirmed.reason !== review.reason ||
+      !sameProof(proof, confirmed.followup)
     ) return "held";
     if (!q.applyReassessment(target, record, review.reason)) return "held";
     return human ? "proposed" : "queued";

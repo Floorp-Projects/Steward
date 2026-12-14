@@ -1,3 +1,8 @@
+import {
+  followupProof,
+  reassessClosed,
+  type ReassessmentSource,
+} from "./github_reassessment.ts";
 import { type OpeningDecision, reviewOpenings } from "./github_openings.ts";
 import { reviewIntake } from "./review_intake.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -783,6 +788,130 @@ disk(
       eq(peer.github.followups.list().length, 0);
       eq(await post("delete", { action: "deleted" }), 202);
       eq(await post("late", { action: "edited", comment }), 204);
+      eq(peer.github.followups.list().length, 0);
+      eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
+    } finally {
+      peer.close();
+    }
+  },
+);
+disk(
+  "追記の内容、閉じた主体、審査と同秒の編集を再確認し、人が閉じた場合は提案だけを登録",
+  async (q) => {
+    const { post, issue, comment } = await closedFixture(q);
+    eq(await post("followup"), 202);
+    const target = q.closedTarget(1)!;
+    const closer = { id: 41, type: "User" };
+    const request = async (req: Request) => {
+      eq(req.method, "GET");
+      if (req.url === issueUrl) {
+        return Response.json({ ...issue, closed_by: closer });
+      }
+      eq(req.url, api + "/issues/comments/51");
+      return await Promise.resolve(Response.json(comment));
+    };
+    const proof = await followupProof(q, target, 51, request);
+    if (!proof) throw Error("Missing comparison");
+    const review = {
+      ...target,
+      actor: 41,
+      record: 13,
+      event: 18,
+      repo: REPO,
+      reason: "additional-info" as const,
+    };
+    const source: ReassessmentSource = {
+      botId: 88,
+      request,
+      reviewed: () => ({ ...review, followup: proof }),
+      latest: () => Promise.resolve({ ...review, action: "closed" }),
+    };
+    const run = (changes: Partial<ReassessmentSource> = {}) =>
+      reassessClosed(q, 1, 13, { ...source, ...changes });
+    eq(await run({ reviewed: () => review }), "held");
+    eq(
+      await run({
+        reviewed: () => ({
+          ...review,
+          followup: { ...proof, digest: "wrong" },
+        }),
+      }),
+      "held",
+    );
+    const original = comment.body;
+    for (
+      const change of [
+        () => comment.body = "changed",
+        () => issue.title = "changed",
+        () => closer.id = 99,
+      ]
+    ) {
+      const title = issue.title;
+      eq(
+        await run({
+          latest: (i, s) => {
+            change();
+            return source.latest(i, s);
+          },
+        }),
+        "held",
+      );
+      issue.title = title;
+      comment.body = original;
+      closer.id = 41;
+    }
+    eq(q.history().some((h) => h.event === "reopen-proposed"), false);
+    eq(await run(), "proposed");
+    eq(q.history().filter((h) => h.event === "reopen-proposed").length, 1);
+    eq(q.outbox.pending("github").length, 0);
+    eq(q.claimCandidate(), null);
+  },
+);
+
+disk(
+  "追記の最終読み取り中に別接続で削除を受け取れば古い審査を適用しない",
+  async (q, path) => {
+    const { post, issue, comment } = await closedFixture(q);
+    eq(await post("followup"), 202);
+    const target = q.closedTarget(1)!;
+    const request = (req: Request) =>
+      Promise.resolve(Response.json(
+        req.url === issueUrl
+          ? { ...issue, closed_by: { type: "User", id: 41 } }
+          : comment,
+      ));
+    const proof = await followupProof(q, target, 51, request);
+    if (!proof) {
+      throw Error("Missing comparison");
+    }
+    const review = {
+      ...target,
+      actor: 41,
+      record: 13,
+      event: 18,
+      repo: REPO,
+      reason: "recurrence" as const,
+      followup: proof,
+    };
+    let reads = 0;
+    const peer = new Queue(path);
+    try {
+      eq(
+        await reassessClosed(peer, 1, 13, {
+          botId: 88,
+          reviewed: () => review,
+          latest: () => Promise.resolve({ ...review, action: "closed" }),
+          request: async (req) => {
+            const result = await request(req);
+            if (req.url.endsWith("/comments/51") && ++reads === 2) {
+              eq(await post("delete", { action: "deleted" }), 202);
+            }
+            return result;
+          },
+        }),
+        "held",
+      );
+      eq(reads, 2);
       eq(peer.github.followups.list().length, 0);
       eq(peer.history().some((h) => h.event === "reopen-proposed"), false);
     } finally {

@@ -79,6 +79,9 @@ export class Followups {
       this.ready + " AND f.comment>? ORDER BY f.comment LIMIT 100",
     ).all(after) as unknown as Followup[];
   }
+  active(issue: number) {
+    return !!this.db.prepare(this.ready + " AND f.issue=? LIMIT 1").get(issue);
+  }
   get(comment: number) {
     return this.db.prepare(this.ready + " AND f.comment=?").get(comment) as
       | Followup
