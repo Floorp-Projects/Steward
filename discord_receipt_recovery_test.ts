@@ -18,6 +18,7 @@ for (
     "shared",
     "withdrawn",
     "uncertain",
+    "missing-claim",
     "trigger",
     "review",
     "suppressed",
@@ -75,9 +76,15 @@ for (
                 local.exec(
                   "INSERT INTO operations(issue,target,event,payload) SELECT issue,target,event,payload FROM operations WHERE target='discord'",
                 );
-              } else {local.exec(
+                local.prepare(
+                  "INSERT INTO operations(issue,target,event,payload) VALUES(?,'discord','result',?)",
+                )
+                  .run(issue, payload.replace("verified", "new-verification"));
+              } else {
+                local.exec(
                   "UPDATE operations SET event='priority' WHERE target='discord'",
-                );}
+                );
+              }
             } finally {
               local.close();
             }
@@ -106,6 +113,17 @@ for (
         } finally {
           db.close();
           q.close();
+        }
+        if (variant === "missing-claim") {
+          const edit = new DatabaseSync(path);
+          try {
+            edit.exec(
+              `INSERT INTO operations(issue,target,event,payload,tries,error)
+              SELECT issue,target,event,payload,1,'delivery uncertain' FROM operations WHERE target='discord'`,
+            );
+          } finally {
+            edit.close();
+          }
         }
         if (variant === "trigger" || variant === "withdrawn") {
           const edit = new DatabaseSync(path);
@@ -147,7 +165,13 @@ for (
           snapshotDigest(path) === queue.digest &&
             snapshotDigest(peer) === delivery.digest,
         );
-        if (variant === "uncertain" || variant === "trigger") {
+        if (variant === "missing-claim") {
+          check(before.unapplied === 1 && before.missingClaims === 1);
+        }
+        if (
+          variant === "uncertain" || variant === "trigger" ||
+          variant === "missing-claim"
+        ) {
           check(!result && count() === files);
           return;
         }
@@ -180,7 +204,13 @@ for (
         );
         const reopened = new Queue(candidate.path);
         try {
-          check(reopened.outbox.pending("discord").length === 0);
+          const pending = reopened.outbox.pending("discord");
+          if (variant === "review") {
+            check(
+              pending.length === 1 && pending[0].tries === 0 &&
+                pending[0].payload.includes("new-verification"),
+            );
+          } else check(!pending.length);
         } finally {
           reopened.close();
         }
