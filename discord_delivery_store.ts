@@ -160,7 +160,7 @@ export class DiscordDeliveryStore {
   }
   get(key: string) {
     return this.db.prepare(
-      "SELECT fingerprint,receipt FROM discord_posts WHERE operation=?",
+      "SELECT issue,serial,dispatching,fingerprint,receipt FROM discord_posts WHERE operation=?",
     ).get(key);
   }
   suppress(key: string, issue: number, serial: number, fingerprint: string) {

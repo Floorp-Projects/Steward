@@ -102,6 +102,45 @@ Deno.test("旧版の中断通知は当時の表示で照合し、改訂した文
   }
 });
 
+Deno.test("配信台帳の再読込時に別スレッドや別種別の受領を採用せず、再送も行わない", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = new DiscordDeliveryStore(db), remote = new DiscordFixture();
+    eq(store.threads.importInventory(data.legacy, data.candidate).ok, true);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    const adapter = () =>
+      discordDelivery(new DiscordDeliveryStore(db), {
+        request: (r) => remote.request(r),
+        reviewed: () => target,
+        canPublish: () => true,
+      });
+    eq(await adapter().apply(key, operation), "discord/44/100");
+    const calls = remote.calls.length;
+    for (
+      const receipt of [
+        "discord/45/100",
+        "discord/44/0",
+        "discord/suppressed/1",
+        "invalid",
+      ]
+    ) {
+      db.prepare("UPDATE discord_posts SET receipt=?").run(receipt);
+      eq((await adapter().lookup(key, operation)).kind, "unknown");
+    }
+    db.exec("UPDATE discord_posts SET receipt='discord/44/100'");
+    for (const update of ["serial=2", "dispatching=1", "issue=900002"]) {
+      db.exec("UPDATE discord_posts SET " + update);
+      eq((await adapter().lookup(key, operation)).kind, "unknown");
+      db.exec("UPDATE discord_posts SET serial=1,dispatching=0,issue=900001");
+    }
+    eq((await adapter().lookup(key, operation)).kind, "confirmed");
+    eq(remote.calls.length, calls);
+    eq(remote.posts.length, 1);
+  } finally {
+    db.close();
+  }
+});
+
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
@@ -345,6 +384,8 @@ scenario(
         [{ ...original, author: { bot: true, id: "99" } }],
         [{ ...original, channel_id: "55" }],
         [{ ...original, content: "different" }],
+        [{ ...original, guild_id: "88" }],
+        [{ ...original, edited_timestamp: "2026-01-01T00:00:00Z" }],
         [original, { ...original, id: "101" }],
       ]
     ) {

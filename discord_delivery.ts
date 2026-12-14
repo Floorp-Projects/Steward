@@ -225,6 +225,8 @@ function matches(data: unknown, intent: Message): data is { id: string } {
   const m = data as {
     id?: string;
     channel_id?: string;
+    guild_id?: string;
+    edited_timestamp?: string | null;
     author?: { id: string; bot: boolean };
     content?: string;
     webhook_id?: unknown;
@@ -233,6 +235,8 @@ function matches(data: unknown, intent: Message): data is { id: string } {
     message_reference?: { message_id?: string; channel_id?: string };
   };
   return id(m?.id) &&
+    (m.guild_id === undefined || m.guild_id === intent.target.guildId) &&
+    m.edited_timestamp == null &&
     (intent.replyTo
       ? (m.type === 19 && m.message_reference?.message_id === intent.replyTo &&
         (m.message_reference.channel_id === undefined ||
@@ -242,6 +246,17 @@ function matches(data: unknown, intent: Message): data is { id: string } {
     m.author?.id === intent.target.accountId && m.author.bot === true &&
     m.webhook_id == null && m.content === intent.content &&
     (m.nonce == null || m.nonce === intent.nonce);
+}
+
+function validReceipt(
+  receipt: unknown,
+  serial: number,
+  intent: Message | { suppressed: true },
+) {
+  if ("suppressed" in intent) return receipt === "discord/suppressed/" + serial;
+  const prefix = "discord/" + intent.target.threadId + "/";
+  return typeof receipt === "string" && receipt.startsWith(prefix) &&
+    id(receipt.slice(prefix.length));
 }
 
 // Only existing, operator-approved threads are eligible. Never create channels,
@@ -276,7 +291,11 @@ export function discordDelivery(
     }
     try {
       const prior = store.get(key);
-      check(prior);
+      check(
+        prior && prior.issue === op.issue && prior.serial === op.id &&
+          (prior.dispatching === 0 ||
+            (prior.dispatching === 1 && prior.receipt === null)),
+      );
       const saved = store.original(key);
       check(!saved || saved.rendering === 1 || saved.rendering === 2);
       const intent = await prepare(
@@ -287,8 +306,13 @@ export function discordDelivery(
       );
       check(prior?.fingerprint === intent.fingerprint);
       if (typeof prior.receipt === "string") {
+        check(
+          validReceipt(prior.receipt, op.id, intent) &&
+            (!("suppressed" in intent) || !saved),
+        );
         return { kind: "confirmed", receipt: prior.receipt };
       }
+      check(prior.receipt === null);
       check(!("suppressed" in intent));
       const bot = await json(request, "/users/@me");
       check(bot?.id === intent.target.accountId && bot.bot === true);
@@ -412,12 +436,9 @@ export async function matchesDiscordRecord(
   const intent = await prepare(key, op, () => target, rendering);
   if (intent.fingerprint !== fingerprint) return false;
   if ("suppressed" in intent) {
-    return !target && receipt === "discord/suppressed/" + op.id;
+    return !target && validReceipt(receipt, op.id, intent);
   }
-  if (receipt === null) return true;
-  const prefix = "discord/" + intent.target.threadId + "/";
-  return typeof receipt === "string" && receipt.startsWith(prefix) &&
-    id(receipt.slice(prefix.length));
+  return receipt === null || validReceipt(receipt, op.id, intent);
 }
 // A user replying to a status must have the exact confirmed rendering in
 // that thread. A matching message ID alone is insufficient.
