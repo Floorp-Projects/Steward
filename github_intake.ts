@@ -20,6 +20,7 @@ export const pendingActions = [
   ...actions,
   "legacy",
   "backlog",
+  "backlog-opened",
   "preflight",
   "answer",
 ] as const;
@@ -81,6 +82,9 @@ export class GitHubIntake {
       issue INTEGER PRIMARY KEY,revision INTEGER NOT NULL,action TEXT NOT NULL,
       updatedAt TEXT,state TEXT,assigned INTEGER,tracked INTEGER NOT NULL,pending INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS github_waiting ON github_intake(issue) WHERE pending=1 AND tracked=1;
+      CREATE VIEW IF NOT EXISTS github_first_openings AS
+        SELECT * FROM github_intake WHERE pending=1 AND tracked=1 AND state='open'
+        AND ((action='opened' AND revision=1) OR (action='backlog-opened' AND revision=2));
       CREATE TABLE IF NOT EXISTS github_opening_reviews(
         id INTEGER PRIMARY KEY, issue INTEGER NOT NULL UNIQUE,
         revision INTEGER NOT NULL, updatedAt TEXT NOT NULL, assigned INTEGER NOT NULL,
@@ -124,10 +128,9 @@ export class GitHubIntake {
   openings(limit: number, after = 0): Opening[] {
     validatePage(limit, after);
     return this.db.prepare(`
-      SELECT g.issue,g.revision,g.updatedAt,g.assigned FROM github_intake g
+      SELECT g.issue,g.revision,g.updatedAt,g.assigned FROM github_first_openings g
       JOIN inbox i USING(issue)
-      WHERE g.pending=1 AND g.tracked=1 AND g.action='opened' AND g.revision=1
-        AND g.state='open' AND g.assigned=i.assigned AND i.backlog=0
+      WHERE g.assigned=i.assigned AND i.backlog=0
         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.issue=g.issue)
         AND g.issue>? ORDER BY g.issue LIMIT ?
     `).all(after, limit).map((r) => ({
@@ -331,9 +334,26 @@ export class GitHubIntake {
       ) return false;
       const old = this.db.prepare("SELECT * FROM github_intake WHERE issue=?")
         .get(issue);
-      const waiting = this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(
+      const waiting = this.db.prepare(
+        "SELECT backlog,assigned FROM inbox WHERE issue=?",
+      ).get(
         issue,
       );
+      // The list sweep can win the race with the first signed delivery.
+      // Advance the revision so an in-flight backlog decision cannot commit.
+      if (
+        action === "opened" && !current && waiting?.backlog === 1 &&
+        old?.action === "backlog" && old.revision === 1 && old.pending === 1 &&
+        old.tracked === 1 && old.state === "open" && state === "open" &&
+        old.updatedAt === updatedAt && old.assigned === Number(assigned) &&
+        old.assigned === waiting.assigned
+      ) {
+        this.db.prepare("UPDATE inbox SET backlog=0 WHERE issue=?").run(issue);
+        this.db.prepare(
+          "UPDATE github_intake SET revision=2,action='backlog-opened' WHERE issue=?",
+        ).run(issue);
+        return true;
+      }
       if (action === "opened" && (current || waiting || old?.tracked)) {
         return false;
       }
@@ -467,7 +487,10 @@ export class GitHubIntake {
       }
       if (opening) {
         if (
-          current || revision !== 1 || row.action !== "opened" ||
+          current ||
+          !this.db.prepare(
+            "SELECT 1 FROM github_first_openings WHERE issue=? AND revision=?",
+          ).get(issue, revision) ||
           row.state !== "open" ||
           !snapshot || snapshot.issue !== issue || snapshot.state !== "open" ||
           !timestamp(snapshot.updatedAt) ||

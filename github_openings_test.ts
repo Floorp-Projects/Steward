@@ -707,3 +707,41 @@ Deno.test("空の返答・不一致・照合停止では未確定の分類を破
     }
   }
 });
+
+Deno.test("一覧が先着しても同一の新着だけを初回と確定前に照合し、古い一覧の確認は拒否する", async () => {
+  const file = path();
+  let q = new Queue(file);
+  try {
+    q.github.stageBacklog([
+      metadata(1),
+      metadata(2, true),
+      metadata(3),
+      metadata(4),
+    ]);
+    check(q.github.observe(notice(1)));
+    check(!q.github.observe({ ...notice(1), delivery: "retry" }));
+    q.github.observe(notice(2));
+    q.github.observe({ ...notice(3), updatedAt: "2026-12-10T00:09:59Z" });
+    q.github.observe({ ...notice(4), action: "edited", delivery: "edit" });
+    q.github.observe(notice(4));
+    q.close();
+    q = new Queue(file);
+    check(q.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+    const reads: number[] = [];
+    const result = await run(q, {
+      ...policy(),
+      classify: (s) => {
+        reads.push(s.issue);
+        return Promise.resolve(decide(s));
+      },
+    });
+    check(
+      result.queued === 1 && reads.join() === "1,1" && q.get(1)?.backlog === 0,
+    );
+    check(!q.get(2) && !q.get(3) && !q.get(4));
+    check(!(await run(q, policy())).queued);
+  } finally {
+    q.close();
+    Deno.removeSync(file);
+  }
+});

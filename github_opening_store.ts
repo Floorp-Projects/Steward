@@ -59,9 +59,8 @@ export class OpeningStore {
         INSERT INTO github_opening_claims
           (issue,revision,updatedAt,assigned,authority,reservation,expires,phase)
         SELECT g.issue,g.revision,g.updatedAt,g.assigned,?,?,?,'reading'
-          FROM github_intake g JOIN inbox i USING(issue)
-          WHERE g.issue=? AND g.pending=1 AND g.tracked=1 AND g.action='opened'
-            AND g.revision=1 AND g.updatedAt=? AND g.state='open'
+          FROM github_first_openings g JOIN inbox i USING(issue)
+          WHERE g.issue=? AND g.revision=? AND g.updatedAt=?
             AND g.assigned=? AND g.assigned=i.assigned AND i.backlog=0
             AND NOT EXISTS (SELECT 1 FROM jobs WHERE issue=g.issue)
             AND (SELECT mode FROM settings WHERE id=1)='running'
@@ -74,6 +73,7 @@ export class OpeningStore {
         id,
         expires,
         opening.issue,
+        opening.revision,
         opening.updatedAt,
         Number(opening.assigned),
         mode,
