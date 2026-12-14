@@ -1,4 +1,8 @@
-import { type FormalSources, sameFormalReview } from "./formal_qa.ts";
+import {
+  formalExpired,
+  type FormalSources,
+  sameFormalReview,
+} from "./formal_qa.ts";
 import { readMergeParents, readPublicGitHub } from "./github_reader.ts";
 import { timestamp } from "./github_intake.ts";
 import { type Queue, REPO } from "./queue.ts";
@@ -41,7 +45,7 @@ export async function confirmHumanMerge(
   const revision = q.revision(issue), modeRevision = q.modeRevision();
   const proof = q.reviewProof(issue);
   const changed = () =>
-    signal.aborted || q.mode() !== "running" ||
+    signal.aborted || formalExpired(sources) || q.mode() !== "running" ||
     q.modeRevision() !== modeRevision ||
     q.revision(issue) !== revision || q.github.restricted(issue) ||
     q.get(issue)?.stage !== "review";

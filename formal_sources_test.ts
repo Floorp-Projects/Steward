@@ -1297,3 +1297,78 @@ Deno.test("承認した合成 YAML と正式判定を結び、同じ SHA で原�
     q.close();
   }
 });
+
+Deno.test("同期の取得処理でタイマー通知が遅れても取得期限を過ぎた計画を採用しない", async () => {
+  const { q, source, sync } = setup();
+  try {
+    const change = source.change;
+    source.timeoutMs = 25;
+    let delayed: AbortSignal | undefined;
+    source.change = (id, s) => {
+      delayed = s;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      return change(id, s);
+    };
+    eq(await sync(), "unavailable");
+    eq(q.get(issue)?.expected, null);
+    eq(delayed?.aborted, true);
+    source.change = change;
+    source.timeoutMs = 500;
+    eq(await sync(), "scheduled");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("PR の指摘を再照合中に巡回期限を過ぎたら差し戻さず、新しい周期で取り直す", async () => {
+  const { q, source, stop } = setup();
+  try {
+    acknowledge(q);
+    let calls = 0;
+    source.pullState = () => {
+      if (++calls === 2) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 65);
+      }
+      return Promise.resolve({
+        ...target,
+        complete: true,
+        status: "conflict",
+        eventId: 19,
+      });
+    };
+    const sweep = (timeoutMs: number) =>
+      reviewFormalPage(q, { limit: 1, inputs: source, timeoutMs }, stop.signal);
+    eq((await sweep(35)).unavailable, 1);
+    eq(q.get(issue)?.stage, "qa");
+    eq((await sweep(500)).requeued, 1);
+    eq(q.get(issue)?.stage, "queued");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("承認の最終照合が巡回上限を越えたら合格を取り消し、次の巡回で再取得する", async () => {
+  const f = setup(), { q, source, stop } = f;
+  try {
+    acknowledge(q);
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    const run = (timeoutMs: number) =>
+      reviewFormalPage(q, { limit: 1, inputs: source, timeoutMs }, stop.signal);
+    eq((await run(1000)).review, 1);
+    const review = source.review;
+    let delayed = false;
+    source.review = (id, signal) => {
+      delayed = true;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 160);
+      return review(id, signal);
+    };
+    eq((await run(120)).invalidated, 1);
+    eq(delayed, true);
+    eq(q.get(issue)?.stage, "qa");
+    source.review = review;
+    eq((await run(1000)).review, 1);
+  } finally {
+    q.close();
+  }
+});

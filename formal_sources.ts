@@ -4,7 +4,11 @@ import {
   rescheduleCheck,
   schedule,
 } from "./actions.ts";
-import type { FormalFacts, FormalSources } from "./formal_qa.ts";
+import {
+  formalExpired,
+  type FormalFacts,
+  type FormalSources,
+} from "./formal_qa.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 type Case = Plan["cases"][number];
@@ -19,6 +23,8 @@ export type FormalTarget = Readonly<{
   attempt: number;
   modeRevision: number;
   merged?: boolean;
+  // Local monotonic deadline of this sweep, never sent to a provider.
+  expiresAt?: number;
 }>;
 
 // Normalized, independently approved operator input. No assumptions about
@@ -116,6 +122,7 @@ async function readBounded<T>(
   signal.throwIfAborted();
   const timeout = source.timeoutMs ?? 30000;
   ensure(positive(timeout) && timeout <= 2147483647);
+  const expiresAt = performance.now() + timeout;
   const deadline = new AbortController();
   const combined = AbortSignal.any([signal, deadline.signal]);
   const stopped = Promise.withResolvers<never>();
@@ -124,10 +131,13 @@ async function readBounded<T>(
   const timer = setTimeout(() => deadline.abort(), timeout);
   try {
     const pending = Promise.resolve().then(() => {
+      if (performance.now() >= expiresAt) deadline.abort();
       combined.throwIfAborted();
       return load(combined);
     });
     const value = await Promise.race([pending, stopped.promise]);
+    // A synchronous reader can block the timer and resolve in a microtask.
+    if (performance.now() >= expiresAt) deadline.abort();
     combined.throwIfAborted();
     return value;
   } finally {
@@ -323,12 +333,16 @@ export async function readPullState(
   signal: AbortSignal,
 ) {
   const load = source.pullState;
-  ensure(load);
+  ensure(
+    load &&
+      !formalExpired(target),
+  );
   const state = structuredClone(
     await readBounded(source, signal, (s) => load.call(source, issue, s)),
   );
   ensure(
-    state?.complete === true &&
+    !formalExpired(target) &&
+      state?.complete === true &&
       sameSubject(state, { repo: REPO, issue, sha: target.sha, pr: target.pr }),
   );
   ensure(
@@ -351,7 +365,8 @@ async function readPlan(
     ensure(job);
     if (!target) return;
     ensure(
-      job.attempt === target.attempt && job.sha === target.sha &&
+      !formalExpired(target) &&
+        job.attempt === target.attempt && job.sha === target.sha &&
         q.mode() === "running" && q.modeRevision() === target.modeRevision &&
         q.dashboardPublications(issue)[0]?.publication === target.pr,
     );
@@ -440,7 +455,8 @@ export async function syncFormalPlan(
       target,
     );
     if (
-      signal.aborted || q.modeRevision() !== mode ||
+      signal.aborted || (target && formalExpired(target)) ||
+      q.modeRevision() !== mode ||
       q.revision(issue) !== revision
     ) return "ignored";
     const expected = q.get(issue)?.expected;
@@ -635,6 +651,7 @@ export function formalSources(
   }
   return {
     signal,
+    expiresAt: target?.expiresAt,
     change: async (id) => structuredClone((await read(id)).change),
     latestQA: async (id) => structuredClone((await read(id)).qa),
     requiredChecks: async (id) => structuredClone((await read(id)).checks),

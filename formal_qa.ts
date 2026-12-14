@@ -45,12 +45,21 @@ export type Review = Decision & {
 // successful ones. No free text, account names or archive bytes in provenance.
 export interface FormalSources {
   readonly signal?: AbortSignal;
+  readonly expiresAt?: number;
   change(issue: number): Promise<Change>;
   latestQA(issue: number): Promise<Execution>;
   requiredChecks(issue: number): Promise<Check[]>;
   verification(issue: number): Promise<Verification | null>;
   review(issue: number): Promise<Review | null>;
   archive(id: number): Promise<Archive | null>;
+}
+
+export function formalExpired(
+  sources: Pick<FormalSources, "signal" | "expiresAt">,
+) {
+  return sources.signal?.aborted === true ||
+    (sources.expiresAt !== undefined &&
+      !(performance.now() < sources.expiresAt));
 }
 
 function canonical(value: unknown) {
@@ -209,7 +218,7 @@ export async function assessFormalQA(
   const revision = q.revision(issue);
   const modeRevision = q.modeRevision();
   function changed() {
-    return sources.signal?.aborted || q.revision(issue) !== revision ||
+    return formalExpired(sources) || q.revision(issue) !== revision ||
       q.modeRevision() !== modeRevision || q.mode() === "emergency";
   }
   const job = q.get(issue);
@@ -277,7 +286,7 @@ export async function assessFormalQA(
       async () => {
         if (changed()) return null;
         const latest = await collect(sources, issue);
-        return !changed() && canonical(latest) === canonical(snapshot)
+        return canonical(latest) === canonical(snapshot) && !changed()
           ? { revision, modeRevision, provenance }
           : null;
       },
@@ -304,7 +313,7 @@ export async function formalReviewState(
 ) {
   const revision = q.revision(issue), mode = q.modeRevision();
   const changed = () =>
-    sources.signal?.aborted || q.mode() === "emergency" ||
+    formalExpired(sources) || q.mode() === "emergency" ||
     q.modeRevision() !== mode || q.revision(issue) !== revision ||
     q.github.restricted(issue) || q.get(issue)?.stage !== "review";
   try {

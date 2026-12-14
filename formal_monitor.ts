@@ -40,6 +40,8 @@ async function inspect(
   options: Options,
   signal: AbortSignal,
 ): Promise<Outcome> {
+  const expiresAt = performance.now() + options.timeoutMs;
+  target = { ...target, expiresAt };
   const original = q.get(issue)!;
   const revision = q.revision(issue);
   const active = () =>
@@ -94,7 +96,8 @@ async function inspect(
         return "stale";
       }
       if (
-        combined.aborted || again.status !== finding.status ||
+        combined.aborted || performance.now() >= expiresAt ||
+        again.status !== finding.status ||
         again.eventId !== finding.eventId
       ) return revoke();
       const applied = q.reviewChange(
@@ -141,7 +144,7 @@ async function inspect(
         : "pending";
     }
     const state = await formalReviewState(q, issue, source);
-    if (combined.aborted) return revoke();
+    if (combined.aborted || performance.now() >= expiresAt) return revoke();
     if (state === "stale" || revision !== q.revision(issue)) return "stale";
     if (state !== "same") return revoke(state === "changed");
     const merge = options.merge, locale = merge?.locale(issue);
