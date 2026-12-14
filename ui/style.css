@@ -673,6 +673,7 @@ time {
   outline-offset: 3px;
 }
 
+.workspace-stop,
 .qa-wait {
   display: block;
   white-space: normal;

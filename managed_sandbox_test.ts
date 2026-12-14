@@ -1073,9 +1073,13 @@ Deno.test("構成の逸脱を観測した応答が消失しても、構成の復
     eq(supervisor.tick({ quotaAvailable: true }), "stopping");
     eq(lifetime.aborted, true);
     eq(q.get(2)?.attempt, 0);
+    const reason = () =>
+      q.dashboardJobs().find((job) => job.issue === 1)?.workspaceStop;
+    eq(reason(), "profile");
     runtime.retire = retire;
     eq(supervisor.tick({ quotaAvailable: true }), "stopped");
     eq(q.get(1)?.reason, "workspace profile changed");
+    eq(reason(), "profile");
     eq(supervisor.tick({ quotaAvailable: true }), "started");
     eq(q.workingJob()?.issue, 2);
   } finally {
@@ -1303,5 +1307,35 @@ Deno.test("正常値の書き込み中に期限が切れたら確定を取り消
     eq(new WorkspaceManager(db, runtime, binding).sample("1/1", "b"), null);
   } finally {
     db.close();
+  }
+});
+
+Deno.test("管理画面は停止の定型分類だけを返し診断文や保存先を含めない", () => {
+  const q = new Queue();
+  try {
+    for (
+      const [i, [reason, code]] of [
+        ["network not permitted", "network"],
+        ["resource limit exceeded", "resource"],
+        ["resource policy unconfirmed", "measurement"],
+        ["workspace deadline exceeded", "deadline"],
+        ["workspace ownership unconfirmed", "ownership"],
+        ["workspace owner lost", "lost"],
+        ["workspace owner lost private-detail", undefined],
+      ].entries()
+    ) {
+      const issue = i + 1;
+      q.receive(opened(issue));
+      const job = q.claim()!;
+      q.release(job, "private-checkpoint", {
+        stage: "blocked",
+        reason: reason!,
+      });
+      const jobs = q.dashboardJobs();
+      eq(jobs.find((j) => j.issue === issue)?.workspaceStop, code);
+      eq(JSON.stringify(jobs).includes("private-"), false);
+    }
+  } finally {
+    q.close();
   }
 });

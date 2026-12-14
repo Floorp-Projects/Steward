@@ -115,6 +115,13 @@ if (
     "schedule",
   )
 ) throw Error("Expected QA wait");
+queue.receive(opened(12));
+const stoppedJob = queue.claim();
+if (stoppedJob?.issue !== 12) throw Error("Expected stopped fixture");
+queue.release(stoppedJob, "private-checkpoint", {
+  stage: "blocked",
+  reason: "workspace profile changed",
+});
 queue.receive(opened(900001));
 queue.resolve(900001, queue.revision(900001), {
   kind: "duplicate",

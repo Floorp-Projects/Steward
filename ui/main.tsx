@@ -1,3 +1,4 @@
+import { type WorkspaceStop, workspaceStopLabels } from "./workspace_stop.ts";
 import { type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { MonitorRow } from "./monitor_types.ts";
 import { type Denial, denialReasons } from "./audit.ts";
@@ -154,6 +155,7 @@ type State = summary.Summary & {
   jobs: (DecisionJob & {
     stage: string;
     qaWait?: QAWait;
+    workspaceStop?: WorkspaceStop;
     priority: number;
     failures: number;
     roles: string[];
@@ -251,13 +253,18 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
 function SessionSummary(
   { job }: { job: State["jobs"][number] },
 ) {
+  const stop = (job.stage === "blocked" || job.stopping) && job.workspaceStop &&
+      Object.hasOwn(workspaceStopLabels, job.workspaceStop)
+    ? workspaceStopLabels[job.workspaceStop]
+    : null;
   const wait = job.stage === "qa" && job.qaWait &&
       Object.hasOwn(qaWaitLabels, job.qaWait)
     ? qaWaitLabels[job.qaWait]
     : null;
   return (
     <>
-      {job.roles.map(name).join(" · ") || (wait ? null : "—")}
+      {job.roles.map(name).join(" · ") || (wait || stop ? null : "—")}
+      {stop && <span className="workspace-stop">{stop}</span>}
       {wait && <span className="qa-wait">{wait}</span>}
     </>
   );

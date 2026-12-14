@@ -1,3 +1,4 @@
+import type { WorkspaceStop } from "./ui/workspace_stop.ts";
 import { FormalWaits, qaWait } from "./formal_wait.ts";
 import {
   type CommandReceipt,
@@ -111,6 +112,25 @@ function pendingTransition(event: "closed" | "reopened") {
 const lastProposal = `SELECT event FROM history WHERE issue=j.issue AND event IN
         ('human-closed','human-reopened','reopen-proposed')
         ORDER BY id DESC LIMIT 1`;
+// Never expose the raw stop plan, checkpoint or an arbitrary driver error.
+function workspaceStop(reason: unknown): WorkspaceStop | undefined {
+  switch (reason) {
+    case "workspace profile changed":
+      return "profile";
+    case "network not permitted":
+      return "network";
+    case "resource limit exceeded":
+      return "resource";
+    case "resource policy unconfirmed":
+      return "measurement";
+    case "workspace deadline exceeded":
+      return "deadline";
+    case "workspace ownership unconfirmed":
+      return "ownership";
+    case "workspace owner lost":
+      return "lost";
+  }
+}
 // One database for one repository. Only trusted adapters may call mutations.
 export class Queue {
   private db: DatabaseSync;
@@ -951,6 +971,9 @@ export class Queue {
     const rows = this.db.prepare(
       `WITH revisions AS (SELECT issue,max(id) AS revision FROM history GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
+         CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
+           CASE WHEN json_extract(stop.plan,'$.next.stage')='blocked'
+             THEN json_extract(stop.plan,'$.next.reason') END END AS stop_reason,
          CASE WHEN ? AND j.stage='closed' AND j.hold='human-closed'
            THEN (${lastProposal}) IS 'reopen-proposed' END AS proposed,
          CASE WHEN retry.retry_at>? THEN retry.retry_at END AS retryAt,
@@ -976,6 +999,9 @@ export class Queue {
     ).all(Number(showProposals), Date.now());
     return rows.map((row) => ({
       issue: Number(row.issue),
+      workspaceStop: workspaceStop(
+        row.stage === "blocked" ? row.reason : row.stop_reason,
+      ),
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
