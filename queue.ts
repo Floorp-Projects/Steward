@@ -1417,8 +1417,15 @@ export class Queue {
     }
   }
   priorNoteCount(feature: string, id: number) {
+    // Only a definitively unsent withdrawal can leave a gap in page versions.
+    // Never omit an uncertain write or a missing reservation from the count.
     return this.db.prepare(
-      "SELECT count(*) AS n FROM knowledge WHERE feature=? AND id<?",
+      `SELECT count(*) AS n FROM knowledge k WHERE feature=? AND id<?
+       AND NOT EXISTS(SELECT 1 FROM operations o
+         WHERE o.target='confluence' AND o.event='knowledge' AND o.issue=k.issue
+         AND o.withdrawn=1 AND o.receipt IS NULL AND (o.tries=0 OR o.error='not sent')
+         AND json_valid(o.payload) AND json_extract(o.payload,'$.knowledgeId')=k.id
+         AND json_extract(o.payload,'$.feature')=k.feature)`,
     ).get(feature, id)?.n;
   }
   knowledge(feature: string) {

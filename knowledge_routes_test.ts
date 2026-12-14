@@ -11,6 +11,44 @@ function eq(a: unknown, b: unknown) {
   if (a !== b) throw Error("Expected " + b + " got " + a);
 }
 const signal = new AbortController().signal;
+Deno.test("掲載前に隔離して撤回した別案件の知識は本文に含めず同じ機能を進める", async () => {
+  const q = new Queue(),
+    ledger = new KnowledgeLedger(":memory:"),
+    wiki = new KnowledgeFixture();
+  try {
+    for (const n of [1, 2]) {
+      q.receive(opened(n));
+      eq(q.note(n, "tabs", "verified", "doc/" + n, "actor", "internal"), true);
+    }
+    eq(
+      q.github.observe({
+        issue: 1,
+        action: "edited",
+        updatedAt: "2026-12-01T12:00:00Z",
+        assigned: false,
+        state: "open",
+        delivery: "edit",
+      }),
+      true,
+    );
+    eq(q.github.confirm(1, q.github.get(1)!.revision, "security"), "security");
+    const [next] = q.outbox.pending().filter((o) => o.event === "knowledge");
+    eq(next.issue, 2);
+    await wiki.review(next);
+    await deliverServices(
+      q,
+      { knowledge: { ...wiki.options(), ledger } },
+      signal,
+    );
+    eq(wiki.writes.length, 1);
+    const page = wiki.pages.get("100")!;
+    eq(page.value.includes("doc/1"), false);
+    eq(page.value.includes("doc/2"), true);
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});
 Deno.test("機能ページの再掲は全掲載分の承認と原典を再確認し、撤回・内容不一致なら送信枠を保持", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
