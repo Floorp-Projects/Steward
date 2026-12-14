@@ -1,3 +1,9 @@
+import {
+  channelExchange,
+  channelReceiver,
+  initializeChannel,
+  serveChannel,
+} from "./manager_channel.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened } from "./demo.ts";
 import {
@@ -819,5 +825,98 @@ Deno.test("計測中の緊急停止と別接続による停止予約を、同じ
       db.close();
       Deno.removeSync(path);
     }
+  }
+});
+Deno.test("管理通信の専用 DB と宛先を固定し、期限切れ・取得済みの要求を起動に使わない", async () => {
+  const { db, binding, runtime, calls } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    throws(() => initializeChannel(db, binding));
+    throws(() => channelExchange(channel, binding));
+    initializeChannel(channel, binding);
+    throws(() => initializeChannel(channel, binding));
+    throws(() =>
+      channelExchange(channel, { ...binding, lineage: crypto.randomUUID() })
+    );
+    const manager = new WorkspaceManager(db, runtime, binding);
+    const poll = channelReceiver(channel, manager);
+    const client = new ManagedSandbox(
+      binding,
+      channelExchange(channel, binding, 15),
+    );
+    eq(client.start("1/1", defaults).state, "unknown");
+    eq(poll(), false);
+    eq(calls.creates, 0);
+    let frame!: Uint8Array;
+    const capture = new ManagedSandbox(binding, (req) => {
+      frame = req;
+      return;
+    });
+    capture.start("1/1", defaults);
+    const put = channel.prepare(
+      "INSERT OR REPLACE INTO channel_frame VALUES(1,?,?,?,?,NULL)",
+    );
+    put.run("old", Date.now() - 1, frame, "waiting");
+    eq(poll(), false);
+    put.run("prior", Date.now() + 3000, frame, "claimed");
+    eq(poll(), false);
+    eq(client.start("2/1", defaults).state, "unknown");
+    eq(channel.prepare("SELECT id FROM channel_frame").get()?.id, "prior");
+    eq(calls.creates, 0);
+    put.run("new", Date.now() + 3000, frame, "waiting");
+    const abort = new AbortController();
+    abort.abort();
+    await serveChannel(channel, manager, abort.signal);
+    eq(calls.creates, 0);
+    eq(poll(), true);
+    eq(poll(), false);
+    eq(calls.creates, 1);
+    eq(
+      channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+      "answered",
+    );
+  } finally {
+    channel.close();
+    db.close();
+  }
+});
+Deno.test("管理側の処理終了前にクライアントが離脱した場合、旧応答で次の照合を上書きしない", () => {
+  const { db, binding, runtime, calls } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const poll = channelReceiver(
+      channel,
+      new WorkspaceManager(db, runtime, binding),
+    );
+    const put = channel.prepare(
+      "INSERT OR REPLACE INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+    );
+    const capture = new ManagedSandbox(binding, (req) => {
+      put.run(crypto.randomUUID(), Date.now() + 3000, req);
+      return;
+    });
+    const create = runtime.create;
+    runtime.create = (id, p) => {
+      const result = create(id, p);
+      capture.inventory();
+      return result;
+    };
+    capture.start("1/1", defaults);
+    eq(poll(), true);
+    eq(calls.creates, 1);
+    eq(
+      channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+      "waiting",
+    );
+    eq(poll(), true);
+    eq(poll(), false);
+    const response = channel.prepare("SELECT response FROM channel_frame")
+      .get()!.response as Uint8Array;
+    eq(JSON.parse(new TextDecoder().decode(response)).operation, "inventory");
+    eq(calls.creates, 1);
+  } finally {
+    channel.close();
+    db.close();
   }
 });

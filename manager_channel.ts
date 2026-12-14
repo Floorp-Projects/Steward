@@ -1,0 +1,169 @@
+import type { DatabaseSync } from "node:sqlite";
+import { type Exchange, managementHandler } from "./managed_sandbox.ts";
+import {
+  type Binding,
+  pin,
+  type WorkspaceManager,
+} from "./workspace_manager.ts";
+
+// Private local transport for one supervisor and its dedicated manager.
+// Both must be trusted by the OS. No workspace, web server or service adapter
+// may open this file. It contains neither manager state nor queue data.
+export function initializeChannel(db: DatabaseSync, binding: Binding) {
+  const { lineage } = pin(binding);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+      throw Error("Channel requires an empty database");
+    }
+    db.exec(
+      `CREATE TABLE channel_identity(id INTEGER PRIMARY KEY CHECK(id=1),lineage TEXT NOT NULL);
+ CREATE TABLE channel_frame(
+ slot INTEGER PRIMARY KEY CHECK(slot=1),id TEXT NOT NULL,deadline INTEGER NOT NULL,
+ request BLOB NOT NULL CHECK(length(request) BETWEEN 1 AND 8192),
+ phase TEXT NOT NULL CHECK(phase IN ('waiting','claimed','answered')),
+ response BLOB CHECK(length(response)<=8192));`,
+    );
+    db.prepare("INSERT INTO channel_identity VALUES(1,?)").run(lineage);
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+function attach(db: DatabaseSync, binding: Binding) {
+  const { lineage } = pin(binding);
+  if (
+    db.prepare("SELECT lineage FROM channel_identity WHERE id=1").get()
+      ?.lineage !== lineage
+  ) throw Error("Unexpected channel identity");
+  // Bound SQLite contention independently of the host call. A busy channel
+  // never permits the caller to infer that an earlier request was absent.
+  db.exec("PRAGMA busy_timeout=10");
+}
+
+// Synchronous Exchange must run in the supervisor process only, never on the
+// manager's event loop. The caller's wait has an independent monotonic limit.
+export function channelExchange(
+  db: DatabaseSync,
+  binding: Binding,
+  waitMs = 5000,
+): Exchange {
+  if (!Number.isInteger(waitMs) || waitMs < 1 || waitMs > 5000) {
+    throw Error("Invalid channel deadline");
+  }
+  attach(db, binding);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const submit = db.prepare(
+    `INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)
+ ON CONFLICT(slot) DO UPDATE SET id=excluded.id,deadline=excluded.deadline,request=excluded.request,
+ phase='waiting',response=NULL WHERE channel_frame.deadline<=?`,
+  );
+  const read = db.prepare(
+    "SELECT phase,response FROM channel_frame WHERE slot=1 AND id=?",
+  );
+  const discard = db.prepare("DELETE FROM channel_frame WHERE slot=1 AND id=?");
+  return (frame, deadline) => {
+    const start = Date.now(), end = Math.min(deadline, start + waitMs);
+    if (
+      !Number.isSafeInteger(deadline) || deadline - start > 5000 ||
+      end <= start || !frame.length || frame.length > 8192
+    ) return;
+    const budget = performance.now() + (end - start), id = crypto.randomUUID();
+    try {
+      if (!submit.run(id, end, frame, start).changes) return;
+      for (;;) {
+        const remaining = Math.min(
+          budget - performance.now(),
+          end - Date.now(),
+        );
+        if (remaining <= 0) return;
+        const row = read.get(id);
+        if (!row) return;
+        if (row.phase === "answered") {
+          if (
+            performance.now() < budget && Date.now() < end &&
+            row.response instanceof Uint8Array && row.response.length
+          ) return row.response;
+          return;
+        }
+        Atomics.wait(pause, 0, 0, Math.min(5, remaining));
+      }
+    } catch {
+      return;
+    } finally {
+      try {
+        discard.run(id);
+      } catch { /* Expired frames are replaceable. */ }
+    }
+  };
+}
+
+// Claim before calling the runtime. A crash after claim is never replayed.
+// The next supervisor pass must use inventory/cleanup and the manager ledger.
+export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
+  attach(db, manager.binding);
+  const handle = managementHandler(manager);
+  const next = db.prepare(
+    "SELECT id FROM channel_frame WHERE slot=1 AND phase='waiting' AND deadline>?",
+  );
+  const claim = db.prepare(
+    `UPDATE channel_frame SET phase='claimed' WHERE slot=1 AND id=? AND phase='waiting'
+ AND deadline>? RETURNING request,deadline`,
+  );
+  const answer = db.prepare(
+    `UPDATE channel_frame SET phase='answered',response=? WHERE slot=1 AND id=? AND phase='claimed' AND deadline>?`,
+  );
+  return () => {
+    const row = next.get(Date.now());
+    if (!row) return false;
+    const item = claim.get(row.id, Date.now());
+    if (!item) return false;
+    let reply: Uint8Array | undefined;
+    try {
+      const request = item.request as Uint8Array;
+      const { expires } = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(request),
+      );
+      if (
+        Date.now() < Number(item.deadline) && Number(item.deadline) <= expires
+      ) {
+        reply = handle(request, expires);
+      }
+    } catch {
+      /* Invalid or interrupted management frames never count as receipts. */
+    }
+    answer.run(reply ?? null, row.id, Date.now());
+    return true;
+  };
+}
+
+export async function serveChannel(
+  db: DatabaseSync,
+  manager: WorkspaceManager,
+  signal: AbortSignal,
+) {
+  const poll = channelReceiver(db, manager);
+  let delay = 5;
+  while (!signal.aborted) {
+    try {
+      delay = poll() ? 5 : Math.min(100, delay * 2);
+    } catch (error) {
+      // Retry transient lock contention only. A claimed frame stays claimed.
+      const code = (error as { errcode?: number })?.errcode;
+      if (code !== 5 && code !== 6) throw error;
+      delay = 25;
+    }
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, delay);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+}

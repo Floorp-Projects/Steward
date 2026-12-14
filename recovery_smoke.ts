@@ -1,3 +1,4 @@
+import { exerciseManager } from "./testing/manager_process.ts";
 import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
 import { exerciseReply, replyLost } from "./testing/reply_recovery.ts";
@@ -157,6 +158,7 @@ async function exercise() {
       stop.abort();
       live.close();
     }
+    await exerciseManager();
     await run("reply", replyLost);
     await exerciseReply(local + "-discord", remote + "-discord", false);
     await run("delivery", lost);
@@ -236,7 +238,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: live cross-process stop during stalled observation, Discord reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: manager crash after creation, live cross-process stop during stalled observation, Discord reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
