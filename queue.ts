@@ -969,6 +969,33 @@ export class Queue {
     ).run(event, issue);
     this.log(issue, event, detail);
   }
+  // A webhook invalidates an observation, never proves a new head, an
+  // approval, a conflict or a merge. Bump history even during QA so an
+  // in-flight assessment cannot commit against the previous observation.
+  observePullRequest(issue: number, pr: number, delivery: string) {
+    return this.tx(() => {
+      const job = this.get(issue);
+      if (
+        !job?.sha || job.hold || !["qa", "review"].includes(job.stage) ||
+        this.github.restricted(issue) ||
+        this.dashboardPublications(issue)[0]?.publication !== pr ||
+        !this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(
+          delivery,
+          issue,
+        ).changes
+      ) return false;
+      this.db.prepare(
+        "UPDATE jobs SET stage='qa',reason='PR changed' WHERE issue=?",
+      ).run(issue);
+      this.outbox.withdrawReview(issue);
+      this.recordHistory(
+        issue,
+        "pr-observed",
+        JSON.stringify({ pr, sha: job.sha, attempt: job.attempt }),
+      );
+      return true;
+    });
+  }
   reviewChange(
     issue: number,
     attempt: number,

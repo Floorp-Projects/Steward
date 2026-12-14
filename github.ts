@@ -88,7 +88,11 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     if (typeof raw === "number") return reply(raw);
     if (!await signed(key, raw, headers)) return reply(401);
     const event = headers.get("x-github-event");
-    if (event !== "issues" && event !== "issue_comment") return reply(204);
+    const pull = event === "pull_request",
+      review = event === "pull_request_review";
+    if (!pull && !review && event !== "issues" && event !== "issue_comment") {
+      return reply(204);
+    }
     let e;
     try {
       e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
@@ -97,10 +101,40 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     }
     if (!e || typeof e !== "object" || Array.isArray(e)) return reply(400);
     if (e.installation?.id !== installation) return reply(403);
-    if (
-      e.repository?.full_name !== REPO ||
-      !(event === "issues" ? actions : comments).includes(e.action)
-    ) {
+    if (e.repository?.full_name !== REPO) return reply(204);
+    if (pull || review) {
+      const allowed = pull
+        ? [
+          "synchronize",
+          "edited",
+          "closed",
+          "reopened",
+          "converted_to_draft",
+          "ready_for_review",
+        ]
+        : ["submitted", "dismissed", "edited"];
+      if (!allowed.includes(e.action)) return reply(204);
+      const pr = e.pull_request;
+      if (
+        !positive(pr?.number) ||
+        (pull
+          ? e.number !== pr.number || e.review !== undefined
+          : !positive(e.review?.id))
+      ) return reply(400);
+      if (
+        pr.head?.repo?.full_name !== REPO ||
+        pr.base?.repo?.full_name !== REPO ||
+        typeof pr.head.ref !== "string"
+      ) return reply(204);
+      const issue = Number(/^steward\/([1-9][0-9]*)$/.exec(pr.head.ref)?.[1]);
+      if (!positive(issue)) return reply(204);
+      try {
+        return reply(q.observePullRequest(issue, pr.number, id) ? 202 : 204);
+      } catch {
+        return reply(503);
+      }
+    }
+    if (!(event === "issues" ? actions : comments).includes(e.action)) {
       return reply(204);
     }
     if (event === "issues" && Object.hasOwn(e, "comment")) return reply(400);

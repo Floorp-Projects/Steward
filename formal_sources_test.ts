@@ -1,3 +1,4 @@
+import { receiver } from "./github.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordFixture, target as destination } from "./testing/services.ts";
 import { DiscordDeliveryStore } from "./discord_delivery_store.ts";
@@ -929,3 +930,93 @@ for (const kind of ["revoked", "rerun", "unavailable", "lost", "disabled"]) {
     },
   );
 }
+
+Deno.test("署名済みPR通知は受領済みの専用PRだけを再審査に戻し、通知から合格や新SHAを採用しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const f = setup(q);
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  const notify = async (
+    id: string,
+    action: string,
+    pr = target.pr,
+    branch = "steward/" + issue,
+    valid = true,
+  ) => {
+    const body = new TextEncoder().encode(JSON.stringify({
+      installation: { id: 9 },
+      repository: { full_name: REPO },
+      action,
+      pull_request: {
+        number: pr,
+        base: { repo: { full_name: REPO } },
+        head: { repo: { full_name: REPO }, ref: branch, sha: "f".repeat(40) },
+      },
+      ...(action === "synchronize"
+        ? { number: pr }
+        : { review: { id: 301, state: "approved", body: "private-text" } }),
+    }));
+    const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, body))
+      .toHex();
+    return (await receiver(q, key, 9)(
+      new Request("http://localhost/hooks/github", {
+        method: "POST",
+        body,
+        headers: {
+          "x-github-delivery": id,
+          "x-github-event": action === "synchronize"
+            ? "pull_request"
+            : "pull_request_review",
+          "x-hub-signature-256": "sha256=" + (valid ? sig : "0".repeat(64)),
+        },
+      }),
+    )).status;
+  };
+  try {
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    eq(await f.assess(), "review");
+    eq(await notify("early", "submitted"), 204);
+    acknowledge(q);
+    eq(await notify("other", "submitted", 49), 204);
+    eq(await notify("branch", "submitted", 48, "steward/1x"), 204);
+    eq(
+      await notify("invalid", "submitted", 48, "steward/" + issue, false),
+      401,
+    );
+    eq(q.get(issue)?.stage, "review");
+    eq(await notify("review", "submitted"), 202);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.get(issue)?.sha, sha);
+    const original = f.source.original;
+    let during = 0;
+    f.source.original = async (...args) => {
+      during = await notify("mid-assessment", "dismissed");
+      return original(...args);
+    };
+    await f.assess();
+    eq(during, 202);
+    eq(q.get(issue)?.stage, "qa");
+    f.source.original = original;
+    eq(await f.assess(), "review");
+    q.close();
+    q = new Queue(path);
+    eq(await notify("review", "submitted"), 204);
+    eq(q.get(issue)?.stage, "review");
+    eq(await notify("head", "synchronize"), 202);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.get(issue)?.sha, sha);
+    eq(
+      q.outbox.pending().some((o) => o.payload.includes("private-text")),
+      false,
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
