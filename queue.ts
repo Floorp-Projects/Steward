@@ -185,6 +185,7 @@ export class Queue {
       attempt INTEGER NOT NULL CHECK(attempt>0),
       PRIMARY KEY(repository,workflow,pr,sha,run)
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS workflow_pin ON workflow_attempts(pr,sha,run);
     CREATE TABLE IF NOT EXISTS history(
       id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL,
       ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -832,6 +833,7 @@ export class Queue {
         confirmation
           ? (!proof || confirmation.pr !== proof.pr ||
             confirmation.run !== proof.run ||
+            this.workflowAdvanced(issue, proof.run, proof.sha, proof.pr) ||
             confirmation.parents[0] !== proof.provenance.base ||
             confirmation.parents[1] !== proof.sha ||
             this.revision(issue) !== confirmation.revision ||
@@ -2165,6 +2167,27 @@ export class Queue {
     ).get(issue, run);
     return row ? JSON.parse(String(row.plan)) : undefined;
   }
+  // A peer can observe a rerun after the final HTTP read, without changing
+  // the issue revision. Recheck under the same writer lock as the decision.
+  private workflowAdvanced(
+    issue: number,
+    run: string,
+    sha: string,
+    pr: number,
+  ) {
+    const plan = this.plan(issue, run) as
+      | import("./actions.ts").Plan
+      | undefined;
+    if (!plan) return false;
+    const newer = this.db.prepare(`SELECT 1 FROM workflow_attempts pin
+      JOIN workflow_attempts other ON other.repository=pin.repository
+        AND other.workflow=pin.workflow AND other.pr=pin.pr AND other.sha=pin.sha
+      WHERE pin.pr=? AND pin.sha=? AND pin.run=? AND
+        (pin.attempt>? OR other.run>pin.run) LIMIT 1`);
+    return [plan, ...Object.values(plan.checkRuns ?? {})].some((p) =>
+      p && newer.get(pr, sha, p.runId, p.attempt)
+    );
+  }
   // Keep positive rerun evidence even when the two independent reads disagree.
   // No approval or execution status can be inferred from these counters.
   observeWorkflowAttempts(
@@ -2471,6 +2494,11 @@ export class Queue {
         if (pr !== undefined && (!pr || evidence?.provenance?.pr !== pr)) {
           return "ignored";
         }
+        const reviewedPr = evidence?.provenance?.pr;
+        if (
+          typeof reviewedPr === "number" &&
+          this.workflowAdvanced(issue, r.run, r.sha, reviewedPr)
+        ) return "ignored";
       }
       if (stage === "queued") {
         this.outbox.withdrawWork(issue);

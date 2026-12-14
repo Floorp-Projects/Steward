@@ -294,6 +294,58 @@ Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片
   }
 });
 
+Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測した新試行を上書きしない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  for (const point of ["result", "merge", "new-ci"]) {
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const { q, source, sync, decide, assess } = setup(new Queue(path));
+    const peer = new Queue(path);
+    try {
+      const key = { pr: target.pr, sha, repositoryId: 7, workflowId: 101 };
+      const observe = (attempt: number) =>
+        peer.observeWorkflowAttempts(
+          key,
+          point === "new-ci"
+            ? new Map(attempt === 2 ? [[31, 3]] : [[31, 3], [32, 1]])
+            : new Map([[22, attempt]]),
+        );
+      eq(observe(2), true);
+      eq(await sync(), "scheduled");
+      await decide();
+      if (point !== "merge") {
+        const index = source.index;
+        let calls = 0;
+        source.index = (...args) => {
+          if (++calls === 2) observe(3);
+          return index(...args);
+        };
+        eq(await assess(), "ignored");
+        eq(calls, 2);
+        eq(q.get(issue)?.stage, "qa");
+      } else {
+        eq(await assess(), "review");
+        const confirmation = {
+          revision: q.revision(issue),
+          modeRevision: q.modeRevision(),
+          pr: target.pr,
+          run: "22/2",
+          commit: "c".repeat(40),
+          parents: [base, sha] as [string, string],
+          mergedAt: "2026-12-10T00:00:00Z",
+          authority: "human",
+        };
+        observe(3);
+        eq(q.finish(issue, sha, "en", confirmation), false);
+        eq(q.get(issue)?.stage, "review");
+      }
+    } finally {
+      peer.close();
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});
+
 Deno.test("運用定義で QA と複数の必須 CI を個別に固定し、共有原本を一度実測して復旧後に再照合", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
