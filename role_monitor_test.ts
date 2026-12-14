@@ -1,3 +1,4 @@
+import { ContractQuota, type Entitlement } from "./contract_quota.ts";
 import { Queue, REPO } from "./queue.ts";
 import type { RoleDriver } from "./role_flow.ts";
 import { monitorRoles } from "./role_monitor.ts";
@@ -195,4 +196,160 @@ Deno.test("監視間隔より短い管理側の上限も準備中から適用し
   } finally {
     q.close();
   }
+});
+
+function entitlement(nonce: string, ms = 1000): Entitlement {
+  const now = Date.now();
+  return {
+    nonce,
+    contract: "approved",
+    asOf: now,
+    expires: now + ms,
+    remaining: 1,
+    paidFallback: false,
+    unit: "included",
+    active: true,
+  };
+}
+Deno.test("契約枠は独立照合した有効な残量だけを許可し、再起動・欠測・別契約・従量課金への切替では禁止", async () => {
+  for (
+    const edit of [
+      { active: false },
+      { paidFallback: true },
+      { remaining: 0 },
+      { remaining: NaN },
+      { expires: 0 },
+      { asOf: Date.now() + 60000 },
+      { nonce: "stale" },
+      { contract: "other" },
+      { unit: "paid" },
+    ]
+  ) {
+    let valid = true;
+    const gate = new ContractQuota({
+      contract: "approved",
+      unit: "included",
+      maxAgeMs: 5000,
+      read: (nonce) =>
+        Promise.resolve({ ...entitlement(nonce), ...valid ? {} : edit }),
+    });
+    const signal = new AbortController().signal;
+    eq(gate.available(), false);
+    await gate.refresh(signal);
+    eq(gate.available(), true);
+    valid = false;
+    await gate.refresh(signal);
+    eq(gate.available(), false);
+  }
+});
+Deno.test("有効期限後は遅着した残量で次の世代の着手を許可しない", async () => {
+  const read = Promise.withResolvers<Entitlement>();
+  let first = "", count = 0;
+  const gate = new ContractQuota({
+    contract: "approved",
+    unit: "included",
+    maxAgeMs: 5000,
+    read: (nonce) => {
+      if (++count === 1) {
+        first = nonce;
+        return read.promise;
+      }
+      return Promise.resolve({ ...entitlement(nonce), remaining: 0 });
+    },
+  });
+  const signal = new AbortController().signal;
+  const old = gate.refresh(signal);
+  await gate.refresh(signal);
+  read.resolve(entitlement(first));
+  await old;
+  eq(gate.available(), false);
+});
+Deno.test("準備中に契約枠の証拠が失効したら、次の監視を待たず停止して保存する", async () => {
+  const { q, options, supervisor, stop, opened, host } = setup();
+  options.contract = {
+    contract: "approved",
+    unit: "included",
+    maxAgeMs: 5000,
+    read: (n) => Promise.resolve(entitlement(n, 150)),
+  };
+  options.intervalMs = 10000;
+  options.preparationMs = 3000;
+  let interrupted = false;
+  options.prepare = (_, signal) =>
+    new Promise(() => {
+      signal.addEventListener("abort", () => {
+        interrupted = true;
+        stop.abort();
+      }, { once: true });
+    });
+  const watchdog = setTimeout(() => stop.abort(), 2000);
+  try {
+    await monitorRoles(supervisor, options);
+    eq(interrupted, true);
+    eq(opened(), 0);
+    eq(host.active, undefined);
+    eq(q.get(1)?.hold, "quota");
+    eq(q.get(1)?.checkpoint, "1/1");
+  } finally {
+    clearTimeout(watchdog);
+    q.close();
+  }
+});
+
+Deno.test("枠切れを確認したら別の観測が応答しなくても直ちに同じ作業だけを止める", async () => {
+  const { q, options, supervisor, stop, host } = setup();
+  let reads = 0, observations = 0, aborted = false;
+  options.observationMs = 5000;
+  options.preparationMs = 5000;
+  options.observe = () =>
+    ++observations === 1
+      ? Promise.resolve({ quotaAvailable: true })
+      : new Promise(() => {});
+  options.contract = {
+    contract: "approved",
+    unit: "included",
+    maxAgeMs: 10000,
+    read: (n) =>
+      Promise.resolve({
+        ...entitlement(n, 10000),
+        remaining: ++reads === 1 ? 10 : 0,
+      }),
+  };
+  options.prepare = (_, signal) =>
+    new Promise(() =>
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        stop.abort();
+      }, { once: true })
+    );
+  const timer = setTimeout(() => stop.abort(), 700);
+  try {
+    await monitorRoles(supervisor, options);
+    eq(aborted, true);
+    eq(host.active, undefined);
+    eq(q.get(1)?.hold, "quota");
+    eq(reads, 2);
+  } finally {
+    clearTimeout(timer);
+    q.close();
+  }
+});
+Deno.test("枠切れより古い残量や同時刻の矛盾する残量は復活の証拠にならない", async () => {
+  const at = Date.now() - 100;
+  let asOf = at, remaining = 0;
+  const gate = new ContractQuota({
+    contract: "approved",
+    unit: "included",
+    maxAgeMs: 5000,
+    read: (n) => Promise.resolve({ ...entitlement(n), asOf, remaining }),
+  });
+  const signal = new AbortController().signal;
+  eq(await gate.refresh(signal), false);
+  remaining = 10;
+  asOf = at - 1;
+  eq(await gate.refresh(signal), false);
+  asOf = at;
+  eq(await gate.refresh(signal), false);
+  asOf++;
+  eq(await gate.refresh(signal), true);
 });

@@ -1,3 +1,4 @@
+import { type ContractPolicy, ContractQuota } from "./contract_quota.ts";
 import { monitorVerified } from "./loop.ts";
 import type { Job, Queue } from "./queue.ts";
 import { type RoleDriver, runRoleFlow } from "./role_flow.ts";
@@ -11,6 +12,7 @@ type Options = Omit<Monitor[1], "onStarted"> & {
     signal: AbortSignal,
   ): Promise<Omit<RoleDriver, "signal">>;
   preparationMs: number;
+  contract?: ContractPolicy;
 };
 
 // Own only generations started by this service. The passive monitor retains
@@ -28,13 +30,16 @@ export async function monitorRoles(
   ) throw new RangeError("Invalid preparation deadline");
   const shutdown = new AbortController();
   const active = new Set<Promise<void>>();
+  const contract = options.contract && new ContractQuota(options.contract);
   const quota = () => {
     try {
-      return options.quotaAvailable() === true;
+      return options.quotaAvailable() === true &&
+        (!contract || contract.available());
     } catch {
       return false;
     }
   };
+  let refreshDeadline: (() => void) | undefined;
   async function drive(job: Readonly<Job>, q: Queue) {
     const generation = key(job), owner = worker.lifetime(generation);
     const timeout = new AbortController();
@@ -47,11 +52,24 @@ export async function monitorRoles(
     const current = () => !owner.aborted && q.roles.active(job);
     function hold(reason: string, type?: "interrupted" | "quota") {
       if (current()) {
-        worker.stop(job, job.checkpoint ?? generation, {
+        worker.stop(job, q.get(job.issue)?.checkpoint ?? generation, {
           stage: "blocked",
           reason,
           hold: type,
         });
+      }
+    }
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    function enforceExpiry() {
+      clearTimeout(expiry);
+      if (!contract || lifetime.aborted) return;
+      try {
+        const ms = contract.remainingMs();
+        if (ms > 0) expiry = setTimeout(enforceExpiry, Math.ceil(ms));
+        else hold("contract quota exhausted", "quota");
+      } catch {
+        timeout.abort();
+        console.warn("Quota stop unconfirmed");
       }
     }
     const stopped = Promise.withResolvers<null>();
@@ -64,6 +82,9 @@ export async function monitorRoles(
       if (!budget) return hold("role preparation timed out", "interrupted");
       lifetime.throwIfAborted();
       if (!quota()) return hold("contract quota exhausted", "quota");
+      refreshDeadline = enforceExpiry;
+      enforceExpiry();
+      lifetime.throwIfAborted();
       const config = await Promise.race([
         options.prepare(job, lifetime),
         stopped.promise,
@@ -97,14 +118,23 @@ export async function monitorRoles(
       else hold("role preparation unconfirmed");
     } finally {
       clearTimeout(timer);
+      if (refreshDeadline === enforceExpiry) refreshDeadline = undefined;
+      clearTimeout(expiry);
       lifetime.removeEventListener("abort", cancel);
     }
   }
   try {
     await monitorVerified(supervisor, {
       ...options,
+      quotaAvailable: quota,
       async observe(s) {
-        const tick = await options.observe(s);
+        const owner = refreshDeadline;
+        const [tick] = await Promise.all([
+          options.observe(s),
+          contract?.refresh(s).then(() => {
+            if (!s.aborted && owner && owner === refreshDeadline) owner();
+          }),
+        ]);
         return {
           ...tick,
           quotaAvailable: tick.quotaAvailable === true && quota(),
