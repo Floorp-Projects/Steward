@@ -1,4 +1,9 @@
-import { exerciseSweep, pageLost } from "./testing/sweep_recovery.ts";
+import {
+  exerciseReassessment,
+  exerciseSweep,
+  pageLost,
+  proposalLost,
+} from "./testing/sweep_recovery.ts";
 import { snapshotDigest } from "./snapshot.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
@@ -50,6 +55,9 @@ async function child(step: string, id: string) {
   }
   if (step === "command") {
     return await exerciseCommand(local + "-command", remote + "-command", true);
+  }
+  if (step === "proposal") {
+    return await exerciseReassessment(local + "-proposal", true);
   }
   if (step === "sweep") return await exerciseSweep(local + "-sweep", true);
   if (step === "reply") {
@@ -211,6 +219,8 @@ async function exercise() {
     await run("command", commandLost);
     await recoverCommandCopy(local + "-command", remote + "-command");
     await exerciseCommand(local + "-command", remote + "-command", false);
+    await run("proposal", proposalLost);
+    await exerciseReassessment(local + "-proposal", false);
     await run("sweep", pageLost);
     await exerciseSweep(local + "-sweep", false);
     const live = new Queue(local + "-live"), host = new MockGVisor();
@@ -348,6 +358,8 @@ async function exercise() {
     removeExercise(remote + "-query");
     removeExercise(local + "-command");
     removeExercise(remote + "-command");
+    removeExercise(local + "-proposal-reviews");
+    removeExercise(local + "-proposal");
     removeExercise(local + "-sweep");
     removeExercise(local + "-live");
     removeExercise(local + "-discord");
@@ -356,7 +368,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: backlog page replay after cursor loss, manager crash after creation and during measurement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: reassessment and backlog replay after cursor loss, manager crash after creation and during measurement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

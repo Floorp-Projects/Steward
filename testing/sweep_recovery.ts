@@ -77,3 +77,134 @@ export async function exerciseSweep(path: string, crash: boolean) {
     q.close();
   }
 }
+
+export const proposalLost = 77;
+// Interrupt just after the proposal and Discord intent commit. The next
+// process must revisit the first record without repeating it, then reach #2.
+export async function exerciseReassessment(path: string, crash: boolean) {
+  const q = new Queue(path);
+  const stop = new AbortController(),
+    timer = setTimeout(() => stop.abort(), 4000);
+  try {
+    const updatedAt = "2026-12-10T12:00:02Z";
+    const proposals = () =>
+      q.outbox.pending("discord").filter((op) =>
+        op.event === "reopen-proposed"
+      );
+    if (crash) {
+      for (const issue of [1, 2]) {
+        const opening = {
+          issue,
+          action: "opened",
+          delivery: "a" + issue,
+          state: "open",
+          assigned: false,
+          updatedAt: "2026-12-10T12:00:00Z",
+        } as const;
+        const closed = {
+          ...opening,
+          delivery: "b" + issue,
+          action: "closed",
+          state: "closed",
+          updatedAt,
+        } as const;
+        q.github.observe(opening);
+        q.github.observe(closed);
+        if (
+          q.github.confirm(issue, q.github.get(issue)!.revision, "normal", {
+            ...closed,
+            author: "User",
+          }) !== "closed"
+        ) throw Error("Expected human closure");
+      }
+      q.progress.advance = (from, next) => {
+        if (
+          from.service === "reassessments" && from.position === 0 &&
+          next === 1 && proposals().length === 1
+        ) Deno.exit(proposalLost);
+        throw Error("Unexpected cursor");
+      };
+    } else if (
+      q.progress.read("reassessments")?.position !== 0 ||
+      proposals().length !== 1 || q.observations.report()?.find((row) =>
+          row.key === "reassessments"
+        )?.phase !== "unfinished"
+    ) throw Error("Unexpected persisted proposal");
+    const positions: number[] = [], reads: number[] = [], states: string[] = [];
+    // Replay the identical external decisions, including the already proposed
+    // issue which is no longer eligible for a new review after restart.
+    const file = path + "-reviews";
+    const seed = () =>
+      [1, 2].map((issue) => {
+        const target = q.closedTarget(issue);
+        if (!target) throw Error("Missing review target");
+        return {
+          ...target,
+          repo: REPO,
+          record: issue,
+          actor: 9,
+          event: 30 + issue,
+          reason: "additional-info" as const,
+        };
+      });
+    if (crash) {
+      Deno.writeTextFileSync(file, JSON.stringify(seed()), { createNew: true });
+    }
+    const reviews = JSON.parse(Deno.readTextFileSync(file)) as ReturnType<
+      typeof seed
+    >;
+    await monitorServices(
+      q,
+      {
+        reassessments: {
+          intervalMs: 1,
+          config: {
+            botId: 7,
+            next: (after) => {
+              positions.push(after);
+              return Promise.resolve(
+                after >= 2 ? null : { issue: after + 1, record: after + 1 },
+              );
+            },
+            reviewed: (record) => reviews[record - 1] ?? null,
+            request: (req) => {
+              const issue = Number(new URL(req.url).pathname.split("/").pop());
+              reads.push(issue);
+              return Promise.resolve(
+                Response.json({
+                  repository_url: "https://api.github.com/repos/" + REPO,
+                  number: issue,
+                  state: "closed",
+                  updated_at: updatedAt,
+                  assignees: [],
+                  closed_by: { id: 9, type: "User" },
+                }),
+              );
+            },
+            latest: (issue) =>
+              Promise.resolve({ ...reviews[issue - 1], action: "closed" }),
+          },
+        },
+      },
+      stop.signal,
+      ({ state }) => {
+        states.push(state);
+        if (states.length === 3) stop.abort();
+      },
+    );
+    if (
+      crash || positions.join() !== "0,1,2" || reads.join() !== "2" ||
+      states.join() !== "waiting,processed,idle" ||
+      proposals().map((op) => op.issue).sort().join() !== "1,2" ||
+      q.history().filter((row) => row.event === "reopen-proposed").length !==
+        2 ||
+      q.outbox.pending("github").length || q.claimCandidate() ||
+      q.progress.read("reassessments")?.position !== 0
+    ) {
+      throw Error("Reassessment replay mismatch");
+    }
+  } finally {
+    clearTimeout(timer);
+    q.close();
+  }
+}
