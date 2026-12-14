@@ -1,3 +1,4 @@
+import { api as githubApi, signedDelivery } from "./signed_case.ts";
 import { control } from "../controls.ts";
 import { ContractQuota } from "../contract_quota.ts";
 import { KnowledgeLedger } from "../knowledge_ledger.ts";
@@ -9,7 +10,7 @@ import { driverFixture } from "./role_fixture.ts";
 // the provider redirect with a signed, in-memory identity. Never deploy this.
 import { dashboardServer } from "../dashboard_server.ts";
 import { issuer } from "./workspace.ts";
-import { Queue } from "../queue.ts";
+import { Queue, REPO } from "../queue.ts";
 import { MockGVisor, Worker } from "../worker.ts";
 import { opened } from "../demo.ts";
 import { TrackingLedger } from "../tracking_ledger.ts";
@@ -174,25 +175,52 @@ const closed = {
 } as const;
 queue.github.observe(opening);
 queue.github.confirm(9, 1, "normal", { ...opening, author: "User" });
-queue.github.observe(closed);
+const when = "2026-12-01T00:00:02Z";
+const user = { type: "User", id: 145 };
+const payload = {
+  repository: { full_name: REPO },
+  issue: {
+    number: 9,
+    user,
+    state: "closed",
+    closed_at: closed.updatedAt,
+    updated_at: when,
+    assignees: [],
+  },
+};
+const followup = await signedDelivery("issue_comment", {
+  ...payload,
+  sender: user,
+  action: "created",
+  comment: {
+    id: 5223,
+    user,
+    issue_url: githubApi + "/issues/9",
+    created_at: when,
+    updated_at: when,
+  },
+});
+if (
+  (await followup(queue, "followup9")).status !== 202 ||
+  queue.github.followups.waiting()
+) throw Error("Expected deferred followup");
+const closing = await signedDelivery("issues", {
+  ...payload,
+  issue: { ...payload.issue, updated_at: closed.updatedAt },
+  action: "closed",
+  sender: { type: "User", id: 146 },
+});
+if (
+  (await closing(queue, "close9")).status !== 202 ||
+  queue.github.followups.waiting()
+) throw Error("Expected pending close");
 if (
   queue.github.confirm(9, queue.github.get(9)!.revision, "normal", {
-    ...closed,
-    author: "User",
-  }) !== "closed"
+      ...closed,
+      updatedAt: when,
+      author: "User",
+    }) !== "closed" || !queue.github.followups.waiting()
 ) throw Error("Expected human close");
-const when = "2026-12-01T00:00:02Z";
-queue.github.followups.observe({
-  issue: 9,
-  comment: 5223,
-  reporter: 145,
-  delivery: "followup9",
-  action: "created",
-  eligible: true,
-  created: when,
-  updated: when,
-  seen: when,
-}, true);
 if (
   control(queue, worker, { id: "discord/private-fixture", grants: ["view"] }, {
     action: "pause",
