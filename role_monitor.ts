@@ -115,7 +115,7 @@ export async function monitorRoles(
         actors: config.actors,
         signal: lifetime,
         timeoutMs: Math.min(remaining, config.timeoutMs ?? remaining),
-        quotaAvailable: (a) => quota() && config.quotaAvailable(a),
+        quotaAvailable: (a) => config.quotaAvailable(a) === true && quota(),
         open: (a) => config.open(a),
         inspect: (r, s) => config.inspect(r, s),
       });

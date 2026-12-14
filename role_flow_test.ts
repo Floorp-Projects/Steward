@@ -867,3 +867,42 @@ for (
     },
   );
 }
+for (const phase of ["before-open", "before-prompt", "before-qa"]) {
+  Deno.test(
+    "管理先への同期照合中に契約が失効したら処理を進めない " + phase,
+    async () => {
+      const { q, worker, job, host, driver, openedRoles, prompts } = setup();
+      const inventory = host.inventory.bind(host);
+      let available = true;
+      host.inventory = () => {
+        if (phase === "before-prompt" && q.sessions().length === 1) {
+          available = false;
+        }
+        if (phase === "before-qa" && q.caseRecord(job, "proposal")) {
+          available = false;
+        }
+        return inventory();
+      };
+      if (phase === "before-open") {
+        const run = worker.runACP.bind(worker);
+        worker.runACP = (...args) => {
+          host.inventory = () => {
+            available = false;
+            return inventory();
+          };
+          return run(...args);
+        };
+      }
+      driver.quotaAvailable = () => available;
+      try {
+        eq(await runRoleFlow(q, worker, job, driver), "blocked");
+        eq(q.get(7)?.hold, "quota");
+        eq(prompts.length, phase === "before-qa" ? 5 : 0);
+        if (phase === "before-open") eq(openedRoles.length, 0);
+        eq(q.outbox.pending("github").length, 0);
+      } finally {
+        q.close();
+      }
+    },
+  );
+}

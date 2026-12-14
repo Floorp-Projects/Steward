@@ -213,11 +213,14 @@ export async function runRoleFlow(
         decisionId: decision?.id ?? null,
         ...(context ? { reuseDigest: context.reference.digest } : {}),
       });
-      const guard = (reportingConflict = false) => {
+      const checkDeadline = () => {
         if (performance.now() >= expiresAt || !worker.remainingMs(generation)) {
           deadline.abort();
         }
         signal.throwIfAborted();
+      };
+      const localGuard = (reportingConflict = false) => {
+        checkDeadline();
         let available = false;
         try {
           available = driver.quotaAvailable(assignment) === true;
@@ -241,7 +244,15 @@ export async function runRoleFlow(
           hold("knowledge authorization changed", "interrupted");
           throw Error("Source changed");
         }
+        checkDeadline();
+        if (!q.roles.active(job)) throw Error("Inactive generation");
+      };
+      const guard = (reportingConflict = false) => {
+        checkDeadline();
+        // Inventory can block on the manager. Never carry a grant sampled
+        // before that exchange into the next role, prompt or QA handoff.
         if (!active()) throw Error("Inactive generation");
+        localGuard(reportingConflict);
       };
       if (role === "triage" && handoff) {
         const restore = workspaceHandoff(q, job, handoff, signal, guard);
@@ -263,11 +274,15 @@ export async function runRoleFlow(
         diff,
         evidence,
       };
-      guard();
+      localGuard();
       const result = await worker.runACP(
         job,
         role,
-        () => driver.open(assignment),
+        () => {
+          // Worker.runACP does its own owner check before opening.
+          localGuard();
+          return driver.open(assignment);
+        },
         cwd,
         task,
         signal,
@@ -381,7 +396,8 @@ export async function runRoleFlow(
             !q.roles.record(job, run, { ...stamp, sha: head }) ||
             !recordProposal(q, job, proof.proposal)
           ) return hold("review incomplete");
-          if (active()) submitProposal(q, worker, job, checkpoint);
+          guard();
+          submitProposal(q, worker, job, checkpoint);
           return state();
       }
     }
