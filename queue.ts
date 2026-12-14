@@ -138,6 +138,7 @@ export class Queue {
       retry_at INTEGER NOT NULL, generation INTEGER NOT NULL, yielded INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY,issue INTEGER,feature TEXT,status TEXT,source TEXT,actor TEXT,summary TEXT);
     CREATE TABLE IF NOT EXISTS sessions(issue INTEGER,role TEXT,session TEXT UNIQUE, ref TEXT,attempt INTEGER,PRIMARY KEY(issue,role));
+    CREATE TABLE IF NOT EXISTS single_use_sessions(session TEXT PRIMARY KEY);
     CREATE INDEX IF NOT EXISTS current_roles ON sessions(issue,attempt,role);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, before TEXT, after TEXT, allowed INTEGER, ts TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS dashboard_commands(
@@ -355,11 +356,17 @@ export class Queue {
       return true;
     });
   }
+  singleUseSession(session: string) {
+    return !!this.db.prepare(
+      "SELECT 1 FROM single_use_sessions WHERE session=?",
+    ).get(session);
+  }
   saveSession(
     job: Job,
     role: "triage" | "investigate" | "implement" | "verify" | "review",
     session: string,
     ref: string,
+    singleUse = false,
   ) {
     return this.tx(() => {
       const j = this.get(job.issue);
@@ -368,6 +375,19 @@ export class Queue {
         this.mode() === "emergency" || this.stopPlan(job) || !session.trim() ||
         !ref.trim()
       ) throw Error("Inactive session");
+      // Mark before the prompt. A missing role receipt or a process crash
+      // must never allow a later investigator to reload a restricted session.
+      if (this.singleUseSession(session)) {
+        throw Error("Session cannot be reused");
+      }
+      if (singleUse) {
+        if (
+          this.db.prepare("SELECT 1 FROM sessions WHERE session=?").get(session)
+        ) throw Error("Fresh session required");
+        this.db.prepare("INSERT INTO single_use_sessions VALUES(?)").run(
+          session,
+        );
+      }
       this.db.prepare(
         "INSERT INTO sessions VALUES(?,?,?,?,?) ON CONFLICT(issue,role) DO UPDATE SET session=excluded.session,ref=excluded.ref,attempt=excluded.attempt",
       ).run(job.issue, role, session, ref, job.attempt);

@@ -223,3 +223,43 @@ Deno.test("利用枠なし・古い世代では ACP 通信を作らない", asyn
     q.close();
   }
 });
+Deno.test("限定要約を受ける調査セッションは新規作成し、応答前に途切れても再起動後に再接続しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    q.receive(opened(1));
+    const job = q.claim()!;
+    q.saveSession(job, "investigate", "earlier", "ref");
+    for (const first of [true, false]) {
+      const { transport, received } = fake(true);
+      let failed = false;
+      try {
+        await runACP(
+          q,
+          job,
+          "investigate",
+          transport,
+          "/work",
+          { ...task, singleUse: first },
+          new AbortController().signal,
+          () => {
+            if (first) throw Error("stop before prompt");
+          },
+        );
+      } catch {
+        failed = true;
+      }
+      eq(failed, true);
+      eq(received.join("").includes("session/load"), false);
+      eq(received.join("").includes("session/new"), true);
+      eq(received.join("").includes("session/prompt"), false);
+      eq(q.singleUseSession("fresh"), true);
+      q.close();
+      q = new Queue(path);
+    }
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

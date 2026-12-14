@@ -75,7 +75,13 @@ export async function runACP(
   role: Role,
   transport: Transport,
   cwd: string,
-  task: { report: string; criteria: string; diff: string; evidence: string },
+  task: {
+    singleUse?: boolean;
+    report: string;
+    criteria: string;
+    diff: string;
+    evidence: string;
+  },
   signal: AbortSignal,
   beforePrompt?: () => void,
 ) {
@@ -161,7 +167,7 @@ export async function runACP(
     );
     const base = { cwd, mcpServers: [] };
     if (
-      prior &&
+      prior && !task.singleUse && !q.singleUseSession(String(prior.session)) &&
       (init.agentCapabilities as { loadSession?: boolean })?.loadSession ===
         true
     ) {
@@ -178,7 +184,7 @@ export async function runACP(
       }
       session = created.sessionId;
     }
-    q.saveSession(job, role, session, ref);
+    q.saveSession(job, role, session, ref, task.singleUse);
     const { report, criteria, diff, evidence } = task;
     const context = {
       role,
