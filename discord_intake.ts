@@ -471,6 +471,10 @@ export function replySuperseded(
   const n: ThreadReply = JSON.parse(op.payload).reply;
   const { inbox } = policy;
   const stored = inbox.outcome(n);
+  if (
+    (stored === "status" || stored === "clarify") &&
+    !inbox.delivery.currentReply(op.issue, op.payload)
+  ) return false;
   const thread = inbox.delivery.threads.get(op.issue);
   if (
     stored === "withdrawn" || stored === "reviewed" ||
@@ -501,7 +505,8 @@ export function replyCurrent(
     n.generation !== target.generation ||
     target.issue !== op.issue ||
     !sameRoute(target, inputs.target(n.channelId)) || !inbox.matches(target) ||
-    inbox.outcome(n) !== n.kind || n.revision !== q.revision(op.issue)
+    !inbox.delivery.currentReply(op.issue, op.payload) ||
+    n.revision !== q.revision(op.issue)
   ) return false;
   const current = statusText(
     q,

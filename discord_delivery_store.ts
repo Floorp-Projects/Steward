@@ -1,3 +1,4 @@
+import { replyMatches } from "./discord_reply_evidence.ts";
 import { ThreadRegistry } from "./discord_creation.ts";
 import { currentRendering } from "./discord_guidance.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -178,14 +179,20 @@ export class DiscordDeliveryStore {
     }
     return n;
   }
+  currentReply(issue: number, payload: string) {
+    return replyMatches(this.db, issue, payload);
+  }
   begin(
     { key, serial, target: t, fingerprint }: Intent,
     expectedProgress?: number,
+    replyPayload?: string,
   ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (
         !this.bind(t) ||
+        (replyPayload !== undefined &&
+          !this.currentReply(t.issue, replyPayload)) ||
         (expectedProgress !== undefined &&
           this.inheritedProgress(t.issue) !== expectedProgress)
       ) return false;

@@ -633,6 +633,16 @@ Deno.test("返信の照合元が一時停止しても予約は残し、復旧後
     await deliver();
     check(q.outbox.pending("discord")[0]?.tries === 0);
     options.target = source;
+    const tamper = s.db.prepare(
+      "UPDATE discord_incoming SET reply_binding=? WHERE message='911'",
+    );
+    const binding = s.db.prepare(
+      "SELECT reply_binding FROM discord_incoming WHERE message='911'",
+    ).get()!.reply_binding;
+    tamper.run("a".repeat(64));
+    await deliver();
+    check(q.outbox.pending("discord")[0]?.tries === 0);
+    tamper.run(binding);
     await deliver();
     check(
       remote.posts.filter((p) => p.message_reference?.message_id === "911")
@@ -1511,6 +1521,59 @@ Deno.test("権限のない再調査や引き継ぎは案件版がなくても拒
     }
     check(s.q.get(issue)?.stage === "queued");
   }));
+
+Deno.test("返信予約の直前に別接続で元投稿が撤回されたら投稿せず再起動でも再送しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let s = setup(path);
+  const peer = new DatabaseSync(path), remote = new DiscordFixture();
+  const deliver = () =>
+    deliverServices(
+      s.q,
+      {
+        discord: {
+          store: s.inbox.delivery,
+          reviewed: () => target,
+          request: (r) => remote.request(r),
+          replies: { inbox: s.inbox, inputs: s.options },
+        },
+      },
+      new AbortController().signal,
+      "discord",
+    );
+  try {
+    await deliver();
+    const before = remote.posts.length;
+    s.options.respond = true;
+    check((await s.send("/status", { messageId: "991" })).kind === "status");
+    const other = new DiscordInbox(peer);
+    const store = s.inbox.delivery, begin = store.begin.bind(store);
+    let changed = false;
+    store.begin = (...args) => {
+      other.withdraw({ ...initial, messageId: "991" });
+      changed = true;
+      return begin(...args);
+    };
+    await deliver();
+    check(changed && remote.posts.length === before);
+    check(
+      s.q.outbox.pending("discord").find((op) => op.event === "reply")
+        ?.tries === 0,
+    );
+    s.close();
+    s = setup(path);
+    s.options.respond = true;
+    await deliver();
+    check(
+      remote.posts.length === before &&
+        !s.q.outbox.pending("discord").some((op) => op.event === "reply"),
+    );
+  } finally {
+    peer.close();
+    s.close();
+    Deno.removeSync(path);
+  }
+});
 
 for (const ref of ["reply-2", "request-1"]) {
   Deno.test(

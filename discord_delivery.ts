@@ -365,8 +365,13 @@ export function discordDelivery(
       }
       // The ownership check and claim share the same SQLite write lock.
       // No await or callback intervenes between committing the claim and dispatch.
-      if (!store.begin(message, progress)) {
+      const replyPayload = op.event === "reply" ? op.payload : undefined;
+      if (!store.begin(message, progress, replyPayload)) {
         if (store.get(key)) throw Error("Discord reconciliation required");
+        if (
+          replyPayload !== undefined &&
+          !store.currentReply(op.issue, replyPayload)
+        ) throw new BeforeDispatch("Reply source changed");
         if (
           progress !== undefined &&
           store.inheritedProgress(op.issue) !== progress

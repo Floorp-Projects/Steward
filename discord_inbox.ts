@@ -1,3 +1,4 @@
+import { replyBinding } from "./discord_reply_evidence.ts";
 import {
   commandReceipt,
   recoverCommandDecisions,
@@ -33,7 +34,7 @@ export class DiscordInbox {
       CREATE TABLE IF NOT EXISTS discord_incoming(
         message TEXT PRIMARY KEY, account TEXT NOT NULL,guild TEXT NOT NULL,
         channel TEXT NOT NULL,generation INTEGER NOT NULL, issue INTEGER,
-        outcome TEXT NOT NULL,attachments TEXT
+        outcome TEXT NOT NULL,attachments TEXT,reply_binding TEXT
       );
       CREATE TABLE IF NOT EXISTS discord_attempts(message TEXT PRIMARY KEY,attempt TEXT NOT NULL UNIQUE);
       CREATE TABLE IF NOT EXISTS discord_reply_queue(
@@ -54,6 +55,19 @@ export class DiscordInbox {
       CREATE INDEX IF NOT EXISTS discord_questions ON discord_incoming(issue,generation)
         WHERE outcome='clarify';
     `);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (
+        !db.prepare("PRAGMA table_info(discord_incoming)").all().some((r) =>
+          r.name === "reply_binding"
+        )
+      ) {
+        db.exec("ALTER TABLE discord_incoming ADD COLUMN reply_binding TEXT");
+      }
+      db.exec("COMMIT");
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
   }
   matches(t: DiscordTarget) {
     return this.delivery.matches(t, true);
@@ -146,7 +160,12 @@ export class DiscordInbox {
       try {
         if (
           (result !== "status" && result !== "clarify") ||
-          !this.recordOutcome(n, result, attachments)
+          !this.recordOutcome(
+            n,
+            result,
+            attachments,
+            replyBinding(reply.payload),
+          )
         ) return false;
         const staged = this.db.prepare(
           `INSERT INTO discord_reply_queue(message,issue,payload)
@@ -162,9 +181,14 @@ export class DiscordInbox {
     }
     return this.recordOutcome(n, result, attachments);
   }
-  private recordOutcome(n: Envelope, result: Outcome, attachments: string[]) {
+  private recordOutcome(
+    n: Envelope,
+    result: Outcome,
+    attachments: string[],
+    binding?: string,
+  ) {
     return !!this.db.prepare(
-      `UPDATE discord_incoming SET outcome=?,attachments=?
+      `UPDATE discord_incoming SET outcome=?,attachments=?,reply_binding=?
       WHERE message=? AND account=? AND guild=? AND channel=? AND generation=?
       AND outcome IN ('checking','applying')
       AND (?=0 OR ${ownsIssue})`,
@@ -172,6 +196,8 @@ export class DiscordInbox {
       .run(
         result,
         result === "clarify" ? JSON.stringify(attachments) : null,
+        binding ??
+          (result === "status" || result === "clarify" ? "none" : null),
         n.messageId,
         n.accountId,
         n.guildId,
@@ -192,7 +218,7 @@ export class DiscordInbox {
     // Only the oldest outstanding reply per issue can advance. Rotate past
     // failing heads so a full page of conflicts cannot starve other cases.
     const scan = this.db.prepare(
-      `SELECT r.rowid AS position,r.*,i.outcome FROM discord_reply_queue r
+      `SELECT r.rowid AS position,r.*,i.outcome,i.reply_binding FROM discord_reply_queue r
       JOIN discord_incoming i USING(message)
       WHERE r.rowid>? AND r.rowid<=? AND NOT EXISTS(SELECT 1 FROM discord_reply_queue earlier
         WHERE earlier.issue=r.issue AND earlier.rowid<r.rowid)
@@ -214,6 +240,7 @@ export class DiscordInbox {
     }
     for (const row of page) {
       if (row.outcome === "status" || row.outcome === "clarify") {
+        if (row.reply_binding !== replyBinding(String(row.payload))) continue;
         try {
           q.outbox.reserveReply(
             Number(row.issue),
@@ -224,6 +251,8 @@ export class DiscordInbox {
           // Keep the original message and payload for reconciliation.
           continue;
         }
+      } else if (row.outcome !== "withdrawn" && row.outcome !== "reviewed") {
+        continue;
       }
       this.db.prepare(
         "DELETE FROM discord_reply_queue WHERE message=? AND payload=?",
