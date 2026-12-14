@@ -318,6 +318,65 @@ def exercise(browser, base, width):
         context.close()
 
 
+def exercise_retirement(browser, root, command):
+    process = subprocess.Popen(command + ["--retirement"], cwd=root,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
+    try:
+        base = process.stdout.readline().strip()
+        assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
+        def retirement_route(route):
+            url = route.request.url
+            if not url.startswith(base + "/"):
+                return route.abort()
+            return route.continue_()
+
+        context.route("**/*", retirement_route)
+        context.route(base + "/assets/QuotaReport-*", lambda route: route.abort(), times=1)
+        page = context.new_page()
+        page.goto(base)
+        page.get_by_role("button", name="Google でログイン").click()
+        job = page.locator(".jobs tr").filter(has=page.get_by_text("#15", exact=True))
+        slots = page.locator(".metrics > div").filter(has_text="作業枠").locator("b")
+        resume = page.get_by_role("button", name=re.compile("再開$"))
+        emergency = page.get_by_role("button", name=re.compile("緊急停止$"))
+        expect(job).to_contain_text("終了確認中")
+        expect(page.get_by_text(re.compile("^契約枠の表示を読み込めません"))).to_be_visible()
+        expect(emergency).to_be_enabled()
+        emergency.click()
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            expect(page.get_by_text(re.compile("^作業環境の終了を確認中"))).to_be_visible()
+            expect(resume).to_be_disabled()
+            expect(slots).to_have_text("1 / 1")
+            expect(job.locator(".workspace-stop")).to_contain_text("終了・削除の証明を確認できませんでした")
+            expect(job).not_to_contain_text("private-stop")
+            assert job.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.reload()
+        expect(resume).to_be_disabled()
+        process.stdin.write("1")
+        process.stdin.flush()
+        # Wait for the independent worker, never replay a dashboard command.
+        for _ in range(10):
+            page.get_by_role("button", name="更新", exact=True).click()
+            if slots.inner_text() == "0 / 1":
+                break
+            page.wait_for_timeout(100)
+        expect(slots).to_have_text("0 / 1")
+        expect(resume).to_be_enabled()
+        expect(job.locator(".workspace-stop")).to_have_count(0)
+        resume.click()
+        expect(page.get_by_text("稼働中", exact=True)).to_be_visible()
+        expect(slots).to_have_text("0 / 1")
+        print(browser.version, "Retirement confirmation and emergency resume OK")
+    finally:
+        context.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
@@ -325,11 +384,9 @@ def main():
     root = parser.parse_args().root.resolve()
     assert (root / "ui/dist/index.html").is_file()
     fixture = Path(__file__).with_name("dashboard_fixture.ts").resolve()
-    process = subprocess.Popen(
-        ["deno", "run", "--cached-only", "--no-prompt", "--allow-net=127.0.0.1",
-         "--allow-read=ui/dist", str(fixture)],
-        cwd=root, stdout=subprocess.PIPE, text=True,
-    )
+    command = ["deno", "run", "--cached-only", "--no-prompt", "--allow-net=127.0.0.1",
+               "--allow-read=ui/dist", str(fixture)]
+    process = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, text=True)
     try:
         base = process.stdout.readline().strip()
         assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
@@ -340,6 +397,7 @@ def main():
             for width in (320, 390, 1366):
                 exercise(browser, base, width)
                 print(browser.version, width, "Workspace and command recovery OK")
+            exercise_retirement(browser, root, command)
             browser.close()
     finally:
         if process.poll() is None:

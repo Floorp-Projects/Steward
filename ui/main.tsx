@@ -1,8 +1,13 @@
-import { type WorkspaceStop, workspaceStopLabels } from "./workspace_stop.ts";
+import {
+  type RetirementWait,
+  retirementWaitLabels,
+  type WorkspaceStop,
+  workspaceStopLabels,
+} from "./workspace_stop.ts";
 import { type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { MonitorRow } from "./monitor_types.ts";
 import { type Denial, denialReasons } from "./audit.ts";
-import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
+import type { QuotaObservation } from "./QuotaReport.tsx";
 import type { DecisionJob } from "./Decisions.tsx";
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useState } from "react";
@@ -13,6 +18,17 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const QuotaReport = lazy(() =>
+  import("./QuotaReport.tsx").then(({ QuotaReport }) => ({
+    default: QuotaReport,
+  })).catch(() => ({
+    default: () => (
+      <p role="status">
+        契約枠の表示を読み込めません。再読み込みしてください。
+      </p>
+    ),
+  }))
+);
 const Classify = lazy(() =>
   import("./Classify.tsx").then(({ Classify }) => ({ default: Classify }))
     .catch(() => ({
@@ -171,6 +187,7 @@ type State = summary.Summary & {
     roles: string[];
     links: { kind: keyof typeof referenceNames; href: string }[];
     stopping: boolean;
+    retirementWait?: RetirementWait;
     retryAt: number | null;
     reopening: boolean;
     closing: boolean;
@@ -266,6 +283,10 @@ function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
 function SessionSummary(
   { job }: { job: State["jobs"][number] },
 ) {
+  const recovery = job.stopping && job.retirementWait &&
+      Object.hasOwn(retirementWaitLabels, job.retirementWait)
+    ? retirementWaitLabels[job.retirementWait]
+    : null;
   const early = job.earlyFollowups;
   const pending = job.closurePending && job.stage !== "queued";
   const followup = job.stage === "closed" && job.followupPending === true;
@@ -280,7 +301,7 @@ function SessionSummary(
   return (
     <>
       {job.roles.map(name).join(" · ") ||
-        (wait || stop || followup || early || pending ? null : "—")}
+        (wait || recovery || stop || followup || early || pending ? null : "—")}
       {pending && (
         <span className="followup-notice attention">
           GitHub の開閉状態を確認してください。
@@ -299,6 +320,11 @@ function SessionSummary(
       )}
       {followup && (
         <span className="qa-wait">終了後の追記を確認してください</span>
+      )}
+      {recovery && (
+        <span className="workspace-stop attention">
+          前回の照合で{recovery}作業枠を保持しています。
+        </span>
       )}
       {stop && <span className="workspace-stop">{stop}</span>}
       {wait && <span className="qa-wait">{wait}</span>}
@@ -556,7 +582,7 @@ function App() {
                         </td>
                         <td>
                           <Badge
-                            colorPalette={j.closurePending
+                            colorPalette={j.closurePending || j.stopping
                               ? "orange"
                               : j.stage === "working"
                               ? "teal"
@@ -693,7 +719,9 @@ function App() {
                 )
                 : <p>現在の作業枠の計測値はありません。</p>}
               {!error && data.quota !== undefined && (
-                <QuotaReport data={data.quota} />
+                <Suspense fallback="契約枠を読み込み中…">
+                  <QuotaReport data={data.quota} />
+                </Suspense>
               )}
             </section>
             <div className="bottom">

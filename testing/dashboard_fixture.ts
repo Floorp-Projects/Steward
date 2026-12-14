@@ -19,7 +19,9 @@ let local = "";
 const origin = "https://dashboard.invalid";
 const fake = await issuer("local");
 const queue = new Queue();
-const worker = new Worker(queue, new MockGVisor());
+const host = new MockGVisor();
+const worker = new Worker(queue, host);
+const retirement = Deno.args[0] === "--retirement";
 queue.receive(opened(7));
 const active = worker.start()!;
 queue.receive(opened(8));
@@ -315,6 +317,28 @@ const creation = queue.observations.begin(
 queue.observations.finish(creation, "unconfirmed", now - 1000);
 const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
 queue.observations.finish(incoming, "unconfirmed", now - 1000);
+if (retirement) {
+  queue.receive(opened(15));
+  const job = worker.start();
+  if (job?.issue !== 15) throw Error("Missing retirement fixture");
+  host.confirm = false;
+  if (
+    worker.stop(job, "private-stop-ref", {
+      stage: "reporter",
+      reason: "private-stop-reason",
+    })
+  ) throw Error("Unexpected release");
+  // The browser harness signals a separate worker pass after checking
+  // the emergency lock. No dashboard request can drive the host.
+  void Deno.stdin.read(new Uint8Array(1)).then((n) => {
+    if (n !== 1 || queue.mode() !== "emergency") {
+      throw Error("Expected emergency");
+    }
+    host.confirm = true;
+    if (!worker.recover("15/1")) throw Error("Retirement not confirmed");
+    console.log("released");
+  });
+}
 const handle = dashboardServer({
   sample: () => {
     throw Error("synthetic measurement unavailable");
@@ -338,7 +362,12 @@ const handle = dashboardServer({
   provider: {
     audience: "synthetic",
     directory: () =>
-      new Map([["fixture", ["view", "pause", "resume", "decision"]]]),
+      new Map([[
+        "fixture",
+        retirement
+          ? ["view", "emergency", "resume"]
+          : ["view", "pause", "resume", "decision"],
+      ]]),
     keys: () => [fake.key],
     exchange: async ({ code }) => {
       if (code !== "synthetic" || !nonce) throw Error();
