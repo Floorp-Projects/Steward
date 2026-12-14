@@ -1,3 +1,4 @@
+import { reasonProblem } from "./decision_input.ts";
 import { useState } from "react";
 import { Button } from "@chakra-ui/react";
 
@@ -28,9 +29,8 @@ export function FailureReview(
   const title = "#" + issue + " 再試行の判断";
   const command = "/retry #" + issue + " " + change.source + " " +
     reason.trim();
-  const long = new TextEncoder().encode(command).length > 256;
-  const invalid = /[\p{Cc}\p{Cs}\u2028\u2029\uFFFD]/u.test(reason);
-  const valid = !disabled && confirmed && reason.trim() && !long && !invalid;
+  const problem = reasonProblem(command, reason);
+  const valid = !disabled && confirmed && reason.trim() && !problem;
   return (
     <section className="spec-choice" aria-label={title}>
       <h2>{title}</h2>
@@ -63,8 +63,7 @@ export function FailureReview(
               onChange={(e) => explain(e.target.value)}
             />
           </label>
-          {long && <p role="alert">理由を短くしてください。</p>}
-          {invalid && <p role="alert">理由に使用できない文字があります。</p>}
+          {problem && <p role="alert">{problem}</p>}
         </fieldset>
         <div className="bar">
           <span>失敗回数をリセットし、着手待ちに戻します。</span>

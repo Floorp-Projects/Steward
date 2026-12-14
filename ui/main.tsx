@@ -1,7 +1,6 @@
 import { type Denial, denialReasons } from "./audit.ts";
 import { type QuotaObservation, QuotaReport } from "./QuotaReport.tsx";
-import { FailureReview, type PendingChange } from "./FailureReview.tsx";
-import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
+import type { DecisionJob } from "./Decisions.tsx";
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
@@ -11,6 +10,13 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const Decisions = lazy(() =>
+  import("./Decisions.tsx").catch(() => ({
+    default: () => (
+      <p role="alert">判断フォームを読み込めません。再読み込みしてください。</p>
+    ),
+  }))
+);
 const Reconsider = lazy(() =>
   import("./Reconsider.tsx").catch(() => ({
     default: () => (
@@ -132,15 +138,9 @@ type State = summary.Summary & {
   modeRevision: number;
   limit: number;
   grants: string[];
-  jobs: {
-    issue: number;
-    question?: PendingChoice;
-    change?: PendingChange;
-    revision: number;
+  jobs: (DecisionJob & {
     stage: string;
-    attempt: number;
     priority: number;
-    hold: string | null;
     failures: number;
     roles: string[];
     links: { kind: keyof typeof referenceNames; href: string }[];
@@ -149,7 +149,7 @@ type State = summary.Summary & {
     reopening: boolean;
     closing: boolean;
     proposed?: boolean;
-  }[];
+  })[];
   historyNext: number | null;
   auditNext: number | null;
   commandResult?: {
@@ -565,32 +565,18 @@ function App() {
                 </table>
               </div>
             </section>
-            {!error && grants.includes("decision") && jobs.map((j) =>
-              j.question && (
-                <SpecChoice
-                  key={j.question.source + "/" + j.revision}
-                  question={j.question}
-                  issue={j.issue}
-                  revision={j.revision}
-                  disabled={locked || mode === "emergency"}
-                  send={load}
-                />
-              )
-            )}
-            {!error && grants.includes("decision") && jobs.map((j) =>
-              j.change && (
-                <FailureReview
-                  key={j.change.source}
-                  change={j.change}
-                  issue={j.issue}
-                  revision={j.revision}
-                  hold={j.hold}
-                  attempt={j.attempt}
-                  disabled={locked || mode !== "running"}
-                  send={load}
-                />
-              )
-            )}
+            {!error && grants.includes("decision") &&
+              jobs.some((j) => j.question || j.change) &&
+              (
+                <Suspense fallback={<p>判断フォームを読み込んでいます…</p>}>
+                  <Decisions
+                    jobs={jobs}
+                    mode={mode}
+                    locked={locked}
+                    load={load}
+                  />
+                </Suspense>
+              )}
             <Flow metrics={data.metrics} />
             <Outcomes data={data.outcomes} busy={!!busy} change={period} />
             <section>

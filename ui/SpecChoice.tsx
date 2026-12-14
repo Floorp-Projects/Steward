@@ -1,3 +1,4 @@
+import { reasonProblem } from "./decision_input.ts";
 import { useState } from "react";
 import { Button } from "@chakra-ui/react";
 
@@ -26,8 +27,9 @@ export function SpecChoice({ question, issue, revision, disabled, send }: {
   const title = "#" + issue + " " + topics[question.kind] + "の判断";
   const command = "/choose #" + issue + " " + question.source + " " + choice +
     " " + reason.trim();
-  const long = new TextEncoder().encode(command).length > 256;
-  const valid = !disabled && choice !== undefined && reason.trim() && !long &&
+  const problem = reasonProblem(command, reason);
+  const valid = !disabled && choice !== undefined && reason.trim() &&
+    !problem &&
     (!question.needsReconfirmation || confirmed);
   return (
     <section className="spec-choice" aria-label={title}>
@@ -75,7 +77,7 @@ export function SpecChoice({ question, issue, revision, disabled, send }: {
               required
             />
           </label>
-          {long && <p role="alert">理由を短くしてください。</p>}
+          {problem && <p role="alert">{problem}</p>}
         </fieldset>
         <div className="bar">
           <span>記録すると案件は着手待ちに戻ります。</span>

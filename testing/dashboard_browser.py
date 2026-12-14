@@ -17,11 +17,15 @@ def exercise(browser, base, width):
     )
     faults = []
     missing_month = width == 320
+    missing_decisions = width == 390
 
     def dispatch(route):
-        nonlocal missing_month
+        nonlocal missing_month, missing_decisions
         req = route.request
         if not req.url.startswith(base + "/"):
+            return route.abort()
+        if missing_decisions and req.url.startswith(base + "/assets/Decisions-"):
+            missing_decisions = False
             return route.abort()
         if missing_month and req.url.startswith(base + "/assets/Month-"):
             missing_month = False
@@ -44,6 +48,12 @@ def exercise(browser, base, width):
         refresh.click()
         expect(login).to_be_enabled()
         login.click()
+        if width == 390:
+            expect(page.get_by_role("alert")).to_contain_text("判断フォームを読み込めません")
+            expect(page.get_by_role("button", name=re.compile("一時停止"))).to_be_enabled()
+            expect(page.get_by_role("region", name="#7 互換性の判断")).to_have_count(0)
+            page.reload()
+            expect(page.get_by_role("region", name="#7 互換性の判断")).to_be_visible()
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
         expect(page.get_by_text("閲覧できる調査記録の掲載状況")).to_be_visible()
         knowledge = page.get_by_role("group", name="閲覧できる機能別知識の掲載状況")
@@ -156,6 +166,10 @@ def exercise(browser, base, width):
         note.fill("旧版との共用を維持する")
         expect(submit).to_be_disabled()
         panel.get_by_role("checkbox").check()
+        note.fill("判断\u2028理由")
+        expect(panel.get_by_role("alert")).to_contain_text("使用できない文字")
+        expect(submit).to_be_disabled()
+        note.fill("旧版との共用を維持する")
         expect(submit).to_be_enabled()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         if width == 1366:
