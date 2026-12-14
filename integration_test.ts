@@ -405,6 +405,34 @@ Deno.test("同じ失敗の反復を保留し、契約枠なしではACPを起動
   eq(q.sessions().length, 0);
   q.close();
 });
+for (const prior of [false, true]) {
+  disk("緊急停止記録直後の再起動で中断を優先 prior=" + prior, (path) => {
+    const host = new MockGVisor();
+    let q = new Queue(path);
+    q.receive(opened(1));
+    const job = new Worker(q, host).start()!;
+    if (prior) {
+      q.prepareStop(job, "saved-before-stop", { stage: "qa", sha: sample.sha });
+    }
+    q.setMode("emergency");
+    q.close();
+    q = new Queue(path);
+    try {
+      const worker = new Worker(q, host);
+      host.confirm = false;
+      eq(worker.recover(), false);
+      eq(q.get(1)?.stage, "working");
+      eq(q.stopPlan(job)?.next.stage, "blocked");
+      host.confirm = true;
+      eq(worker.recover(), true);
+      eq(q.get(1)?.hold, "interrupted");
+      eq(q.get(1)?.checkpoint, prior ? "saved-before-stop" : "1/1");
+      eq(q.mode(), "emergency");
+    } finally {
+      q.close();
+    }
+  });
+}
 disk("初版DBの進行中案件・手動順位を移行し枠を保護", (path) => {
   const db = new DatabaseSync(path);
   db.exec(

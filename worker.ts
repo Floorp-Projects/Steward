@@ -1,4 +1,5 @@
 import type { Job, Queue } from "./queue.ts";
+import { runACP, type Transport } from "./acp.ts";
 
 export type Limits = {
   cpu: number;
@@ -46,7 +47,16 @@ export class MockGVisor implements Sandbox {
 }
 
 type Next = Parameters<Queue["release"]>[2];
+function requireActive(q: Queue, job: Job) {
+  const j = q.get(job.issue);
+  if (
+    j?.stage !== "working" || j.attempt !== job.attempt ||
+    q.mode() === "emergency" || q.stopPlan(job)
+  ) throw Error("Inactive claim");
+}
+
 export class Worker {
+  private connections = new Map<AbortController, string>();
   constructor(private q: Queue, private host: Sandbox) {}
   start() {
     const j = this.q.claim();
@@ -55,6 +65,41 @@ export class Worker {
     this.host.start(key(j), defaults);
     return j;
   }
+  private checkQuota(job: Job, available: boolean) {
+    requireActive(this.q, job);
+    if (available) return true;
+    this.stop(job, job.checkpoint ?? key(job), {
+      stage: "blocked",
+      hold: "quota",
+      reason: "contract quota exhausted",
+    });
+    return false;
+  }
+  async runACP(
+    job: Job,
+    role: Role,
+    open: () => Transport,
+    cwd: string,
+    task: Parameters<typeof runACP>[5],
+    signal: AbortSignal,
+    quotaAvailable: boolean,
+  ) {
+    signal.throwIfAborted();
+    if (!this.checkQuota(job, quotaAvailable)) return null;
+    if (!cwd.startsWith("/")) {
+      throw Error("Absolute working directory required");
+    }
+    const cancel = new AbortController();
+    this.connections.set(cancel, key(job));
+    const abort = () => cancel.abort(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      return await runACP(this.q, job, role, open(), cwd, task, cancel.signal);
+    } finally {
+      signal.removeEventListener("abort", abort);
+      this.connections.delete(cancel);
+    }
+  }
   runSession(
     job: Job,
     role: Role,
@@ -62,14 +107,7 @@ export class Worker {
     input: Parameters<typeof connect>[4],
     quotaAvailable: boolean,
   ) {
-    if (!quotaAvailable) {
-      this.stop(job, job.checkpoint ?? key(job), {
-        stage: "blocked",
-        hold: "quota",
-        reason: "contract quota exhausted",
-      });
-      return null;
-    }
+    if (!this.checkQuota(job, quotaAvailable)) return null;
     return connect(this.q, job, role, acp, input);
   }
   stop(j: Job, ref: string, next: Next) {
@@ -79,15 +117,32 @@ export class Worker {
   recover() {
     const j = this.q.list().find((j) => j.stage === "working");
     if (!j) return false;
-    const plan = this.q.stopPlan(j);
-    if (!plan || !this.host.destroy(key(j))) return false;
+    let plan = this.q.stopPlan(j);
+    // A restart can separate the durable emergency flag from the stop request.
+    if (
+      this.q.mode() === "emergency" &&
+      !(plan?.next.stage === "blocked" && plan.next.hold === "interrupted")
+    ) {
+      this.prepareInterrupt(j);
+      plan = this.q.stopPlan(j);
+    }
+    if (!plan) return false;
+    // Ask all local transports for this generation to stop without awaiting ACP.
+    for (const [cancel, id] of this.connections) {
+      if (id === key(j)) cancel.abort();
+    }
+    if (!this.host.destroy(key(j))) return false;
     this.q.release(j, plan.ref, plan.next);
     return true;
   }
   interrupt() {
     const j = this.q.list().find((j) => j.stage === "working");
     if (!j) return true;
-    return this.stop(j, this.q.stopPlan(j)?.ref ?? j.checkpoint ?? key(j), {
+    this.prepareInterrupt(j);
+    return this.recover();
+  }
+  private prepareInterrupt(j: Job) {
+    this.q.prepareStop(j, this.q.stopPlan(j)?.ref ?? j.checkpoint ?? key(j), {
       stage: "blocked",
       hold: "interrupted",
       reason: "emergency",
@@ -107,11 +162,7 @@ export function connect(
   acp: ACP,
   input: { report: string; criteria: string; diff: string; evidence: string },
 ) {
-  const j = q.get(job.issue);
-  if (
-    j?.stage !== "working" || j.attempt !== job.attempt ||
-    q.mode() === "emergency" || q.stopPlan(job)
-  ) throw Error("Inactive claim");
+  requireActive(q, job);
   const prior = q.sessions().find((s) =>
     s.issue === job.issue && s.role === role
   );

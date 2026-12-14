@@ -1,4 +1,6 @@
 import { runACP, type Transport } from "./acp.ts";
+import { control, discord, parse } from "./controls.ts";
+import { MockGVisor, Worker } from "./worker.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
 function eq(a: unknown, b: unknown) {
@@ -113,4 +115,111 @@ Deno.test("ACP 無応答中のキャンセルで作業枠は維持", async () =>
   }
   eq(q.get(1)?.stage, "working");
   q.close();
+});
+
+Deno.test("Discord の緊急停止は ACP 応答も終了応答も待たず、環境削除確認まで枠を保持", async () => {
+  const q = new Queue(), host = new MockGVisor(), worker = new Worker(q, host);
+  q.receive(opened(1));
+  q.receive(opened(2));
+  const job = worker.start()!;
+  host.confirm = false;
+  const users = new Map([["staff", ["emergency", "resume"] as const]]);
+  const roles = new Map([["ops", ["emergency", "resume"] as const]]);
+  const admin = discord("staff", ["ops"], users, roles)!;
+  const denied = discord("staff", [], users, roles)!;
+  const command = parse("/emergency")!;
+  let started!: () => void, finish!: () => void;
+  const writing = new Promise<void>((resolve) => started = resolve);
+  const pending = new Promise<void>((resolve) => finish = resolve);
+  const { transport } = fake(false, true);
+  transport.input = new WritableStream<Uint8Array>({
+    write() {
+      started();
+    },
+  });
+  let stops = 0;
+  const close = transport.stop;
+  transport.stop = async () => {
+    stops++;
+    await pending;
+    await close();
+  };
+  const timeout = new AbortController();
+  const result = worker.runACP(
+    job,
+    "implement",
+    () => transport,
+    "/work",
+    task,
+    timeout.signal,
+    true,
+  )
+    .then(() => "unexpected", (e: Error) => e.name);
+  try {
+    await writing;
+    eq(control(q, worker, denied, command), false);
+    eq(stops, 0);
+    eq(control(q, worker, admin, command), true);
+    eq(stops, 1);
+    eq(q.mode(), "emergency");
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+    eq(q.get(1)?.stage, "working");
+    eq(control(q, worker, admin, parse("/resume")!), false);
+    eq(worker.start(), null);
+    const audits = q.audits();
+    eq(audits[0].allowed, 0);
+    eq(audits[1].actor, "discord/staff");
+    eq(audits[1].allowed, 1);
+    eq(audits[1].before, '"running"');
+    eq(audits[1].after, '"emergency"');
+    finish();
+    eq(await result, "AbortError");
+    eq(stops, 1);
+    eq(q.get(1)?.stage, "working");
+    host.confirm = true;
+    eq(worker.recover(), true);
+    eq(q.get(1)?.hold, "interrupted");
+    eq(control(q, worker, admin, parse("/resume")!), true);
+    eq(worker.start()?.issue, 2);
+  } finally {
+    finish();
+    timeout.abort();
+    await result;
+    q.close();
+  }
+});
+
+Deno.test("利用枠なし・古い世代では ACP 通信を作らない", async () => {
+  const q = new Queue(), worker = new Worker(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    const job = worker.start()!;
+    let openedCount = 0;
+    const open = (): Transport => {
+      openedCount++;
+      throw Error("unexpected start");
+    };
+    const signal = new AbortController().signal;
+    eq(
+      await worker.runACP(job, "triage", open, "/work", task, signal, false),
+      null,
+    );
+    eq(q.get(1)?.hold, "quota");
+    eq(q.resume(1, "quota-restored", "available"), true);
+    worker.start();
+    const result = await worker.runACP(
+      job,
+      "triage",
+      open,
+      "/work",
+      task,
+      signal,
+      true,
+    )
+      .then(() => "unexpected", (e: Error) => e.message);
+    eq(result, "Inactive claim");
+    eq(openedCount, 0);
+  } finally {
+    q.close();
+  }
 });
