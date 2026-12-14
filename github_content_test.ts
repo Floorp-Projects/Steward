@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { reviewIntake } from "./review_intake.ts";
 import { opened } from "./demo.ts";
 import { KnowledgeLedger } from "./knowledge_delivery.ts";
@@ -364,5 +365,48 @@ Deno.test("古い照合結果で新たな同秒承認を保留に戻さない", 
     eq(q.openingProof(issue)?.revision, 2);
   } finally {
     q.close();
+  }
+});
+Deno.test("旧版の手動承認は初回起動で一度だけ保留。作業中は停止を予約し自動判定の根拠は維持", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    for (const n of [1, 2, 3]) {
+      q.github.observe({ ...notice, issue: n, delivery: "issue-" + n });
+      const result = q.github.confirm(n, 1, n === 3 ? "security" : "normal", {
+        issue: n,
+        updatedAt,
+        state: "open",
+        assigned: false,
+        author: "User",
+      });
+      eq(result, n === 3 ? "security" : "queued");
+    }
+    await classify(q);
+    const job = q.claim()!;
+    eq(job.issue, 1);
+    q.close();
+    const old = new DatabaseSync(path);
+    try {
+      old.exec("DROP TABLE github_manual_reviews");
+    } finally {
+      old.close();
+    }
+    q = new Queue(path);
+    eq(q.github.get(1)?.action, "legacy");
+    eq(!!q.stopPlan(job), true);
+    eq(q.get(2)?.hold, "github-check");
+    eq(q.get(3)?.hold, "security");
+    eq(q.github.get(3), undefined);
+    eq(q.openingProof(issue)?.source, "automatic");
+    eq(q.github.get(issue), undefined);
+    q.close();
+    q = new Queue(path);
+    eq(q.github.get(1)?.revision, 2);
+    eq(q.github.get(2)?.revision, 2);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
   }
 });

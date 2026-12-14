@@ -90,10 +90,6 @@ export class GitHubIntake {
       CREATE VIEW IF NOT EXISTS github_first_openings AS
         SELECT * FROM github_intake WHERE pending=1 AND tracked=1 AND state='open'
         AND ((action='opened' AND revision=1) OR (action='backlog-opened' AND revision=2));
-      CREATE TABLE IF NOT EXISTS github_manual_reviews(
-        issue INTEGER NOT NULL, revision INTEGER NOT NULL, updatedAt TEXT NOT NULL,
-        state TEXT NOT NULL, assigned INTEGER NOT NULL, contentDigest TEXT NOT NULL,
-        PRIMARY KEY(issue,revision));
       CREATE TABLE IF NOT EXISTS github_opening_reviews(
         id INTEGER PRIMARY KEY, issue INTEGER NOT NULL UNIQUE,
         revision INTEGER NOT NULL, updatedAt TEXT NOT NULL, assigned INTEGER NOT NULL,
@@ -112,6 +108,35 @@ export class GitHubIntake {
     this.answers = new GitHubAnswers(db, tx);
     this.openingClaims = new OpeningStore(db, tx);
     tx(() => {
+      // Create the proof table and suspend old metadata-only approvals together.
+      // A second process waits for the migration, and reopening cannot replay it.
+      if (
+        !db.prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='github_manual_reviews'",
+        ).get()
+      ) {
+        db.exec(`CREATE TABLE IF NOT EXISTS github_manual_reviews(
+        issue INTEGER NOT NULL, revision INTEGER NOT NULL, updatedAt TEXT NOT NULL,
+        state TEXT NOT NULL, assigned INTEGER NOT NULL, contentDigest TEXT NOT NULL,
+        PRIMARY KEY(issue,revision));`);
+        const legacy = db.prepare(
+          `SELECT g.issue FROM github_intake g JOIN jobs j USING(issue)
+          WHERE g.tracked=1 AND j.hold IS NOT 'security'
+          AND (g.pending=0 OR EXISTS (SELECT 1 FROM github_own_events n
+            WHERE n.issue=g.issue AND n.revision=g.revision AND n.event IS NULL
+            AND g.action IN ('closed','reopened')))
+          AND (NOT EXISTS(SELECT 1 FROM github_opening_reviews r WHERE r.issue=g.issue AND r.verdict='normal')
+          OR g.issue IN (SELECT json_extract(before,'$.issue') FROM audit
+            WHERE actor='local/intake' AND action='classify' AND allowed=1 AND json_valid(before)))`,
+        ).all();
+        for (const row of legacy) {
+          const issue = Number(row.issue);
+          db.prepare(
+            "UPDATE github_intake SET revision=revision+1,pending=1,action='legacy' WHERE issue=?",
+          ).run(issue);
+          this.suspend(this.job(issue)!);
+        }
+      }
       // Older builds could stop after marking a confidential answer pending,
       // before the terminal hold and withdrawal. Keep it for private review.
       db.exec(`UPDATE jobs SET hold='security', reason='security', expected=NULL
@@ -417,37 +442,42 @@ export class GitHubIntake {
           .run(issue, retain ? old.assigned : Number(assigned));
         return true;
       }
-      // Suspend live work immediately. Only the owning worker can confirm deletion.
-      if (current.stage === "working") {
-        const stop = this.db.prepare(
-          "SELECT plan FROM stops WHERE issue=? AND attempt=?",
-        ).get(issue, current.attempt);
-        const plan = stop && JSON.parse(String(stop.plan));
-        if (plan?.next.stage !== "blocked") {
-          const ref = plan?.ref ?? current.checkpoint ??
-            issue + "/" + current.attempt;
-          const next = {
-            stage: "blocked",
-            hold: "github-check",
-            reason: "GitHub update",
-          };
-          this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
-            issue,
-            current.attempt,
-            JSON.stringify({ ref, next }),
-          );
-          this.db.prepare("UPDATE jobs SET hold='github-check' WHERE issue=?")
-            .run(issue);
-        }
-      } else if (current.stage !== "closed" && current.stage !== "blocked") {
-        if (current.stage !== "queued") {
-          GitHubIntake.rememberWait(this.db, current);
-        }
-        this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
-          reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
-      }
+      this.suspend(current);
       return true;
     });
+  }
+
+  private suspend(current: Job) {
+    const { issue } = current;
+    // Suspend live work immediately. Only the owning worker can confirm deletion.
+    if (current.stage === "working") {
+      const stop = this.db.prepare(
+        "SELECT plan FROM stops WHERE issue=? AND attempt=?",
+      ).get(issue, current.attempt);
+      const plan = stop && JSON.parse(String(stop.plan));
+      if (plan?.next.stage !== "blocked") {
+        const ref = plan?.ref ?? current.checkpoint ??
+          issue + "/" + current.attempt;
+        const next = {
+          stage: "blocked",
+          hold: "github-check",
+          reason: "GitHub update",
+        };
+        this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
+          issue,
+          current.attempt,
+          JSON.stringify({ ref, next }),
+        );
+        this.db.prepare("UPDATE jobs SET hold='github-check' WHERE issue=?")
+          .run(issue);
+      }
+    } else if (current.stage !== "closed" && current.stage !== "blocked") {
+      if (current.stage !== "queued") {
+        GitHubIntake.rememberWait(this.db, current);
+      }
+      this.db.prepare(`UPDATE jobs SET stage='blocked',hold='github-check',
+          reason='GitHub update',expected=NULL WHERE issue=?`).run(issue);
+    }
   }
 
   // Manual quarantine does not require a public API read. Automation has

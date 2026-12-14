@@ -76,8 +76,16 @@ function setup(file: string) {
     at: first,
     assigned: false,
     onRead: () => {},
-    restart() {
+    restart(old = false) {
       this.q.close();
+      if (old) {
+        const db = new DatabaseSync(file);
+        try {
+          db.exec("DROP TABLE github_manual_reviews");
+        } finally {
+          db.close();
+        }
+      }
       this.q = new Queue(file);
     },
     pending() {
@@ -465,3 +473,19 @@ for (const pending of [true, false]) {
     },
   );
 }
+scenario(
+  "旧版の手動承認は自 Bot の開閉通知が保留中でも再照合し、確定した送信を再生しない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(s.q.github.get(1)?.action, "closed");
+    eq(s.writes.length, 1);
+    s.restart(true);
+    eq(s.q.github.get(1)?.action, "legacy");
+    eq(await certify(s, 31), false);
+    await s.pass();
+    eq(s.writes.length, 1);
+    eq(s.q.github.get(1)?.revision, 3);
+  },
+);
