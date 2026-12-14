@@ -1,3 +1,4 @@
+import { previous } from "./github_branch_evidence.ts";
 import { bounded, type GitHubTransport } from "./github_http.ts";
 import { readIssue } from "./github_reader.ts";
 import { type OpeningReader, verifyOpening } from "./github_content.ts";
@@ -42,19 +43,6 @@ export type BranchPolicy = {
   ) => Promise<BranchIntent | BranchRejection | null>;
 };
 
-function previous(doc: Publication, id: number) {
-  if (doc.previousReceipt === null) return null;
-  const r = JSON.parse(doc.previousReceipt);
-  if (
-    r.repo !== REPO || r.issue !== doc.issue || r.base !== doc.base ||
-    r.head !== "steward/" + doc.issue ||
-    !Number.isSafeInteger(r.number) || r.number < 1 ||
-    !Number.isSafeInteger(r.id) || r.id < 1 || r.id >= id ||
-    typeof r.sha !== "string" || !/^[a-f0-9]{40}$/.test(r.sha) ||
-    typeof r.digest !== "string" || !/^[a-f0-9]{64}$/.test(r.digest)
-  ) throw Error("Invalid prior receipt");
-  return r.sha as string;
-}
 export async function prepareBranches(
   q: Queue,
   policy: BranchPolicy,

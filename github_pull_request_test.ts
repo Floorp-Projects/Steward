@@ -1,3 +1,4 @@
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   type BranchIntent,
@@ -802,7 +803,31 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
       await run(peer);
       eq(q.github.branches.ready(pending, doc, 8, policy), false);
     }
+    const snapshot = () => {
+      const detached = path + ".copy";
+      // All synthetic writers are idle at these checkpoints.
+      eq(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy, 0);
+      Deno.copyFileSync(path, detached);
+      try {
+        const digest = snapshotDigest(detached);
+        const state = inspectSnapshot(detached, digest);
+        eq(snapshotDigest(detached), digest);
+        return state;
+      } finally {
+        Deno.removeSync(detached);
+      }
+    };
     const old = writes[0];
+    eq(snapshot()?.branchChecks, 1);
+    db.exec(
+      "UPDATE github_branch_writes SET intent=json_remove(intent,'$.head')",
+    );
+    eq(q.github.branches.pending().length, 0);
+    eq(snapshot(), null);
+    db.prepare("UPDATE github_branch_writes SET intent=?").run(
+      JSON.stringify(old),
+    );
+    eq(q.github.branches.pending().length, 1);
     const counts = () => q.github.branches.dashboardCounts();
     eq(counts().branchChecks, 1);
     db.prepare("UPDATE jobs SET hold='security' WHERE issue=1").run();
@@ -820,6 +845,7 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     await Promise.all([run(q), run(peer)]);
     eq(q.github.branches.waiting(), 0);
     eq(counts().branchRejected, 1);
+    eq(snapshot()?.branchRejections, 1);
     eq(counts().branchChecks, 0);
     db.prepare("UPDATE operations SET withdrawn=1 WHERE id=10").run();
     eq(counts().branchRejected, 0);
@@ -863,6 +889,34 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     await run(peer);
     eq(q.github.branches.ready(pending, doc, 8, policy), true);
     eq(q.github.branches.ready(pending, doc, 8), false);
+    const verified = snapshot();
+    eq(verified?.branchConfirmed, 1);
+    eq(verified?.branchRejections, 1);
+    eq(verified?.releaseAllowed, false);
+    eq(JSON.stringify(verified).includes(old.key), false);
+    const ready = () => peer.github.branches.ready(pending, doc, 8, policy);
+    for (
+      const change of [
+        { issue: 2 },
+        { repo: "other/project" },
+        { head: "steward/2" },
+        { base: "other" },
+        { key: old.key },
+        { expected: null },
+        { previousReceipt: null },
+        { issueUpdatedAt: "2026-12-01T12:01:00Z" },
+      ]
+    ) {
+      db.prepare("UPDATE github_branch_writes SET intent=? WHERE operation=10")
+        .run(JSON.stringify({ ...writes[1], ...change }));
+      eq(ready(), false);
+    }
+    db.prepare("UPDATE github_branch_writes SET intent=? WHERE operation=10")
+      .run(JSON.stringify(writes[1]));
+    eq(ready(), true);
+    db.exec("DELETE FROM github_branch_rejections");
+    eq(snapshot(), null);
+    eq(ready(), false);
     eq(writes.length, 2);
   } finally {
     db.close();

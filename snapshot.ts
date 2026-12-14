@@ -1,3 +1,4 @@
+import { inspectBranches } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
 import { validProfile } from "./workspace_manager.ts";
 import { inspectEarlyFollowups } from "./github_followups.ts";
@@ -186,13 +187,13 @@ export function inspectSnapshot(
     const db = new DatabaseSync(path, { readOnly: true });
     try {
       if (!verified(db)) return null;
+      const branches = inspectBranches(db);
       const partialSweeps = inspectProgress(db);
       const earlyFollowups = inspectEarlyFollowups(db);
       const workspaces = manager ? managerSummary(db, manager) : undefined;
       if (workspaces === null) return null;
       const row = db.prepare(`SELECT
         (SELECT COUNT(*) FROM jobs WHERE stage='working') AS working,
-        (SELECT COUNT(*) FROM github_branch_writes WHERE confirmed=0) AS branches,
         (SELECT COUNT(*) FROM jira_workflow_writes WHERE receipt IS NULL) AS transitions,
         COUNT(*) AS outstanding,
         COUNT(CASE WHEN tries>0 AND error IS NOT 'not sent' THEN 1 END) AS uncertain
@@ -205,7 +206,9 @@ export function inspectSnapshot(
         earlyFollowups,
         ...(workspaces ? { workspaces } : {}),
         working: Number(row.working),
-        branchChecks: Number(row.branches),
+        branchChecks: branches.pending,
+        branchConfirmed: branches.confirmed,
+        branchRejections: branches.rejected,
         jiraTransitions: Number(row.transitions),
         outstanding: Number(row.outstanding),
         uncertain: Number(row.uncertain),

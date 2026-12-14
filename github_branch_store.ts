@@ -1,3 +1,8 @@
+import {
+  branchHistory,
+  priorMatches,
+  validFence,
+} from "./github_branch_evidence.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   BranchIntent,
@@ -32,8 +37,7 @@ export class BranchStore {
   reject(intent: BranchIntent, proof: BranchRejection) {
     if (
       proof.kind !== "fenced-absent" || !matches(intent, proof.intent) ||
-      typeof proof.fence !== "string" ||
-      !/^[A-Za-z0-9_.:-]{1,160}$/.test(proof.fence)
+      !validFence(proof.fence)
     ) return false;
     return !!this.db.prepare(
       `INSERT OR IGNORE INTO github_branch_rejections(operation,issue,dispatch,fence,intent)
@@ -52,6 +56,7 @@ export class BranchStore {
     const prior = this.db.prepare(
       "SELECT dispatch,fence,intent FROM github_branch_rejections WHERE operation=? ORDER BY seq DESC LIMIT 1",
     ).get(op.id);
+    if (prior && !this.checkedHistory(op.id)) return false;
     return prior
       ? prior.dispatch === retry?.key && prior.fence === retry?.fence &&
         JSON.parse(String(prior.intent)).botId === botId
@@ -80,10 +85,22 @@ export class BranchStore {
       ).get()!.n,
     );
   }
+  private checkedHistory(operation: number) {
+    try {
+      return branchHistory(this.db, operation);
+    } catch {
+      return null;
+    }
+  }
   pending(): BranchIntent[] {
     return this.db.prepare(
-      "SELECT intent FROM github_branch_writes WHERE confirmed=0 ORDER BY operation",
-    ).all().map((r) => Object.freeze(JSON.parse(String(r.intent))));
+      "SELECT operation FROM github_branch_writes WHERE confirmed=0 ORDER BY operation",
+    ).all().flatMap((r) => {
+      const history = this.checkedHistory(Number(r.operation));
+      return history?.intent && !history.confirmed
+        ? [Object.freeze(history.intent)]
+        : [];
+    });
   }
   reserved(op: Readonly<Operation>) {
     return !!this.db.prepare(
@@ -107,7 +124,15 @@ export class BranchStore {
           .get(op.issue, op.issue);
     }
     if (policy?.guarantee !== "atomic-fast-forward") return false;
-    const intent: BranchIntent = JSON.parse(String(row.intent));
+    const history = this.checkedHistory(op.id);
+    const intent = history?.intent;
+    if (
+      !intent || !history.confirmed || intent.issue !== op.issue ||
+      doc.issue !== op.issue || doc.repo !== intent.repo ||
+      doc.base !== intent.base ||
+      doc.previousReceipt !== intent.previousReceipt ||
+      doc.issueUpdatedAt !== intent.issueUpdatedAt
+    ) return false;
     const a = policy?.approval(op.id);
     return !!row.confirmed && intent.operation === op.id &&
       intent.botId === botId && intent.digest === doc.approvedDigest &&
@@ -121,25 +146,7 @@ export class BranchStore {
     revision: number,
     retry?: BranchRetry,
   ) {
-    if (intent.previousReceipt !== null) {
-      const prior = JSON.parse(intent.previousReceipt);
-      const row = this.db.prepare(
-        `SELECT w.intent FROM operations o JOIN github_publication_writes w
-        ON o.id=w.operation AND o.generation=w.generation AND o.tries=w.tries
-        WHERE o.issue=? AND o.id=? AND o.receipt=? AND o.target='github' AND o.event='qa'`,
-      )
-        .get(op.issue, prior.id, intent.previousReceipt);
-      if (!row) return false;
-      const saved = JSON.parse(String(row.intent));
-      if (
-        saved.botId !== intent.botId || saved.sha !== intent.expected ||
-        saved.head !== intent.head ||
-        saved.repo !== intent.repo || saved.issue !== op.issue ||
-        saved.id !== prior.id ||
-        saved.base !== intent.base || saved.digest !== prior.digest ||
-        (saved.number !== null && saved.number !== prior.number)
-      ) return false;
-    }
+    if (!priorMatches(this.db, intent)) return false;
     return !!this.db.prepare(
       `INSERT OR IGNORE INTO github_branch_writes(operation,issue,intent)
       SELECT o.id,o.issue,? FROM operations o JOIN jobs j USING(issue)
