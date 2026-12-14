@@ -1,3 +1,5 @@
+import { discordId } from "./discord_id.ts";
+import { readHandoff } from "./legacy_store.ts";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Envelope } from "./discord_inbox.ts";
@@ -92,6 +94,46 @@ export function storedReceipt(row: Record<string, unknown>) {
     ),
   };
 }
+// An interrupted command pins its owner until reconciliation. Completed
+// history may predate a handoff, but cannot come from a future owner.
+export const incomingBindings = `SELECT i.*, h.generation AS currentGeneration,
+  r.account AS bot, r.guild AS server, r.thread AS destination, other.issue AS otherIssue
+  FROM discord_incoming i LEFT JOIN handoffs h ON h.issue=i.issue
+  LEFT JOIN discord_routes r ON r.issue=i.issue
+  LEFT JOIN discord_routes other ON other.thread=i.channel AND other.issue<>i.issue`;
+
+export function validIncoming(row: Record<string, unknown>) {
+  const generation = row.generation;
+  if (
+    ![row.message, row.account, row.guild, row.channel].every(discordId) ||
+    typeof generation !== "number" || !Number.isSafeInteger(generation) ||
+    generation < 0 ||
+    ![
+      "checking",
+      "applying",
+      "accepted",
+      "denied",
+      "withdrawn",
+      "status",
+      "clarify",
+      "reviewed",
+      "unconfirmed",
+    ].includes(String(row.outcome))
+  ) return false;
+  // Emergency controls and withdrawals without an original have no Issue.
+  if (row.issue === null) {
+    return !["status", "clarify", "reviewed"].includes(String(row.outcome));
+  }
+  return typeof row.currentGeneration === "number" && generation % 2 === 1 &&
+    (row.outcome === "applying"
+      ? generation === row.currentGeneration
+      : generation <= row.currentGeneration) &&
+    row.otherIssue === null &&
+    (row.bot === null ||
+      (row.bot === row.account && row.server === row.guild &&
+        row.destination === row.channel));
+}
+
 // The caller owns a detached inbox or has confirmed all receivers stopped.
 // Never run an input, reserve a reply, or change the posting owner here.
 export function recoverCommandDecisions(
@@ -104,14 +146,17 @@ export function recoverCommandDecisions(
     const changes = () =>
       Number(db.prepare("SELECT total_changes() AS total").get()!.total);
     const before = changes();
-    const rows = db.prepare(`SELECT i.*,a.attempt FROM discord_incoming i
-     LEFT JOIN discord_attempts a USING(message) WHERE outcome='applying'`)
+    const rows = db.prepare(
+      `SELECT b.*,a.attempt FROM (${incomingBindings}) b LEFT JOIN discord_attempts a USING(message) WHERE outcome='applying'`,
+    )
       .all();
     const finish = db.prepare(
       "UPDATE discord_incoming SET outcome=? WHERE message=? AND outcome='applying'",
     );
     for (const row of rows) {
-      const saved = storedReceipt(row);
+      const valid = validIncoming(row) && (row.issue === null ||
+        readHandoff(db, Number(row.issue))?.generation === row.generation);
+      const saved = valid && storedReceipt(row);
       const result = saved && read(saved.receipt);
       if (!result) {
         counts.held++;

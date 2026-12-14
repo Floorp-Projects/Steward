@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { inventory } from "./legacy_migration.ts";
 import { timestamp } from "./github_intake.ts";
 import { decodeCreation, matchesCreation } from "./discord_creation.ts";
-import { readDecision, storedReceipt } from "./discord_command_receipts.ts";
+import {
+  incomingBindings,
+  readDecision,
+  storedReceipt,
+  validIncoming,
+} from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Copy, inspectPair, snapshotDigest } from "./snapshot.ts";
 import { readHandoff } from "./legacy_store.ts";
@@ -59,6 +64,9 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
       ).get()
     ) throw Error("Missing inbox");
     return null;
+  }
+  for (const row of d.prepare(incomingBindings).iterate()) {
+    if (!validIncoming(row)) throw Error("Conflicting Discord intake history");
   }
   const source = d.prepare("SELECT * FROM discord_incoming WHERE message=?");
   function validate(issue: unknown, payload: unknown) {

@@ -277,6 +277,34 @@ Deno.test("命令の復旧コピーは受領前後を区別し、別世代・監
       state?.inbox?.commands.verified === 1 &&
         state.inbox.commands.recoverable === 1 && state.inbox.applying === 1,
     );
+    for (
+      const sql of [
+        "UPDATE handoffs SET generation=3 WHERE issue=900001",
+        "DELETE FROM handoffs WHERE issue=900001; DELETE FROM inherited WHERE issue=900001; DELETE FROM legacy WHERE issue=900001",
+        "INSERT INTO discord_routes VALUES(900001,'11','22','33','88')",
+      ]
+    ) {
+      const path = Deno.makeTempFileSync({ dir });
+      Deno.copyFileSync(delivery, path);
+      const stale = new DatabaseSync(path);
+      try {
+        stale.exec(sql);
+      } finally {
+        stale.close();
+      }
+      check(await inspect(queue, path) === null);
+      const peer = new Queue(queue), local = new DatabaseSync(path);
+      try {
+        check(new DiscordInbox(local).recoverDecisions(peer).held === 1);
+        check(
+          local.prepare("SELECT outcome FROM discord_incoming").get()
+            ?.outcome === "applying",
+        );
+      } finally {
+        local.close();
+        peer.close();
+      }
+    }
     const reopened = new Queue(queue), other = new DatabaseSync(delivery);
     try {
       check(new DiscordInbox(other).recoverDecisions(reopened).accepted === 1);
@@ -285,12 +313,30 @@ Deno.test("命令の復旧コピーは受領前後を区別し、別世代・監
       reopened.close();
     }
     check((await inspect())?.inbox?.commands.recoverable === 0);
+    const returned = new DatabaseSync(delivery);
+    try {
+      check(
+        new DiscordInbox(returned).delivery.threads.switchOwner(
+          target.issue,
+          "steward",
+          1,
+        ),
+      );
+    } finally {
+      returned.close();
+    }
+    check((await inspect())?.inbox?.commands.verified === 1);
     for (
       const [file, sql] of [
         [queue, "DELETE FROM discord_commands"],
         [queue, "UPDATE audit SET actor='discord/56' WHERE actor='discord/55'"],
         [queue, "DELETE FROM discord_decisions"],
         [delivery, "UPDATE discord_incoming SET generation=2"],
+        [delivery, "UPDATE discord_incoming SET outcome='unknown'"],
+        [
+          delivery,
+          "UPDATE legacy SET owner='legacy' WHERE issue=900001; UPDATE handoffs SET generation=0 WHERE issue=900001",
+        ],
         [delivery, "UPDATE discord_incoming SET outcome='denied'"],
         [delivery, "DELETE FROM discord_attempts"],
       ]
