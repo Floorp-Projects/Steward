@@ -1,0 +1,77 @@
+import { opened } from "./demo.ts";
+import { monitor } from "./loop.ts";
+import { Queue } from "./queue.ts";
+import { Supervisor } from "./supervisor.ts";
+import { MockGVisor } from "./worker.ts";
+
+function eq(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+}
+
+Deno.test("観測と間隔待ちを直列化し、停止後は次の観測をしない", async () => {
+  const q = new Queue(), stop = new AbortController();
+  const s = new Supervisor(q, new MockGVisor());
+  const order: string[] = [];
+  try {
+    q.receive(opened(1));
+    await monitor(
+      s,
+      73,
+      async (signal) => {
+        eq(signal, stop.signal);
+        order.push("observe");
+        await Promise.resolve();
+        return { quotaAvailable: order.length > 1 };
+      },
+      stop.signal,
+      async (ms) => {
+        order.push(ms + "/" + q.get(1)?.stage);
+        await Promise.resolve();
+        if (order.length >= 4) stop.abort();
+      },
+    );
+    eq(order.join(), "observe,73/queued,observe,73/working");
+    eq(q.get(1)?.attempt, 1);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("停止済み・観測中の停止・遅れて届く観測で着手しない", async () => {
+  const q = new Queue(), stop = new AbortController();
+  const s = new Supervisor(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    const pending = Promise.withResolvers<{ quotaAvailable: boolean }>();
+    const loop = monitor(s, 31, () => pending.promise, stop.signal);
+    stop.abort();
+    await loop;
+    pending.resolve({ quotaAvailable: true });
+    await monitor(s, 31, () => {
+      throw Error("unexpected observation");
+    }, stop.signal);
+    eq(q.get(1)?.attempt, 0);
+    eq(q.get(1)?.stage, "queued");
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("不正な間隔で観測を開始しない", async () => {
+  const q = new Queue();
+  const s = new Supervisor(q, new MockGVisor());
+  try {
+    for (const ms of [0, -1, NaN, Infinity, 2 ** 31]) {
+      try {
+        await monitor(s, ms, () => {
+          throw Error("observed");
+        }, new AbortController().signal);
+        throw Error("accepted invalid interval");
+      } catch (error) {
+        eq(error instanceof RangeError, true);
+      }
+    }
+  } finally {
+    q.close();
+  }
+});
