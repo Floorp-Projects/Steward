@@ -24,35 +24,71 @@ export function commandReceipt(
     ])).digest("hex"),
   };
 }
+
+// Bind the outcome to the original audit, including its subject and reason.
+// This detects mixed backup rows without copying audit details to the inbox.
+function evidence(
+  db: DatabaseSync,
+  receipt: CommandReceipt,
+  audit: number | bigint,
+) {
+  const row = db.prepare(
+    `SELECT id,actor,action,before,after,allowed,reason,ts FROM audit
+ WHERE id=? AND actor LIKE 'discord/%'
+ AND action IN ('pause','resume','emergency','priority','handoff','reinvestigate')
+ AND ((allowed=0 AND reason IS NOT NULL AND reason!='applied')
+ OR (allowed=1 AND reason='applied' AND EXISTS(SELECT 1 FROM discord_commands WHERE id=?)))`,
+  ).get(audit, receipt.message);
+  if (!row) return;
+  return {
+    binding: createHash("sha256").update(JSON.stringify([receipt.binding, row]))
+      .digest("hex"),
+    accepted: row.allowed === 1,
+  };
+}
 export function saveDecision(
   db: DatabaseSync,
   receipt: CommandReceipt,
   audit: number | bigint,
   ok: boolean,
 ) {
-  const { message, binding } = receipt;
+  const proof = evidence(db, receipt, audit);
   if (
-    !/^[1-9][0-9]{0,19}$/.test(message) || !/^[a-f0-9]{64}$/.test(binding) ||
-    !db.prepare(`INSERT INTO discord_decisions(message,binding,audit)
- SELECT ?,?,id FROM audit WHERE id=? AND actor LIKE 'discord/%'
- AND action IN ('pause','resume','emergency','priority','handoff','reinvestigate')
- AND allowed=? AND (allowed=0 OR EXISTS(SELECT 1 FROM discord_commands WHERE id=?))`)
-      .run(message, binding, audit, Number(ok), message).changes
-  ) throw Error("Discord decision unavailable");
+    !proof || proof.accepted !== ok ||
+    !/^[1-9][0-9]{0,19}$/.test(receipt.message) ||
+    !/^[a-f0-9]{64}$/.test(receipt.binding) ||
+    !db.prepare(
+      "INSERT INTO discord_decisions(message,binding,audit) VALUES(?,?,?)",
+    ).run(receipt.message, proof.binding, audit).changes
+  ) {
+    throw Error("Discord decision unavailable");
+  }
 }
-export function readDecision(
-  db: DatabaseSync,
-  { message, binding }: CommandReceipt,
-) {
-  const row = db.prepare(`SELECT a.allowed FROM discord_decisions d
- JOIN audit a ON a.id=d.audit WHERE d.message=? AND d.binding=?
- AND a.actor LIKE 'discord/%' AND a.action IN ('pause','resume','emergency','priority','handoff','reinvestigate')
- AND ((a.allowed=0 AND a.reason IS NOT NULL AND a.reason!='applied')
- OR (a.allowed=1 AND a.reason='applied' AND EXISTS(SELECT 1 FROM discord_commands WHERE id=d.message)))`)
-    .get(message, binding);
-  return row?.allowed === 1
-    ? "accepted" as const
-    : row?.allowed === 0
-    ? "denied" as const
-    : undefined;
+export function readDecision(db: DatabaseSync, receipt: CommandReceipt) {
+  const row = db.prepare(
+    "SELECT audit,binding FROM discord_decisions WHERE message=?",
+  ).get(receipt.message);
+  if (!row || typeof row.audit !== "number") return;
+  const proof = evidence(db, receipt, row.audit);
+  if (!proof || proof.binding !== row.binding) return;
+  return proof.accepted ? "accepted" as const : "denied" as const;
+}
+
+export function storedReceipt(row: Record<string, unknown>) {
+  if (typeof row.attempt !== "string") return;
+  const notice = {
+    messageId: String(row.message),
+    accountId: String(row.account),
+    guildId: String(row.guild),
+    channelId: String(row.channel),
+    generation: Number(row.generation),
+  };
+  return {
+    notice,
+    receipt: commandReceipt(
+      notice,
+      row.issue === null ? null : Number(row.issue),
+      row.attempt,
+    ),
+  };
 }

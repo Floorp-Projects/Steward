@@ -1,4 +1,4 @@
-import { commandReceipt } from "./discord_command_receipts.ts";
+import { commandReceipt, storedReceipt } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   DiscordDeliveryStore,
@@ -143,24 +143,9 @@ export class DiscordInbox {
         LEFT JOIN discord_attempts a USING(message) WHERE outcome='applying'`)
         .all();
       for (const row of rows) {
-        if (typeof row.attempt !== "string") {
-          counts.held++;
-          continue;
-        }
-        const n = {
-          messageId: String(row.message),
-          accountId: String(row.account),
-          guildId: String(row.guild),
-          channelId: String(row.channel),
-          generation: Number(row.generation),
-        };
-        const receipt = commandReceipt(
-          n,
-          row.issue === null ? null : Number(row.issue),
-          row.attempt,
-        );
-        const result = q.discordDecision(receipt);
-        if (!result || !this.finish(n, result)) {
+        const saved = storedReceipt(row);
+        const result = saved && q.discordDecision(saved.receipt);
+        if (!saved || !result || !this.finish(saved.notice, result)) {
           counts.held++;
           continue;
         }

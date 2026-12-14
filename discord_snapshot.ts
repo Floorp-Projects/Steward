@@ -1,12 +1,47 @@
+import { readDecision, storedReceipt } from "./discord_command_receipts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Copy, inspectPair } from "./snapshot.ts";
 import { readHandoff } from "./legacy_store.ts";
 import { matchesDiscordRecord } from "./discord_delivery.ts";
 import { currentRendering } from "./discord_guidance.ts";
 
+function commandSummary(q: DatabaseSync, d: DatabaseSync) {
+  const table = (db: DatabaseSync, name: string) =>
+    !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
+      .get(name);
+  const decisions = table(q, "discord_decisions");
+  const expected = decisions
+    ? Number(q.prepare("SELECT count(*) AS n FROM discord_decisions").get()!.n)
+    : 0;
+  let verified = 0, recoverable = 0;
+  if (table(d, "discord_attempts")) {
+    for (
+      const row of d.prepare(
+        `SELECT i.*,a.attempt FROM discord_attempts a LEFT JOIN discord_incoming i USING(message)`,
+      ).iterate()
+    ) {
+      const saved = storedReceipt(row);
+      if (!saved || !row.message) throw Error("Missing command source");
+      const result = decisions ? readDecision(q, saved.receipt) : undefined;
+      if (!result) {
+        if (row.outcome === "accepted") {
+          throw Error("Missing accepted decision");
+        }
+        continue;
+      }
+      if (row.outcome === "applying") recoverable++;
+      else if (row.outcome !== result) throw Error("Conflicting decision");
+      verified++;
+    }
+  }
+  if (verified !== expected) throw Error("Unmatched decision");
+  return { verified, recoverable };
+}
+
 // A send-only installation may have no inbox. A reply always requires its
 // original incoming record, even if the user subsequently withdrew it.
 function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
+  const commands = commandSummary(q, d);
   const present = d.prepare(
     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_incoming'",
   ).get();
@@ -63,6 +98,7 @@ function inboxSummary(q: DatabaseSync, d: DatabaseSync) {
  FROM discord_incoming`,
   ).get()!;
   return {
+    commands,
     applying: Number(totals.applying),
     unresolved: Number(totals.unresolved),
     staged,

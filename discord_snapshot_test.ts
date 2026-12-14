@@ -1,3 +1,5 @@
+import { exerciseCommand } from "./testing/reply_recovery.ts";
+import { control } from "./controls.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
@@ -157,6 +159,89 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     }
     check(await inspect() === null);
     check(remote.posts.length === 1);
+  } finally {
+    for (const entry of Deno.readDirSync(dir)) {
+      if (entry.isFile) Deno.removeSync(dir + "/" + entry.name);
+    }
+    Deno.removeSync(dir);
+  }
+});
+Deno.test("命令の復旧コピーは受領前後を区別し、別世代・監査差し替え・消費記録欠落を拒否", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const queue = dir + "/queue", delivery = dir + "/delivery";
+  const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
+  const inspect = (q = queue, d = delivery) => inspectDiscord(copy(q), copy(d));
+  const n = {
+    messageId: "543",
+    accountId: target.accountId,
+    guildId: target.guildId,
+    channelId: target.threadId,
+    generation: 1,
+  };
+  try {
+    const q = new Queue(queue), db = new DatabaseSync(delivery);
+    try {
+      const inbox = new DiscordInbox(db);
+      check(inbox.delivery.threads.import(data.legacy, data.candidate).ok);
+      check(inbox.delivery.threads.switchOwner(target.issue, "legacy", 0));
+      check(q.receive(opened(target.issue)) && inbox.claim(n, target.issue));
+      const receipt = inbox.startCommand(n, target.issue);
+      if (!receipt) throw Error("Missing receipt");
+      check(
+        control(
+          q,
+          "supervised",
+          { id: "discord/55", grants: ["pause"] },
+          { action: "pause" },
+          n.messageId,
+          undefined,
+          undefined,
+          receipt,
+        ),
+      );
+    } finally {
+      db.close();
+      q.close();
+    }
+    const state = await inspect();
+    check(
+      state?.inbox?.commands.verified === 1 &&
+        state.inbox.commands.recoverable === 1 && state.inbox.applying === 1,
+    );
+    const reopened = new Queue(queue), other = new DatabaseSync(delivery);
+    try {
+      check(new DiscordInbox(other).recoverDecisions(reopened).accepted === 1);
+    } finally {
+      other.close();
+      reopened.close();
+    }
+    check((await inspect())?.inbox?.commands.recoverable === 0);
+    for (
+      const [file, sql] of [
+        [queue, "DELETE FROM discord_commands"],
+        [queue, "UPDATE audit SET actor='discord/56' WHERE actor='discord/55'"],
+        [queue, "DELETE FROM discord_decisions"],
+        [delivery, "UPDATE discord_incoming SET generation=2"],
+        [delivery, "UPDATE discord_incoming SET outcome='denied'"],
+        [delivery, "DELETE FROM discord_attempts"],
+      ]
+    ) {
+      const tmp = Deno.makeTempFileSync({ dir });
+      Deno.copyFileSync(file, tmp);
+      const changed = new DatabaseSync(tmp);
+      try {
+        changed.exec(sql);
+      } finally {
+        changed.close();
+      }
+      check(
+        await inspect(
+          file === queue ? tmp : queue,
+          file === delivery ? tmp : delivery,
+        ) === null,
+      );
+    }
   } finally {
     for (const entry of Deno.readDirSync(dir)) {
       if (entry.isFile) Deno.removeSync(dir + "/" + entry.name);
