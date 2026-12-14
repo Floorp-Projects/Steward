@@ -1275,3 +1275,45 @@ for (
       }),
   );
 }
+Deno.test("通常の確認枠が満杯でも停止と削除は処理し、溢れた指示は再実行しない", () =>
+  scenario(async (s) => {
+    const g = gateway(s);
+    await g.dispatch("live", ready);
+    const send = s.options.request, delay = Promise.withResolvers<Response>();
+    s.options.request = (req) =>
+      req.url.endsWith("/channels/44") ? delay.promise : send(req);
+    s.fake.text = "/emergency";
+    const pending = Array.from(
+      { length: 8 },
+      (_, i) =>
+        g.dispatch("live", frame(i + 2, undefined, { id: String(800 + i) })),
+    );
+    try {
+      check(
+        (await g.dispatch("live", frame(10, undefined, { id: "900" }))).kind ===
+          "unconfirmed",
+      );
+      check(
+        s.inbox.outcome({ ...initial, messageId: "900" }) === "unconfirmed",
+      );
+      check(
+        (await g.dispatch("live", frame(11, "MESSAGE_DELETE", { id: "800" })))
+          .kind === "withdrawn",
+      );
+      check(
+        (await g.dispatch(
+          "live",
+          frame(12, undefined, { channel_id: room.channelId, id: "901" }),
+        )).kind === "accepted",
+      );
+      check(s.q.mode() === "emergency");
+    } finally {
+      delay.resolve(new Response(null, { status: 503 }));
+      await Promise.all(pending);
+    }
+    check(
+      (await g.dispatch("live", frame(13, undefined, { id: "900" }))).kind ===
+        "duplicate",
+    );
+    check((await g.dispatch("live", frame(12))).kind === "disconnected");
+  }));

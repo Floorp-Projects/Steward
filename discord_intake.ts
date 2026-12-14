@@ -279,9 +279,10 @@ export async function receiveDiscord(
   options: DiscordInputs,
   notice: DiscordNotice,
   signal: AbortSignal,
+  capacity?: "overloaded",
 ): Promise<Result> {
   try {
-    return await handle(q, worker, inbox, options, notice, signal);
+    return await handle(q, worker, inbox, options, notice, signal, capacity);
   } catch {
     return { kind: "unconfirmed" };
   }
@@ -293,6 +294,7 @@ async function handle(
   options: DiscordInputs,
   notice: DiscordNotice,
   signal: AbortSignal,
+  capacity?: "overloaded",
 ): Promise<Result> {
   const n = { ...notice };
   const denied = { kind: "denied" } as const;
@@ -332,6 +334,10 @@ async function handle(
   const revision = target ? q.revision(target.issue) : undefined,
     mode = q.modeRevision();
   if (!inbox.claim(n, target?.issue)) return { kind: "duplicate" };
+  if (capacity === "overloaded") {
+    inbox.finish(n, "unconfirmed");
+    return unavailable;
+  }
   const expires = performance.now() + options.timeoutMs;
   try {
     const { roles, text, attachments, directory, user, review } =

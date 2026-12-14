@@ -39,6 +39,8 @@ export function discordGateway(
     session.abort();
     return stopped;
   };
+  // Reserve independent capacity for the approved emergency channel.
+  const normal = { active: 0, max: 8 }, emergency = { active: 0, max: 2 };
   let last: number | undefined;
   async function dispatch(
     source: "live" | "history" | "replay",
@@ -62,7 +64,7 @@ export function discordGateway(
       return { kind: "ready" } as const;
     }
     if (t === "READY" || t === "RESUMED") return close();
-    if (s <= last) return ignored;
+    if (s <= last) return close();
     last = s;
     const channelId = d.channel_id;
     if (d.guild_id !== guildId || !discordId(channelId)) return ignored;
@@ -113,12 +115,31 @@ export function discordGateway(
       (d.type !== 0 && d.type !== 19)
     ) return ignored;
     // Never trust wire content, roles, attachments or revision as instructions.
-    return await receive({
+    const notice = {
       ...route,
       messageId,
-      event: "create",
+      event: "create" as const,
       actorId: d.author.id,
-    });
+    };
+    const lane = channelId === inputs.emergency?.channelId ? emergency : normal;
+    if (lane.active >= lane.max) {
+      // Fence the message as unconfirmed without waiting or replaying it.
+      return await receiveDiscord(
+        q,
+        worker,
+        inbox,
+        inputs,
+        notice,
+        signal,
+        "overloaded",
+      );
+    }
+    lane.active++;
+    try {
+      return await receive(notice);
+    } finally {
+      lane.active--;
+    }
   }
   return { dispatch, close };
 }
