@@ -1,29 +1,14 @@
+import { DiscordFixture, messages, target } from "./testing/services.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened, sample } from "./demo.ts";
 import { deliverConfigured } from "./delivery.ts";
 import { discordDelivery } from "./discord_delivery.ts";
-import {
-  DiscordDeliveryStore,
-  type DiscordTarget,
-} from "./discord_delivery_store.ts";
+import { DiscordDeliveryStore } from "./discord_delivery_store.ts";
 import data from "./legacy.synthetic.json" with { type: "json" };
 import { MockServices, NotSent, type Operation } from "./outbox.ts";
 import { Queue } from "./queue.ts";
 
-const target: DiscordTarget = {
-  issue: 900001,
-  account: "bot-1",
-  channel: "channel-1",
-  thread: "thread-1",
-  generation: 1,
-  accountId: "11",
-  guildId: "22",
-  channelId: "33",
-  threadId: "44",
-};
 const { issue } = target;
-const api = "https://discord.com/api/v10";
-const messages = api + "/channels/44/messages";
 const operation: Operation = {
   id: 1,
   issue,
@@ -62,68 +47,6 @@ async function withheld(run: () => Promise<string> | string) {
   throw Error("Expected no dispatch");
 }
 
-class DiscordFixture {
-  calls: Request[] = [];
-  posts: {
-    content: string;
-    nonce: string;
-    enforce_nonce: boolean;
-    allowed_mentions: unknown;
-  }[] = [];
-  rows: {
-    id: string;
-    content: string;
-    channel_id: string;
-    type: number;
-    author: { id: string; bot: boolean };
-  }[] = [];
-  bot = { id: target.accountId, bot: true };
-  channel = {
-    id: "44",
-    parent_id: "33",
-    guild_id: "22",
-    type: 11,
-    thread_metadata: { archived: false, locked: false },
-  };
-  loseReply = false;
-  hideRecent = false;
-  candidate?: string;
-  duringChannel = () => {};
-  duringPost = () => {};
-  allowed = true;
-  destination: DiscordTarget | null = target;
-  async request(req: Request) {
-    this.calls.push(req);
-    if (req.method === "POST" && req.url === messages) {
-      const body = await req.json();
-      this.posts.push(body);
-      this.duringPost();
-      const row = {
-        id: String(100 + this.rows.length),
-        type: 0,
-        content: body.content,
-        channel_id: "44",
-        author: this.bot,
-      };
-      this.rows.push(row);
-      if (this.loseReply) throw new NotSent("lost response after commit");
-      return Response.json({ ...row, nonce: body.nonce });
-    }
-    if (req.method === "GET") {
-      if (req.url === api + "/users/@me") return Response.json(this.bot);
-      if (req.url === api + "/channels/44") {
-        this.duringChannel();
-        return Response.json(this.channel);
-      }
-      if (req.url === messages + "?limit=100") {
-        return Response.json(this.hideRecent ? [] : this.rows);
-      }
-      const row = this.rows.find((r) => req.url === messages + "/" + r.id);
-      if (row) return Response.json(row);
-    }
-    return new Response(null, { status: 404 });
-  }
-}
 type Context = {
   q: Queue;
   remote: DiscordFixture;

@@ -1,24 +1,21 @@
-import { NotSent, type Operation } from "./outbox.ts";
+import {
+  comment,
+  pages,
+  site,
+  task,
+  TrackingFixture as Services,
+  updated,
+} from "./testing/services.ts";
+import { type Operation } from "./outbox.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
-import { trackingAdapter, type TrackingOptions } from "./tracking.ts";
+import { trackingAdapter } from "./tracking.ts";
 import { TrackingLedger } from "./tracking_ledger.ts";
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Tracking contract mismatch");
 }
-const site = {
-  origin: "https://tracking.invalid",
-  accountId: "synthetic-bot",
-  projectId: "110",
-  issueTypeId: "120",
-  spaceId: "130",
-  parentId: "140",
-};
-const issue = 88, task = "/rest/api/3/issue", pages = "/wiki/api/v2/pages";
-const author = { accountId: site.accountId };
-const comment = task + "/23/comment";
-const updated = "2026-01-01T00:00:00Z";
+const issue = 88;
 
 function reserve(
   q: Queue,
@@ -38,119 +35,6 @@ function reserve(
       detail: "excluded-note",
     }),
   );
-}
-
-// Synthetic HTTP transport only. No credentials, external URLs or requests.
-class Services {
-  writes: string[] = [];
-  reads = 0;
-  tasks: { id: string }[] = [];
-  pageIds: { id: string }[] = [];
-  description = {};
-  fields: Record<string, unknown> = {};
-  page = "";
-  pageVersion = 0;
-  comments: { id: string; body: unknown; author: { accountId: string } }[] = [];
-  lose = false;
-  conflict = false;
-  allow = true;
-  options(q: Queue): TrackingOptions {
-    return {
-      site,
-      outbox: q.outbox,
-      stages: { queued: "受付", working: "作業中" },
-      send: (r) => this.http(r),
-      canWrite: () => this.allow,
-    };
-  }
-  async http(req: Request) {
-    const url = new URL(req.url), path = url.pathname;
-    check(
-      url.origin === site.origin && req.redirect === "error" &&
-        req.credentials === "omit",
-    );
-    check(!req.headers.has("authorization"));
-    if (req.method === "GET") {
-      this.reads++;
-      if (path === "/rest/api/3/search/jql") {
-        check(url.searchParams.get("jql")?.includes("floorp-steward-88"));
-        return Response.json({ isLast: true, issues: this.tasks });
-      }
-      if (path === pages) {
-        check(url.searchParams.get("space-id") === site.spaceId);
-        return Response.json({ results: this.pageIds });
-      }
-      if (path === task + "/23") {
-        return Response.json({
-          id: "23",
-          key: "DEMO-1",
-          fields: {
-            ...this.fields,
-            description: this.description,
-            creator: author,
-          },
-        });
-      }
-      if (path === comment) {
-        const startAt = Number(url.searchParams.get("startAt"));
-        return Response.json({
-          comments: this.comments.slice(startAt, startAt + 1),
-          total: this.comments.length,
-          startAt,
-        });
-      }
-      const receipt = this.comments.find((c) => path === comment + "/" + c.id);
-      if (receipt) return Response.json(receipt);
-      if (path === pages + "/25") {
-        check(url.searchParams.get("body-format") === "storage");
-        return Response.json({
-          id: "25",
-          title: "Floorp-Projects/Floorp #88",
-          parentId: site.parentId,
-          spaceId: site.spaceId,
-          status: "current",
-          version: { number: this.pageVersion, authorId: site.accountId },
-          body: { storage: { value: this.page } },
-        });
-      }
-      return new Response(null, { status: 404 });
-    }
-    this.writes.push(req.method + " " + path);
-    const body = await req.json();
-    check(!JSON.stringify(body).includes("excluded-note"));
-    let id: string;
-    if (path === task && req.method === "POST") {
-      check(
-        body.fields.project.id === site.projectId &&
-          body.fields.issuetype.id === site.issueTypeId,
-      );
-      this.fields = { ...body.fields, updated };
-      this.description = body.fields.description;
-      id = "23";
-      this.tasks.push({ id });
-    } else if (path === comment && req.method === "POST") {
-      id = String(27 + this.comments.length);
-      this.comments.push({ id, body: body.body, author });
-    } else if (path === pages && req.method === "POST") {
-      check(body.parentId === site.parentId && body.spaceId === site.spaceId);
-      this.page = body.body.value;
-      this.pageVersion = 1;
-      id = "25";
-      this.pageIds.push({ id });
-    } else if (path === pages + "/25" && req.method === "PUT") {
-      check(body.id === "25" && body.version.number === this.pageVersion + 1);
-      if (this.conflict) {
-        this.page += "<p>manual</p>";
-        this.pageVersion++;
-        return new Response(null, { status: 409 });
-      }
-      this.page = body.body.value;
-      this.pageVersion++;
-      id = "25";
-    } else throw Error("Unexpected method");
-    if (this.lose) throw new NotSent("synthetic transport lost response");
-    return Response.json({ id }, { status: req.method === "POST" ? 201 : 200 });
-  }
 }
 
 async function withCloud(
