@@ -267,7 +267,11 @@ export function discordDelivery(
     Options,
   other?: AsyncAdapter,
 ): AsyncAdapter {
-  async function confirm(intent: Message, hint?: string) {
+  async function confirm(
+    intent: Message,
+    hint?: string,
+    rendering: number | null = currentRendering,
+  ) {
     check(store.matches(intent.target, false));
     const path = "/channels/" + intent.target.threadId + "/messages";
     if (!hint) {
@@ -282,7 +286,7 @@ export function discordDelivery(
     const row = await json(request, path + "/" + hint);
     check(matches(row, intent) && row.id === hint);
     const receipt = "discord/" + intent.target.threadId + "/" + hint;
-    check(store.confirm(intent, receipt));
+    check(store.confirm(intent, receipt, rendering));
     return receipt;
   }
   async function lookup(key: string, op: Operation): Promise<Lookup> {
@@ -316,7 +320,11 @@ export function discordDelivery(
       check(!("suppressed" in intent));
       const bot = await json(request, "/users/@me");
       check(bot?.id === intent.target.accountId && bot.bot === true);
-      const receipt = await confirm(intent, candidate?.(op.id));
+      const receipt = await confirm(
+        intent,
+        candidate?.(op.id),
+        saved?.rendering ?? null,
+      );
       return { kind: "confirmed", receipt };
     } catch {
       return { kind: "unknown" };
@@ -454,6 +462,8 @@ export async function matchesStatusPost(
   const saved = store.get(key), original = store.original(key);
   if (
     !original || !saved || saved.receipt !== receipt ||
+    saved.issue !== op.issue ||
+    saved.serial !== op.id || saved.dispatching !== 0 ||
     ![1, 2].includes(original.rendering) ||
     route(original.target) !== route(target)
   ) return false;

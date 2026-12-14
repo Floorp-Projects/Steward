@@ -235,10 +235,47 @@ export class DiscordDeliveryStore {
       "UPDATE discord_posts SET dispatching=0 WHERE operation=? AND fingerprint=?",
     ).run(intent.key, intent.fingerprint);
   }
-  confirm(intent: Intent, receipt: string) {
-    return !!this.db.prepare(
-      `UPDATE discord_posts SET dispatching=0,receipt=?
-       WHERE operation=? AND fingerprint=? AND (receipt IS NULL OR receipt=?)`,
-    ).run(receipt, intent.key, intent.fingerprint, receipt).changes;
+  confirm(
+    intent: Intent,
+    receipt: string,
+    rendering: number | null = currentRendering,
+  ) {
+    const t = intent.target;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // A rollback may have changed the owner during the GET. Keep the
+      // original generation and destination, including for historical reads.
+      if (!this.matches(t, false)) return false;
+      const source = this.db.prepare(
+        "SELECT generation,rendering FROM discord_post_sources WHERE operation=?",
+      ).get(intent.key);
+      if (
+        rendering === null ? !!source : source?.generation !== t.generation ||
+          source.rendering !== rendering
+      ) return false;
+      const result = this.db.prepare(
+        `UPDATE discord_posts SET dispatching=0,receipt=?
+         WHERE operation=? AND fingerprint=? AND issue=? AND serial=?
+         AND (receipt IS NULL OR receipt=?) AND EXISTS(
+           SELECT 1 FROM discord_routes WHERE issue=? AND account=? AND guild=? AND channel=? AND thread=?)`,
+      ).run(
+        receipt,
+        intent.key,
+        intent.fingerprint,
+        t.issue,
+        intent.serial,
+        receipt,
+        t.issue,
+        t.accountId,
+        t.guildId,
+        t.channelId,
+        t.threadId,
+      );
+      if (result.changes !== 1) return false;
+      this.db.exec("COMMIT");
+      return true;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
   }
 }

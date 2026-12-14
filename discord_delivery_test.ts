@@ -141,6 +141,39 @@ Deno.test("配信台帳の再読込時に別スレッドや別種別の受領を
   }
 });
 
+Deno.test("投稿の読戻し中に登録済みの宛先が変われば受領を記録せず、元の宛先で再照合", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = new DiscordDeliveryStore(db), remote = new DiscordFixture();
+    eq(store.threads.importInventory(data.legacy, data.candidate).ok, true);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    let drift = true;
+    const adapter = discordDelivery(store, {
+      request: async (r) => {
+        const res = await remote.request(r);
+        if (drift && r.url === messages + "/100") {
+          db.exec("UPDATE discord_routes SET thread='45'");
+        }
+        return res;
+      },
+      reviewed: () => target,
+      canPublish: () => true,
+    });
+    const sent = await Promise.resolve(adapter.apply(key, operation)).catch(
+      () => null,
+    );
+    eq(sent, null);
+    eq(store.get(key)?.receipt, null);
+    eq((await adapter.lookup(key, operation)).kind, "unknown");
+    drift = false;
+    db.exec("UPDATE discord_routes SET thread='44'");
+    eq((await adapter.lookup(key, operation)).kind, "confirmed");
+    eq(remote.posts.length, 1);
+  } finally {
+    db.close();
+  }
+});
+
 function eq(actual: unknown, expected: unknown) {
   if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
 }
