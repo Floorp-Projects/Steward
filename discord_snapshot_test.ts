@@ -1,3 +1,4 @@
+import { DiscordRetryWindow } from "./discord_retry_window.ts";
 import { control } from "./controls.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -69,6 +70,55 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
     const pinned = (q = queue, d = delivery, key = expected) =>
       inspectDiscord(copy(q), copy(d), approved, key);
     check((await pinned())?.checkpointVerified);
+    check(point.gateway === null);
+    const paced = dir + "/paced";
+    Deno.copyFileSync(delivery, paced);
+    const gatewayDb = new DatabaseSync(paced);
+    try {
+      const retries = new DiscordRetryWindow(gatewayDb);
+      const limits = { minMs: 10, maxMs: 100, attempts: 2, windowMs: 1000 };
+      check(retries.claim(target.accountId, 1000, limits, 0).started === 1000);
+      check(retries.disconnected(target.accountId, 1000, 1040) === 1050);
+      check(retries.claim(target.accountId, 1050, limits, 0).started === 1050);
+    } finally {
+      gatewayDb.close();
+    }
+    const beforeGateway = snapshotDigest(paced);
+    const history = await anchored(paced);
+    check(
+      history?.gateway?.retained === 2 && history.gateway.routeVerified &&
+        history.gateway.notBefore === 2000 &&
+        !history.releaseAllowed && history.checkpoint &&
+        history.checkpoint !== expected &&
+        snapshotDigest(paced) === beforeGateway &&
+        await pinned(queue, paced) === null,
+    );
+    const saved = history.checkpoint;
+    check((await pinned(queue, paced, saved))?.checkpointVerified);
+    for (
+      const [index, sql] of [
+        "UPDATE discord_connect_attempts SET until_ms=started",
+        "UPDATE discord_connect_attempts SET account='9999'",
+        "UPDATE discord_connect_attempts SET started=1049 WHERE started=1050",
+        "UPDATE discord_connect_attempts SET expires=started",
+        "UPDATE discord_connect_attempts SET until_ms=2001 WHERE started=1050",
+        "DELETE FROM discord_connect_attempts WHERE started=1000",
+        "DROP TABLE discord_connect_attempts",
+      ].entries()
+    ) {
+      const changed = dir + "/paced-" + index;
+      Deno.copyFileSync(paced, changed);
+      const bad = new DatabaseSync(changed);
+      try {
+        bad.exec(sql);
+      } finally {
+        bad.close();
+      }
+      const digest = snapshotDigest(changed);
+      check(await pinned(queue, changed, saved) === null);
+      if (index < 4) check(await anchored(changed) === null);
+      check(snapshotDigest(changed) === digest);
+    }
     const legacySchema = dir + "/pre-registration";
     Deno.copyFileSync(delivery, legacySchema);
     const older = new DatabaseSync(legacySchema);

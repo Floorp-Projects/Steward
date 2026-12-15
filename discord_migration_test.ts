@@ -374,12 +374,26 @@ Deno.test("キューと受信が同一ファイルでも元を更新せず担当
       inbox.delivery.threads.importInventory(fixture.legacy, fixture.candidate)
         .ok,
     );
+    const limits = { minMs: 50, maxMs: 100, attempts: 1, windowMs: 2000 };
+    check(
+      inbox.retries.claim(target.accountId, 1000, limits, 0).started === 1000,
+    );
+    let refused = false;
+    try {
+      inbox.retries.claim("9999", 5000, limits, 0);
+    } catch {
+      refused = true;
+    }
+    check(refused && !db.isTransaction);
   } finally {
     db.close();
   }
   const both = copy(f.queue.path);
   const before = await inspectDiscord(both, both, f.source);
-  check(before?.checkpoint);
+  check(
+    before?.checkpoint && before.gateway?.notBefore === 3000 &&
+      !before.gateway.routeVerified,
+  );
   const report = await prepareDiscordOwnership(
     both,
     both,
@@ -393,9 +407,16 @@ Deno.test("キューと受信が同一ファイルでも元を更新せず担当
       report.pendingUnsent === before.pendingUnsent,
   );
   const after = copy(f.dir + "/" + report.file);
+  const verified = await inspectDiscord(
+    after,
+    after,
+    f.source,
+    report.checkpoint,
+  );
   check(
-    (await inspectDiscord(after, after, f.source, report.checkpoint))
-      ?.steward === 2,
+    verified?.steward === 2 && verified.gateway?.notBefore === 3000 &&
+      verified.gateway.retained === 1 && !verified.gateway.routeVerified &&
+      !verified.releaseAllowed,
   );
   check(snapshotDigest(both.path) === both.digest);
 });

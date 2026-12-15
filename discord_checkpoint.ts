@@ -27,6 +27,7 @@ const deliveryTables = [
   ["discord_reply_queue", "rowid"],
   ["discord_staged_cursor", "id"],
   ["discord_incoming", "message"],
+  ["discord_connect_attempts", "account,started"],
 ] as const;
 
 export function discordCheckpoint(
@@ -65,6 +66,8 @@ export function discordCheckpoint(
     );
     for (const [table, key, filter] of tables) {
       const present = !!exists.get(table);
+      // Preserve anchors issued before the paced receiver existed.
+      if (!present && table === "discord_connect_attempts") continue;
       add([table, present]);
       if (!present) continue;
       // Predict only the planned receipt, decision or ownership changes

@@ -1,3 +1,4 @@
+import { inspectGatewayWindow } from "./discord_retry_window.ts";
 import { discordCheckpoint } from "./discord_checkpoint.ts";
 import { replyBinding } from "./discord_reply_evidence.ts";
 import { readInventoryFile } from "./discord_inventory_file.ts";
@@ -260,6 +261,7 @@ async function compare(
     registrationsVerified: registrationSchema(d),
     releaseAllowed: false as const,
     inbox: inboxSummary(q, d, changes),
+    gateway: inspectGatewayWindow(d),
     creations,
     verifiedLegacyThreads: source ? verifyInventory(d, created, source) : null,
     threads: 0,

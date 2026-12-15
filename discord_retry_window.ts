@@ -22,6 +22,64 @@ function validTime(value: unknown): asserts value is number {
   }
 }
 
+function* attemptsFor(db: DatabaseSync, account: string) {
+  let previous = 0;
+  for (
+    const { started, delay, until_ms, expires } of db.prepare(
+      "SELECT started,delay,until_ms,expires FROM discord_connect_attempts WHERE account=? ORDER BY started",
+    ).iterate(account)
+  ) {
+    validTime(started);
+    validTime(delay);
+    validTime(until_ms);
+    validTime(expires);
+    if (
+      started < previous || !delay || delay > 2147483647 ||
+      until_ms < started + delay || expires <= started ||
+      expires - started > 2147483647
+    ) throw Error("Inconsistent Gateway retry record");
+    previous = until_ms;
+    yield { started, until_ms, expires };
+  }
+}
+
+// Handoffs store an alias. Only a pinned route carries the Bot ID.
+function checkRoute(db: DatabaseSync, account: string) {
+  const routes = db.prepare(
+    "SELECT DISTINCT account FROM discord_routes LIMIT 2",
+  ).all();
+  if (routes.some((row) => row.account !== account)) {
+    throw Error("Gateway route changed");
+  }
+  return routes.length === 1;
+}
+
+// Detached copy only. Historical attempts may already have expired. Do not
+// infer a live provider budget or current receiver from local timestamps.
+export function inspectGatewayWindow(db: DatabaseSync) {
+  if (
+    !db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='discord_connect_attempts'",
+    ).get()
+  ) return null;
+  const accounts = db.prepare(
+    "SELECT DISTINCT account FROM discord_connect_attempts LIMIT 2",
+  ).all();
+  if (!accounts.length) {
+    return { retained: 0, notBefore: null, routeVerified: false };
+  }
+  const account = accounts[0].account;
+  if (
+    accounts.length !== 1 || !discordId(account)
+  ) throw Error("Unverified Gateway account");
+  let retained = 0, notBefore = 0;
+  for (const row of attemptsFor(db, account)) {
+    retained++;
+    notBefore = row.until_ms;
+  }
+  return { retained, notBefore, routeVerified: checkRoute(db, account) };
+}
+
 // Per bot, across all guilds on this inbox. Charge before opening even if
 // no HELLO arrives. No SQLite transaction spans transport or operator code.
 export class DiscordRetryWindow {
@@ -41,20 +99,17 @@ export class DiscordRetryWindow {
     const { windowMs, attempts, minMs, maxMs } = limits;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const rows = this.db.prepare(
-        "SELECT * FROM discord_connect_attempts WHERE account=? ORDER BY started",
-      ).all(account);
+      checkRoute(this.db, account);
+      if (
+        this.db.prepare(
+          "SELECT 1 FROM discord_connect_attempts WHERE account<>? LIMIT 1",
+        ).get(account)
+      ) throw Error("Gateway account changed");
+      const rows = attemptsFor(this.db, account);
       const live: number[] = [];
       let nextAt = 0;
-      for (const { started, delay, until_ms, expires } of rows) {
-        validTime(started);
-        validTime(delay);
-        validTime(until_ms);
-        validTime(expires);
-        if (
-          started > now || !delay || until_ms < started + delay ||
-          expires <= started
-        ) throw Error("Inconsistent Gateway retry record");
+      for (const { started, until_ms, expires } of rows) {
+        if (started > now) throw Error("Gateway clock moved backwards");
         nextAt = Math.max(nextAt, until_ms);
         if (expires > now || started + windowMs > now) {
           live.push(Math.max(expires, started + windowMs));
