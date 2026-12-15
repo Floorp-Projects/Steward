@@ -2346,3 +2346,19 @@ Deno.test("送信後に管理先が変わった応答は取得せず他の管理
     db.close();
   }
 });
+Deno.test("同じ項目を複数指定した管理要求から作業環境を作成しない", () => {
+  const { client, db, calls, server } = setup();
+  try {
+    const wire = client((frame, deadline) => {
+      const text = new TextDecoder().decode(frame);
+      return server(
+        new TextEncoder().encode('{"generation":"3/2",' + text.slice(1)),
+        deadline,
+      );
+    });
+    eq(wire.start("1/1", defaults).state, "unknown");
+    eq(calls.creates, 0);
+  } finally {
+    db.close();
+  }
+});

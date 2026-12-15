@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import type {
   Inventory,
   Limits,
@@ -61,7 +62,7 @@ function decode(frame: Uint8Array) {
   if (!(frame instanceof Uint8Array) || !frame.length || frame.length > size) {
     throw Error("Invalid management frame");
   }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame));
+  return parseUniqueJson(frame);
 }
 function timely(request: Request, now: number) {
   return Number.isSafeInteger(now) && Number.isSafeInteger(request.issued) &&

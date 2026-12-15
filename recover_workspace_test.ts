@@ -43,6 +43,24 @@ Deno.test("復旧前の照合では運転・試行・管理先と停止予定を
         check(refused);
       }
     }
+    const original = JSON.stringify(binding);
+    for (
+      const ambiguous of [
+        '{"lineage":"other",' + original.slice(1),
+        original.replace('"uid":', '"uid":9999,"uid":'),
+      ]
+    ) {
+      check(original !== ambiguous);
+      Deno.writeTextFileSync(file, ambiguous);
+      let refused = false;
+      try {
+        inspect();
+      } catch {
+        refused = true;
+      }
+      check(refused);
+    }
+    Deno.writeTextFileSync(file, original);
     check(inspect() === "owner-unconfirmed");
     check(inspect("--pending") === "mismatch");
     check(inspect("--check", "8/1", other) === "mismatch");

@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import { reserveSupervisor } from "./supervisor_lock.ts";
 import { savedStopPlan } from "./stop_policy.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -30,11 +31,7 @@ export function recoverWorkspace(
       !file.isFile || !file.size || (path === registration && file.size > 8192)
     ) throw Error("Expected existing recovery inputs");
   }
-  const input = JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(
-      Deno.readFileSync(registration),
-    ),
-  );
+  const input = parseUniqueJson(Deno.readFileSync(registration));
   if (typeof input?.lineage !== "string" || Object.keys(input).length !== 2) {
     throw Error("Invalid registration");
   }
