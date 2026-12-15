@@ -1,5 +1,8 @@
 import { syntheticArchives } from "./testing/discord_archive.ts";
-import { reviewDiscordArchives } from "./discord_archive.ts";
+import {
+  recordDiscordArchive,
+  reviewDiscordArchives,
+} from "./discord_archive.ts";
 import {
   measureInventory,
   type MeasurementSource,
@@ -1404,9 +1407,75 @@ for (const empty of [false, true]) {
           back.transferContentVerified && !back.releaseAllowed &&
           back.pendingReplies === (empty ? 0 : 2),
       );
+      if (!empty) {
+        input.delivery = copy(f.dir + "/" + back.file);
+        input.checkpoint = back.checkpoint;
+        const thread = data.threads[0];
+        thread.replies[2].state = "handled";
+        check(!await transfer("legacy"));
+        thread.replies[2].state = "pending";
+        thread.replies[1].state = "handled";
+        thread.requests[0].state = "done";
+        const resumed = await transfer("legacy");
+        check(
+          resumed && "file" in resumed && resumed.completedOnLegacy === 2 &&
+            resumed.pendingRequests === 0 && resumed.pendingReplies === 1,
+        );
+        input.delivery = copy(f.dir + "/" + resumed.file);
+        input.checkpoint = resumed.checkpoint;
+        thread.replies[1].state = "pending";
+        check(!await transfer("steward"));
+        thread.replies[1].state = "handled";
+        const again = await transfer("steward");
+        check(
+          again && "file" in again && again.pendingRequests === 0 &&
+            again.pendingReplies === 1,
+        );
+        const db = new DatabaseSync(f.dir + "/" + again.file, {
+          readOnly: true,
+        });
+        try {
+          const row = readHandoff(db, thread.issue);
+          check(
+            row?.generation === 4 && row.owner === "legacy" &&
+              row.replies.filter((r) => r.state === "pending").map((r) => r.id)
+                  .join() === "reply-3",
+          );
+        } finally {
+          db.close();
+        }
+      }
       for (const item of Object.values(fileset.archives)) {
         check(snapshotDigest(item.path) === item.digest);
       }
     },
   );
 }
+
+Deno.test("計測中に台帳が差し替わるか停止した場合、初回照合記録の一部も採用しない", async () => {
+  using f = files();
+  const { archives, maxBytes } = syntheticArchives(f.dir, f);
+  for (const abort of [true, false]) {
+    const ac = new AbortController();
+    const source = { ...f.source };
+    const pending = recordDiscordArchive({
+      inventory: source,
+      archive: archives.source,
+      role: "source",
+      maxBytes,
+      timeoutMs: 5000,
+      signal: ac.signal,
+    }, f.dir);
+    if (abort) ac.abort();
+    else {
+      Deno.writeTextFileSync(source.path, JSON.stringify(fixture.legacy) + " ");
+      source.digest = snapshotDigest(source.path);
+    }
+    check(!await pending);
+    check(
+      ![...Deno.readDirSync(f.dir)].some((row) =>
+        row.name.startsWith("measurement-")
+      ),
+    );
+  }
+});
