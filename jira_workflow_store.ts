@@ -103,7 +103,28 @@ export class JiraWorkflowStore {
     );
     return row ? { ...row, uncertain: false } as unknown as Operation : null;
   }
-  claim(intent: JiraIntent, mode: number, progress: Readonly<Operation>) {
+  claim(
+    intent: JiraIntent,
+    mode: number,
+    progress: Readonly<Operation>,
+    current: () => boolean,
+  ) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!current() || !this.reserve(intent, mode, progress) || !current()) {
+        return false;
+      }
+      this.db.exec("COMMIT");
+      return true;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+  private reserve(
+    intent: JiraIntent,
+    mode: number,
+    progress: Readonly<Operation>,
+  ) {
     return !!this.db.prepare(
       `INSERT OR IGNORE INTO jira_workflow_writes(operation,issue,scope,intent)
       SELECT o.id,o.issue,?,? FROM operations o JOIN jobs j ON j.issue=o.issue

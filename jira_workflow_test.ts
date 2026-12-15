@@ -895,3 +895,54 @@ Deno.test("破損した遷移受領を成功と数えず、進捗を追記して
     Deno.removeSync(path);
   }
 });
+
+for (const change of ["期限切れ", "承認撤回"] as const) {
+  Deno.test(
+    "Jira の書き込み待ち中の" + change + "では遷移予約を残さず再審査",
+    async () => {
+      const { q, ledger, workflow, run, writes, state, approval } = await setup(
+        ":memory:",
+      );
+      try {
+        const claim = q.jira.claim.bind(q.jira);
+        let interrupted = false;
+        q.jira.claim = (...args) => {
+          interrupted = true;
+          if (change === "期限切れ") {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 140);
+          } else state.approval = null;
+          return claim(...args);
+        };
+        await run(q, ledger, { ...workflow, readTimeoutMs: 100 });
+        check(interrupted && !writes.length && !q.jira.waiting());
+        q.jira.claim = claim;
+        state.approval = approval;
+        await run();
+        check(writes.length === 1 && q.jira.waiting() === 1);
+      } finally {
+        q.close();
+        ledger.close();
+      }
+    },
+  );
+}
+
+Deno.test("Jira の予約確定直後の承認撤回は照合待ちに留め、次回も送信しない", async () => {
+  const { q, ledger, run, writes, state, approval } = await setup(":memory:");
+  try {
+    const claim = q.jira.claim.bind(q.jira);
+    q.jira.claim = (...args) => {
+      const result = claim(...args);
+      if (result) state.approval = null;
+      return result;
+    };
+    await run();
+    check(!writes.length && q.jira.waiting() === 1);
+    state.approval = approval;
+    await run();
+    check(!writes.length && q.jira.waiting() === 1);
+  } finally {
+    q.close();
+    ledger.close();
+  }
+});

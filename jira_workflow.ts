@@ -219,13 +219,21 @@ export async function reconcileWorkflow(
       ) {
         continue;
       }
-      const latest = approved(p, issue);
+      // Recheck synchronous evidence under the SQLite writer. Waiting for
+      // another process must not extend the lifetime of the remote read.
+      const stillApproved = () => {
+        if (stopped() || shutdown.aborted || performance.now() >= deadline) {
+          return false;
+        }
+        const latest = approved(p, issue);
+        return !!latest && matches(intent, latest) &&
+          canWrite({ ...op }, false) === true &&
+          !!progressFor(q, ledger, intent) && !stopped() && !shutdown.aborted &&
+          performance.now() < deadline;
+      };
       if (
-        !latest || !matches(intent, latest) ||
-        canWrite({ ...op }, false) !== true || stopped() ||
-        !progressFor(q, ledger, intent) || performance.now() >= deadline
-      ) continue;
-      if (q.jira.claim(intent, mode, op)) {
+        q.jira.claim(intent, mode, op, stillApproved) && stillApproved()
+      ) {
         await bounded(shutdown, (s) => p.transitionIfUnchanged(intent, s));
       }
     } catch {
