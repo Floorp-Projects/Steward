@@ -764,6 +764,17 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection snapshot
 照合待ちで送信記録が欠けている場合や、イベント時刻のない旧受領も検査を保留する。
 コピーの全記録に共通する欠落や外部での反映は判別できない。
 
+正式 QA と必須 CI の観測結果は `workflows` に集計する。 `runs`
+は記録した実行の件数、`partialListings` は確認済みの総数に対して
+実行の記録が不足する一覧の数。該当する場合は両方の取得元を再照合する。
+`nonpassing` は実行ごとの最新の観測試行で成功以外の確定結果がある件数、
+`recordedNonpassing` は以前の試行も含めてそのような結果を記録した実行の件数。
+後者には新しい試行で合格済みのものも含む。いずれも案件の失敗回数ではない。
+`workflow_attempts`、`workflow_run_counts`、`workflow_nonpassing` の欠落や
+実行より先の試行の失敗記録があれば検査を中止する。旧版では未記録の失敗を
+復元できない。旧版を開いて新しい空表を作る前に対応する版でコピーを検査し、
+実行履歴と審査記録を再照合する。複数の記録に共通する欠落はこの検査だけでは判別できない。
+
 ブランチの `branchChecks` は反映確認待ちの予約数、`branchConfirmed`
 は反映確認済みの予約数、 `branchRejections`
 は未反映と確定した試行の累計。管理画面の再承認待ち件数とは対象が異なる。 元の QA
