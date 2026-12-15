@@ -1,3 +1,4 @@
+import { installationId, openReceiver } from "./receiver_store.ts";
 import { parseUniqueJson } from "./unique_json.ts";
 import { actions, timestamp } from "./github_intake.ts";
 import { parseIssue, Queue, REPO } from "./queue.ts";
@@ -251,11 +252,8 @@ if (import.meta.main) {
     false,
     ["verify"],
   );
-  const installation = Number(Deno.env.get("STEWARD_INSTALLATION_ID"));
-  if (!Number.isSafeInteger(installation) || installation <= 0) {
-    throw Error("Missing installation ID");
-  }
-  const q = new Queue("steward.sqlite");
+  const installation = installationId(Deno.env.get("STEWARD_INSTALLATION_ID"));
+  const q = openReceiver("steward.sqlite", installation);
   try {
     const listener = monitoredListener(
       receiver(q, key, installation),

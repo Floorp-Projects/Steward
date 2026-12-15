@@ -219,11 +219,12 @@ export class Queue {
   readonly contracts: ContractObservations;
   readonly agingAlerts: AgingAlerts;
   readonly outcomes: OutcomeLedger;
-  constructor(path = ":memory:", readonly limit = 3) {
+  // When passed a validated open connection, Queue takes ownership of it.
+  constructor(path: string | DatabaseSync = ":memory:", readonly limit = 3) {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw Error("Invalid failure limit");
     }
-    this.db = new DatabaseSync(path);
+    this.db = typeof path === "string" ? new DatabaseSync(path) : path;
     this.intakeWriter = new IntakeWriter(this.db);
     this.db.exec(`
     PRAGMA busy_timeout=3000;

@@ -9,10 +9,23 @@ const issue = 900001;
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Unexpected receiver state");
 }
+async function prepare(dir: string, mode: "new" | "adopt", success: boolean) {
+  const args = config.tasks["receiver-init"].split(" ");
+  check(args.shift() === "deno" && args.pop() === "receiver_store.ts");
+  const result = await new Deno.Command("deno", {
+    cwd: dir,
+    clearEnv: true,
+    stdin: "null",
+    args: [...args, import.meta.resolve("./receiver_store.ts"), mode],
+    env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: "7" },
+  }).output();
+  check(result.success === success);
+}
 async function launch(
   dir: string,
   secret: string,
-  exercise: () => Promise<void>,
+  exercise: (() => Promise<void>) | null,
+  installation = "7",
 ) {
   const args = config.tasks.receive.split(" ");
   check(args.shift() === "deno" && args.pop() === "github.ts");
@@ -29,11 +42,12 @@ async function launch(
         ? { SystemRoot: Deno.env.get("SystemRoot")! }
         : {}),
       DENO_NO_UPDATE_CHECK: "1",
-      STEWARD_INSTALLATION_ID: "7",
+      STEWARD_INSTALLATION_ID: installation,
       STEWARD_WEBHOOK_SECRET: secret,
     },
     stdin: "null",
     stdout: "piped",
+    stderr: exercise ? "inherit" : "null",
   }).spawn();
   const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
   let exited = false;
@@ -53,6 +67,7 @@ async function launch(
     while (!text.includes("\n")) {
       const r = await reader.read();
       if (r.done) {
+        if (!exercise && (await child.status).code === 1 && !text) return;
         throw Error("Receiver did not start; check local port availability");
       }
       text += r.value;
@@ -63,6 +78,7 @@ async function launch(
       )?.[1];
     check(port && Number(port) <= 65535);
     url = "http://127.0.0.1:" + port;
+    check(exercise);
     await exercise();
     check(!exited);
   } finally {
@@ -144,11 +160,18 @@ async function smoke() {
     });
   };
   try {
+    await launch(dir, secret, null);
+    check([...Deno.readDirSync(dir)].length === 0);
+    await prepare(dir, "new", true);
+    await launch(dir, secret, null, "8");
     await launch(dir, secret, async () => {
       await send("/healthz", 204);
       await send("/readyz", 204);
       await post("opened", 1, 202);
     });
+    inspect(path, 1);
+    await prepare(dir, "new", false);
+    await prepare(dir, "adopt", false);
     inspect(path, 1);
     await launch(dir, secret, async () => {
       await send("/readyz", 204);
