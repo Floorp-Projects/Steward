@@ -1,3 +1,4 @@
+import { waitingTransitions } from "./jira_workflow_store.ts";
 import { inspectIssueTransitions } from "./github_transition_snapshot.ts";
 import { privateHandoffsIntact } from "./private_handoff.ts";
 import { inspectPriorities } from "./priority_evidence.ts";
@@ -220,13 +221,13 @@ export function inspectSnapshot(
       const priorityReviews = inspectPriorities(db);
       const weeklyTotals = inspectHours(db);
       const deliveryRetries = inspectDeliveryReviews(db);
+      const jiraTransitions = waitingTransitions(db);
       const retirements = inspectRetirements(db);
       const earlyFollowups = inspectEarlyFollowups(db);
       const workspaces = manager ? managerSummary(db, manager) : undefined;
       if (workspaces === null) return null;
       const row = db.prepare(`SELECT
         (SELECT COUNT(*) FROM jobs WHERE stage='working') AS working,
-        (SELECT COUNT(*) FROM jira_workflow_writes WHERE receipt IS NULL) AS transitions,
         COUNT(*) AS outstanding,
         COUNT(CASE WHEN tries>0 AND error IS NOT 'not sent' THEN 1 END) AS uncertain
         FROM operations WHERE receipt IS NULL AND
@@ -246,7 +247,7 @@ export function inspectSnapshot(
         branchConfirmed: branches.confirmed,
         branchRejections: branches.rejected,
         issueTransitions,
-        jiraTransitions: Number(row.transitions),
+        jiraTransitions,
         outstanding: Number(row.outstanding),
         uncertain: Number(row.uncertain),
       };

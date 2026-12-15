@@ -1,6 +1,6 @@
 import { jiraWorkflowClient } from "./jira_workflow_client.ts";
 import { DatabaseSync } from "node:sqlite";
-import { snapshotDigest } from "./snapshot.ts";
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { inspectTracking } from "./tracking_snapshot.ts";
 import { snapshot } from "./controls.ts";
 import { opened } from "./demo.ts";
@@ -790,6 +790,96 @@ Deno.test("読めない別案件の Jira 予約があっても正常な照合を
       .run();
     const rows = q.jira.unresolved(approval.scope);
     check(rows.some((r) => r.issue === 88 && r.uncertain === 1));
+  } finally {
+    db.close();
+    ledger.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("破損した遷移受領を成功と数えず、進捗を追記しても次の状態変更を止める", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, state, approval, run, writes, cloud, workflow } =
+    await setup(path);
+  const db = new DatabaseSync(path);
+  try {
+    await run();
+    state.result = {
+      kind: "transitioned",
+      intent: writes[0],
+      event: "accepted",
+      version: "v2",
+    };
+    await run();
+    const original =
+      db.prepare("SELECT receipt FROM jira_workflow_writes WHERE issue=88")
+        .get()!.receipt;
+    const set = db.prepare(
+      "UPDATE jira_workflow_writes SET receipt=? WHERE operation=?",
+    );
+    q.claim();
+    const op = q.outbox.pending("jira")[0];
+    state.approval = null;
+    await run();
+    check(cloud.comments.length === 1);
+    state.approval = {
+      ...approval,
+      operation: op.id,
+      stage: "working",
+      revision: q.revision(88),
+      receipt: ledger.get("Floorp/jira/88/" + op.id)!.result!.receipt,
+      approval: "next",
+    };
+    for (
+      const value of [
+        "{",
+        "null",
+        "{}",
+        ...[
+          { kind: "unknown" },
+          { version: "v1" },
+          { event: "other" },
+          { version: "" },
+        ].map((p) => JSON.stringify({ ...JSON.parse(String(original)), ...p })),
+      ]
+    ) {
+      set.run(value, approval.operation);
+      const dashboard = snapshot(
+        q,
+        { id: "viewer", grants: ["view"] },
+        undefined,
+        undefined,
+        {
+          ledger,
+          scope: approval.scope,
+          origin: site.origin,
+          canView: () => true,
+        },
+      );
+      check(
+        dashboard.jiraWorkflow?.uncertain === 1 &&
+          !dashboard.jiraWorkflow.rejected,
+      );
+      check(q.jira.waiting() === 1);
+      check(inspectSnapshot(path, snapshotDigest(path))?.jiraTransitions === 1);
+      await run();
+      check(writes.length === 1);
+    }
+    set.run(original, approval.operation);
+    await run(q, ledger, {
+      ...workflow,
+      read: async (...args) => {
+        const r = await workflow.read(...args);
+        set.run("{}", approval.operation);
+        return r;
+      },
+    });
+    check(writes.length === 1);
+    set.run(original, approval.operation);
+    await run();
+    check(writes.at(-1)?.stage === "working" && writes.slice().length === 2);
   } finally {
     db.close();
     ledger.close();
