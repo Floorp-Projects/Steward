@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { DeliveryConflict } from "./intake_writer.ts";
 import { installationId, openReceiver } from "./receiver_store.ts";
 import { parseUniqueJson } from "./unique_json.ts";
 import { actions, timestamp } from "./github_intake.ts";
@@ -104,6 +106,13 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     if (!e || typeof e !== "object" || Array.isArray(e)) return reply(400);
     if (e.installation?.id !== installation) return reply(403);
     if (e.repository?.full_name !== REPO) return reply(204);
+    const record = (issue: number, write: () => boolean) =>
+      q.intakeWriter.delivery(
+        id,
+        issue,
+        createHash("sha256").update(event + "\0").update(raw).digest("hex"),
+        write,
+      );
     if (pull || review) {
       const allowed = pull
         ? [
@@ -131,12 +140,13 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
       const issue = Number(/^steward\/([1-9][0-9]*)$/.exec(pr.head.ref)?.[1]);
       if (!positive(issue)) return reply(204);
       try {
-        const changed = await q.intakeWriter.record(() =>
-          q.observePullRequest(issue, pr.number, id)
+        const changed = await record(
+          issue,
+          () => q.observePullRequest(issue, pr.number, id),
         );
         return reply(changed ? 202 : 204);
-      } catch {
-        return reply(503);
+      } catch (error) {
+        return reply(error instanceof DeliveryConflict ? 409 : 503);
       }
     }
     if (!(event === "issues" ? actions : comments).includes(e.action)) {
@@ -176,13 +186,15 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
             "https://api.github.com/repos/" + REPO + "/issues/" + i.number
         ) return reply(400);
         if (c.user.type === "Bot" && e.action !== "created") {
-          const withdrawn = await q.intakeWriter.record(() =>
-            q.github.answers.withdrawQuestion(
-              i.number,
-              c.id,
-              c.user.id,
-              id,
-            )
+          const withdrawn = await record(
+            i.number,
+            () =>
+              q.github.answers.withdrawQuestion(
+                i.number,
+                c.id,
+                c.user.id,
+                id,
+              ),
           );
           return reply(withdrawn ? 202 : 204);
         }
@@ -206,7 +218,7 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
           action: e.action,
           eligible,
         };
-        const stored = await q.intakeWriter.record(() => {
+        const stored = await record(i.number, () => {
           const followup = q.github.followups.observe(
             notice,
             i.state === "closed",
@@ -221,7 +233,7 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
         });
         return reply(stored ? 202 : 204);
       }
-      const changed = await q.intakeWriter.record(() =>
+      const changed = await record(i.number, () =>
         q.github.observe({
           issue: i.number,
           senderBot: e.sender?.type === "Bot" && positive(e.sender.id)
@@ -233,10 +245,10 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
           closedAt: i.state === "closed" ? i.closed_at ?? undefined : undefined,
           state: i.state,
           assigned,
-        })
-      );
+        }));
       return reply(changed ? 202 : 204);
-    } catch {
+    } catch (error) {
+      if (error instanceof DeliveryConflict) return reply(409);
       // Do not acknowledge a delivery whose transaction did not commit.
       return reply(503);
     }

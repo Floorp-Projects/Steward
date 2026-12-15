@@ -266,6 +266,8 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS signals(issue INTEGER, token TEXT, PRIMARY KEY(issue,token));
     CREATE TABLE IF NOT EXISTS inbox(issue INTEGER PRIMARY KEY, assigned INTEGER, received TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,issue INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS webhook_receipts(
+      delivery TEXT PRIMARY KEY REFERENCES deliveries(id), digest TEXT NOT NULL CHECK(length(digest)=64));
     CREATE TABLE IF NOT EXISTS discord_commands(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS discord_decisions(message TEXT PRIMARY KEY,binding TEXT NOT NULL UNIQUE,audit INTEGER NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS human_state(issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL);

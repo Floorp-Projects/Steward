@@ -1,6 +1,8 @@
 import { contention } from "./sqlite_contention.ts";
 import type { DatabaseSync } from "node:sqlite";
 
+export class DeliveryConflict extends Error {}
+
 // Serialize local intake in admission order. Never yield with a transaction
 // open or with the shared connection's busy timeout changed.
 export class IntakeWriter {
@@ -9,6 +11,32 @@ export class IntakeWriter {
   constructor(private db: DatabaseSync) {}
   get writing() {
     return this.inside;
+  }
+  // Check and bind only deliveries recorded by the domain handler. An
+  // ignored event may become eligible later. Legacy rows prove only issue
+  // ownership, so never infer their original digest from a later replay.
+  delivery(id: string, issue: number, digest: string, write: () => boolean) {
+    return this.record(() => {
+      const seen = this.db.prepare(`SELECT d.issue,r.digest FROM deliveries d
+        LEFT JOIN webhook_receipts r ON d.id=r.delivery WHERE d.id=?`).get(id);
+      if (seen) {
+        if (
+          seen.issue !== issue ||
+          (seen.digest !== null && seen.digest !== digest)
+        ) throw new DeliveryConflict();
+        return false;
+      }
+      const changed = write();
+      const saved = this.db.prepare("SELECT issue FROM deliveries WHERE id=?")
+        .get(id);
+      if (saved) {
+        if (saved.issue !== issue) throw new DeliveryConflict();
+        this.db.prepare(
+          "INSERT INTO webhook_receipts(delivery,digest) VALUES(?,?)",
+        ).run(id, digest);
+      } else if (changed) throw Error("Missing delivery record");
+      return changed;
+    });
   }
   record(write: () => boolean, waitMs = 3000) {
     if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 3000) {

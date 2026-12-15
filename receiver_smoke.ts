@@ -218,6 +218,7 @@ async function smoke() {
     inspect(path, 1);
     await launch(dir, secret, async () => {
       await send("/readyz", 204);
+      await post("edited", 1, 409);
       await post("opened", 1, 204);
       await prepare(dir, "status", true, 1);
       const peer = new DatabaseSync(path);
@@ -249,6 +250,7 @@ async function smoke() {
       secret,
       async () => {
         await send("/readyz", 204);
+        await post("opened", 2, 409);
         await post("edited", 2, 204);
       },
       "7",
@@ -257,7 +259,7 @@ async function smoke() {
     inspect(path, 2);
     await prepare(dir, "status", true, 2);
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, verified restore, deduplication, writer timeout, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore, delivery conflict, deduplication, writer timeout, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);

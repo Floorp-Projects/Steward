@@ -61,6 +61,8 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
     eq(await send(3, "c"), 202);
     q.close();
     q = new Queue(dir + "/db.sqlite");
+    eq(await send(4, "a"), 409);
+    eq(q.github.get(4), undefined);
     eq(await send(1, "a"), 204);
     eq(await send(1, "d"), 204);
     eq(q.awaitingClassification().length, 3);
@@ -265,4 +267,46 @@ Deno.test("受信 DB が使えなければ受付成功を返さず、プロセ�
   const res = await send("db-down", "opened");
   eq(res.status, 503);
   eq((await res.text()).length, 0);
+});
+Deno.test("配信 ID が同じで本文が違う場合は片方のみ保存し、再送と衝突を区別", async () => {
+  const q = new Queue();
+  try {
+    const { send } = await fixture(q);
+    const submit = (body: string) => send("shared", "opened", { body });
+    const results = await Promise.all([submit("left"), submit("right")]);
+    eq(results.map((r) => r.status).sort().join(","), "202,409");
+    const winner = results[0].status === 202 ? "left" : "right";
+    eq((await submit(winner)).status, 204);
+    eq((await send("shared", "edited")).status, 409);
+    eq(q.github.get(123)?.revision, 1);
+    eq(
+      (await send("fresh", "edited", { updated_at: "2026-12-10T12:00:01Z" }))
+        .status,
+      202,
+    );
+    eq(q.github.get(123)?.revision, 2);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("配信照合値の記録失敗で受付全体を戻し、旧記録には再送から照合値を推定しない", async () => {
+  const db = new DatabaseSync(":memory:");
+  const q = new Queue(db);
+  try {
+    const { send } = await fixture(q);
+    db.exec(`CREATE TRIGGER unavailable BEFORE INSERT ON webhook_receipts
+ BEGIN SELECT RAISE(ABORT,'unavailable'); END`);
+    eq((await send("first", "opened")).status, 503);
+    eq(q.github.get(123), undefined);
+    eq(db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n, 0);
+    db.exec("DROP TRIGGER unavailable");
+    eq((await send("first", "opened")).status, 202);
+    db.exec("INSERT INTO deliveries VALUES('old',123)");
+    eq((await send("old", "opened", { number: 124 })).status, 409);
+    eq((await send("old", "opened")).status, 204);
+    eq(db.prepare("SELECT count(*) AS n FROM webhook_receipts").get()?.n, 1);
+    eq(q.github.get(123)?.revision, 1);
+  } finally {
+    q.close();
+  }
 });
