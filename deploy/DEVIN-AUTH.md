@@ -70,9 +70,9 @@ number and creation timestamp passed using a local reply. The single
 15:12:40Z. Both deliveries had receipts. The production database then held six
 deliveries, three pending records, zero jobs and zero operations.
 
-Both opening modes verify the installation, opening and time before starting
-and again just before the prompt. The worker uses only the issue number and the
+Both opening modes verify the installation, opening and time before starting and
+again just before the prompt. The worker uses only the issue number and the
 pinned fictional report. The live mode consumes the same exclusive, durable
 /etc/floorp-steward/opening-probe-20261216.dispatched marker across all issue
-numbers. Never remove it or retry an uncertain dispatch. Approval is spent.
-No public reply, automatic claim or live user report processing was tested.
+numbers. Never remove it or retry an uncertain dispatch. Approval is spent. No
+public reply, automatic claim or live user report processing was tested.
