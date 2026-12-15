@@ -3,8 +3,29 @@ import { check, frame, initial } from "./discord_session.ts";
 
 export const receiverLost = 79;
 
+// A single timer turn does not guarantee that socket dispatch and the
+// durable command decision have both completed. Never resend the frame.
+async function observeFrame(
+  outcomes: string[],
+  send: () => void,
+  expected: string,
+) {
+  const index = outcomes.length;
+  const deadline = performance.now() + 3000;
+  send();
+  while (outcomes.length === index && performance.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  if (outcomes[index] !== expected) {
+    throw Error(
+      "Expected " + expected + " but received " +
+        (outcomes[index] ?? "no outcome"),
+    );
+  }
+}
+
 export async function receiverChild(path: string, compete: boolean) {
-  const { s, peers, connections, owner } = fixture(30000, path);
+  const { s, peers, connections, owner, outcomes } = fixture(30000, path);
   try {
     const current = connections.connect();
     if (compete) {
@@ -14,12 +35,10 @@ export async function receiverChild(path: string, compete: boolean) {
       return;
     }
     check(current);
-    peers[0].greet();
-    await Promise.resolve();
+    await observeFrame(outcomes, () => peers[0].greet(), "ready");
     check(current.release());
     s.fake.text = "/pause";
-    peers[0].receive(frame(2));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await observeFrame(outcomes, () => peers[0].receive(frame(2)), "accepted");
     check(s.inbox.outcome(initial) === "accepted" && s.q.mode() === "paused");
     // Deliberately leave the live receiver and its reservation open.
     Deno.exit(receiverLost);
@@ -33,12 +52,11 @@ export async function exerciseReceiver(
   path: string,
   run: (step: string, code: number) => Promise<void>,
 ) {
-  const { s, owner, connections, peers } = fixture(30000, path);
+  const { s, owner, connections, peers, outcomes } = fixture(30000, path);
   try {
     const first = connections.connect();
     check(first);
-    peers[0].greet();
-    await Promise.resolve();
+    await observeFrame(outcomes, () => peers[0].greet(), "ready");
     check(first.release());
     await run("receiver-compete", 0);
     check(s.q.mode() === "paused" && peers[0].readyState === 1);
@@ -49,14 +67,16 @@ export async function exerciseReceiver(
     check(s.q.requestMode("running"));
     const fresh = connections.connect();
     check(fresh);
-    peers[1].greet();
-    await Promise.resolve();
-    peers[1].receive(frame(2, undefined, { id: "101" }));
+    await observeFrame(outcomes, () => peers[1].greet(), "ready");
+    await observeFrame(
+      outcomes,
+      () => peers[1].receive(frame(2, undefined, { id: "101" })),
+      "unconfirmed",
+    );
     check(s.inbox.outcome({ ...initial, messageId: "101" }) === "unconfirmed");
     check(fresh.release());
     s.fake.text = "/pause";
-    peers[1].receive(frame(3));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await observeFrame(outcomes, () => peers[1].receive(frame(3)), "duplicate");
     check(
       s.fake.calls === 0 && s.q.mode() === "running" &&
         s.inbox.outcome(initial) === "accepted",

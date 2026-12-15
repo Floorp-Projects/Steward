@@ -581,9 +581,13 @@ async function exercise() {
       env: { DENO_NO_UPDATE_CHECK: "1" },
       stdin: "null",
     }).output();
+    const location = new TextDecoder().decode(result.stderr).match(
+      /\b[\w-]+\.ts:\d+:\d+/g,
+    )?.slice(0, 3).join(", ");
     check(
       result.code === code,
-      "Unexpected child exit for " + step + ": " + result.code,
+      "Unexpected child exit for " + step + ": " + result.code +
+        (location ? " at " + location : ""),
     );
   };
   try {
