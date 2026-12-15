@@ -1268,7 +1268,8 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection artifact
 同じローカルディスク上の固定パスを使い、別名やハードリンクを経由しない。
 競合時は起動中の監視担当を確認する。ファイル自体は終了後も残るので削除しない。
 プロセス終了でロックが解放されても、旧環境の停止・削除の証明にはならない。
-復旧コマンドは監視ロックを取得せず、指定世代の台帳と管理側の確認を使う。
+復旧の `--check` は読み取り専用。`--pending` と `--orphan`
+は同じ排他ロックを取り、指定世代の台帳と管理側の確認を使う。
 初回の管理側との関連付けは作業取得時に確定する。登録が異なる場合は起動を中止し、
 正しい組み合わせを照合する。台帳を作り直して再開しない。
 
@@ -1473,7 +1474,7 @@ deno run --cached-only --no-prompt --deny-net --deny-write \
 ```sh
 deno run --cached-only --no-prompt --deny-net \
   --allow-env=STEWARD_INSTALLATION_ID --allow-read=queue.sqlite,channel.sqlite,binding.json \
-  --allow-write=queue.sqlite,channel.sqlite \
+  --allow-write=queue.sqlite,channel.sqlite,queue.sqlite.supervisor.lock,channel.sqlite.supervisor.lock \
   recover_workspace.ts --pending 1/2 queue.sqlite channel.sqlite binding.json
 ```
 
@@ -1484,8 +1485,10 @@ deno run --cached-only --no-prompt --deny-net \
 
 - 終了コード 0 は照合結果または終了反映済みの
   `retired`。後者も次の案件の起動や保留解除を意味しない。
-- 終了コード 2 は `mismatch` または
-  `unconfirmed`。通信中に相手が先に完了している場合もある。 `--check`
+- 終了コード 2 の `supervisor-busy`
+  は通常監視または別の復旧操作が排他ロックを保持中。管理側に要求は送っていない。通常監視による停止処理を確認し、並行して復旧を実行しない。
+- 同じく終了コード 2 の `inventory-held` は上表を参照。`mismatch` または
+  `unconfirmed` の場合は通信中に相手が先に完了している場合もある。 `--check`
   で同じ世代を再確認し、停止予定が保存された後は `--pending` で照合する。
 - 終了コード 1
   は入力や処理の異常。台帳を作り直したり終了済みと見なしたりしない。

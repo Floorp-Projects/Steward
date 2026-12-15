@@ -167,9 +167,8 @@ async function exerciseQueue(
           [
             queue,
             channel,
-            ...(args[0] === "testing/orphan_process.ts"
-              ? [queue + ".supervisor.lock", channel + ".supervisor.lock"]
-              : []),
+            queue + ".supervisor.lock",
+            channel + ".supervisor.lock",
           ].join(","),
         ]),
         ...args,
@@ -188,7 +187,9 @@ async function exerciseQueue(
     ]);
     check(
       result.code ===
-          (["mismatch", "unconfirmed"].includes(expected) ? 2 : 0) &&
+          (["mismatch", "unconfirmed", "supervisor-busy"].includes(expected)
+            ? 2
+            : 0) &&
         !result.stderr.length &&
         new TextDecoder().decode(result.stdout).trim() ===
           JSON.stringify({ state: expected }),
@@ -240,6 +241,12 @@ async function exerciseQueue(
           !checks,
         "restart without adoption",
       );
+      for (const path of [queue, channel]) {
+        using other = Deno.openSync(path + ".supervisor.lock", { write: true });
+        check(other.tryLockSync(true), "peer lock");
+        await recover("--check", "owner-unconfirmed");
+        await recover("--orphan", "supervisor-busy");
+      }
       await recover("--check", "owner-unconfirmed");
       await recover("--pending", "mismatch");
       await recover("--orphan", "mismatch", "1/2");
@@ -258,6 +265,14 @@ async function exerciseQueue(
       );
       await recover("--check", "pending");
       await recover("--orphan", "mismatch");
+      {
+        using other = Deno.openSync(channel + ".supervisor.lock", {
+          write: true,
+        });
+        check(other.tryLockSync(true), "pending peer lock");
+        await recover("--pending", "supervisor-busy");
+        check(q.occupied() && deletions === 1, "pending contention");
+      }
       await recover("--pending", "retired");
       await recover("--check", "mismatch");
       await recover("--pending", "mismatch");

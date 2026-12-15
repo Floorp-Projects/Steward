@@ -1,3 +1,4 @@
+import { reserveSupervisor } from "./supervisor_lock.ts";
 import { savedStopPlan } from "./stop_policy.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -94,6 +95,8 @@ export function recoverWorkspace(
     if (check.isTransaction) check.exec("ROLLBACK");
     check.close();
   }
+  using reservation = reserveSupervisor(queuePath, channelPath);
+  if (!reservation) return "supervisor-busy";
   const transport = new DatabaseSync(channelPath);
   try {
     const host = new ManagedSandbox(
@@ -132,7 +135,7 @@ if (import.meta.main) {
     console.log(JSON.stringify({ state }));
     if (
       state === "mismatch" || state === "unconfirmed" ||
-      state === "inventory-held"
+      state === "inventory-held" || state === "supervisor-busy"
     ) Deno.exitCode = 2;
   } catch {
     console.error("Workspace recovery unconfirmed.");
