@@ -1,3 +1,4 @@
+import { monitorVerified } from "../loop.ts";
 import { inspectSnapshot, snapshotDigest } from "../snapshot.ts";
 import { Supervisor } from "../supervisor.ts";
 import { Queue } from "../queue.ts";
@@ -262,7 +263,32 @@ export async function exerciseManager() {
           check(client.inventory().state === "unknown");
         } else if (phase === "held") {
           const status = client.inventory();
-          check(status.state === "idle" && status.ready === false);
+          check(
+            status.state === "idle" && status.ready === false &&
+              client.untrackedWorkspace,
+          );
+          const controller = new AbortController();
+          const fresh = connect();
+          check(!fresh.untrackedWorkspace);
+          await monitorVerified(new Supervisor(q, fresh), {
+            intervalMs: 1000,
+            observationMs: 3000,
+            signal: controller.signal,
+            observe: () => Promise.resolve({ quotaAvailable: true }),
+            quotaAvailable: () => true,
+            request: () =>
+              Promise.reject(Error("No external request expected")),
+            record: () => {},
+          }, () => {
+            controller.abort();
+            return Promise.resolve();
+          });
+          const row = q.observations.report()?.find((r) => r.key === "worker");
+          check(
+            fresh.untrackedWorkspace && row && "result" in row &&
+              row.result === "workspaceUntracked",
+          );
+          check(!JSON.stringify(row).includes("91/1"));
           check(
             worker.start() === null && !q.occupied() &&
               q.claimCandidate()?.issue === 5,

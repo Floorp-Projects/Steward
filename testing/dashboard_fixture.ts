@@ -799,6 +799,14 @@ Deno.serve({
   }
   const delay = headers.get("X-Fixture-Jira");
   if (req.method === "GET" && u.pathname === "/api") {
+    const marker = headers.get("X-Fixture-Worker");
+    if (marker === "held" || marker === "normal") {
+      const cycle = queue.observations.begin("worker", 3600000);
+      queue.observations.finish(
+        cycle,
+        marker === "held" ? "workspaceUntracked" : "idle",
+      );
+    }
     const connection = headers.get("X-Fixture-Gateway");
     const seen = Date.now() - (connection === "stale" ? 90000 : 0);
     const gateway = queue.observations.begin("discordGateway", 60000, seen);
@@ -817,6 +825,7 @@ Deno.serve({
       (headers.get("X-Fixture-Receiver") === "stale" ? 90000 : 0);
     receiverWatch.pulse();
   }
+  headers.delete("X-Fixture-Worker");
   headers.delete("X-Fixture-Gateway");
   headers.delete("X-Fixture-Receiver");
   if (

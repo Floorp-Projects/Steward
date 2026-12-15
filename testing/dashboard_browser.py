@@ -26,6 +26,7 @@ def exercise(browser, base, width, screenshots=None):
     post_state = "dispatching"
     jira_state = "recent"
     receiver_state = "current"
+    worker_state = "normal"
     gateway_state = "gatewayReleased"
 
     def dispatch(route):
@@ -59,6 +60,7 @@ def exercise(browser, base, width, screenshots=None):
                                             "X-Fixture-Gateway": gateway_state,
                                             "X-Fixture-Post": post_state,
                                             "X-Fixture-Receiver": receiver_state,
+                                            "X-Fixture-Worker": worker_state,
                                             "X-Fixture-Jira": jira_state})
         return route.continue_()
 
@@ -261,6 +263,22 @@ def exercise(browser, base, width, screenshots=None):
         expect(storage).to_contain_text("残量に余裕あり")
         expect(storage).not_to_contain_text("保留分を再取得")
         expect(toggle).not_to_contain_text("QA 保管先")
+        expect(toggle).to_contain_text("要確認 5 件")
+        worker = monitors.get_by_role("listitem").filter(has_text="作業監視")
+        worker_state = "held"
+        refresh.click()
+        expect(toggle).to_contain_text("未登録の作業環境あり")
+        expect(toggle).to_contain_text("要確認 6 件")
+        expect(worker).to_contain_text("生成・削除記録")
+        expect(worker).to_contain_text("再起動だけでは保留は解除されません")
+        assert worker.evaluate("e => e.scrollWidth <= e.clientWidth")
+        assert toggle.evaluate("e => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            worker.screenshot(path=screenshots / f"Steward-Workspace-Hold-{width}.png")
+        worker_state = "normal"
+        refresh.click()
+        expect(worker).to_contain_text("今回の処理なし")
+        expect(toggle).not_to_contain_text("未登録の作業環境あり")
         expect(toggle).to_contain_text("要確認 5 件")
         jira = monitors.get_by_role("listitem").filter(has_text="Jira 配信")
         expect(jira).to_contain_text("前回の結果")
