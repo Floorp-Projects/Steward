@@ -485,6 +485,19 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
     );
     const db = new DatabaseSync(path);
     try {
+      const publishedResults = () =>
+        links().flatMap((l) => l.notes ?? []).filter((n) =>
+          n.event === "result"
+        );
+      check(publishedResults()[0]?.coverage === "formal");
+      const withdraw = db.prepare(
+        "UPDATE operations SET withdrawn=? WHERE id=?",
+      );
+      withdraw.run(1, last.id);
+      // An older incomplete QA entry must not replace a withdrawn result.
+      check(publishedResults().length === 0);
+      withdraw.run(0, last.id);
+      check(publishedResults()[0]?.coverage === "formal");
       const step = ledger.get(key(last))!;
       const intent = step.intent, receipt = step.result!;
       check(ledger.confirm(intent, { ...receipt }));
@@ -503,6 +516,7 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
       ) {
         change.run(JSON.stringify(altered), key(last));
         check(!await restore(last));
+        check(!publishedResults().length);
         const count = mock.reads;
         check(!await readInvestigation(ledger, key(last), read));
         check(mock.reads === count);
@@ -538,6 +552,26 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
       check(!!await restore(last));
       db.prepare("UPDATE jobs SET hold='security' WHERE issue=?").run(issue);
       check(!await restore(last));
+      let restrictedReads = 0;
+      const hidden = snapshot(
+        q,
+        { id: "viewer", grants: ["view"] },
+        undefined,
+        undefined,
+        {
+          scope,
+          origin: site.origin,
+          ledger,
+          canView: () => {
+            restrictedReads++;
+            return true;
+          },
+        },
+      );
+      check(
+        hidden.jobs.length === 0 && restrictedReads === 0 &&
+          !JSON.stringify(hidden).includes("pageId="),
+      );
     } finally {
       db.close();
     }

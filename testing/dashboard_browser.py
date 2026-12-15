@@ -17,6 +17,7 @@ def exercise(browser, base, width, screenshots=None):
     )
     faults = []
     guide_requests = []
+    link_requests = []
     missing_month = width == 320
     missing_decisions = width == 390
     missing_classify = width == 1366
@@ -32,6 +33,10 @@ def exercise(browser, base, width, screenshots=None):
         req = route.request
         if not req.url.startswith(base + "/"):
             return route.abort()
+        if req.url.startswith(base + "/assets/CaseLinks-"):
+            link_requests.append(1)
+            if width == 390 and len(link_requests) == 1:
+                return route.abort()
         if req.url.startswith(base + "/assets/QAGuidance-"):
             guide_requests.append(1)
             if width == 390 and len(guide_requests) == 1:
@@ -75,6 +80,9 @@ def exercise(browser, base, width, screenshots=None):
             expect(page.get_by_role("alert")).to_contain_text("判断フォームを読み込めません")
             expect(page.get_by_role("button", name=re.compile("一時停止"))).to_be_enabled()
             expect(page.get_by_role("region", name="#7 互換性の判断")).to_have_count(0)
+            expect(page.get_by_text("関連記録を読み込めません。再読み込みしてください。")).to_be_visible()
+            expect(page.locator(".case-links")).to_have_count(0)
+            expect(page.locator(".case-notes")).to_have_count(0)
             assert not guide_requests
             page.locator(".qa-guide summary").first.click()
             expect(page.get_by_text("確認手順を読み込めません。再読み込みしてください。")).to_be_visible()
