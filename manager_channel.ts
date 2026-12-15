@@ -35,13 +35,12 @@ export function initializeChannel(db: DatabaseSync, binding: Binding) {
 
 function attach(db: DatabaseSync, binding: Binding) {
   const { lineage } = pin(binding);
+  // The first identity read can race the supervisor's initial submission.
+  db.exec("PRAGMA busy_timeout=10");
   if (
     db.prepare("SELECT lineage FROM channel_identity WHERE id=1").get()
       ?.lineage !== lineage
   ) throw Error("Unexpected channel identity");
-  // Bound SQLite contention independently of the host call. A busy channel
-  // never permits the caller to infer that an earlier request was absent.
-  db.exec("PRAGMA busy_timeout=10");
 }
 
 // Synchronous Exchange must run in the supervisor process only, never on the
@@ -185,10 +184,17 @@ export async function serveChannel(
   manager: WorkspaceManager,
   signal: AbortSignal,
 ) {
-  const poll = channelReceiver(db, manager);
+  // Retry attachment only for transient locks. Never recreate an attached
+  // receiver: it may own a claimed command and an unsaved reply.
+  const attachBy = performance.now() + 5000;
+  let poll: ReturnType<typeof channelReceiver> | undefined;
   let delay = 5;
   while (!signal.aborted) {
     try {
+      if (!poll && performance.now() >= attachBy) {
+        throw Error("Channel attachment timed out");
+      }
+      poll ??= channelReceiver(db, manager);
       delay = poll() ? 5 : Math.min(100, delay * 2);
     } catch (error) {
       // Retry transient lock contention only. A claimed frame stays claimed.

@@ -1572,3 +1572,82 @@ Deno.test("管理応答の保存競合では処理を再実行せず、元の要
     }
   }
 });
+for (
+  const scenario of [
+    "release",
+    "abort",
+    "replaced",
+    "expired",
+    "persistent",
+  ] as const
+) {
+  Deno.test(
+    "管理通信の起動時に専用DBが排他中でも同一性と期限を再照合 " + scenario,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const peer = new DatabaseSync(path);
+      const { db, binding, runtime, calls } = setup();
+      const channel = new DatabaseSync(path);
+      const stop = new AbortController();
+      try {
+        initializeChannel(peer, binding);
+        new ManagedSandbox(binding, (frame) => {
+          peer.prepare(
+            "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+          ).run("one", Date.now() + 2500, frame);
+          return;
+        }).start("1/1", defaults);
+        const manager = new WorkspaceManager(db, runtime, binding);
+        peer.exec("BEGIN EXCLUSIVE");
+        const outcome = serveChannel(channel, manager, stop.signal).then(
+          () => "stopped",
+          (e) => e.message,
+        );
+        eq(calls.creates, 0);
+        if (scenario === "abort") stop.abort();
+        if (scenario === "replaced") {
+          peer.prepare("UPDATE channel_identity SET lineage=?").run(
+            crypto.randomUUID(),
+          );
+        }
+        if (scenario === "expired") {
+          peer.prepare("UPDATE channel_frame SET deadline=?").run(
+            Date.now() - 1,
+          );
+        }
+        if (scenario !== "abort" && scenario !== "persistent") {
+          peer.exec("COMMIT");
+        }
+        const timer = setTimeout(
+          () => stop.abort(),
+          scenario === "persistent" ? 8000 : 250,
+        );
+        try {
+          eq(
+            await outcome,
+            scenario === "replaced"
+              ? "Unexpected channel identity"
+              : scenario === "persistent"
+              ? "Channel attachment timed out"
+              : "stopped",
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+        eq(calls.creates, scenario === "release" ? 1 : 0);
+        eq(
+          peer.prepare("SELECT phase FROM channel_frame").get()?.phase,
+          scenario === "release" ? "answered" : "waiting",
+        );
+      } finally {
+        stop.abort();
+        if (peer.isTransaction) peer.exec("ROLLBACK");
+        channel.close();
+        peer.close();
+        db.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
