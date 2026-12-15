@@ -83,17 +83,22 @@ export class BranchStore {
     retry?: BranchRetry,
     authority?: string,
   ) {
+    return !!this.checkedHistory(op.id) && this.otherBranchesSettled(op) &&
+      this.retryMatches(op, botId, retry, authority);
+  }
+  private retryMatches(
+    op: Readonly<Operation>,
+    botId: number,
+    retry?: BranchRetry,
+    authority?: string,
+  ) {
     const prior = this.db.prepare(
       "SELECT dispatch,fence,intent FROM github_branch_rejections WHERE operation=? ORDER BY seq DESC LIMIT 1",
     ).get(op.id);
-    if (!this.checkedHistory(op.id) || !this.otherBranchesSettled(op)) {
-      return false;
-    }
-    return prior
-      ? prior.dispatch === retry?.key && prior.fence === retry?.fence &&
-        JSON.parse(String(prior.intent)).botId === botId &&
-        JSON.parse(String(prior.intent)).authority === authority
-      : retry === undefined;
+    if (!prior) return retry === undefined;
+    const previous = JSON.parse(String(prior.intent));
+    return prior.dispatch === retry?.key && prior.fence === retry?.fence &&
+      previous.botId === botId && previous.authority === authority;
   }
   dashboardCounts() {
     const row = this.db.prepare(`SELECT
@@ -179,7 +184,8 @@ export class BranchStore {
       intent.botId === botId && intent.digest === doc.approvedDigest &&
       intent.sha === doc.sha &&
       !!a && a.digest === intent.digest && a.sha === intent.sha &&
-      a.botId === botId && a.baseSha === intent.baseSha;
+      a.botId === botId && a.baseSha === intent.baseSha &&
+      this.retryMatches(op, botId, a.retry, intent.authority);
   }
   reserve(
     op: Readonly<Operation>,

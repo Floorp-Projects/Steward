@@ -1331,6 +1331,10 @@ Deno.test("ブランチ実行先の応答消失・未反映・再承認と再起
     eq(store.ready(pending, doc, 8, other), false);
     eq(store.ready(pending, doc, 8, policy), true);
     eq(posts.length, 2);
+    review.retry = { key: posts[0].key, fence: "changed" };
+    eq(store.ready(pending, doc, 8, policy), false);
+    delete review.retry;
+    eq(store.ready(pending, doc, 8, policy), false);
     eq(nonces.size, 9);
     eq(unexpected, false);
     eq(detachedSnapshot(db, path)?.branchRejections, 1);
