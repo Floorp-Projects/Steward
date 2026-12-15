@@ -497,6 +497,14 @@ if (retirement) {
       })
     ) throw Error("Missing deadline fixture");
   }
+  queue.receive(opened(24));
+  const dispatch = worker.start();
+  if (
+    dispatch?.issue !== 24 || !worker.stop(dispatch, "private-stop-ref", {
+      stage: "blocked",
+      reason: "role handoff unconfirmed",
+    }) || queue.workspaceReview(24)
+  ) throw Error("Unexpected dispatch recovery");
   // All attempts stop at the synthetic boundary. Only #21 is proven unsent.
   queue.outbox.reserve(17, "reporter", ["github"], "private-question");
   for (let i = 0; i < 3; i++) {

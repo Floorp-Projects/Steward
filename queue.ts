@@ -147,6 +147,31 @@ function pendingTransition(event: "closed" | "reopened") {
            WHERE o.issue=j.issue AND o.target='github' AND o.event='${event}'
            AND o.receipt IS NULL AND o.withdrawn=0))`;
 }
+// Presentation only. These reasons do not grant workspace recovery.
+const roleStops = new Map<string, WorkspaceStop>([
+  ["role handoff unconfirmed", "dispatch"],
+  ["role preparation unconfirmed", "preparation"],
+  ["role execution unconfirmed", "execution"],
+  ["role flow cancelled", "cancelled"],
+  ["role evidence unconfirmed", "evidence"],
+  ["invalid role assignment", "assignment"],
+  ["independent checker required", "checker"],
+  ["knowledge authorization unavailable", "knowledgeUnavailable"],
+  ["knowledge authorization changed", "knowledgeChanged"],
+  ["workspace checkpoint unconfirmed", "checkpoint"],
+  ["workspace handoff unavailable", "handoff"],
+  ["triage incomplete", "triage"],
+  ["investigation incomplete", "investigation"],
+  ["reproduction unconfirmed", "reproduction"],
+  ["change unconfirmed", "change"],
+  ["verification incomplete", "verification"],
+  ["review incomplete", "review"],
+  ["role sequence incomplete", "sequence"],
+  ["invalid conflict receipt", "conflict"],
+  ["invalid knowledge reference", "reference"],
+  ["invalid decision request", "decision"],
+  ["workspace owner unconfirmed", "ownership"],
+]);
 // Never expose the raw stop plan, checkpoint or an arbitrary driver error.
 function workspaceStop(reason: unknown): WorkspaceStop | undefined {
   switch (reason) {
@@ -161,7 +186,8 @@ function workspaceStop(reason: unknown): WorkspaceStop | undefined {
     case "workspace ownership unconfirmed":
       return "ownership";
     default:
-      return workspaceCause(reason);
+      return workspaceCause(reason) ??
+        (typeof reason === "string" ? roleStops.get(reason) : undefined);
   }
 }
 export type ScheduleGuard = FormalWindow & {

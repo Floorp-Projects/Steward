@@ -650,6 +650,13 @@ def exercise_retirement(browser, root, command, screenshots=None):
             assert quota_job.evaluate("(e) => e.scrollWidth <= e.clientWidth")
             if screenshots:
                 pending.screenshot(path=screenshots / f"Steward-Quota-Hold-{width}.png")
+            dispatch = page.locator(".jobs tr").filter(has=page.get_by_text("#24", exact=True))
+            expect(dispatch.locator(".workspace-stop")).to_have_text("担当への引き渡しを確認できませんでした")
+            expect(dispatch).not_to_contain_text("private-stop")
+            expect(page.get_by_role("region", name="#24 作業環境の復旧判断")).to_have_count(0)
+            assert dispatch.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots:
+                dispatch.screenshot(path=screenshots / f"Steward-Dispatch-{width}.png")
             for issue, label in [(16, "担当の準備が時間内に完了しませんでした"),
                                  (17, "担当の作業が時間内に完了しませんでした")]:
                 held = page.locator(".jobs tr").filter(has=page.get_by_text(f"#{issue}", exact=True))
