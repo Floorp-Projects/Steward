@@ -186,3 +186,52 @@ Deno.test("応答消失・取下げ・機密・再審査と未送信の上限を
       q.close();
     }
   }));
+Deno.test("同じ案件・種別の複数予約を区別し、判断記録の書込失敗と再審査では枠を戻さない", () =>
+  disk(async (path) => {
+    const q = new Queue(path), db = new DatabaseSync(path);
+    try {
+      q.receive(opened(1));
+      q.outbox.reserve(1, "knowledge", ["confluence"], "private-first");
+      q.outbox.reserve(1, "knowledge", ["confluence"], "private-second");
+      db.exec(
+        "UPDATE operations SET tries=3,error='not sent' WHERE event='knowledge'",
+      );
+      const api = client(q);
+      const [a, b] = q.deliveryReviews.list();
+      check(
+        a.source && b.source && a.source !== b.source &&
+          a.reservation !== b.reservation,
+      );
+      db.exec(
+        "CREATE TRIGGER disk_failure BEFORE INSERT ON delivery_reviews BEGIN SELECT RAISE(ABORT,'fixture');END",
+      );
+      const id = crypto.randomUUID();
+      check(
+        (await api(b, id)).status === 503 &&
+          q.deliveryReviews.list().length === 2 &&
+          !q.commandResult(operator.id, id),
+      );
+      db.exec("DROP TRIGGER disk_failure");
+      check(
+        (await api(b, id)).status === 200 &&
+          q.deliveryReviews.list()[0].source === a.source,
+      );
+      check(q.commandResult(operator.id, id)?.action === "delivery-retry");
+      q.github.observe({
+        issue: 1,
+        delivery: "edited",
+        action: "edited",
+        state: "open",
+        assigned: false,
+        updatedAt: "2026-12-10T12:00:00Z",
+      });
+      check(!q.deliveryReviews.list().length && (await api(a)).status === 409);
+      check(!JSON.stringify(await (await api()).json()).includes(a.source));
+      check(
+        q.outbox.pending().find((op) => op.id === a.reservation)?.tries === 3,
+      );
+    } finally {
+      db.close();
+      q.close();
+    }
+  }));

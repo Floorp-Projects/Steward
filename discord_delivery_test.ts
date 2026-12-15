@@ -1,3 +1,4 @@
+import { dashboardApi } from "./dashboard.ts";
 import { createHash } from "node:crypto";
 import { deliverServices } from "./service_delivery.ts";
 import { DiscordFixture, messages, target } from "./testing/services.ts";
@@ -844,3 +845,81 @@ for (const repeat of [false, true]) {
     2,
   );
 }
+scenario(
+  "管理画面で試行上限を解除した後も担当を再確認し、切り戻しと投稿応答消失を越えて一度だけ届ける",
+  async (s) => {
+    const { remote } = s;
+    s.q.receive(opened(issue));
+    const pass = () =>
+      deliverServices(
+        s.q,
+        {
+          discord: {
+            store: s.store,
+            reviewed: () => remote.destination,
+            request: (req) => remote.request(req),
+          },
+        },
+        new AbortController().signal,
+        "discord",
+      );
+    remote.channel.thread_metadata.locked = true;
+    for (let n = 0; n < 3; n++) await pass();
+    eq(remote.posts.length, 0);
+    const [item] = s.q.deliveryReviews.list();
+    eq(item.state, "exhausted");
+    const origin = "https://dashboard.invalid";
+    const id = crypto.randomUUID();
+    const approve = () =>
+      dashboardApi({
+        origin,
+        queue: s.q,
+        worker: "supervised",
+        identify: () => ({
+          id: "google/operator",
+          grants: ["view", "decision"],
+        }),
+      })(
+        new Request(origin + "/api", {
+          method: "POST",
+          headers: {
+            origin,
+            "Content-Type": "text/plain",
+            "X-Steward-Revision": String(item.revision),
+            "X-Steward-Command": id,
+          },
+          body: "/redeliver #" + issue + " " + item.source + " private-decided",
+        }),
+      );
+    remote.channel.thread_metadata.locked = false;
+    const calls = remote.calls.length;
+    eq((await approve()).status, 200);
+    eq(s.registry.switchOwner(issue, "steward", 1), true);
+    s.restart();
+    eq((await approve()).status, 200);
+    await pass();
+    eq(remote.calls.length, calls);
+    eq(s.q.outbox.pending("discord")[0].tries, 0);
+    eq(s.registry.switchOwner(issue, "legacy", 2), true);
+    await pass();
+    eq(remote.posts.length, 0);
+    remote.destination = { ...target, generation: 3 };
+    remote.loseReply = true;
+    await pass();
+    eq(remote.posts.length, 1);
+    eq(remote.posts[0].content.includes("private-decided"), false);
+    eq(s.q.deliveryReviews.list()[0].state, "uncertain");
+    eq(s.q.deliveryReviews.list()[0].source, undefined);
+    eq(s.registry.switchOwner(issue, "steward", 3), true);
+    s.restart();
+    remote.hideRecent = true;
+    await pass();
+    eq(s.q.outbox.pending("discord")[0].uncertain, true);
+    eq((await approve()).status, 200);
+    eq(s.q.outbox.pending("discord")[0].uncertain, true);
+    remote.hideRecent = false;
+    await pass();
+    eq(s.q.outbox.pending("discord").length, 0);
+    eq(remote.posts.length, 1);
+  },
+);

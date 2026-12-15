@@ -36,6 +36,7 @@ export class DeliveryReviews {
         continue;
       }
       const item: DeliveryException = {
+        reservation: Number(id),
         issue: Number(row.issue),
         revision: Number(row.revision),
         target: target as DeliveryException["target"],
@@ -93,7 +94,7 @@ export class DeliveryReviews {
   ) {
     const forbidden = !user.id.trim() || !user.grants.includes("view") ||
       !user.grants.includes("decision");
-    return this.q.auditedCommand(user.id, "decision", issue, (reject) => {
+    return this.q.auditedCommand(user.id, "delivery-retry", issue, (reject) => {
       if (this.q.mode() === "emergency") return reject("emergency");
       if (
         !source || !reason.trim() ||

@@ -5,6 +5,7 @@ export const serviceNames = {
   discord: "Discord",
 };
 export const deliveryEvents = {
+  backlog: "既存案件の受付",
   opened: "受付",
   claimed: "作業開始",
   baseline: "調査記録",
@@ -26,6 +27,7 @@ export const deliveryEvents = {
 };
 export type DeliveryException = {
   issue: number;
+  reservation: number;
   target: keyof typeof serviceNames;
   kind: keyof typeof deliveryEvents;
   state: "uncertain" | "withdrawn" | "exhausted";
