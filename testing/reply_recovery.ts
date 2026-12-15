@@ -1,4 +1,4 @@
-import type { ThreadAuthority } from "../discord_creation.ts";
+import { discordCreationClient } from "../discord_creation_client.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   DiscordInbox,
@@ -273,33 +273,54 @@ export async function exerciseCreation(
       );
     }
     let writes = 0;
-    const authority: ThreadAuthority = {
-      guarantee: "exclusive-conditional-create",
-      timeoutMs: 1500,
-      approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
-      inspect: (p) => {
-        const rows = provider.prepare("SELECT * FROM created").all();
-        check(rows.length <= 1);
-        return Promise.resolve(
-          rows.length
-            ? {
-              ...JSON.parse(String(rows[0].intent)),
-              state: "created",
-              threadId: rows[0].thread,
-            }
-            : { ...p, state: "available" },
-        );
-      },
-      createOnce: (p) => {
+    const origin = "https://journal.invalid";
+    const { account, accountId, channel, channelId, thread, guildId } = target;
+    const plan = {
+      issue,
+      account,
+      channel,
+      thread,
+      accountId,
+      guildId,
+      channelId,
+      version: updatedAt,
+      intakeRevision: 1,
+    };
+    const authority = discordCreationClient(origin, () => plan, async (req) => {
+      if (req.method === "POST") {
         writes++;
         check(child);
+        const { intent } = await req.json();
         provider.prepare("INSERT INTO created VALUES(?,?)").run(
-          JSON.stringify(p),
+          JSON.stringify(intent),
           target.threadId,
         );
         Deno.exit(creationLost);
-      },
-    };
+      }
+      const rows = provider.prepare("SELECT * FROM created").all();
+      check(rows.length <= 1);
+      const nonce = req.headers.get("X-Steward-Nonce");
+      const attempt = new URL(req.url).pathname.split("/").at(-1);
+      return Response.json(
+        rows.length
+          ? {
+            nonce,
+            intent: JSON.parse(String(rows[0].intent)),
+            state: "created",
+            threadId: rows[0].thread,
+          }
+          : {
+            nonce,
+            intent: {
+              ...plan,
+              key: "Floorp-Projects/Floorp/issues/" + issue + "/discord",
+              attempt,
+              authority: origin,
+            },
+            state: "available",
+          },
+      );
+    }, 1500);
     const run = () =>
       store.creations.provision(
         q,
