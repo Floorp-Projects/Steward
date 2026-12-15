@@ -1,3 +1,4 @@
+import { collectMirror } from "./artifact_mirror.ts";
 import { collectArtifacts } from "./artifact_import.ts";
 import { inspectArchivedArtifacts } from "./artifact_snapshot.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -282,93 +283,123 @@ function artifactInputs(
   });
 }
 
-Deno.test("正式判定の目録から共有原本を一度だけ取り込み、失効後も過去の判定を再実測", async () => {
-  Deno.mkdirSync(".test", { recursive: true });
-  const root = Deno.makeTempDirSync({ dir: ".test" }),
-    path = root + "/queue.sqlite",
-    copy = root + "/copy.sqlite",
-    directory = root + "/archives";
-  Deno.mkdirSync(directory);
-  const f = setup(new Queue(path));
-  const { q, source, sync, decide, assess, stop, sources } = f;
-  let expired = false;
-  try {
-    Object.assign(source, artifactInputs(f, directory, () => expired));
-    eq(await sync(), "scheduled");
-    await decide();
-    eq(await assess(), "qa");
-    eq(q.get(issue)?.reason, "missing evidence");
-    const revision = q.revision(issue);
-    // Synthetic queue has exactly one writer and no pending transaction.
-    Deno.copyFileSync(path, copy);
-    let reads = 0;
-    const stored = await collectArtifacts(
-      { path: copy, digest: snapshotDigest(copy) },
-      { repository: 7, run: 22, attempt: 2, maxBytes: 3 },
-      directory,
-      (id) => {
-        reads++;
-        eq(id, 9);
-        return Promise.resolve(new Response("abc").body);
-      },
-      stop.signal,
-    );
-    eq(stored?.stored, 1);
-    eq(stored?.releaseAllowed, false);
-    eq(reads, 1);
-    eq(q.revision(issue), revision);
-    eq(q.get(issue)?.stage, "qa");
-    eq(await assess(), "review");
-    const event = Number(
-      q.history().filter((r) => r.event === "result").at(-1)!.id,
-    );
-    expired = true;
-    eq(await sameFormalReview(q, issue, sources), false);
-    Deno.copyFileSync(path, copy);
-    const result = inspectArchivedArtifacts(
-      { path: copy, digest: snapshotDigest(copy) },
-      issue,
-      event,
-      directory,
-    );
-    eq(result?.measuredCases, 2);
-    eq(result?.originFiles, 1);
-    eq(result?.files, 1);
-    eq(result?.releaseAllowed, false);
-    for (
-      const sql of [
-        "UPDATE github_artifact_origins SET workflow=99",
-        "DELETE FROM github_artifact_origins",
-        "DROP TABLE github_artifact_origins",
-      ]
-    ) {
-      Deno.copyFileSync(path, copy);
-      const db = new DatabaseSync(copy);
+for (const route of ["stream", "mirror"]) {
+  Deno.test(
+    route +
+      " 正式判定の目録から共有原本を一度だけ取り込み、失効後も過去の判定を再実測",
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const root = Deno.makeTempDirSync({ dir: ".test" }),
+        path = root + "/queue.sqlite",
+        copy = root + "/copy.sqlite",
+        directory = root + "/archives";
+      Deno.mkdirSync(directory);
+      const f = setup(new Queue(path));
+      const { q, source, sync, decide, assess, stop, sources } = f;
+      let expired = false;
       try {
-        db.exec(sql);
-      } finally {
-        db.close();
-      }
-      eq(
-        inspectArchivedArtifacts(
+        Object.assign(source, artifactInputs(f, directory, () => expired));
+        eq(await sync(), "scheduled");
+        await decide();
+        eq(await assess(), "qa");
+        eq(q.get(issue)?.reason, "missing evidence");
+        const revision = q.revision(issue);
+        // Synthetic queue has exactly one writer and no pending transaction.
+        Deno.copyFileSync(path, copy);
+        let reads = 0;
+        const detached = { path: copy, digest: snapshotDigest(copy) };
+        const scope = { repository: 7, run: 22, attempt: 2, maxBytes: 3 };
+        const stored = route === "mirror"
+          ? await collectMirror(
+            detached,
+            {
+              ...scope,
+              capacity: { maxStoredBytes: 3, minFreeBytes: 1 },
+              timeoutMs: 3000,
+            },
+            directory,
+            "https://qa.example.invalid",
+            stop.signal,
+            (req) => {
+              reads++;
+              eq(req.url, "https://qa.example.invalid/artifacts/7/22/2/9.zip");
+              return Promise.resolve(
+                new Response("abc", {
+                  headers: { "content-type": "application/octet-stream" },
+                }),
+              );
+            },
+            () => 4n,
+          )
+          : await collectArtifacts(
+            detached,
+            scope,
+            directory,
+            (id) => {
+              reads++;
+              eq(id, 9);
+              return Promise.resolve(new Response("abc").body);
+            },
+            stop.signal,
+          );
+        eq(stored?.stored, 1);
+        eq(stored?.releaseAllowed, false);
+        eq(reads, 1);
+        eq(q.revision(issue), revision);
+        eq(q.get(issue)?.stage, "qa");
+        eq(await assess(), "review");
+        const event = Number(
+          q.history().filter((r) => r.event === "result").at(-1)!.id,
+        );
+        expired = true;
+        eq(await sameFormalReview(q, issue, sources), false);
+        Deno.copyFileSync(path, copy);
+        const result = inspectArchivedArtifacts(
           { path: copy, digest: snapshotDigest(copy) },
           issue,
           event,
           directory,
-        ),
-        null,
-      );
-    }
-  } finally {
-    q.close();
-    removeIfPresent(path);
-    removeIfPresent(copy);
-    removeIfPresent(directory + "/9.zip");
-    removeIfPresent(directory + "/.steward-import.lock");
-    Deno.removeSync(directory);
-    Deno.removeSync(root);
-  }
-});
+        );
+        eq(result?.measuredCases, 2);
+        eq(result?.originFiles, 1);
+        eq(result?.files, 1);
+        eq(result?.releaseAllowed, false);
+        for (
+          const sql of [
+            "UPDATE github_artifact_origins SET workflow=99",
+            "DELETE FROM github_artifact_origins",
+            "DROP TABLE github_artifact_origins",
+          ]
+        ) {
+          Deno.copyFileSync(path, copy);
+          const db = new DatabaseSync(copy);
+          try {
+            db.exec(sql);
+          } finally {
+            db.close();
+          }
+          eq(
+            inspectArchivedArtifacts(
+              { path: copy, digest: snapshotDigest(copy) },
+              issue,
+              event,
+              directory,
+            ),
+            null,
+          );
+        }
+      } finally {
+        q.close();
+        removeIfPresent(path);
+        removeIfPresent(copy);
+        removeIfPresent(directory + "/9.zip");
+        removeIfPresent(directory + "/.steward-import.lock");
+        Deno.removeSync(directory);
+        Deno.removeSync(root);
+      }
+    },
+  );
+}
 
 Deno.test("GitHub の目録と隔離原本を正式判定に接続し、同サイズの差し替えや実測後の失効を保留", async () => {
   Deno.mkdirSync(".test", { recursive: true });
