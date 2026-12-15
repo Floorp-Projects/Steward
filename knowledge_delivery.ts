@@ -354,11 +354,19 @@ export function knowledgeDelivery(
         };
         if (guard && !await guard.verify()) throw new BeforeDispatch();
         if (recheck) await recheck();
-        ensure(approved(ledger, op, context).digest === preview.digest);
-        if (
-          canWrite({ ...op }, !prior) !== true || (guard && !guard.current())
-        ) throw new BeforeDispatch();
-        ensure(ledger.begin(intent));
+        // The ledger may have waited for another writer. Recheck the whole
+        // retained prefix and the exact approved projection under its lock.
+        ensure(ledger.begin(intent, () => {
+          try {
+            ensure(approved(ledger, op, context).digest === preview.digest);
+            ensure(
+              canWrite({ ...op }, !prior) === true &&
+                (!guard || guard.current()),
+            );
+          } catch {
+            throw new BeforeDispatch("Knowledge authorization changed");
+          }
+        }));
       } catch (error) {
         if (ledger.get(key)) throw Error("Knowledge reconciliation required");
         if (error instanceof BeforeDispatch) throw error;

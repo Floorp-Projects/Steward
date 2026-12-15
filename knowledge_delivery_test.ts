@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { opened } from "./demo.ts";
 import { inspectKnowledge } from "./knowledge_snapshot.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -71,6 +72,67 @@ async function fixture(
     q.close();
   }
 }
+for (const phase of ["busy", "approval", "retention", "guard", "receipt"]) {
+  Deno.test(
+    "機能別ページの追記予約中の競合と受領保存失敗を区別する " + phase,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" }),
+        store = path + ".knowledge";
+      const peer = new DatabaseSync(store), w = new KnowledgeFixture();
+      let q = open(path), ledger = new KnowledgeLedger(store);
+      try {
+        const initial = await w.review(note(q, 1));
+        await q.outbox.drainAsync(knowledgeDelivery(ledger, w.options()));
+        const op = note(q, 2), append = await w.review(op);
+        const begin = ledger.begin.bind(ledger);
+        let changed = false;
+        ledger.begin = (...args) => {
+          changed = true;
+          if (phase === "busy") peer.exec("BEGIN IMMEDIATE");
+          if (phase === "approval") w.approvals.delete(op.id);
+          const result = begin(...args);
+          if (phase === "receipt") peer.exec("BEGIN IMMEDIATE");
+          return result;
+        };
+        await q.outbox.drainAsync(knowledgeDelivery(ledger, {
+          ...w.options(),
+          canRetain: (id) => !(changed && phase === "retention" && id === 1),
+        }, () => ({
+          verify: () => Promise.resolve(true),
+          current: () => !(changed && phase === "guard"),
+        })));
+        check(changed);
+        const pending = q.outbox.pending()[0];
+        check(
+          pending.tries === Number(phase === "receipt") &&
+            pending.uncertain === (phase === "receipt"),
+        );
+        check(w.writes.length === (phase === "receipt" ? 2 : 1));
+        check(!!ledger.get(key(op)) === (phase === "receipt"));
+        if (peer.isTransaction) {
+          peer.exec("ROLLBACK");
+        }
+        q.close();
+        ledger.close();
+        q = new Queue(path);
+        ledger = new KnowledgeLedger(store);
+        if (phase === "receipt") w.approvals.clear();
+        else await w.review(op);
+        await q.outbox.drainAsync(knowledgeDelivery(ledger, w.options()));
+        check(!q.outbox.pending().length && w.writes.length === 2);
+        check(w.pages.get("100")?.value === initial.entry + append.entry);
+      } finally {
+        peer.close();
+        q.close();
+        ledger.close();
+        Deno.removeSync(path);
+        Deno.removeSync(store);
+      }
+    },
+  );
+}
+
 Deno.test("機能ごとに案件横断で版を積み、出典、区分と審査済みの文面だけを残す", () =>
   fixture(async (q, ledger, w) => {
     const states = [

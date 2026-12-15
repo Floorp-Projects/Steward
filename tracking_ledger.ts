@@ -1,5 +1,5 @@
-import { contention } from "./sqlite_contention.ts";
-import { BeforeDispatch, type Outbox } from "./outbox.ts";
+import { beginDispatchClaim } from "./dispatch_claim.ts";
+import type { Outbox } from "./outbox.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 
@@ -248,14 +248,8 @@ export class TrackingLedger {
     );
   }
   private write<T>(kind: "claim" | "receipt", fn: () => T) {
-    try {
-      this.db.exec("BEGIN IMMEDIATE");
-    } catch (error) {
-      if (kind === "claim" && contention(error)) {
-        throw new BeforeDispatch("Tracking ledger busy");
-      }
-      throw error;
-    }
+    if (kind === "claim") beginDispatchClaim(this.db);
+    else this.db.exec("BEGIN IMMEDIATE");
     try {
       const value = fn();
       this.db.exec("COMMIT");
