@@ -26,6 +26,8 @@ export const pendingActions = [
   "backlog",
   "backlog-opened",
   "preflight",
+  "unavailable",
+  "active-check",
   "answer",
 ] as const;
 type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
@@ -45,6 +47,13 @@ export type Opening = {
   revision: number;
   updatedAt: string;
   assigned: boolean;
+};
+type ActiveTarget = {
+  issue: number;
+  attempt: number;
+  revision: number;
+  modeRevision: number;
+  updatedAt: string;
 };
 type Result =
   | "queued"
@@ -261,6 +270,87 @@ export class GitHubIntake {
       contentDigest: String(row.contentDigest),
     };
   }
+  // A separate single-Issue read also covers a close missed by the open list.
+  // Neither the worker nor a read transaction is held during network I/O.
+  activeReviewPending() {
+    return !!this.db.prepare(
+      `SELECT 1 FROM github_intake g JOIN jobs j USING(issue)
+      WHERE g.pending=1 AND g.tracked=1 AND g.action IN ('active-check','unavailable')
+      AND j.hold IS NOT 'security' LIMIT 1`,
+    ).get();
+  }
+  activeTarget(): ActiveTarget | undefined {
+    const row = this.db.prepare(
+      `SELECT j.issue,j.attempt,g.revision,g.updatedAt,r.revision AS modeRevision
+      FROM jobs j JOIN github_intake g USING(issue)
+      JOIN settings s ON s.id=1 JOIN mode_revision r ON r.id=s.id
+      WHERE j.stage='working' AND j.hold IS NULL AND g.tracked=1
+      AND g.state='open' AND g.assigned=0 AND g.pending=0 AND s.mode IN ('running','paused')
+      AND NOT EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue)`,
+    ).get();
+    return row && timestamp(row.updatedAt) ? row as ActiveTarget : undefined;
+  }
+  checkActive(
+    target: ActiveTarget,
+    observation:
+      | {
+        state: IssueState;
+        digest: string | null | undefined;
+        closedAt?: string;
+      }
+      | null,
+  ) {
+    return this.tx(() => {
+      const active = this.activeTarget();
+      if (
+        !active || active.issue !== target.issue ||
+        active.attempt !== target.attempt ||
+        active.modeRevision !== target.modeRevision ||
+        active.revision !== target.revision ||
+        active.updatedAt !== target.updatedAt
+      ) return "waiting" as const;
+      const { issue } = active;
+      const job = this.job(issue)!;
+      if (!observation) {
+        // Missing or inaccessible is not evidence of closure. Keep the last
+        // verified state and withhold work until an operator checks again.
+        this.db.prepare(
+          `UPDATE github_intake SET pending=1,revision=revision+1,action='unavailable' WHERE issue=?`,
+        ).run(issue);
+        this.suspend(job);
+        return "unconfirmed" as const;
+      }
+      const { state, digest } = observation;
+      if (
+        state.issue !== issue || !timestamp(state.updatedAt) ||
+        state.updatedAt < active.updatedAt ||
+        (state.state !== "open" && state.state !== "closed") ||
+        typeof state.assigned !== "boolean"
+      ) return "waiting" as const;
+      const expected = this.expectedReport(issue);
+      if (
+        state.state === "open" && !state.assigned &&
+        (expected === undefined
+          ? state.updatedAt === active.updatedAt
+          : expected === digest)
+      ) return "processed" as const;
+      this.deferSnapshot(job, state, "active-check");
+      const closedAt = observation.closedAt;
+      if (
+        state.state === "closed" && timestamp(closedAt) &&
+        closedAt >= active.updatedAt && closedAt <= state.updatedAt
+      ) {
+        this.followups.bindClosure(issue, active.revision + 1, closedAt);
+      }
+      return "unconfirmed" as const;
+    });
+  }
+  private expectedReport(issue: number) {
+    const proof = this.openingProof(issue);
+    return proof?.source === "manual"
+      ? proof.contentDigest
+      : proof?.reportDigest;
+  }
   approvedVersion(issue: number): string | null {
     const row = this.db.prepare(
       `SELECT g.updatedAt FROM github_intake g JOIN jobs j USING(issue)
@@ -353,10 +443,7 @@ export class GitHubIntake {
           ) {
             const baseline = this.approvedVersion(issue);
             if (baseline && updatedAt < baseline) continue;
-            const proof = assigned ? undefined : this.openingProof(issue);
-            const expected = proof?.source === "manual"
-              ? proof.contentDigest
-              : proof?.reportDigest;
+            const expected = assigned ? undefined : this.expectedReport(issue);
             if (
               assigned ||
               (expected !== undefined && expected !== item.manualDigest)
@@ -400,17 +487,21 @@ export class GitHubIntake {
     this.deferSnapshot(job, snapshot);
     return true;
   }
-  private deferSnapshot(job: Job, snapshot: IssueState) {
+  private deferSnapshot(
+    job: Job,
+    snapshot: IssueState,
+    action: "preflight" | "active-check" = "preflight",
+  ) {
     const { issue, assigned, state, updatedAt } = snapshot;
     if (state === "closed") this.transition(issue, "closed", updatedAt);
     this.db.prepare(
       `INSERT INTO github_intake
        (issue,revision,action,updatedAt,state,assigned,tracked,pending)
-       VALUES(?,1,'preflight',?,?,?,1,1)
-       ON CONFLICT(issue) DO UPDATE SET revision=revision+1,action='preflight',
+       VALUES(?,1,?,?,?,?,1,1)
+       ON CONFLICT(issue) DO UPDATE SET revision=revision+1,action=excluded.action,
        updatedAt=excluded.updatedAt,state=excluded.state,assigned=excluded.assigned,
        tracked=1,pending=1`,
-    ).run(issue, updatedAt, state, Number(assigned));
+    ).run(issue, action, updatedAt, state, Number(assigned));
     this.suspend(job);
   }
   // Queue.receive owns the transaction and validates the trusted backlog entry.

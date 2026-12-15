@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { timestamp } from "./github_time.ts";
 import { REPO } from "./queue.ts";
 
 export type IssueState = {
@@ -259,7 +260,12 @@ export async function readOpeningReport(
       !Object.hasOwn(data, "title")
     ? undefined
     : observedDigest(state, data);
-  return { state, digest };
+  const closedAt =
+    state.state === "closed" && record(data) && timestamp(data.closed_at) &&
+      data.closed_at <= state.updatedAt
+      ? data.closed_at
+      : undefined;
+  return { state, digest, closedAt };
 }
 
 function observedDigest(state: IssueState, data: unknown) {

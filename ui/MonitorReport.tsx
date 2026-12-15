@@ -2,6 +2,7 @@ import type { MonitorKey, MonitorResult, MonitorRow } from "./monitor_types.ts";
 
 const labels: Record<MonitorKey, string> = {
   worker: "作業監視",
+  activeIssue: "作業中の Issue 照合",
   backlog: "既存案件の取込",
   openings: "新着の審査",
   transitions: "GitHub 開閉通知の照合",
@@ -59,6 +60,12 @@ function resultProblem(row: MonitorRow) {
       row.result === "capacityLow" || row.result === "capacityFull");
 }
 function resultLabel(key: MonitorKey, result: MonitorResult | null) {
+  if (key === "activeIssue") {
+    if (result === "unconfirmed") return "停止・再確認待ち";
+    if (result === "processed") return "公開情報を確認";
+    if (result === "idle") return "照合対象なし";
+    if (result === "waiting") return "再照合待ち";
+  }
   if (key === "githubReceiver" && result === "idle") {
     return "24 時間以内の失敗記録なし";
   }
@@ -81,6 +88,7 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   if (!rows) return <p className="notice">巡回記録を取得できません。</p>;
   const warnings =
     rows.filter((r) => phaseProblem(r) || resultProblem(r)).length;
+  const active = rows.find((r) => r.key === "activeIssue" && resultProblem(r));
   const unresolved = rows.some((r) =>
     r.key === "discordInbox" && "result" in r && r.result === "unconfirmed"
   );
@@ -104,6 +112,11 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           要確認 {warnings} 件
         </span>{" "}
         <span className="monitor-counts">
+          {active && "result" in active && (
+            <span className="attention">
+              作業中の Issue · {resultLabel(active.key, active.result)}
+            </span>
+          )}
           {receiver && (
             <span className="attention">
               GitHub 受信 ·{" "}
@@ -189,6 +202,17 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                       </p>
                     )}
                   </>
+                )}
+                {r.key === "activeIssue" && r.result === "unconfirmed" && (
+                  <p className="attention">
+                    作業環境の終了を確認し、受信台帳と最新の Issue
+                    を照合してください。
+                  </p>
+                )}
+                {r.key === "activeIssue" && r.result === "unavailable" && (
+                  <p className="attention">
+                    取得先と利用制限を確認してください。照会失敗だけで終了とは判断できません。
+                  </p>
                 )}
                 {r.phase === "prolonged" && (
                   <p className="attention">

@@ -1,0 +1,338 @@
+import { Queue } from "./queue.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+import { monitorServices } from "./service_monitor.ts";
+import {
+  eq,
+  issue,
+  signedDelivery,
+  state,
+  updatedAt,
+} from "./testing/signed_case.ts";
+import { reviewIntake } from "./review_intake.ts";
+
+const report = {
+  ...state,
+  user: { id: 55, type: "User" },
+  title: "synthetic-active-title",
+  body: "synthetic-active-body",
+};
+const reply = (patch: object = {}): typeof fetch => () =>
+  Promise.resolve(Response.json({ ...report, ...patch }));
+async function setup(q: Queue) {
+  eq((await (await signedDelivery())(q)).status, 202);
+  const inspect = await reviewIntake(q, ["inspect", String(issue)], reply());
+  if (!inspect.ok || !("ref" in inspect)) throw Error("No approval target");
+  eq((await reviewIntake(q, ["accept", inspect.ref], reply())).ok, true);
+  const host = new MockGVisor(), worker = new Worker(q, host);
+  const job = worker.start()!;
+  eq(job.issue, issue);
+  return { host, worker, job };
+}
+async function once(q: Queue, request: typeof fetch) {
+  const stop = new AbortController();
+  let result = "";
+  const timer = setTimeout(() => stop.abort(), 3000);
+  try {
+    await monitorServices(
+      q,
+      { activeIssue: { intervalMs: 1000, config: { request } } },
+      stop.signal,
+      (s) => {
+        result = s.state;
+        stop.abort();
+      },
+    );
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+Deno.test("未解決一覧から消えた作業中の案件を個別に確認し、再起動後もQA移行を抑止する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    const { host, job } = await setup(q);
+    q.prepareStop(job, "checkpoint", { stage: "qa", sha: "a".repeat(40) });
+    const peer = new Queue(path);
+    try {
+      eq(
+        await once(peer, (url, init) => {
+          eq(String(url), state.repository_url + "/issues/" + issue);
+          eq(init?.method, "GET");
+          return reply({ state: "closed" })(url, init);
+        }),
+        "unconfirmed",
+      );
+    } finally {
+      peer.close();
+    }
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+    eq(q.stopPlan(job)?.ref, "checkpoint");
+    eq(q.github.get(issue)?.revision, 2);
+    eq(q.github.restricted(issue), true);
+    eq(q.dashboardJobs().length, 0);
+    q.close();
+    q = new Queue(path);
+    host.confirm = false;
+    const worker = new Worker(q, host);
+    eq(worker.recover(), false);
+    eq(q.occupied(), true);
+    host.confirm = true;
+    eq(worker.recover(), true);
+    eq(q.outbox.pending().some((op) => op.event === "qa"), false);
+    eq(q.get(issue)?.hold, "github-check");
+    let reads = 0;
+    const unexpected = () => {
+      reads++;
+      return Promise.reject(Error("Unnecessary read"));
+    };
+    eq(await once(q, unexpected), "unconfirmed");
+    eq(q.github.get(issue)?.action, "active-check");
+    eq(
+      q.github.confirm(issue, 2, "normal", {
+        issue,
+        assigned: false,
+        state: "open",
+        updatedAt,
+        author: "User",
+      }),
+      "stale",
+    );
+    eq(
+      q.github.confirm(issue, 2, "normal", {
+        issue,
+        assigned: false,
+        state: "closed",
+        updatedAt,
+        author: "User",
+      }),
+      "closed",
+    );
+    eq(await once(q, unexpected), "idle");
+    eq(reads, 0);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("個別照会で確認した終了時刻より後、最終更新より前の追記は終了確定後に再評価する", async () => {
+  const q = new Queue();
+  try {
+    const { worker } = await setup(q);
+    const closed = "2026-12-10T12:00:01Z",
+      posted = "2026-12-10T12:00:02Z",
+      latest = "2026-12-10T12:00:03Z";
+    eq(
+      await once(
+        q,
+        reply({ state: "closed", closed_at: closed, updated_at: latest }),
+      ),
+      "unconfirmed",
+    );
+    const notice = {
+      issue,
+      comment: 83,
+      reporter: 55,
+      created: posted,
+      updated: posted,
+      seen: latest,
+      delivery: "post-close",
+      action: "created",
+      eligible: true,
+    } as const;
+    eq(
+      q.github.followups.observe(
+        {
+          ...notice,
+          comment: 82,
+          created: updatedAt,
+          delivery: "before-close",
+        },
+        true,
+        closed,
+      ),
+      undefined,
+    );
+    eq(q.github.followups.observe(notice, true, closed), true);
+    eq(q.github.followups.list().length, 0);
+    eq(worker.recover(), true);
+    eq(
+      q.github.confirm(issue, 2, "normal", {
+        issue,
+        assigned: false,
+        state: "closed",
+        updatedAt: latest,
+        author: "User",
+      }),
+      "closed",
+    );
+    eq(q.github.followups.list()[0]?.comment, 83);
+    eq(q.claimCandidate(), null);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("404と410は閉鎖を推定せず保留し、制限や一時障害では受付版を変更しない", async () => {
+  for (const status of [403, 404, 410, 429, 503]) {
+    const q = new Queue();
+    try {
+      const { job, worker } = await setup(q);
+      const absent = status === 404 || status === 410;
+      eq(
+        await once(q, () => Promise.resolve(new Response(null, { status }))),
+        absent ? "unconfirmed" : "unavailable",
+      );
+      eq(!!q.stopPlan(job), absent);
+      if (!absent) {
+        eq(q.github.approvedVersion(issue), updatedAt);
+        continue;
+      }
+      eq(q.github.get(issue)?.action, "unavailable");
+      eq(worker.recover(), true);
+      eq(
+        q.github.confirm(issue, 2, "normal", {
+          issue,
+          assigned: false,
+          state: "open",
+          updatedAt,
+          author: "User",
+        }),
+        "queued",
+      );
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("担当者・同秒変更・照合不能を保留し、古い時刻と運転切替後の遅着を採用しない", async () => {
+  for (
+    const patch of [{ assignees: [{ id: 55 }] }, { body: "edited" }, {
+      user: null,
+    }]
+  ) {
+    const q = new Queue();
+    try {
+      const { job } = await setup(q);
+      eq(await once(q, reply()), "processed");
+      eq(
+        await once(q, reply({ ...patch, updated_at: "2026-12-10T11:59:59Z" })),
+        "waiting",
+      );
+      eq(
+        await once(q, async (url, init) => {
+          q.requestMode("paused");
+          q.requestMode("running");
+          return await reply(patch)(url, init);
+        }),
+        "waiting",
+      );
+      eq(q.github.get(issue), undefined);
+      eq(!!q.stopPlan(job), false);
+      q.requestMode("paused");
+      eq(await once(q, reply(patch)), "unconfirmed");
+      eq(q.stopPlan(job)?.next.stage, "blocked");
+      eq(q.github.get(issue)?.revision, 2);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("個別照会が無応答でも別接続で緊急停止でき、終了後の応答は取り込まない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new Queue(path);
+  const stop = new AbortController(),
+    started = Promise.withResolvers<void>(),
+    late = Promise.withResolvers<Response>();
+  const timer = setTimeout(() => {
+    stop.abort();
+    started.reject(Error("No active read"));
+  }, 3000);
+  try {
+    const { worker } = await setup(q);
+    let calls = 0;
+    const running = monitorServices(
+      peer,
+      {
+        activeIssue: {
+          intervalMs: 50,
+          config: {
+            request: () => {
+              calls++;
+              started.resolve();
+              return late.promise;
+            },
+          },
+        },
+      },
+      stop.signal,
+      () => {},
+    );
+    await started.promise;
+    eq(q.requestMode("emergency"), true);
+    eq(worker.recover(), true);
+    eq(q.occupied(), false);
+    stop.abort();
+    await running;
+    late.resolve(Response.json({ ...report, state: "closed" }));
+    await new Promise((r) => setTimeout(r, 0));
+    eq(q.github.get(issue), undefined);
+    eq(q.mode(), "emergency");
+    await once(peer, () => {
+      calls++;
+      return reply()("https://example.invalid");
+    });
+    eq(calls, 1);
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("別の試行・受信版・停止要求と競合した場合、遅れた閉鎖結果で上書きしない", async () => {
+  for (const cause of ["next", "notice", "emergency"]) {
+    const q = new Queue();
+    try {
+      const { job, worker } = await setup(q);
+      eq(
+        await once(q, async (url, init) => {
+          if (cause === "next") {
+            eq(
+              worker.stop(job, "checkpoint", {
+                stage: "failed",
+                reason: "synthetic",
+              }),
+              true,
+            );
+            eq(worker.start()?.attempt, 2);
+          } else if (cause === "notice") {
+            q.github.observe({
+              issue,
+              assigned: false,
+              action: "edited",
+              state: "open",
+              updatedAt,
+              delivery: "later",
+            });
+          } else q.requestMode("emergency");
+          return await reply({ state: "closed" })(url, init);
+        }),
+        "waiting",
+      );
+      if (cause === "notice") eq(q.github.get(issue)?.action, "edited");
+      else eq(q.github.get(issue), undefined);
+      if (cause === "next") eq(q.workingJob()?.attempt, 2);
+    } finally {
+      q.close();
+    }
+  }
+});

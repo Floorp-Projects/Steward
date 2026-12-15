@@ -2,6 +2,7 @@ import {
   IncompleteReport,
   IssueReadError,
   readIssue,
+  readOpeningReport,
   readOpenIssues,
   readReviewedIssue,
 } from "./github_reader.ts";
@@ -14,6 +15,28 @@ import {
 import { StartUnconfirmed, type Worker } from "./worker.ts";
 
 type Input = { request: typeof fetch; signal: AbortSignal };
+
+export async function reviewActiveIssue(q: Queue, { request, signal }: Input) {
+  if (signal.aborted) return "waiting";
+  const target = q.github.activeTarget();
+  if (!target) return q.github.activeReviewPending() ? "unconfirmed" : "idle";
+  let observation;
+  try {
+    observation = await readOpeningReport(target.issue, signal, request);
+  } catch (error) {
+    if (signal.aborted) return "waiting";
+    if (
+      !(error instanceof IssueReadError) || error.code !== "http" ||
+      (error.status !== 404 && error.status !== 410)
+    ) return "unavailable";
+    observation = null;
+  }
+  if (signal.aborted) return "waiting";
+  const result = q.github.checkActive(target, observation);
+  return result === "processed" && q.github.activeReviewPending()
+    ? "unconfirmed"
+    : result;
+}
 
 function quotaReady(available: () => boolean) {
   try {

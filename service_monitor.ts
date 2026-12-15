@@ -11,7 +11,7 @@ import type { Sweep } from "./service_progress.ts";
 import { validateAging } from "./aging_alerts.ts";
 import { reviewFormalPage } from "./formal_monitor.ts";
 import { type OpeningOptions, reviewOpenings } from "./github_openings.ts";
-import { importBacklogPage } from "./github_scheduling.ts";
+import { importBacklogPage, reviewActiveIssue } from "./github_scheduling.ts";
 import { reviewAnswer } from "./github_answers.ts";
 import { deliverServices, type Services } from "./service_delivery.ts";
 import type { Queue } from "./queue.ts";
@@ -21,6 +21,7 @@ type ServicesByName = {
   archive: CapacityWatch;
   aging: { thresholdSeconds: number; limit: number };
   backlog: { request: typeof fetch };
+  activeIssue: { request: typeof fetch };
   openings: Omit<OpeningOptions, "after">;
   transitions: Parameters<typeof confirmOwnTransition>[2];
   reassessments: ReassessmentSource & {
@@ -118,6 +119,18 @@ export async function monitorServices(
         state: result.added ? "processed" : "idle",
       });
     });
+  }
+  if (schedule.activeIssue) {
+    const { config, intervalMs } = schedule.activeIssue;
+    const request = config.request;
+    if (typeof request !== "function") {
+      throw Error("Invalid active Issue reader");
+    }
+    add(
+      "activeIssue",
+      intervalMs,
+      () => reviewActiveIssue(q, { request, signal }),
+    );
   }
   if (backlog) {
     sweep("backlog", backlog.intervalMs, async (page) => {
@@ -343,7 +356,8 @@ export async function monitorServices(
             const mode = q.mode();
             if (
               service === "archive" || mode === "running" ||
-              (service === "delivery" && mode === "paused")
+              ((service === "delivery" || service === "activeIssue") &&
+                mode === "paused")
             ) state = await run();
             else suspended = true;
             // A mode transition may have invalidated the sweep cursor while

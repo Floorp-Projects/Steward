@@ -1,5 +1,6 @@
 export const monitorKeys = [
   "worker",
+  "activeIssue",
   "backlog",
   "openings",
   "answers",
