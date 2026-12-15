@@ -2089,6 +2089,7 @@ export class Queue {
       this.stopPlan(j)
     ) return;
     return retirementReview(
+      this,
       this.db,
       j,
       this.revision(issue),

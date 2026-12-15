@@ -1,3 +1,4 @@
+import { restoreSource } from "./workspace_evidence.ts";
 import type { Checkpoints } from "./checkpoints.ts";
 import type { Job, Queue } from "./queue.ts";
 import { key } from "./worker.ts";
@@ -157,7 +158,7 @@ export function workspaceHandoff(
   signal: AbortSignal,
   guard: () => void,
 ) {
-  const { issue, attempt } = job;
+  const { issue } = job;
   const { store, lineage, maxBytes } = config;
   const generation = key(job);
   let source: NonNullable<ReturnType<Queue["latestChange"]>> | undefined;
@@ -240,32 +241,9 @@ export function workspaceHandoff(
     },
     async restore() {
       current();
-      const session = q.sessions().find((s) =>
-        s.issue === issue && s.role === "implement"
-      );
-      if (!session) {
-        check(
-          q.latestChange(issue) === undefined && !job.sha &&
-            !job.checkpoint?.startsWith("checkpoint/"),
-        );
-        return null;
-      }
-      check(
-        session.ref === job.checkpoint && typeof session.attempt === "number" &&
-          session.attempt < attempt,
-      );
-      const published = q.latestChange(issue);
-      check(
-        published && published.ref === session.ref &&
-          (published.attempt === session.attempt
-            ? published.session === session.session
-            : published.attempt < session.attempt &&
-              q.managedWorkspace(
-                { issue, attempt: session.attempt },
-                lineage,
-                "exited",
-              )),
-      );
+      const published = restoreSource(q, job, lineage);
+      check(published !== null);
+      if (published === undefined) return null;
       const prior = { ...job, attempt: published.attempt };
       source = published;
       current();

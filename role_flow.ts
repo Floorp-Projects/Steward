@@ -194,6 +194,7 @@ export async function runRoleFlow(
     now + worker.remainingMs(generation),
   );
   if (now >= expiresAt) return hold("role flow timed out", "interrupted");
+  let restoring = false;
   const timer = setTimeout(() => deadline.abort(), Math.ceil(expiresAt - now));
   signal.addEventListener("abort", abort, { once: true });
   try {
@@ -262,12 +263,14 @@ export async function runRoleFlow(
         localGuard(reportingConflict);
       };
       if (role === "triage" && handoff) {
+        restoring = true;
         const restore = workspaceHandoff(q, job, handoff, signal, guard);
         const priorWork = await Promise.race([
           restore.restore(),
           cancelled.promise,
         ]);
         guard();
+        restoring = false;
         if (priorWork) report = JSON.stringify({ report, priorWork });
       }
       const task = {
@@ -419,6 +422,8 @@ export async function runRoleFlow(
       ? hold("role flow timed out", "interrupted")
       : signal.aborted
       ? hold("role flow cancelled", "interrupted")
+      : restoring && job.checkpoint?.startsWith("checkpoint/")
+      ? hold("workspace restore unconfirmed", "interrupted")
       : hold("role execution unconfirmed");
   } finally {
     clearTimeout(timer);

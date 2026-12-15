@@ -1,6 +1,6 @@
 import { workspaceRecovery } from "./stop_policy.ts";
 import { createHash } from "node:crypto";
-import type { Job } from "./queue.ts";
+import type { Job, Queue } from "./queue.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 // An old queue may have role sessions or investigation records but no
@@ -49,7 +49,39 @@ export function retirementDigest(job: Job, lineage: string, outcome: string) {
     job.sha,
   );
 }
+// undefined is a clean first start. null is a broken chain, never a fresh start.
+export function restoreSource(q: Queue, job: Job, lineage: string) {
+  const { issue, attempt } = job;
+  const session = q.sessionPointer(issue, "implement");
+  const published = q.latestChange(issue);
+  if (!session) {
+    return published === undefined && !job.sha &&
+        !job.checkpoint?.startsWith("checkpoint/")
+      ? undefined
+      : null;
+  }
+  if (
+    !published || session.ref !== job.checkpoint ||
+    published.ref !== session.ref ||
+    session.attempt >= attempt ||
+    !q.managedWorkspace(
+      { issue, attempt: published.attempt },
+      lineage,
+      "exited",
+    ) ||
+    !(published.attempt === session.attempt
+      ? published.session === session.session
+      : published.attempt < session.attempt &&
+        q.managedWorkspace(
+          { issue, attempt: session.attempt },
+          lineage,
+          "exited",
+        ))
+  ) return null;
+  return published;
+}
 export function retirementReview(
+  q: Queue,
   db: DatabaseSync,
   job: Job,
   revision: number,
@@ -73,6 +105,20 @@ export function retirementReview(
       ).get(job.issue, job.attempt)
       : startEvidence(db)(job.issue, job.attempt))
   ) return;
+  if (kind === "restore") {
+    // A requeue permits another check, never installation of the change.
+    try {
+      const source = restoreSource(q, job, row.lineage);
+      if (!source) return;
+      return {
+        source: digest(row.digest, revision, modeRevision, source),
+        outcome: row.outcome,
+        kind,
+      } as const;
+    } catch {
+      return;
+    }
+  }
   return {
     source: digest(row.digest, revision, modeRevision),
     outcome: row.outcome,

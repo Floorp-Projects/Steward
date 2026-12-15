@@ -323,6 +323,8 @@ Deno.test("保存済みでも復元元の起動・終了証拠が欠けたコピ
         !reads && !s.installs.length && s.q.get(7)?.stage === "blocked" &&
           s.q.get(7)?.checkpoint === prior,
       );
+      // An in-memory start observation cannot replace a missing durable row.
+      check(!s.q.workspaceReview(7));
     } finally {
       peer.close();
       s.close();
@@ -516,19 +518,22 @@ for (const revoked of [false, true]) {
           const w = new Worker(q, s.host);
           check(!w.start());
           const proof = q.workspaceReview(7)!;
-          const response = await api(
-            new Request(origin + "/api", {
-              method: "POST",
-              headers: {
-                origin,
-                "Content-Type": "text/plain",
-                "X-Steward-Revision": String(q.revision(7)),
-                "X-Steward-Command": crypto.randomUUID(),
-              },
-              body: "/restore #7 " + proof.source + " 監視復旧を確認",
-            }),
+          const send = (source: string) =>
+            api(
+              new Request(origin + "/api", {
+                method: "POST",
+                headers: {
+                  origin,
+                  "Content-Type": "text/plain",
+                  "X-Steward-Revision": String(q.revision(7)),
+                  "X-Steward-Command": crypto.randomUUID(),
+                },
+                body: "/restore #7 " + source + " 監視復旧を確認",
+              }),
+            );
+          check(
+            (await send(proof.source)).status === 200 && !s.installs.length,
           );
-          check(response.status === 200 && !s.installs.length);
           const review = s.handoff.review;
           if (revoked) {
             s.handoff.review = async (...args) => ({
@@ -543,6 +548,20 @@ for (const revoked of [false, true]) {
             check(
               phase === "blocked" && !s.installs.length &&
                 !s.calls.some((call) => call.startsWith("7/2/")),
+            );
+            const pending = q.workspaceReview(7);
+            check(
+              pending?.kind === "restore" && !q.resume(7, "generic", "skip"),
+            );
+            check((await send(proof.source)).status === 409);
+            s.handoff.review = review;
+            check(
+              (await send(pending.source)).status === 200 && !s.installs.length,
+            );
+            check(await runRoleFlow(q, w, w.start()!, s.driver) === "qa");
+            check(
+              s.installs.map((i) => i.source + "->" + i.generation).join() ===
+                "7/1->7/3",
             );
           } else {
             check(

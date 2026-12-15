@@ -11,6 +11,8 @@ export function workspaceCause(reason: unknown) {
       return "preparationTimeout";
     case "role flow timed out":
       return "executionTimeout";
+    case "workspace restore unconfirmed":
+      return "restore";
     case "workspace owner lost":
       return "lost";
     case "workspace start unconfirmed":
@@ -23,7 +25,8 @@ export function workspaceCause(reason: unknown) {
 // release a specification, handoff or quota hold.
 export function workspaceRecovery(reason: unknown, hold: unknown) {
   const kind = workspaceCause(reason);
-  const expected = kind === "preparationTimeout" || kind === "executionTimeout"
+  const expected = kind === "restore" || kind === "preparationTimeout" ||
+      kind === "executionTimeout"
     ? "interrupted"
     : null;
   return (hold ?? null) === expected ? kind : undefined;
