@@ -10,18 +10,22 @@ type Review = Readonly<{
   issue: number;
   attempt: number;
   title: string;
-  report: string;
+  report: string | null;
   updatedAt: string;
   question: number;
   prompt: string;
   comment: number;
   answer: string;
+  reporter: number;
+  created: string;
+  updated: string;
+  asked: string;
 }>;
 type Decision =
   | { classification: "normal"; replyTo: number }
   | { classification: "security" | "unrelated" }
   | null;
-type Policy = {
+export type AnswerPolicy = {
   botId: number;
   request: GitHubTransport;
   // Trusted, read-only review of this exact Issue and reply. User text, a
@@ -54,7 +58,7 @@ async function readReport(send: GitHubTransport, c: AnswerCandidate) {
   );
   return {
     title: raw.title,
-    report: raw.body ?? "",
+    report: raw.body,
     updatedAt: issue.updatedAt,
   };
 }
@@ -90,7 +94,7 @@ export async function readReply(
 export async function reviewAnswer(
   q: Queue,
   comment: number,
-  policy: Policy,
+  policy: AnswerPolicy,
 ): Promise<Result> {
   const store = q.github.answers;
   const candidate = store.get(comment);
@@ -121,6 +125,10 @@ export async function reviewAnswer(
       ...before,
       question: sent.comment,
       prompt: sent.body,
+      reporter: c.reporter,
+      created: c.created,
+      updated: c.updated,
+      asked: sent.created,
       comment,
       answer,
     });

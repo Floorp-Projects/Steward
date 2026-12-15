@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { watchQueue } from "./queue_monitor.ts";
 import { monitorServices } from "./service_monitor.ts";
 import {
   followupProof,
@@ -1371,5 +1373,122 @@ disk(
       row.body = original;
     }
     eq(await reviewAnswer(q, 51, f.policy), "resumed");
+  },
+);
+
+disk(
+  "回答巡回は本文を送らず本人・同じ質問・原文・照会ごとの判定が一致する場合だけ再開",
+  async (q, path) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    const args = [
+      "answers",
+      path,
+      "5",
+      "https://review.invalid",
+      "operator",
+      "1000",
+      "88",
+    ];
+    const contentDigest = "sha256:" +
+      createHash("sha256").update(
+        JSON.stringify([
+          "answer-v1",
+          REPO,
+          1,
+          1,
+          23,
+          replied,
+          f.issue.title,
+          f.issue.body,
+          88,
+          50,
+          posted,
+          f.question.body,
+          51,
+          replied,
+          replied,
+          f.comment.body,
+        ]),
+      ).digest("hex");
+    const seen = new Set<string>();
+    for (
+      const patch of [
+        { authority: "other" },
+        { nonce: "old" },
+        { attempt: 2 },
+        { question: 52 },
+        { botId: 34 },
+        { repo: "other" },
+        { extra: true },
+        { classification: "unknown" },
+        { contentDigest: "sha256:" + "a".repeat(64) },
+        {},
+      ]
+    ) {
+      const stop = new AbortController();
+      let calls = 0, valid = false;
+      const states: string[] = [];
+      await watchQueue(
+        args,
+        stop.signal,
+        (state) => {
+          states.push(state);
+          if (state !== "idle" || states.length > 2) stop.abort();
+        },
+        (r, i) => f.policy.request(new Request(r, i)),
+        (req) => {
+          calls++;
+          const nonce = req.headers.get("X-Steward-Nonce");
+          valid = !!nonce && !seen.has(nonce) && req.method === "GET" &&
+            !req.body && req.credentials === "omit" &&
+            req.redirect === "error" &&
+            req.url === "https://review.invalid/v1/answers/1/1/50/51";
+          if (nonce) seen.add(nonce);
+          return Promise.resolve(
+            Response.json({
+              authority: "operator",
+              repo: REPO,
+              issue: 1,
+              attempt: 1,
+              question: 50,
+              comment: 51,
+              botId: 88,
+              nonce,
+              contentDigest,
+              classification: "normal",
+              ...patch,
+            }),
+          );
+        },
+      );
+      eq(calls, 1);
+      eq(valid, true);
+      const match = Object.keys(patch).length === 0;
+      eq(states.at(-1), match ? "processed" : "waiting");
+      eq(q.github.answers.list().length, match ? 0 : 1);
+      eq(q.get(1)?.stage === "reporter", !match);
+      eq(f.writes(), 1);
+    }
+  },
+);
+
+disk(
+  "回答の承認中に Issue 本文が null から空文字へ変わった場合も再開しない",
+  async (q) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    Object.assign(f.issue, { body: null });
+    eq(
+      await reviewAnswer(q, 51, {
+        ...f.policy,
+        classify() {
+          f.issue.body = "";
+          return decision;
+        },
+      }),
+      "unconfirmed",
+    );
+    eq(q.github.answers.list()[0], 51);
   },
 );
