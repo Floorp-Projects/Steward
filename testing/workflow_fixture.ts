@@ -39,8 +39,12 @@ export const row = {
   status: "completed",
   conclusion: "success",
 };
-export function interruptedRegistry(onNext: () => never) {
-  const { repo, issue, ...identity } = binding;
+export function interruptedRegistry(
+  onNext: () => never,
+  target = binding,
+  runId = current.runId,
+) {
+  const { repo, issue, ...identity } = target;
   const plan = {
     authority: "qa",
     origin: "https://qa.invalid",
@@ -65,7 +69,7 @@ export function interruptedRegistry(onNext: () => never) {
             pages: 2,
             complete: true,
             executions: [{
-              runId: current.runId,
+              runId,
               attempt: 3,
               mode: "enforce",
               status: "failed",
@@ -79,5 +83,5 @@ export function interruptedRegistry(onNext: () => never) {
     plan,
     results: { ...plan, authority: "results" },
     index: { ...plan, authority: "index" },
-  }, [binding]).runs;
+  }, [target]).runs;
 }

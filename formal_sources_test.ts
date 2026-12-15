@@ -1,3 +1,8 @@
+import {
+  binding as workflowBinding,
+  interruptedRegistry,
+} from "./testing/workflow_fixture.ts";
+import { githubWorkflowRuns } from "./github_workflow_runs.ts";
 import { formalConfiguration } from "./formal_configuration.ts";
 import { watchQueue } from "./queue_monitor.ts";
 import {
@@ -3577,3 +3582,67 @@ Deno.test("正式 QA の単独巡回が承認・GitHub・原本を照合し、�
     Deno.removeSync(directory, { recursive: true });
   }
 });
+for (const rerun of [false, true]) {
+  Deno.test(
+    "承認台帳のページ間に到着したマージ確認と通常の完了を比較 再試行=" + rerun,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { q, sync, decide, assess } = setup(new Queue(path));
+      const peer = new Queue(path);
+      try {
+        const key = {
+          ...workflowBinding,
+          issue,
+          pr: target.pr,
+          workflowId: 101,
+          workflow: "synthetic-qa",
+          authority: "qa-operator",
+          revision: "policy-1",
+        };
+        eq(peer.observeWorkflowAttempts(key, new Map([[22, 2]])), true);
+        eq(await sync(), "scheduled");
+        await decide();
+        eq(await assess(), "review");
+        const confirmation = {
+          revision: q.revision(issue),
+          modeRevision: q.modeRevision(),
+          pr: target.pr,
+          run: "22/2",
+          commit: "c".repeat(40),
+          parents: [base, sha] as [string, string],
+          mergedAt: "2026-12-10T00:00:00Z",
+          authority: "human" as const,
+        };
+        if (!rerun) {
+          eq(q.finish(issue, sha, "en", confirmation), true);
+          eq(q.get(issue)?.stage, "closed");
+          return;
+        }
+        let closed: boolean | undefined;
+        const registry = interruptedRegistry(
+          () => {
+            closed = q.finish(issue, sha, "en", confirmation);
+            throw Error("offline");
+          },
+          key,
+          22,
+        );
+        const history = await githubWorkflowRuns(
+          peer,
+          () => Promise.reject(Error("offline")),
+          [key],
+          registry,
+        )(key, new AbortController().signal);
+        eq(history.complete, false);
+        eq(closed, false);
+        eq(q.get(issue)?.stage, "review");
+        eq(q.dashboardJobs()[0].qaWait, "checks");
+      } finally {
+        peer.close();
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
