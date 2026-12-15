@@ -1,8 +1,9 @@
+import { dashboardApi } from "./dashboard.ts";
 import { DatabaseSync } from "node:sqlite";
 import { initializeManager, WorkspaceManager } from "./workspace_manager.ts";
 import { profile } from "./testing/manager_process.ts";
 import { ManagedSandbox, managementHandler } from "./managed_sandbox.ts";
-import { Worker } from "./worker.ts";
+import { MockGVisor, Worker } from "./worker.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { MockServices } from "./outbox.ts";
@@ -523,6 +524,108 @@ Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付け
         null,
     );
   } finally {
+    Deno.removeSync(path);
+  }
+});
+Deno.test("復旧判断用の終了記録を過去の停止時点まで照合し、世代交代後の案件や旧版を区別する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path),
+    host = Object.assign(new MockGVisor(), { lineage: crypto.randomUUID() });
+  const inspect = (sql?: string) => {
+    const copy = path + "-copy";
+    Deno.copyFileSync(path, copy);
+    try {
+      if (sql) {
+        const peer = new DatabaseSync(copy);
+        try {
+          peer.exec(sql);
+        } finally {
+          peer.close();
+        }
+      }
+      const digest = snapshotDigest(copy),
+        result = inspectSnapshot(copy, digest);
+      check(
+        snapshotDigest(copy) === digest &&
+          !JSON.stringify(result).includes(host.lineage) &&
+          !JSON.stringify(result).includes("private"),
+      );
+      return result;
+    } finally {
+      Deno.removeSync(copy);
+    }
+  };
+  try {
+    q.receive(opened(1));
+    const w = new Worker(q, host);
+    const job = w.start()!;
+    check(
+      w.stop(job, "private-checkpoint", {
+        stage: "blocked",
+        reason: "role preparation timed out",
+        hold: "interrupted",
+      }),
+    );
+    check(inspect()?.retirements?.verified === 1);
+    check(
+      inspect("DELETE FROM workspace_retirements")?.retirements?.unconfirmed ===
+        1,
+    );
+    check(inspect("DROP TABLE workspace_retirements")?.retirements === null);
+    for (
+      const sql of [
+        "UPDATE jobs SET checkpoint='other'",
+        "UPDATE workspace_manager_binding SET lineage='other'",
+        "UPDATE workspace_retirements SET digest='other'",
+        "DELETE FROM workspace_starts",
+        "UPDATE managed_claims SET outcome='never-started'",
+        "DELETE FROM operations WHERE target='jira' AND event='blocked'",
+        "UPDATE operations SET payload=json_set(payload,'$.job.failures',9) WHERE target='discord' AND event='blocked'",
+        "DELETE FROM history WHERE event='blocked'",
+        "DELETE FROM managed_claims",
+      ]
+    ) check(inspect(sql) === null);
+    const origin = "https://dashboard.invalid";
+    const api = dashboardApi({
+      origin,
+      queue: q,
+      worker: "supervised",
+      identify: () => ({ id: "operator", grants: ["view", "decision"] }),
+    });
+    const res = await api(
+      new Request(origin + "/api", {
+        method: "POST",
+        headers: {
+          origin,
+          "Content-Type": "text/plain",
+          "X-Steward-Command": crypto.randomUUID(),
+          "X-Steward-Revision": String(q.revision(1)),
+        },
+        body: "/restore #1 " + q.workspaceReview(1)!.source + " 照合済み",
+      }),
+    );
+    check(res.status === 200);
+    const next = w.start()!;
+    check(
+      next.attempt === 2 &&
+        w.stop(next, "private-new", {
+          stage: "blocked",
+          reason: "workspace deadline exceeded",
+        }),
+    );
+    const state = inspect();
+    check(
+      state?.retirements?.verified === 2 &&
+        state.retirements.unconfirmed === 0 && !state.releaseAllowed,
+    );
+    check(
+      !inspect(
+        "UPDATE workspace_retirements SET digest='other' WHERE generation='1/1'",
+      ),
+    );
+  } finally {
+    q.close();
     Deno.removeSync(path);
   }
 });

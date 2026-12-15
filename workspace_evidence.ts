@@ -80,6 +80,29 @@ export function restoreSource(q: Queue, job: Job, lineage: string) {
   ) return null;
   return published;
 }
+export function retirementMatches(
+  db: DatabaseSync,
+  job: Job,
+  row: Record<string, unknown>,
+) {
+  const kind = workspaceRecovery(job.reason, job.hold);
+  if (
+    !kind || typeof row.lineage !== "string" ||
+    (row.outcome !== "exited" && row.outcome !== "never-started") ||
+    row.digest !== retirementDigest(job, row.lineage, row.outcome)
+  ) return;
+  if (row.outcome === "never-started") {
+    if (
+      (kind !== "lost" && kind !== "start") ||
+      startEvidence(db)(job.issue, job.attempt)
+    ) return;
+  } else if (
+    !db.prepare("SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?")
+      .get(job.issue, job.attempt)
+  ) return;
+  return { kind, lineage: row.lineage, outcome: row.outcome } as const;
+}
+
 export function retirementReview(
   q: Queue,
   db: DatabaseSync,
@@ -87,32 +110,23 @@ export function retirementReview(
   revision: number,
   modeRevision: number,
 ) {
-  const kind = workspaceRecovery(job.reason, job.hold);
-  if (!kind) return;
   const row = db.prepare(
     `SELECT b.lineage,c.outcome,r.digest FROM workspace_retirements r
  JOIN managed_claims c USING(generation) CROSS JOIN workspace_manager_binding b
  WHERE b.id=1 AND r.generation=?`,
   ).get(job.issue + "/" + job.attempt);
-  if (
-    !row || typeof row.lineage !== "string" ||
-    (row.outcome !== "exited" && row.outcome !== "never-started") ||
-    row.digest !== retirementDigest(job, row.lineage, row.outcome) ||
-    (row.outcome === "never-started" && kind !== "start" && kind !== "lost") ||
-    (row.outcome === "exited"
-      ? !db.prepare(
-        "SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?",
-      ).get(job.issue, job.attempt)
-      : startEvidence(db)(job.issue, job.attempt))
-  ) return;
+  if (!row) return;
+  const proof = retirementMatches(db, job, row);
+  if (!proof) return;
+  const { kind, lineage, outcome } = proof;
   if (kind === "restore") {
     // A requeue permits another check, never installation of the change.
     try {
-      const source = restoreSource(q, job, row.lineage);
+      const source = restoreSource(q, job, lineage);
       if (!source) return;
       return {
         source: digest(row.digest, revision, modeRevision, source),
-        outcome: row.outcome,
+        outcome,
         kind,
       } as const;
     } catch {
@@ -121,7 +135,7 @@ export function retirementReview(
   }
   return {
     source: digest(row.digest, revision, modeRevision),
-    outcome: row.outcome,
+    outcome,
     kind,
   } as const;
 }

@@ -1,3 +1,4 @@
+import { inspectRetirements } from "./retirement_snapshot.ts";
 import { inspectHours } from "./dashboard_hours.ts";
 import { inspectBranches } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
@@ -212,6 +213,7 @@ export function inspectSnapshot(
       const branches = inspectBranches(db);
       const partialSweeps = inspectProgress(db);
       const weeklyTotals = inspectHours(db);
+      const retirements = inspectRetirements(db);
       const earlyFollowups = inspectEarlyFollowups(db);
       const workspaces = manager ? managerSummary(db, manager) : undefined;
       if (workspaces === null) return null;
@@ -226,6 +228,7 @@ export function inspectSnapshot(
       return {
         releaseAllowed: false as const,
         weeklyTotals,
+        retirements,
         partialSweeps,
         earlyFollowups,
         ...(workspaces ? { workspaces } : {}),
