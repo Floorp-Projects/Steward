@@ -406,6 +406,28 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection,./review
   を返す。スレッドの作成で投稿権限は付与されない。停止時は送信中の要求が到着する可能性がある。
   緊急停止中は台帳の未確定状態だけを確認し、作成や外部照会を始めない。
 
+### スレッド作成の HTTPS 契約
+
+[discordCreationClient](discord_creation_client.ts) に固定の HTTPS オリジン、
+承認済みの計画を返す関数と通信処理を渡し、`discordThreads.config` に指定する。
+これは旧側と新側を排他制御できる専用実行先向け。Discord REST に直接向けない。
+実行先の配備、通信の認証と実効権限の確認は未実施。既定では無効。
+
+- パスは `/v1/discord/threads/{issue}/attempts/{attempt}`。 GET は毎回異なる
+  `X-Steward-Nonce` を送り、200 JSON で `nonce`、`state`、`intent`
+  と、作成済みの場合だけ `threadId` を求める。
+  初回の照会では実行先側も承認済みの計画を独立に取得する。 `intent` は
+  `ThreadPlan` 全項目と案件ごとの固定キー `key`、 試行 UUID `attempt`、オリジン
+  `authority`。全項目一致が必要。
+- 初回の `available` を確認し、予約を永続化した後だけ POST で `{"intent": ...}`
+  を一度送る。通信処理側でも POST を自動再試行しない。 POST
+  の成否にかかわらず、確定には別の GET が必要。 404、不正な応答、予約後の
+  `available` は未作成の証明にならない。
+- 予約、確定、解除は書き込み権取得後にも停止状態、承認、期限を確認する。
+  試行や別名の不一致は上書きしない。未確定のまま接続先を変更した場合や、
+  旧形式のオリジンなしの予約を HTTPS に切り替えた場合は保留する。
+  元の承認済み実行先で照合するまで予約を削除しない。
+
 ## 配信用の台帳と既存スレッド
 
 `DiscordDeliveryStore` と `LegacyStore` は同一の SQLite に置く。空の DB
