@@ -75,7 +75,7 @@ function timely(request: Request, now: number) {
 export function managementHandler(
   manager: WorkspaceManager,
   now = Date.now,
-  sampleCurrent: () => boolean = () => true,
+  requestCurrent: () => boolean = () => true,
 ): Exchange {
   return (frame, deadline) => {
     try {
@@ -90,6 +90,7 @@ export function managementHandler(
           ? m.generation !== null
           : !validGeneration(m.generation!))
       ) return;
+      const current = () => requestCurrent() && timely(m, now());
       const gen = m.generation!;
       let receipt: Receipt;
       switch (m.operation) {
@@ -100,7 +101,7 @@ export function managementHandler(
           receipt = manager.cleanupInventory(gen);
           break;
         case "start":
-          receipt = manager.start(gen);
+          receipt = manager.start(gen, current);
           break;
         case "fence":
           receipt = manager.fenceOrphan(gen);
@@ -112,7 +113,7 @@ export function managementHandler(
           const result = manager.sample(
             gen,
             m.nonce,
-            () => sampleCurrent() && timely(m, now()),
+            current,
           );
           receipt = result ? { state: "sample", ...result } : unknown;
           break;

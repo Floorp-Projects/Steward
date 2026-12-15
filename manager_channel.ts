@@ -158,11 +158,14 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
         Date.now() < Number(item.deadline) && Number(item.deadline) <= expires
       ) {
         // The channel may time out before the management frame. The
-        // original claimant must still be waiting when a sample completes.
+        // original claimant must still be waiting before creation and
+        // before granting execution or accepting a positive sample.
         const handle = managementHandler(
           manager,
           Date.now,
-          () => !!pending.get(row.id, item.deadline, Date.now()),
+          () =>
+            !!pending.get(row.id, item.deadline, Date.now()) &&
+            Date.now() < Number(item.deadline),
         );
         reply = handle(request, expires);
       }

@@ -313,8 +313,8 @@ export class WorkspaceManager {
     }
     return { ...result, fenced: false };
   }
-  start(generation: string): StartReceipt {
-    if (!validGeneration(generation)) return unknown;
+  start(generation: string, current: () => boolean = () => true): StartReceipt {
+    if (!validGeneration(generation) || !current()) return unknown;
     const before = this.inventory();
     if (before.state !== "idle" || !before.ready) {
       return unknown;
@@ -327,19 +327,35 @@ export class WorkspaceManager {
            (SELECT 1 FROM manager_slots WHERE contradiction=1)`,
       ).run(generation).changes
     ) return unknown;
+    // A slow inventory or writer can outlive the original supervisor.
+    // Retain the intent until retirement fences even a never-started slot.
+    if (!current()) return unknown;
     const receipt = this.runtime.create(generation, this.binding.profile);
     if (receipt.state !== "started" || receipt.generation !== generation) {
       return unknown;
     }
     this.observed(generation, true);
+    if (!current()) return unknown;
     const actual = this.inspect();
     if (
       actual.state !== "active" || actual.generation !== generation ||
-      !this.db.prepare(
-        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0 AND profile_mismatch=0 AND NOT EXISTS (SELECT 1 FROM manager_slots WHERE contradiction=1)",
-      ).run(generation).changes
+      !current()
     ) return unknown;
-    return { state: "started", generation };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const live = this.db.prepare(
+        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0 AND profile_mismatch=0 AND NOT EXISTS (SELECT 1 FROM manager_slots WHERE contradiction=1)",
+      ).run(generation).changes;
+      if (!live || !current()) {
+        this.db.exec("ROLLBACK");
+        return unknown;
+      }
+      this.db.exec("COMMIT");
+      return { state: "started", generation };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   // A physical observation authorizes cleanup only. Never use it as proof
   // that the owner is still allowed to execute or that the slot is free.

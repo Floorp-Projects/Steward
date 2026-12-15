@@ -1680,3 +1680,54 @@ Deno.test("キュー側の管理対象記録を失った作業には旧担当の
     Deno.removeSync(path);
   }
 });
+
+for (const fault of ["expired", "withdrawn", "created", "saving"]) {
+  Deno.test(
+    "起動待ちの失効を管理側でも照合し、再接続後は作成を繰り返さず終了証拠を待つ " +
+      fault,
+    () => {
+      const { db, runtime, clock, time, binding, client, calls } = setup();
+      const manager = new WorkspaceManager(db, runtime, binding);
+      let waiting = true;
+      const list = runtime.list, create = runtime.create;
+      runtime.list = () => {
+        const state = list();
+        if (fault === "expired") clock.now += 5000;
+        if (fault === "withdrawn") waiting = false;
+        return state;
+      };
+      runtime.create = (...args) => {
+        const started = create(...args);
+        if (fault === "created") waiting = false;
+        return started;
+      };
+      const pending = () => {
+        if (
+          fault === "saving" &&
+          db.prepare("SELECT 1 FROM manager_slots WHERE phase='live'").get()
+        ) waiting = false;
+        return waiting;
+      };
+      try {
+        const host = client(managementHandler(manager, time, pending));
+        eq(host.start("71/1", defaults).state, "unknown");
+        const created = fault === "created" || fault === "saving";
+        eq(calls.creates, created ? 1 : 0);
+        runtime.list = list;
+        const restored = new WorkspaceManager(db, runtime, binding);
+        eq(restored.inventory().state, created ? "unknown" : "idle");
+        eq(restored.start("71/1").state, "unknown");
+        eq(restored.start("72/1").state, "unknown");
+        eq(calls.creates, created ? 1 : 0);
+        const receipt = restored.retire("71/1");
+        eq(
+          receipt.state === "retired" && receipt.outcome,
+          created ? "exited" : "never-started",
+        );
+        eq(restored.start("72/1").state, "started");
+      } finally {
+        db.close();
+      }
+    },
+  );
+}
