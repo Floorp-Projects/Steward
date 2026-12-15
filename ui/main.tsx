@@ -25,6 +25,11 @@ const PublicationStatus = lazy(() =>
     ),
   }))
 );
+const Ranking = lazy(() =>
+  import("./Ranking.tsx").catch(() => ({
+    default: () => <p role="status">自動順位の根拠を読み込めません。</p>,
+  }))
+);
 const Flow = lazy(() =>
   import("./Flow.tsx").catch(() => ({
     default: () => (
@@ -178,6 +183,7 @@ type State = summary.Summary & PublicationCounts & {
     qaWait?: QAWait;
     workspaceStop?: WorkspaceStop;
     priority: number;
+    ranking?: import("./Ranking.tsx").Breakdown | null;
     failures: number;
     roles: string[];
     links: { kind: keyof typeof referenceNames; href: string }[];
@@ -565,6 +571,12 @@ function App() {
                         </td>
                         <td data-label="セッション・待機理由">
                           <SessionSummary job={j} />
+                          {!error && grants.includes("decision") &&
+                            j.ranking !== undefined && (
+                            <Suspense fallback="内訳を読み込み中…">
+                              <Ranking value={j.ranking} />
+                            </Suspense>
+                          )}
                           {!error && j.quotaPending && (
                             <div className="attention quota-pending">
                               契約枠の復活を確認後、案件の再開判断が必要です。

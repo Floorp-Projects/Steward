@@ -724,3 +724,32 @@ time {
   height: auto;
   min-height: 42px;
 }
+.ranking {
+  max-width: 19rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ranking > div {
+  background: #eff7f6;
+  border-left: 3px solid #0b766c;
+  border-radius: 5px;
+  padding: 10px;
+  color: #183944;
+  font-size: 14px;
+}
+.ranking dl {
+  margin-block: 6px;
+}
+.ranking dl div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+.ranking dd {
+  font-variant-numeric: tabular-nums;
+}
+.ranking time {
+  font-size: 12px;
+  color: #465865;
+}

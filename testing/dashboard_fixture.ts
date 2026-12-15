@@ -1,3 +1,5 @@
+import { config as rankingFixture } from "./ranking.ts";
+import { rankingPage } from "../priority_monitor.ts";
 import { NotSent } from "../outbox.ts";
 import { dashboardApi } from "../dashboard.ts";
 import { Checkpoints } from "../checkpoints.ts";
@@ -537,7 +539,20 @@ if (retirement) {
 const handoffs = Deno.args[0] === "--backlog"
   ? await dashboardBacklog(queue, worker, { ...payload.issue, number: 13 })
   : undefined;
+queue.observations.watch("ranking", 3600000).start()("idle");
 if (Deno.args[0] === "--delivery-pages") {
+  queue.receive(opened(99));
+  const rank = rankingPage(queue, {
+    ...rankingFixture,
+    limit: 100,
+    read: (subject, s) =>
+      subject.issue === 99
+        ? rankingFixture.read(subject, s)
+        : Promise.resolve(null),
+  }, new AbortController().signal);
+  if ((await rank(0)).state !== "processed") {
+    throw Error("Missing ranking fixture");
+  }
   for (let i = 101; i <= 127; i++) queue.receive(opened(i));
   await queue.outbox.drainRoutes((op) =>
     op.issue >= 101 && op.issue <= 127 && op.target === "discord"
@@ -581,6 +596,8 @@ const handle = dashboardServer({
           ? hoursRevoked
             ? ["view", "emergency", "resume", "decision"]
             : ["view", "emergency", "resume", "decision", "hours"]
+          : Deno.args[0] === "--delivery-pages"
+          ? ["view", "pause", "resume", "decision", "priority"]
           : ["view", "pause", "resume", "decision"],
       ]]),
     keys: () => [fake.key],

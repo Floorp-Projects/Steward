@@ -99,7 +99,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(19)
+        expect(monitors.get_by_role("listitem")).to_have_count(20)
         for service, phase, result in (
             ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
             ("終了案件の再評価", "次回待ち", "確認待ちあり"),
@@ -109,6 +109,7 @@ def exercise(browser, base, width, screenshots=None):
             ("Discord 配信", "監視終了", "巡回エラー"),
             ("Discord 投稿台帳", "次回待ち", "送信中の記録あり"),
             ("Discord スレッド作成", "次回待ち", "作成結果が未確認"),
+            ("自動順位の判定", "次回待ち", "今回の処理なし"),
             ("Discord 受信接続", "更新期限内", "通常指示を保留中"),
             ("Discord 受信台帳", "次回待ち", "受信結果が未確認"),
             ("Jira 配信", "終了未確認", "確認待ちあり"),
@@ -763,7 +764,25 @@ def exercise_delivery_pages(browser, root, command, screenshots=None):
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="最新の予約に戻る").click()
             expect(delivery).to_contain_text("Discord #127")
-        print(browser.version, "Delivery pagination and refresh OK")
+        ranked = page.locator(".jobs tr").filter(has=page.get_by_text("#99", exact=True))
+        ranking = ranked.locator("details.ranking")
+        ranking.locator("summary").click()
+        expect(ranking).to_contain_text("自動順位の根拠 · P1")
+        expect(ranking).to_contain_text("合計 8 点")
+        expect(ranking.locator("dt")).to_have_count(6)
+        expect(ranking).not_to_contain_text("private-ranking")
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            assert ranking.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            if screenshots:
+                ranking.screenshot(path=screenshots / f"Steward-Ranking-{width}.png")
+        ranked.get_by_label("#99 優先度").select_option("4")
+        expect(ranking).to_have_count(0)
+        page.reload()
+        expect(ranked.get_by_label("#99 優先度")).to_have_value("4")
+        expect(ranking).to_have_count(0)
+        print(browser.version, "Delivery pagination, priority evidence and manual override OK")
     finally:
         context.close()
         if process.poll() is None:
@@ -897,7 +916,7 @@ def main():
             for width in (320, 390, 1366):
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
-            exercise_delivery_pages(browser, root, command)
+            exercise_delivery_pages(browser, root, command, args.screenshots)
             exercise_retirement(browser, root, command, args.screenshots)
             exercise_backlog(browser, root, command, args.screenshots)
             browser.close()
