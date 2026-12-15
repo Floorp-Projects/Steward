@@ -170,6 +170,11 @@ export type ScheduleGuard = FormalWindow & {
 };
 type CheckPin = { runId: number; attempt: number };
 type CheckChange = { name: string; prior: CheckPin; next: CheckPin };
+// Retries share a run ID. A different workflow or subject for the same
+// repository/run is conflicting evidence, including after a process restart.
+const ambiguousRun = `EXISTS(SELECT 1 FROM workflow_attempts conflict
+ WHERE conflict.repository=pin.repository AND conflict.run=pin.run
+ AND (conflict.workflow<>pin.workflow OR conflict.pr<>pin.pr OR conflict.sha<>pin.sha))`;
 // One database for one repository. Only trusted adapters may call mutations.
 export class Queue {
   private db: DatabaseSync;
@@ -208,6 +213,7 @@ export class Queue {
       attempt INTEGER NOT NULL CHECK(attempt>0),
       PRIMARY KEY(repository,workflow,pr,sha,run)
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS workflow_run_origin ON workflow_attempts(repository,run);
     CREATE INDEX IF NOT EXISTS workflow_pin ON workflow_attempts(pr,sha,run);
     CREATE TABLE IF NOT EXISTS workflow_run_counts(
       repository INTEGER, workflow INTEGER, pr INTEGER, sha TEXT,
@@ -2358,7 +2364,7 @@ export class Queue {
     if (!plan) return false;
     const newer = this.db.prepare(`SELECT 1 FROM workflow_attempts pin
       WHERE pin.pr=? AND pin.sha=? AND pin.run=? AND
-        (pin.attempt>? OR EXISTS(
+        (pin.attempt>? OR ${ambiguousRun} OR EXISTS(
           SELECT 1 FROM workflow_attempts other WHERE other.repository=pin.repository
           AND other.workflow=pin.workflow AND other.pr=pin.pr AND other.sha=pin.sha
           AND other.run>pin.run
@@ -2460,7 +2466,12 @@ export class Queue {
       ) return false;
       const rows = this.db.prepare(`SELECT run,attempt FROM workflow_attempts
         WHERE repository=? AND workflow=? AND pr=? AND sha=?`).all(...key);
+      // Older conflicts must not prevent a new, independently identified run.
+      const latest = rows.reduce((id, row) => Math.max(id, Number(row.run)), 0);
       return rows.length === attempts.size &&
+        !this.db.prepare(`SELECT 1 FROM workflow_attempts pin
+      WHERE pin.repository=? AND pin.workflow=? AND pin.pr=? AND pin.sha=? AND pin.run=? AND ${ambiguousRun}`)
+          .get(...key, latest) &&
         rows.every((r) => attempts.get(Number(r.run)) === r.attempt);
     });
   }

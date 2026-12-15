@@ -377,3 +377,68 @@ Deno.test("QA 途中の通信断後も既知の総数を下回る一覧を拒否
     Deno.removeSync(path);
   }
 });
+
+for (
+  const conflict of [{ workflowId: 12 }, { pr: 6 }, { sha: "b".repeat(40) }]
+) {
+  Deno.test(
+    "同一リポジトリの実行番号を別の対象として再利用せず、再起動後は新規実行で復帰 " +
+      Object.keys(conflict)[0],
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let q = new Queue(path);
+      try {
+        const snapshot = new Map([[20, 2]]);
+        check(q.observeWorkflowAttempts(binding, snapshot));
+        check(
+          q.observeWorkflowAttempts({
+            ...binding,
+            ...conflict,
+            repositoryId: 100,
+          }, snapshot),
+        );
+        check(
+          !q.observeWorkflowAttempts({ ...binding, ...conflict }, snapshot),
+        );
+        q.close();
+        q = new Queue(path);
+        check(!q.observeWorkflowAttempts(binding, snapshot));
+        check(
+          !q.observeWorkflowAttempts(
+            { ...binding, ...conflict },
+            new Map([[20, 3]]),
+          ),
+        );
+        check(q.observeWorkflowAttempts(binding, new Map([[20, 2], [21, 1]])));
+      } finally {
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+Deno.test("状態が文字列でない実行履歴を保留として採用しない", async () => {
+  const q = new Queue();
+  try {
+    const read = githubWorkflowRuns(
+      q,
+      () =>
+        Promise.resolve(
+          Response.json({
+            total_count: 1,
+            workflow_runs: [{ ...row, status: ["queued"], conclusion: null }],
+          }),
+        ),
+      [binding],
+      () =>
+        Promise.resolve({
+          complete: true,
+          executions: [{ ...current, status: "pending" }],
+        }),
+    );
+    check(!(await read(binding, new AbortController().signal)).complete);
+  } finally {
+    q.close();
+  }
+});

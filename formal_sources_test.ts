@@ -618,7 +618,14 @@ Deno.test("GitHub の正式 QA と必須 CI を全件照合し、再実行の片
 Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測した新試行を上書きしない", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   for (
-    const point of ["result", "merge", "new-ci", "lost-page", "lost-origin"]
+    const point of [
+      "result",
+      "merge",
+      "new-ci",
+      "lost-page",
+      "lost-origin",
+      "conflicting-run",
+    ]
   ) {
     const path = Deno.makeTempFileSync({ dir: ".test" });
     const { q, source, sync, decide, assess } = setup(new Queue(path));
@@ -649,7 +656,14 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
         const index = source.index;
         let calls = 0;
         source.index = (...args) => {
-          if (++calls === 2) observe(3);
+          if (++calls === 2) {
+            if (point === "conflicting-run") {
+              peer.observeWorkflowAttempts(
+                { ...key, workflowId: 102 },
+                new Map([[22, 2]]),
+              );
+            } else observe(3);
+          }
           return index(...args);
         };
         eq(await assess(), "ignored");
