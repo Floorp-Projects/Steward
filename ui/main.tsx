@@ -1,3 +1,4 @@
+import type { CaseLink } from "./reference_types.ts";
 import type { HandoffCounts } from "./DiscordHandoff.tsx";
 import {
   type RetirementWait,
@@ -131,13 +132,9 @@ const labels: Record<string, string> = {
 };
 const name = (s: string) => labels[s] ?? s;
 const priorities = ["最優先", "高", "中", "通常", "低"];
-const referenceNames = {
-  pull: "PR",
-  commit: "コミット",
-  qa: "QA 実行",
-  jira: "Jira",
-  confluence: "調査ページ",
-};
+const CaseLinks = lazy(() =>
+  import("./CaseLinks.tsx").catch(loadFailure("関連記録"))
+);
 type State = HistoryRows & summary.Summary & PublicationCounts & {
   monitors?: MonitorRow[] | null;
   outcomes?: OutcomeReport | null;
@@ -161,7 +158,7 @@ type State = HistoryRows & summary.Summary & PublicationCounts & {
     ranking?: import("./Ranking.tsx").Breakdown | null;
     failures: number;
     roles: string[];
-    links: { kind: keyof typeof referenceNames; href: string }[];
+    links: CaseLink[];
     stopping: boolean;
     retirementWait?: RetirementWait;
     quotaPending?: boolean;
@@ -588,23 +585,9 @@ function App() {
                             </Suspense>
                           )}
                           {!data.demo && !error && !!j.links?.length && (
-                            <nav
-                              className="case-links"
-                              aria-label={"#" + j.issue + " 関連記録"}
-                            >
-                              {j.links.map(({ kind, href }) => (
-                                <a
-                                  key={kind}
-                                  href={href}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={"#" + j.issue + " " +
-                                    referenceNames[kind] + "（新しいタブ）"}
-                                >
-                                  {referenceNames[kind]}
-                                </a>
-                              ))}
-                            </nav>
+                            <Suspense fallback="関連記録を読み込み中…">
+                              <CaseLinks issue={j.issue} links={j.links} />
+                            </Suspense>
                           )}
                         </td>
                         <td data-label="試行">{j.attempt}</td>

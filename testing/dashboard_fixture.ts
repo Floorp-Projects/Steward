@@ -21,7 +21,9 @@ import { Queue, REPO } from "../queue.ts";
 import { MockGVisor, Worker } from "../worker.ts";
 import { opened, sample } from "../demo.ts";
 import { TrackingLedger } from "../tracking_ledger.ts";
-import { site } from "./services.ts";
+import { site, TrackingFixture } from "./services.ts";
+import { recordBaseline, recordProposal } from "../case_record.ts";
+import { previewInvestigation, trackingAdapter } from "../tracking.ts";
 let local = "";
 const origin = "https://dashboard.invalid";
 const fake = await issuer("local");
@@ -119,6 +121,52 @@ const change = {
 queue.receive(opened(11));
 const qaJob = queue.claim();
 if (qaJob?.issue !== 11) throw Error("Expected QA fixture");
+const trackingLedger = new TrackingLedger(":memory:");
+let canReadNotes = true;
+if (
+  !recordBaseline(queue, qaJob, {
+    os: "Windows",
+    version: "12",
+    steps: ["synthetic-step"],
+    actual: "lost",
+    expected: "visible",
+    impact: "tabs",
+    reproduced: true,
+    before: "hidden",
+    criteria: ["visible"],
+  }) ||
+  !recordProposal(queue, qaJob, {
+    cause: "synthetic-cause",
+    fix: "synthetic-change",
+    after: "visible",
+    risks: "order",
+    sha: "a".repeat(40),
+    regression: "tabs",
+    approaches: [{
+      accepted: true,
+      plan: "restore",
+      reason: "consistent",
+      decidedBy: "synthetic-actor",
+    }],
+  })
+) throw Error("Missing test investigation");
+const cloud = new TrackingFixture(11);
+const approved = new Map();
+for (const op of queue.outbox.pending("confluence")) {
+  if (op.issue !== 11 || !["baseline", "proposal"].includes(op.event)) continue;
+  const reviewer = "synthetic-approver";
+  approved.set(op.id, {
+    reviewer,
+    approvedDigest: previewInvestigation(op, site, reviewer).digest,
+  });
+}
+const adapter = trackingAdapter(trackingLedger, {
+  ...cloud.options(queue),
+  reviewedInvestigation: (id) => approved.get(id) ?? null,
+});
+await queue.outbox.drainRoutes((op) =>
+  op.issue === 11 && op.target === "confluence" ? adapter : undefined
+);
 queue.release(qaJob, "qa-fixture", { stage: "qa", sha: "a".repeat(40) });
 if (
   !queue.formalWaits.begin(11, queue.modeRevision(), queue.revision(11))(
@@ -617,8 +665,9 @@ const handle = dashboardServer({
   loginSeconds: 60,
   tracking: {
     site,
-    ledger: new TrackingLedger(":memory:"),
-    canView: () => true,
+    ledger: trackingLedger,
+    canView: (_actor, service, issue) =>
+      issue !== 11 || service !== "confluence" || canReadNotes,
   },
   provider: {
     audience: "synthetic",
@@ -744,6 +793,7 @@ Deno.serve({
       queue.observations.finish(current, "processed", at);
     }
   }
+  canReadNotes = delay !== "late";
   headers.delete("X-Fixture-Jira");
   headers.delete("X-Fixture-Archive");
   headers.delete("X-Fixture-Post");

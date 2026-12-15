@@ -186,6 +186,26 @@ a:hover {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.case-notes {
+  max-width: 19rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.case-notes p {
+  text-wrap: balance;
+  color: #475772;
+}
+.case-notes li {
+  display: grid;
+  gap: 1px;
+  padding: 6px 10px;
+  margin-top: 4px;
+  background: #eff5fc;
+  border-left: 3px solid #5081bb;
+  color: #223f63;
+}
 .case-links {
   display: flex;
   flex-wrap: wrap;

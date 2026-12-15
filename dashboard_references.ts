@@ -1,16 +1,10 @@
+import type {
+  CaseLink as Link,
+  PublicationNote,
+} from "./ui/reference_types.ts";
 import { type Queue, REPO } from "./queue.ts";
 import type { DashboardTracking } from "./controls.ts";
-import {
-  reservationDigest,
-  type Service,
-  validTrackingReceipt,
-} from "./tracking_ledger.ts";
-export type PublicationNote = {
-  event: "baseline" | "proposal" | "result";
-  attempt: number;
-  version: number;
-  coverage: "record" | "formal" | "incomplete";
-};
+import { reservationDigest, validTrackingReceipt } from "./tracking_ledger.ts";
 function publicationNotes(
   q: Queue,
   config: DashboardTracking,
@@ -45,11 +39,6 @@ function publicationNotes(
   }
   return notes;
 }
-type Link = {
-  kind: "pull" | "commit" | "qa" | Service;
-  href: string;
-  notes?: PublicationNote[];
-};
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
