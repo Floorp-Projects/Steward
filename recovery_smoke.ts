@@ -644,7 +644,7 @@ async function exercise() {
   );
   await exerciseFormalLock();
   console.log(
-    "Separate SQLite writer OK: expired QA schedule, CI rerun, result and merge checks, contract revoked before claim",
+    "Separate SQLite writer OK: expired QA schedule, CI rerun, result and merge checks, superseded QA and completion sweeps, contract revoked before claim",
   );
   await exerciseMigrationProcess();
   await exerciseArchivedTransfer();

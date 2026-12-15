@@ -19,15 +19,24 @@ if (import.meta.main) {
   const db = new DatabaseSync(copy(Deno.args[0]));
   try {
     db.exec("BEGIN IMMEDIATE");
-    const revoke = Deno.args[1] === "revoke";
-    if (revoke) {
+    const action = Deno.args[1];
+    if (action === "supersede") {
+      eq(
+        db.prepare("UPDATE formal_waits SET cycle=? WHERE issue=101").run(
+          crypto.randomUUID(),
+        ).changes,
+        1,
+      );
+    } else if (action === "revoke") {
       db.exec(
         "UPDATE contract_observations SET available=0;UPDATE contract_reports SET outcome='exhausted'",
       );
     }
     await Deno.stdout.write(Uint8Array.of(1));
     await new Promise((resolve) => setTimeout(resolve, 450));
-    db.exec(revoke ? "COMMIT" : "ROLLBACK");
+    db.exec(
+      action === "revoke" || action === "supersede" ? "COMMIT" : "ROLLBACK",
+    );
   } finally {
     db.close();
   }
@@ -35,7 +44,7 @@ if (import.meta.main) {
 async function delayed(
   write: () => void | Promise<void>,
   id: string,
-  revoke = false,
+  action: "rollback" | "revoke" | "supersede" = "rollback",
 ) {
   const child = new Deno.Command("deno", {
     args: [
@@ -47,7 +56,7 @@ async function delayed(
       "--allow-write=./.test",
       "testing/formal_lock.ts",
       id,
-      ...(revoke ? ["revoke"] : []),
+      action,
     ],
     clearEnv: true,
     env: { DENO_NO_UPDATE_CHECK: "1" },
@@ -137,6 +146,25 @@ export async function exerciseFormalLock() {
     }, id);
     eq(q.revision(job.issue), revision);
     eq(q.get(job.issue)?.stage, "qa");
+    // A competing writer changes only the sweep identity, not the history
+    // revision, while this supervisor is waiting for BEGIN IMMEDIATE.
+    const qa = q.formalWaits.begin(job.issue, mode, revision);
+    await delayed(
+      () => {
+        eq(qa.current(), true);
+        eq(
+          q.result(job.issue, sample, undefined, revision, mode, {
+            currentSweep: qa.current,
+          }),
+          "ignored",
+        );
+      },
+      id,
+      "supersede",
+    );
+    eq(qa.current(), false);
+    eq(q.revision(job.issue), revision);
+    eq(q.get(job.issue)?.stage, "qa");
     eq(
       q.result(job.issue, sample, undefined, revision, mode, {
         validUntil: Date.now() + 5000,
@@ -152,6 +180,23 @@ export async function exerciseFormalLock() {
         false,
       );
     }, id);
+    eq(q.revision(job.issue), review);
+    eq(q.get(job.issue)?.stage, "review");
+    const completion = q.formalWaits.begin(job.issue, mode, review, "review");
+    await delayed(
+      () => {
+        eq(completion.current(), true);
+        eq(
+          q.finish(job.issue, sample.sha, "en", undefined, {
+            currentSweep: completion.current,
+          }),
+          false,
+        );
+      },
+      id,
+      "supersede",
+    );
+    eq(completion.current(), false);
     eq(q.revision(job.issue), review);
     eq(q.get(job.issue)?.stage, "review");
     eq(
@@ -189,7 +234,7 @@ export async function exerciseFormalLock() {
         eq(q.claim(candidate, undefined, { signal, contractGate }), null);
       },
       id,
-      true,
+      "revoke",
     );
     eq(q.get(103)?.attempt, 0);
     eq(q.occupied(), false);

@@ -2447,6 +2447,44 @@ Deno.test("照合中の変更を前回の未承認から区別し、同じ未承
     q.close();
   }
 });
+Deno.test("巡回の開始を記録できない間は判定元を呼ばず、書き込み復旧後に照合する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const f = setup(new Queue(path)), { q, source, stop } = f;
+  const peer = new DatabaseSync(path);
+  try {
+    acknowledge(q);
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    let reads = 0;
+    const run = () =>
+      reviewFormalPage(q, {
+        limit: 1,
+        inputs: {
+          ...source,
+          change(...args) {
+            reads++;
+            return source.change(...args);
+          },
+        },
+        timeoutMs: 1500,
+      }, stop.signal);
+    peer.exec("BEGIN IMMEDIATE");
+    const r = await run();
+    eq(r.stale, 1);
+    eq(reads, 0);
+    eq(q.get(issue)?.stage, "qa");
+    peer.exec("ROLLBACK");
+    eq((await run()).review, 1);
+    eq(reads > 0, true);
+  } finally {
+    if (peer.isTransaction) peer.exec("ROLLBACK");
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("QA待ちの観測用書き込みは別接続の操作を待たず、履歴や元の待機設定を変えない", () => {
   Deno.mkdirSync(".test", { recursive: true });
   const file = Deno.makeTempFileSync({ dir: ".test" });
