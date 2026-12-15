@@ -9,7 +9,7 @@ type Proof = NonNullable<ReturnType<Queue["openingProof"]>>;
 type Observation = Omit<OpeningDecision, "state"> & {
   state: "open" | "closed";
 };
-type AutomaticReader = (
+export type AutomaticReader = (
   issue: number,
   signal: AbortSignal,
 ) => Promise<Observation | null>;
@@ -36,6 +36,24 @@ export function matchesReport(
       current.contentDigest;
 }
 
+export function compareAutomatic(
+  proof: Extract<Proof, { source: "automatic" }>,
+  value: Observation | null,
+  updatedAt = proof.updatedAt,
+) {
+  if (
+    !value || value.repo !== REPO || value.issue !== proof.issue ||
+    value.authority !== proof.authority || value.revision !== proof.revision ||
+    value.verdict === "unknown"
+  ) return "unavailable";
+  return value.verdict === "normal" && value.state === proof.state &&
+      value.assigned === proof.assigned &&
+      value.updatedAt === updatedAt && value.record === proof.record &&
+      value.contentDigest === proof.contentDigest
+    ? "same"
+    : "changed";
+}
+
 export async function verifyOpening(
   q: Queue,
   proof: Proof,
@@ -48,7 +66,6 @@ export async function verifyOpening(
     revision,
     assigned,
     updatedAt,
-    contentDigest,
   } = proof;
   if (!read || signal.aborted || q.openingProof(issue)?.id !== proof.id) {
     return false;
@@ -83,7 +100,6 @@ export async function verifyOpening(
       }
       if (proof.source === "manual") return true;
     }
-    const { authority, record } = proof;
     const automatic = typeof read === "function" ? read : read.automatic;
     if (!automatic) return false;
     const value = await beforeDeadline(
@@ -94,17 +110,8 @@ export async function verifyOpening(
     if (combined.aborted || q.openingProof(issue)?.id !== proof.id) {
       return false;
     }
-    if (
-      !value || value.repo !== REPO || value.issue !== issue ||
-      value.authority !== authority ||
-      value.revision !== revision || value.verdict === "unknown"
-    ) return false;
-    if (
-      value.verdict === "normal" && value.state === proof.state &&
-      value.assigned === assigned &&
-      value.updatedAt === updatedAt && value.record === record &&
-      value.contentDigest === contentDigest
-    ) return true;
+    const result = compareAutomatic(proof, value);
+    if (result !== "changed") return result === "same";
     // No webhook may have arrived yet. Reuse intake suspension, never infer
     // closure or apply a new classification from the content check itself.
     q.github.observe({

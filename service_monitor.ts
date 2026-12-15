@@ -23,7 +23,7 @@ type ServicesByName = {
   archive: CapacityWatch;
   aging: { thresholdSeconds: number; limit: number };
   backlog: { request: typeof fetch };
-  activeIssue: { request: typeof fetch };
+  activeIssue: Omit<Parameters<typeof reviewActiveIssue>[1], "signal">;
   openings: Omit<OpeningOptions, "after">;
   transitions: Parameters<typeof confirmOwnTransition>[2];
   reassessments: ReassessmentSource & {
@@ -128,14 +128,17 @@ export async function monitorServices(
   }
   if (schedule.activeIssue) {
     const { config, intervalMs } = schedule.activeIssue;
-    const request = config.request;
-    if (typeof request !== "function") {
+    const { request, automatic } = config;
+    if (
+      typeof request !== "function" ||
+      (automatic !== undefined && typeof automatic !== "function")
+    ) {
       throw Error("Invalid active Issue reader");
     }
     add(
       "activeIssue",
       intervalMs,
-      () => reviewActiveIssue(q, { request, signal }),
+      () => reviewActiveIssue(q, { request, signal, automatic }),
     );
   }
   if (backlog) {

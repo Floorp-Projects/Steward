@@ -1,3 +1,4 @@
+import { monitorServices } from "./service_monitor.ts";
 import { openingAuthority } from "./opening_authority.ts";
 import { reviewOpenings } from "./github_openings.ts";
 import { Queue, REPO } from "./queue.ts";
@@ -204,5 +205,73 @@ Deno.test("配信準備後に判定撤回を観測したら公開処理を止め
   } finally {
     ledger.close();
     q.close();
+  }
+});
+Deno.test("作業中に判定元で承認が撤回されたら QA を停止し、古い運転版の遅着は適用しない", async () => {
+  for (const mode of ["same", "changed", "unavailable", "late"]) {
+    const q = new Queue(), host = new MockGVisor();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      receive(q);
+      let reads = 0;
+      const { openings, activeIssue } = openingAuthority({
+        ...config,
+        request: (req) => {
+          if (req.method === "POST") {
+            return Promise.resolve(Response.json(answer(req)));
+          }
+          reads++;
+          if (mode === "late") {
+            q.requestMode("paused");
+            q.requestMode("running");
+          }
+          if (mode === "unavailable") {
+            return Promise.reject(Error("unavailable"));
+          }
+          return Promise.resolve(
+            Response.json(
+              mode === "same" ? decision : { ...decision, record: 22 },
+            ),
+          );
+        },
+      });
+      check((await reviewOpenings(q, openings, signal)).queued === 1);
+      const worker = new Worker(q, host), job = worker.start()!;
+      check(job.issue === issue);
+      let state = "";
+      await monitorServices(
+        q,
+        { activeIssue: { config: activeIssue, intervalMs: 1000 } },
+        controller.signal,
+        (r) => {
+          state = r.state;
+          controller.abort();
+        },
+      );
+      check(reads === 1);
+      if (mode === "same" || mode === "late") {
+        check(
+          state === (mode === "same" ? "processed" : "waiting") &&
+            !q.stopPlan(job),
+        );
+      } else {
+        check(
+          state === "unconfirmed" &&
+            q.stopPlan(job)?.next.stage === "blocked" && q.occupied() &&
+            q.dashboardJobs().length === 0,
+        );
+        host.confirm = false;
+        check(!worker.recover() && q.occupied());
+        host.confirm = true;
+        check(
+          worker.recover() && !q.occupied() &&
+            q.get(issue)?.hold === "github-check",
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+      q.close();
+    }
   }
 });

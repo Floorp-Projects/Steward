@@ -1,3 +1,4 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import {
   IncompleteReport,
   IssueReadError,
@@ -8,6 +9,8 @@ import {
 } from "./github_reader.ts";
 import type { Queue } from "./queue.ts";
 import {
+  type AutomaticReader,
+  compareAutomatic,
   matchesReport,
   type OpeningReader,
   verifyOpening,
@@ -16,7 +19,10 @@ import { StartUnconfirmed, type Worker } from "./worker.ts";
 
 type Input = { request: typeof fetch; signal: AbortSignal };
 
-export async function reviewActiveIssue(q: Queue, { request, signal }: Input) {
+export async function reviewActiveIssue(
+  q: Queue,
+  { request, signal, automatic }: Input & { automatic?: AutomaticReader },
+) {
   if (signal.aborted) return "waiting";
   const target = q.github.activeTarget();
   if (!target) return q.github.activeReviewPending() ? "unconfirmed" : "idle";
@@ -32,7 +38,24 @@ export async function reviewActiveIssue(q: Queue, { request, signal }: Input) {
     observation = null;
   }
   if (signal.aborted) return "waiting";
-  const result = q.github.checkActive(target, observation);
+  let result = q.github.checkActive(target, observation);
+  if (automatic && observation && result === "processed") {
+    const proof = q.openingProof(target.issue);
+    if (proof?.source === "automatic") {
+      const current = await beforeDeadline(
+        performance.now() + 10000,
+        (s) => automatic(target.issue, s),
+        signal,
+      ).catch(() => null);
+      if (signal.aborted) return "waiting";
+      // Recheck the original attempt and operating mode in the transaction,
+      // including after a slow or failed authority read.
+      const same =
+        compareAutomatic(proof, current, observation.state.updatedAt) ===
+          "same";
+      result = q.github.checkActive(target, same ? observation : null);
+    }
+  }
   return result === "processed" && q.github.activeReviewPending()
     ? "unconfirmed"
     : result;

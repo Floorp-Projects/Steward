@@ -186,18 +186,17 @@ export function openingAuthority(options: {
       return receipt(subject.issue, ref, await exchange(path(ref), signal));
     },
   };
+  async function automatic(issue: number, signal: AbortSignal) {
+    if (!positive(issue)) return null;
+    return observation(
+      await exchange("current/" + issue, signal),
+      authority,
+      issue,
+    );
+  }
   return {
     openings,
-    readOpening: {
-      manual,
-      async automatic(issue: number, signal: AbortSignal) {
-        if (!positive(issue)) return null;
-        return observation(
-          await exchange("current/" + issue, signal),
-          authority,
-          issue,
-        );
-      },
-    },
+    readOpening: { manual, automatic },
+    activeIssue: { request: manual, automatic },
   };
 }
