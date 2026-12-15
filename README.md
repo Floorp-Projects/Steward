@@ -250,6 +250,10 @@ Jira の優先度変更理由には `previewPriority` が生成したダイジ�
   と `deliverServices` に `readOpening`
   で原文を再確認できる独立した判定元を渡す。旧版の手動受付、旧 Bot
   からの移行、編集後の再審査は自動審査の対象外。
+  [独立した受付判定元](deploy/README.md#独立した受付判定元) を指定すると、
+  初回判定、応答消失後の受領照合、着手・配信前、作業中の再確認を同じ判定元で行える。
+  判定元の原文と公開情報の照合値が異なる場合は通常承認を保留する。 HTTPS
+  クライアントは合成応答で検証済み。実際の判定サービスは未接続。
 - 手動承認した原文は `startVerified` が着手直前の公開 GET で再確認する。
   `deliverServices` には `readOpening: { manual, automatic }` を渡す。 `manual`
   は公開情報を認証なしで取得する fetch 互換関数、`automatic` は独立した判定元。
