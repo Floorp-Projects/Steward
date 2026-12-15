@@ -83,6 +83,7 @@ export type Services = {
 // Publishing a private tracker link requires both explicit approval of the
 // rendering and matching confirmed objects in the configured tenant.
 function matchesCase(
+  q: Queue,
   doc: Publication,
   tracking: Tracking | undefined,
   scope: string | undefined,
@@ -93,8 +94,20 @@ function matchesCase(
     tracking.site.origin !== "https://" + links.site + ".atlassian.net" ||
     tracking.spaceKey !== links.space
   ) return false;
-  const jira = tracking.ledger.head("jira", doc.issue);
-  const page = tracking.ledger.head("confluence", doc.issue);
+  const jira = tracking.ledger.verifiedReference(
+    q.outbox,
+    "jira",
+    doc.issue,
+    scope,
+    "current",
+  );
+  const page = tracking.ledger.verifiedReference(
+    q.outbox,
+    "confluence",
+    doc.issue,
+    scope,
+    "current",
+  );
   return jira?.intent.scope === scope && page?.intent.scope === scope &&
     jira.result?.key === links.jira && page.result?.id === String(links.page) &&
     jira.intent.peerId === page.result.id &&
@@ -243,7 +256,7 @@ async function deliverPass(
     const doc = github?.drafts?.reviewed(op.id);
     return op.event === "qa" && !!doc && doc.issue === op.issue &&
       (j.stage === "qa" || j.stage === "review") && doc.sha === j.sha &&
-      current === doc.issueUpdatedAt && matchesCase(doc, tracking, scope);
+      current === doc.issueUpdatedAt && matchesCase(q, doc, tracking, scope);
   };
   const drafts = github?.drafts;
   if (

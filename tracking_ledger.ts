@@ -1,3 +1,4 @@
+import type { Outbox } from "./outbox.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 
@@ -169,6 +170,59 @@ export class TrackingLedger {
       record: step.intent.investigation,
       result: step.result,
     };
+  }
+  // A public draft needs the current head. The read-only dashboard may
+  // reference the last acknowledged version while a newer write is pending.
+  verifiedReference(
+    outbox: Outbox,
+    service: Service,
+    issue: number,
+    scope: string,
+    view: "current" | "history",
+  ) {
+    const row = this.db.prepare(
+      `SELECT operation,serial,intent,result FROM tracking_steps
+      WHERE service=? AND issue=? ${
+        view === "history" ? "AND result IS NOT NULL" : ""
+      }
+      ORDER BY serial DESC LIMIT 1`,
+    ).get(service, issue);
+    const step = this.parse(row);
+    if (
+      !row || row.operation !== step?.intent.key ||
+      row.serial !== step?.intent.serial
+    ) return;
+    if (!step?.result) return;
+    const { intent, result } = step;
+    const { receipt } = result;
+    if (
+      intent.scope !== scope || intent.issue !== issue ||
+      intent.service !== service || !Number.isSafeInteger(intent.serial) ||
+      intent.serial < 1 ||
+      intent.key !==
+        "Floorp/" + service + "/" + issue + "/" + intent.serial ||
+      !validTrackingReceipt(intent, result) ||
+      !/^[0-9a-f]{64}$/.test(result.bodyHash)
+    ) return;
+    const op = outbox.receivedTracking(
+      issue,
+      intent.serial,
+      service,
+      receipt,
+    );
+    if (
+      !op ||
+      reservationDigest(intent, op.event, op.payload) !== intent.reservation
+    ) return;
+    if (intent.investigation) {
+      const record = this.investigation(intent.key);
+      if (
+        !record || record.scope !== scope ||
+        record.result.receipt !== receipt || record.record.event !== op.event
+      ) return;
+    }
+
+    return { intent, result };
   }
   head(service: Service, issue: number) {
     return this.parse(

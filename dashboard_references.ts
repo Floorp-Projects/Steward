@@ -84,35 +84,15 @@ export function trackingLinks(
   for (const service of ["jira", "confluence"] as const) {
     try {
       if (config.canView(actor, service, issue) !== true) continue;
-      const step = config.ledger.confirmed(service, issue);
-      if (!step?.result) continue;
-      const { intent, result } = step;
-      const { id, key, receipt } = result;
-      if (
-        intent.scope !== config.scope || intent.issue !== issue ||
-        intent.service !== service || !positive(intent.serial) ||
-        intent.key !==
-          "Floorp/" + service + "/" + issue + "/" + intent.serial ||
-        !validTrackingReceipt(intent, result) ||
-        !/^[0-9a-f]{64}$/.test(result.bodyHash)
-      ) continue;
-      const op = q.outbox.receivedTracking(
-        issue,
-        intent.serial,
+      const step = config.ledger.verifiedReference(
+        q.outbox,
         service,
-        receipt,
+        issue,
+        config.scope,
+        "history",
       );
-      if (
-        !op ||
-        reservationDigest(intent, op.event, op.payload) !== intent.reservation
-      ) continue;
-      if (intent.investigation) {
-        const record = config.ledger.investigation(intent.key);
-        if (
-          !record || record.scope !== config.scope ||
-          record.result.receipt !== receipt || record.record.event !== op.event
-        ) continue;
-      }
+      if (!step) continue;
+      const { result } = step, { id, key } = result;
       const notes = service === "confluence"
         ? publicationNotes(q, config, issue, id, result.version)
         : [];

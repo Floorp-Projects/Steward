@@ -115,7 +115,7 @@ function measure(
 export type DashboardTracking = {
   origin: string;
   scope: string;
-  ledger: Pick<TrackingLedger, "confirmed" | "investigation">;
+  ledger: Pick<TrackingLedger, "verifiedReference" | "investigation">;
   canView: (actor: string, service: Service, issue: number) => boolean;
   priority?: (
     op: Readonly<Operation>,

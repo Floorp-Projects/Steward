@@ -291,6 +291,26 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     await pass();
     eq(branchWrites, 0);
     wrong = false;
+    const withWithdrawnLink = async (service: "jira" | "confluence") => {
+      const id = db.ledger.head(service, issue)!.intent.serial;
+      const connection = new DatabaseSync(path);
+      const set = connection.prepare(
+        "UPDATE operations SET withdrawn=? WHERE id=? AND target=? AND receipt IS NOT NULL",
+      );
+      try {
+        eq(set.run(1, id, service).changes, 1);
+        await deliverServices(db.q, services(), signal, "github");
+        eq(writes, 0);
+        eq(db.q.outbox.pending("github")[0].tries, 0);
+      } finally {
+        set.run(0, id, service);
+        connection.close();
+      }
+    };
+    await withWithdrawnLink("jira");
+    eq(branchWrites, 0);
+    await withWithdrawnLink("confluence");
+    eq(branchWrites, 0);
     await Promise.all([pass(), pass()]);
     eq(branchWrites, 1);
     eq(sent?.expected, null);
@@ -311,6 +331,8 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     await pass();
     eq(writes, 0);
     approved = saved;
+    await withWithdrawnLink("confluence");
+    await withWithdrawnLink("jira");
     await counts(true);
     await pass();
     eq(branchWrites, 1);
