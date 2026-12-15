@@ -1,3 +1,4 @@
+import { dashboardApi } from "./dashboard.ts";
 import { inspectCheckpoints } from "./checkpoint_snapshot.ts";
 import { snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -476,3 +477,89 @@ Deno.test("復元用のキューと成果のコピーを両方向に照合し、
     Deno.removeSync(dir);
   }
 });
+for (const revoked of [false, true]) {
+  Deno.test(
+    "監視担当喪失後の画面判断と成果の再審査を分離 " +
+      (revoked ? "承認失効" : "復元"),
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" }),
+        data = Deno.makeTempFileSync({ dir: ".test" });
+      const s = setup(lineage, path, data);
+      try {
+        try {
+          const save = s.store.save.bind(s.store);
+          s.store.save = async (...args) => {
+            const ref = await save(...args);
+            s.host.loseOwner("7/1");
+            check(new Worker(s.q, s.host).reconcileOrphan("7/1"));
+            return ref;
+          };
+          await runRoleFlow(s.q, s.worker, s.first, s.driver);
+          check(
+            s.q.workspaceReview(7)?.kind === "lost" &&
+              s.q.get(7)?.checkpoint?.startsWith("checkpoint/7/1/implement/"),
+          );
+        } finally {
+          s.close();
+        }
+        const q = new Queue(path), store = new Checkpoints(data);
+        try {
+          s.handoff.store = store;
+          const origin = "https://dashboard.invalid";
+          const api = dashboardApi({
+            origin,
+            queue: q,
+            worker: "supervised",
+            identify: () => ({ id: "reviewer", grants: ["view", "decision"] }),
+          });
+          const w = new Worker(q, s.host);
+          check(!w.start());
+          const proof = q.workspaceReview(7)!;
+          const response = await api(
+            new Request(origin + "/api", {
+              method: "POST",
+              headers: {
+                origin,
+                "Content-Type": "text/plain",
+                "X-Steward-Revision": String(q.revision(7)),
+                "X-Steward-Command": crypto.randomUUID(),
+              },
+              body: "/restore #7 " + proof.source + " 監視復旧を確認",
+            }),
+          );
+          check(response.status === 200 && !s.installs.length);
+          const review = s.handoff.review;
+          if (revoked) {
+            s.handoff.review = async (...args) => ({
+              ...await review(...args),
+              validUntil: Date.now() - 1,
+            });
+          }
+          const job = w.start()!;
+          check(key(job) === "7/2");
+          const phase = await runRoleFlow(q, w, job, s.driver);
+          if (revoked) {
+            check(
+              phase === "blocked" && !s.installs.length &&
+                !s.calls.some((call) => call.startsWith("7/2/")),
+            );
+          } else {
+            check(
+              phase === "qa" && s.installs.map((i) =>
+                    i.source + "->" + i.generation
+                  ).join() === "7/1->7/2" &&
+                s.observed.at(-1) === change.toHex(),
+            );
+          }
+        } finally {
+          q.close();
+          store.close();
+        }
+      } finally {
+        Deno.removeSync(path);
+        Deno.removeSync(data);
+      }
+    },
+  );
+}
