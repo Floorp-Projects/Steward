@@ -1,3 +1,4 @@
+import { type Measurements, sameMeasurements } from "./discord_measurements.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
@@ -34,10 +35,18 @@ export async function prepareDiscordMigration(
   legacy: Copy,
   candidate: Copy,
   directory: string,
+  measurements?: Measurements,
 ) {
   let partial: string | undefined;
   try {
     const inputs = [queue, source, legacy, candidate];
+    if (measurements !== undefined) {
+      inputs.push(
+        measurements.source,
+        measurements.legacy,
+        measurements.candidate,
+      );
+    }
     if (
       !distinctCopies(inputs) || !initialQueue(queue)
     ) return null;
@@ -46,6 +55,10 @@ export async function prepareDiscordMigration(
     const proposed = readInventoryFile(candidate);
     const counts = previewMigration(original, exported);
     if (!counts.ok || !previewMigration(exported, proposed).ok) return null;
+    if (
+      measurements &&
+      !sameMeasurements(original, { source, legacy, candidate }, measurements)
+    ) return null;
     const file = "migration-" + crypto.randomUUID() + ".sqlite";
     const path = directory + "/" + file;
     {
@@ -84,6 +97,7 @@ export async function prepareDiscordMigration(
       digest: delivery.digest,
       checkpoint: summary.checkpoint,
       ...counts,
+      measurementsCompared: measurements !== undefined,
       pendingUnsent: summary.pendingUnsent,
       releaseAllowed: false as const,
     };
@@ -109,14 +123,27 @@ if (import.meta.main) {
     candidate,
     candidateHash,
     directory,
+    sourceFile,
+    sourceDigest,
+    legacyFile,
+    legacyDigest,
+    candidateFile,
+    candidateDigest,
   ] = Deno.args;
-  const result = Deno.args.length === 9
+  const result = [9, 15].includes(Deno.args.length)
     ? await prepareDiscordMigration(
       { path: q, digest: qHash },
       { path: source, digest: sourceHash },
       { path: legacy, digest: legacyHash },
       { path: candidate, digest: candidateHash },
       directory,
+      Deno.args.length === 15
+        ? {
+          source: { path: sourceFile, digest: sourceDigest },
+          legacy: { path: legacyFile, digest: legacyDigest },
+          candidate: { path: candidateFile, digest: candidateDigest },
+        }
+        : undefined,
     )
     : null;
   if (result) console.log(JSON.stringify(result));

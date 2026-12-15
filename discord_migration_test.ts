@@ -58,7 +58,8 @@ Deno.test("初回移行の別ファイルを再読込し、既存担当と返信
   using f = files();
   const result = await f.prepare();
   check(
-    result && result.threads === 2 && result.reports === 2 &&
+    result && result.measurementsCompared === false && result.threads === 2 &&
+      result.reports === 2 &&
       result.requests === 2 && result.replies === 3 && result.pending === 1 &&
       result.pendingReplies === 2 && !result.releaseAllowed,
   );
@@ -570,4 +571,94 @@ Deno.test("進捗証拠の重複・更新や複数完了の途中失敗で元の
     before?.checkpointVerified && before.pendingReplies === 2 &&
       !before.steward,
   );
+});
+function records(f: ReturnType<typeof files>) {
+  const entries = fixture.legacy.threads.flatMap((t) =>
+    [
+      ...t.reports,
+      ...t.requests.map((r) => r.id),
+      ...t.replies.map((r) => r.id),
+    ].map((id, i) => ({
+      issue: t.issue,
+      id,
+      size: 3,
+      digest: "sha256:" + String(i + 1).repeat(64),
+    }))
+  );
+  function record(role: "source" | "legacy" | "candidate") {
+    return {
+      version: 1,
+      role,
+      inventory: f[role].digest,
+      entries: structuredClone(entries),
+    };
+  }
+  return {
+    source: record("source"),
+    legacy: record("legacy"),
+    candidate: record("candidate"),
+  };
+}
+function compare(f: ReturnType<typeof files>, r: ReturnType<typeof records>) {
+  return prepareDiscordMigration(
+    f.queue,
+    f.source,
+    f.legacy,
+    f.candidate,
+    f.dir,
+    {
+      source: f.save("a", r.source),
+      legacy: f.save("b", r.legacy),
+      candidate: f.save("c", r.candidate),
+    },
+  );
+}
+Deno.test("添付・依頼・返信の三者照合は順不同で照合値や別名を出力せず、空のスレッドも保持", async () => {
+  using f = files();
+  const r = records(f);
+  r.candidate.entries.reverse();
+  const result = await compare(f, r);
+  check(
+    result?.measurementsCompared && !result.releaseAllowed &&
+      result.threads === 2 && result.reports === 2 && result.requests === 2 &&
+      result.replies === 3,
+  );
+  const text = JSON.stringify(result);
+  for (const item of r.source.entries) {
+    check(!text.includes(item.id) && !text.includes(item.digest));
+  }
+});
+Deno.test("同じ別名で内容だけが異なる場合や同一要素の重複、対応違い、共通欠落を登録前に保留", async () => {
+  using f = files();
+  for (const role of ["source", "legacy", "candidate"] as const) {
+    for (const i of [0, 2, 5]) {
+      const r = records(f);
+      r[role].entries[i].digest = "sha256:" + "f".repeat(64);
+      check(!await compare(f, r));
+    }
+  }
+  for (
+    const change of [
+      (r: ReturnType<typeof records>) => r.candidate.entries[0].size++,
+      (r: ReturnType<typeof records>) => r.legacy.entries[0].issue++,
+      (r: ReturnType<typeof records>) =>
+        r.source.entries[1] = r.source.entries[0],
+      (r: ReturnType<typeof records>) =>
+        r.candidate.inventory = f.legacy.digest,
+      (r: ReturnType<typeof records>) => r.source.role = "legacy",
+      (r: ReturnType<typeof records>) =>
+        Object.assign(r.source.entries[0], { body: "synthetic" }),
+      (r: ReturnType<typeof records>) =>
+        Object.values(r).forEach((v) => v.entries.pop()),
+      (r: ReturnType<typeof records>) =>
+        Object.values(r).forEach((v) => v.entries[0].size = -1),
+      (r: ReturnType<typeof records>) =>
+        Object.values(r).forEach((v) => v.entries[0].digest = "invalid"),
+    ]
+  ) {
+    const r = records(f);
+    change(r);
+    check(!await compare(f, r));
+  }
+  check(f.outputs().length === 0);
 });
