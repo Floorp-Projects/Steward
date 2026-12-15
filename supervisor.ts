@@ -80,6 +80,14 @@ export class Supervisor {
       };
     });
   }
+  private afterCheck(issue: number, generation: string) {
+    const latest = this.q.get(issue);
+    if (latest?.stage !== "working" || key(latest) !== generation) {
+      this.worker.refreshLifetime();
+      return "unconfirmed" as const;
+    }
+    return this.pending(latest) ?? latest;
+  }
   private evaluate(
     { quotaAvailable, sample, restored }: Tick,
     context?: ObservationContext,
@@ -105,13 +113,8 @@ export class Supervisor {
       const reason = failure ?? this.worker.resourceFailure(generation, sample);
       // Manager calls can take time. A concurrent stop or retirement takes
       // precedence over this reading, including a normal measurement.
-      const latest = this.q.get(current.issue);
-      if (latest?.stage !== "working" || key(latest) !== generation) {
-        this.worker.refreshLifetime();
-        return "unconfirmed";
-      }
-      const pending = this.pending(latest);
-      if (pending) return pending;
+      let latest = this.afterCheck(current.issue, generation);
+      if (typeof latest === "string") return latest;
       // A passive observer cannot stop another owner's work. An active
       // owner losing confirmation must cancel locally and await cleanup.
       if (failure && this.worker.lifetime(generation).aborted) {
@@ -124,6 +127,19 @@ export class Supervisor {
           { stage: "blocked", reason },
         );
         return stopped ? "stopped" : "stopping";
+      }
+      // A manager round trip can outlive the contract observation. Never
+      // let a stale positive sample override a later denial, or apply the
+      // callback's result to a different generation.
+      if (quotaAvailable === true && recheck) {
+        try {
+          quotaAvailable = recheck() === true &&
+            (!gate || gate.validFor(this.q.contracts) === true);
+        } catch {
+          quotaAvailable = false;
+        }
+        latest = this.afterCheck(current.issue, generation);
+        if (typeof latest === "string") return latest;
       }
       if (quotaAvailable !== true) {
         const stopped = this.worker.stop(
@@ -145,7 +161,7 @@ export class Supervisor {
     if (quotaAvailable !== true) return "quota";
     if (restored) {
       try {
-        if (recheck && recheck() !== true) return "quota";
+        if (!current && recheck && recheck() !== true) return "quota";
       } catch {
         return "quota";
       }

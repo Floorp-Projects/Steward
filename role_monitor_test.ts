@@ -978,3 +978,71 @@ Deno.test("担当準備失敗の保留書込が一度失敗しても監視が同
     q.close();
   }
 });
+
+for (
+  const fault of [
+    "foreign",
+    "revoked",
+    "denied",
+    "unavailable",
+    "emergency",
+    "replacement",
+    "healthy",
+  ]
+) {
+  Deno.test(
+    "稼働中の環境照合を終えた時点の契約と許可を同一世代に適用 " + fault,
+    async () => {
+      const { q, host, supervisor, options } = setup(), peer = new Queue();
+      const gate = supervisor.contractQuota(options.contract);
+      const other = new ContractQuota(options.contract, peer.contracts);
+      try {
+        eq(await gate.refresh(options.signal), true);
+        eq(await other.refresh(options.signal), true);
+        eq(supervisor.tick({ quotaAvailable: true }), "started");
+        const inventory = host.inventory.bind(host);
+        let sampled = false;
+        host.inventory = () => {
+          const result = inventory();
+          sampled = true;
+          if (fault === "revoked") gate.validFor = () => false;
+          return result;
+        };
+        const outcome = await supervisor.tickVerified(
+          { quotaAvailable: true },
+          {
+            ...options,
+            contractGate: fault === "foreign" ? other : gate,
+            quotaAvailable: () => {
+              if (!sampled) return true;
+              if (fault === "unavailable") throw Error("private");
+              if (fault === "emergency") q.requestMode("emergency");
+              if (fault === "replacement") {
+                supervisor.worker.stop(q.get(1)!, "saved", {
+                  stage: "blocked",
+                  reason: "previous",
+                });
+                return false;
+              }
+              return fault !== "denied";
+            },
+          },
+        );
+        if (fault === "healthy") {
+          eq(outcome, "working");
+          eq(q.occupied(), true);
+          return;
+        }
+        eq(outcome, fault === "replacement" ? "unconfirmed" : "stopped");
+        eq(host.active, undefined);
+        eq(q.occupied(), false);
+        if (fault === "replacement") eq(q.get(1)?.reason, "previous");
+        else if (fault === "emergency") eq(q.get(1)?.reason, "emergency");
+        else eq(q.get(1)?.hold, "quota");
+      } finally {
+        q.close();
+        peer.close();
+      }
+    },
+  );
+}
