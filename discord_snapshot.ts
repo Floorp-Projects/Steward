@@ -218,9 +218,7 @@ function creationSummary(
   return count;
 }
 
-// Compare immutable import rows, before overlaying ownership or progress.
-// Exclude only creations whose opening and receipt have both been checked.
-function verifyInventory(d: DatabaseSync, created: Set<number>, source: Copy) {
+export function readInventoryFile(source: Copy): unknown {
   if (snapshotDigest(source.path) !== source.digest) {
     throw Error("Inventory changed");
   }
@@ -229,10 +227,13 @@ function verifyInventory(d: DatabaseSync, created: Set<number>, source: Copy) {
     "sha256:" + createHash("sha256").update(bytes).digest("hex") !==
       source.digest
   ) throw Error("Unexpected inventory");
-  const original = inventory(
-    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-    "legacy",
-  );
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+
+// Compare immutable import rows, before overlaying ownership or progress.
+// Exclude only creations whose opening and receipt have both been checked.
+function verifyInventory(d: DatabaseSync, created: Set<number>, source: Copy) {
+  const original = inventory(readInventoryFile(source), "legacy");
   if (!original.ok) throw Error("Invalid inventory");
   const total = original.threads.size;
   for (

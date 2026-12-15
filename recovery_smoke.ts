@@ -1,3 +1,4 @@
+import { exerciseMigrationProcess } from "./testing/migration_process.ts";
 import { autoLost, automaticRecovery } from "./testing/automatic_recovery.ts";
 import {
   activeIssueChild,
@@ -552,6 +553,10 @@ async function exerciseArchiveInspection() {
 
 async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
+  await exerciseMigrationProcess();
+  console.log(
+    "Discord migration OK: read-only inputs, first import, restart, common omission refused",
+  );
   await exerciseArchiveInspection();
   await exerciseArchiveProcess();
   console.log(

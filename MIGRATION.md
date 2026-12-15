@@ -45,6 +45,30 @@ deno test --allow-read=./.test --allow-write=./.test legacy_migration_test.ts ou
 `duplicate`。 両側の Issue 集合の差は `coverage`、Bot の違いは
 `account`、行の内容の違いは `mismatch`。一部だけを登録対象にはしない。
 
+### 初回登録前に独立した控えと照合する
+
+`discord_migration.ts` は初回の確認用に新しい SQLite ファイルを作る。
+旧側と候補側の両方から同じ案件や添付が消えた場合にも気付けるよう、
+別に保管した全件の控えを必須とする。3 つとも上記の v2 形式を使う。
+入力ごとに独立に保管された取得時の SHA-256 を指定する。
+合成データで検証する場合も `legacy.synthetic.json`
+の外側のオブジェクトは渡さない。
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection,./review --allow-write=./review discord_migration.ts ./inspection/queue.sqlite "sha256:<キュー>" ./inspection/original.json "sha256:<独立した控え>" ./inspection/legacy.json "sha256:<旧側>" ./inspection/candidate.json "sha256:<候補側>" ./review
+```
+
+入力は更新を止めた別ファイルとし、出力先には空の隔離ディレクトリを使う。
+キューに Discord の指示、操作履歴、投稿試行、返信や配信台帳がある場合は
+初回として扱わず、既存の配信台帳と対で復旧手順を使う。 結果の `pendingUnsent`
+はキューに残る未送信の予約数で、移行元の未処理返信数 `pendingReplies`
+とは別に確認する。出力は担当が全て旧側で世代 0 の候補。
+`file`、`digest`、`checkpoint` を保管し、同じキュー、出力した候補、
+独立した控えとともに `discord_snapshot.ts` で再照合する。
+終了時に確認結果のないファイルは使わない。`releaseAllowed` は常に false。
+宛先の実
+ID、本文、添付本体、受領履歴は生成せず、実際の投稿や担当変更も行わない。
+
 ## 2. 模擬 DB に登録し、未処理分から再開する
 
 [MockServices](outbox.ts) の `threads` は [LegacyStore](legacy_store.ts)
@@ -57,7 +81,7 @@ deno test --allow-read=./.test --allow-write=./.test legacy_migration_test.ts ou
    Discord 宛先などで競合したら `conflict`
    とし、その回の登録を全件取り消す。既存データは保持する。
    旧側と候補の両方で同じ案件が抜けた場合も、登録済みの案件と照合して拒否する。
-   初回登録前から両側に存在しない案件は検出できない。新規スレッドの作成予約や受領が
+   この関数単独では初回登録前から両側に存在しない案件は検出できない。新規スレッドの作成予約や受領が
    ある場合も全件取込を止める。作成済みの宛先と旧側を区別するには受付と配信の
    停止コピーを使った照合が必要。従来の `threads.import` は個別の追加登録用で、
    旧側の全件を引き継いだ証拠には使えない。
@@ -480,8 +504,8 @@ true の場合はキューも含むコピー、false なら配信台帳だけの
 
 ## 実環境で未検証の項目と運用前の判断
 
-- **対象の網羅性**　両台帳から同じ対象が漏れた場合は比較では検出できない。旧 Bot
-  の対象フロー、他サービスとの分担、Issue
+- **対象の網羅性**　独立した控えを含む全入力から同じ対象が漏れた場合や、取得後の変化は検出できない。旧
+  Bot の対象フロー、他サービスとの分担、Issue
   とスレッドの対応元、最後に処理した返信の記録元を確認する。
 - **Discord での継続**　実際の Bot
   アカウント、チャンネルとロール、過去の会話の参照、添付の閲覧と返信権限を確認する。模擬
