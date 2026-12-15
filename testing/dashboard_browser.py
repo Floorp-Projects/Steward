@@ -697,6 +697,40 @@ def exercise_retirement(browser, root, command, screenshots=None):
             process.wait(timeout=5)
 
 
+def exercise_delivery_pages(browser, root, command, screenshots=None):
+    process = subprocess.Popen(command + ["--delivery-pages"], cwd=root,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
+    try:
+        base = process.stdout.readline().strip()
+        assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
+        context.route("**/*", lambda route: route.continue_() if
+                      route.request.url.startswith(base + "/") else route.abort())
+        page = context.new_page()
+        page.goto(base)
+        page.get_by_role("button", name="Google でログイン").click()
+        delivery = page.get_by_role("group", name="配信の確認が必要な案件")
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            expect(delivery.locator(".delivery-item")).to_have_count(25)
+            expect(delivery).to_contain_text("Discord #127")
+            expect(delivery).not_to_contain_text("Discord #102")
+            page.get_by_role("button", name="さらに前の予約").click()
+            expect(delivery).to_contain_text("Discord #101")
+            expect(delivery).not_to_contain_text("Discord #103")
+            page.get_by_role("button", name="更新", exact=True).click()
+            expect(delivery).to_contain_text("Discord #102")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.get_by_role("button", name="最新の予約に戻る").click()
+            expect(delivery).to_contain_text("Discord #127")
+        print(browser.version, "Delivery pagination and refresh OK")
+    finally:
+        context.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def exercise_backlog(browser, root, command, screenshots=None):
     process = subprocess.Popen(command + ["--backlog"], cwd=root,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -823,6 +857,7 @@ def main():
             for width in (320, 390, 1366):
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
+            exercise_delivery_pages(browser, root, command)
             exercise_retirement(browser, root, command, args.screenshots)
             exercise_backlog(browser, root, command, args.screenshots)
             browser.close()

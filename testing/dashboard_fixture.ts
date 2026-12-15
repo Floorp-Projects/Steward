@@ -537,6 +537,19 @@ if (retirement) {
 const handoffs = Deno.args[0] === "--backlog"
   ? await dashboardBacklog(queue, worker, { ...payload.issue, number: 13 })
   : undefined;
+if (Deno.args[0] === "--delivery-pages") {
+  for (let i = 101; i <= 127; i++) queue.receive(opened(i));
+  await queue.outbox.drainRoutes((op) =>
+    op.issue >= 101 && op.issue <= 127 && op.target === "discord"
+      ? {
+        apply() {
+          throw Error("private-response");
+        },
+        lookup: () => ({ kind: "unknown" }),
+      }
+      : undefined
+  );
+}
 let hoursRevoked = false;
 const handle = dashboardServer({
   handoffs,

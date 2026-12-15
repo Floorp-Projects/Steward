@@ -40,8 +40,18 @@ export class DeliveryReviews {
  CREATE TABLE IF NOT EXISTS delivery_review_context(
  source TEXT PRIMARY KEY,observed TEXT NOT NULL)`);
   }
-  private *entries(issue?: number) {
+  private *entries(issue?: number, page?: { before?: number; limit: number }) {
     const mode = this.q.mode(), epoch = this.q.modeRevision();
+    const filter = issue !== undefined
+      ? "AND o.issue=?"
+      : page?.before !== undefined
+      ? "AND o.id<?"
+      : "";
+    const params = issue !== undefined
+      ? [issue]
+      : page?.before !== undefined
+      ? [page.before]
+      : [];
     const rows = this.db.prepare(
       `SELECT o.id,o.issue,o.target,o.event,o.tries,o.generation,o.withdrawn,
  o.error IS 'not sent' AS absent,
@@ -51,8 +61,9 @@ export class DeliveryReviews {
  FROM operations o JOIN jobs j ON j.issue=o.issue LEFT JOIN github_intake g ON g.issue=j.issue
  WHERE o.receipt IS NULL AND o.tries>0 AND (o.error IS NOT 'not sent' OR (o.withdrawn=0 AND o.tries>=3))
  AND j.hold IS NOT 'security' AND g.pending IS NOT 1
- ${issue === undefined ? "" : "AND o.issue=?"} ORDER BY o.id`,
-    ).iterate(...issue === undefined ? [] : [issue]);
+ ${filter} ORDER BY o.id ${page ? "DESC" : "ASC"}`,
+    ).iterate(...params);
+    let found = 0;
     for (const row of rows) {
       const { target, event, tries, generation, id } = row;
       if (typeof target !== "string" || !Object.hasOwn(serviceNames, target)) {
@@ -94,7 +105,20 @@ export class DeliveryReviews {
         item.source = fingerprint(row, generation, context);
       }
       yield { item, context, id: Number(id), generation: Number(generation) };
+      if (page && ++found > page.limit) break;
     }
+  }
+  page(limit: number, before?: number) {
+    const items = Array.from(
+      this.entries(undefined, { limit, before }),
+      ({ item }) => item,
+    );
+    const more = items.length > limit;
+    if (more) items.pop();
+    return {
+      deliveryExceptions: items,
+      deliveryNext: more ? items[items.length - 1].reservation : null,
+    };
   }
   list() {
     return Array.from(this.entries(), ({ item }) => item);

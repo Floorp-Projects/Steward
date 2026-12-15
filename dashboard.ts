@@ -216,9 +216,12 @@ export function dashboardApi(
         : null;
     };
     const historyBefore = cursor("History"), auditBefore = cursor("Audit");
+    const deliveryBefore = cursor("Delivery");
     const period = observation(req);
     if (period === null) return fail(400);
-    if (historyBefore === null || auditBefore === null) return fail(400);
+    if (
+      historyBefore === null || auditBefore === null || deliveryBefore === null
+    ) return fail(400);
     if (req.method === "POST") {
       if (
         req.headers.get("origin") !== origin ||
@@ -430,6 +433,7 @@ export function dashboardApi(
           {
             historyBefore,
             auditBefore,
+            deliveryBefore,
             period,
             knowledge: knowledge && !demo
               ? () => knowledgeCounts(queue, user.id, knowledge)

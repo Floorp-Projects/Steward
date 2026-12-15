@@ -312,3 +312,61 @@ Deno.test("隔離コピーは再試行の判断と予約・世代・登録結果
       q.close();
     }
   }));
+Deno.test("配信の例外は新着を挟んでも予約番号で区切り、前のページの判断は個別に再確認", () =>
+  disk(async (path) => {
+    const q = new Queue(path), db = new DatabaseSync(path);
+    try {
+      const seed = (i: number) => {
+        q.receive(opened(i));
+        db.prepare(
+          "UPDATE operations SET tries=3,error='not sent' WHERE issue=?",
+        ).run(i);
+      };
+      for (let i = 1; i <= 19; i++) seed(i);
+      q.receive(opened(99), false, "private", "security");
+      q.outbox.reserve(99, "private-event", ["discord"], "private");
+      db.exec("UPDATE operations SET tries=3,error='not sent' WHERE issue=99");
+      const api = dashboardApi({
+        origin,
+        queue: q,
+        worker: "supervised",
+        identify: () => operator,
+      });
+      const fetchPage = (cursor: string) =>
+        api(
+          new Request(origin + "/api", {
+            headers: { "X-Steward-Delivery-Before": cursor },
+          }),
+        );
+      const original = q.deliveryReviews.list();
+      const first = await (await client(q)()).json();
+      check(
+        first.deliveryExceptions.length === 25 &&
+          first.deliveryNext === first.deliveryExceptions.at(-1).reservation,
+      );
+      seed(30);
+      const second = await (await fetchPage(first.deliveryNext)).json();
+      const third = await (await fetchPage(second.deliveryNext)).json();
+      check(
+        second.deliveryExceptions.length === 25 &&
+          third.deliveryExceptions.length === 7 && third.deliveryNext === null,
+      );
+      const actual = [
+        ...first.deliveryExceptions,
+        ...second.deliveryExceptions,
+        ...third.deliveryExceptions,
+      ];
+      check(JSON.stringify(actual) === JSON.stringify(original.reverse()));
+      check(
+        (await fetchPage("0")).status === 400 &&
+          (await fetchPage("9007199254740992")).status === 400,
+      );
+      check((await client(q)(actual.at(-1))).status === 200);
+      check(
+        (await (await fetchPage("1")).json()).deliveryExceptions.length === 0,
+      );
+    } finally {
+      db.close();
+      q.close();
+    }
+  }));

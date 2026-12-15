@@ -204,6 +204,7 @@ type State = summary.Summary & {
   occupied: boolean;
   modeRevision: number;
   limit: number;
+  deliveryNext?: number | null;
   deliveryExceptions?: import("./delivery_types.ts").DeliveryException[];
   grants: string[];
   hours?: import("./hours.ts").Week[] | null;
@@ -338,7 +339,10 @@ function App() {
   } = useDashboard<State>();
   const [all, expand] = useState(false);
   const [showAudit, expandAudit] = useState(false);
-  const navigation = (kind: "history" | "audit", next: number | null) => (
+  const navigation = (
+    kind: "history" | "audit" | "delivery",
+    next: number | null,
+  ) => (
     <div className="pager">
       {page[kind] && (
         <Button
@@ -347,7 +351,7 @@ function App() {
           disabled={!!busy}
           onClick={() => browse(kind)}
         >
-          最新に戻る
+          {kind === "delivery" ? "最新の予約に戻る" : "最新に戻る"}
         </Button>
       )}
       {next && (
@@ -357,7 +361,7 @@ function App() {
           disabled={!!busy}
           onClick={() => browse(kind, next)}
         >
-          さらに前の履歴
+          {kind === "delivery" ? "さらに前の予約" : "さらに前の履歴"}
         </Button>
       )}
     </div>
@@ -849,6 +853,15 @@ function App() {
                       send={load}
                     />
                   </Suspense>
+                )}
+                {!data.demo && !error && grants.includes("decision") &&
+                  (page.delivery || data.deliveryNext) && (
+                  <>
+                    {page.delivery && !data.deliveryExceptions?.length && (
+                      <p>この範囲に確認待ちの予約はありません。</p>
+                    )}
+                    {navigation("delivery", data.deliveryNext ?? null)}
+                  </>
                 )}
                 {!data.demo && !error && data.monitors !== undefined &&
                   (

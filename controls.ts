@@ -214,6 +214,7 @@ type Page = {
   failureReview?: import("./failure_review.ts").FailureReview;
   historyBefore?: number;
   auditBefore?: number;
+  deliveryBefore?: number;
   period?: { start: Date; until: Date; current: string };
 };
 function report(
@@ -354,10 +355,9 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
-    deliveryExceptions:
-      decision && delivery.some((d) => d.uncertain || d.exhausted)
-        ? q.deliveryReviews.list()
-        : undefined,
+    ...(decision && delivery.some((d) => d.uncertain || d.exhausted)
+      ? q.deliveryReviews.page(limit, page?.deliveryBefore)
+      : { deliveryExceptions: undefined, deliveryNext: null }),
     monitors: q.observations.report(),
     knowledge: page?.knowledge?.(),
     ...q.github.branches.dashboardCounts(),
