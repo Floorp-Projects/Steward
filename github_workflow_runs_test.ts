@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { githubWorkflowRuns } from "./github_workflow_runs.ts";
 import { Queue, REPO } from "./queue.ts";
 
@@ -626,3 +627,67 @@ Deno.test("承認台帳の次ページ取得前に失敗試行を確定し別接
     Deno.removeSync(path);
   }
 });
+for (const side of ["registry", "actions"]) {
+  Deno.test(
+    "上限超過でも識別できた試行を失わず旧合格への復帰を拒否 " + side,
+    async () => {
+      const db = new DatabaseSync(":memory:");
+      const q = new Queue(db);
+      try {
+        const old = new Map([[20, 2]]);
+        check(q.observeWorkflowAttempts(binding, old));
+        const read = githubWorkflowRuns(
+          q,
+          () => {
+            if (side === "registry") return Promise.reject(Error("offline"));
+            const rows = [...Array(100).fill(null), {
+              ...row,
+              run_attempt: 3,
+              conclusion: "failure",
+            }];
+            return Promise.resolve(
+              Response.json({ total_count: 101, workflow_runs: rows }),
+            );
+          },
+          [binding],
+          () =>
+            Promise.resolve({
+              complete: true,
+              executions: side === "registry"
+                ? [
+                  ...Array.from(
+                    { length: 1000 },
+                    (_, i) => ({ ...current, runId: i + 100 }),
+                  ),
+                  {
+                    ...current,
+                    runId: 1100,
+                    attempt: 3,
+                    status: "failed" as const,
+                  },
+                ]
+                : [current],
+            }),
+        );
+        check(!(await read(binding, new AbortController().signal)).complete);
+        const id = side === "registry" ? 1100 : 20;
+        check(
+          db.prepare("SELECT attempt FROM workflow_nonpassing WHERE run=?").get(
+            id,
+          )?.attempt === 3,
+        );
+        check(
+          db.prepare("SELECT total FROM workflow_run_counts").get()?.total ===
+            (side === "registry" ? 1001 : 1),
+        );
+        check(!q.observeWorkflowAttempts(binding, old));
+        check(!q.observeWorkflowAttempts(binding, new Map([[20, 3]])));
+        if (side === "actions") {
+          check(q.observeWorkflowAttempts(binding, new Map([[20, 4]])));
+        }
+      } finally {
+        q.close();
+      }
+    },
+  );
+}

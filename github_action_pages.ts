@@ -111,7 +111,7 @@ export function actionPages(
         } catch (error) {
           // A malformed page cannot attest a total or a result. Individual
           // identified attempts can still retire a previously observed pass.
-          if (items.length <= 100) observe?.(items);
+          observe?.(items);
           throw error;
         }
         if (last > 1) observe?.(items, count);

@@ -98,6 +98,24 @@ export function githubWorkflowRuns(
     ) return incomplete();
     // Collect both sides independently. Either source can retire an older
     // attempt during an outage, but neither can establish success alone.
+    // The API body is bounded independently of its reported count. Keep
+    // the newest identifiable runs and the minimum known coverage even
+    // when a malformed page or registry exceeds the supported listing size.
+    function remember(
+      attempts: Map<number, number>,
+      nonpassing: Set<number>,
+      total = attempts.size,
+    ) {
+      if (attempts.size > 1000) {
+        const newest = Array.from(attempts).sort(([a], [b]) => b - a).slice(
+          0,
+          1000,
+        );
+        q.observeWorkflowAttempts(p, new Map(newest), total, nonpassing);
+        return false;
+      }
+      return q.observeWorkflowAttempts(p, attempts, total, nonpassing);
+    }
     const retain = (executions: readonly Execution[]) => {
       signal.throwIfAborted();
       const latest = new Map<number, Execution>();
@@ -117,7 +135,7 @@ export function githubWorkflowRuns(
         const prev = latest.get(run.runId);
         if (!prev || run.attempt > prev.attempt) latest.set(run.runId, run);
       }
-      if (!latest.size || latest.size > 1000) return null;
+      if (!latest.size) return null;
       const nonpassing = new Set<number>();
       for (const run of executions) {
         if (
@@ -125,10 +143,8 @@ export function githubWorkflowRuns(
           latest.get(run.runId)?.attempt === run.attempt
         ) nonpassing.add(run.runId);
       }
-      const current = q.observeWorkflowAttempts(
-        p,
+      const current = remember(
         new Map(Array.from(latest, ([id, r]) => [id, r.attempt])),
-        undefined,
         nonpassing,
       );
       return valid && current && latest.size <= 100 * limit ? latest : null;
@@ -150,11 +166,10 @@ export function githubWorkflowRuns(
         if (!observed(run, p, seen, nonpassing)) valid = false;
       }
       // Do not attribute a mixed page's total to this PR.
-      q.observeWorkflowAttempts(
-        p,
+      remember(
         seen,
-        valid && count !== undefined ? count : seen.size,
         nonpassing,
+        valid && count !== undefined ? count : seen.size,
       );
       if (!valid) throw Error("Unbound execution");
       return { attempts: seen, nonpassing };
