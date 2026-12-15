@@ -89,32 +89,52 @@ export function githubWorkflowRuns(
       !positive(p.headRepositoryId) ||
       typeof p.sha !== "string" || !/^[0-9a-f]{40}$/.test(p.sha)
     ) return incomplete();
-    try {
+    // Collect both sides independently. Either source can retire an older
+    // attempt during an outage, but neither can establish success alone.
+    const registry = async () => {
       const history = structuredClone(
         await approved(Object.freeze({ ...selector }), signal),
       );
-      if (
-        signal.aborted || history.complete !== true ||
-        !Array.isArray(history.executions) || !history.executions.length
-      ) return incomplete();
+      if (signal.aborted || !Array.isArray(history.executions)) return null;
       const latest = new Map<number, Execution>();
       const attempts = new Set<string>();
+      let valid = history.complete === true;
       for (const run of history.executions) {
-        const key = run.runId + "/" + run.attempt;
         if (
-          !sameSelector(run, p) || !positive(run.runId) ||
-          !positive(run.attempt) || attempts.has(key)
-        ) return incomplete();
+          !run || !sameSelector(run, p) || !positive(run.runId) ||
+          !positive(run.attempt)
+        ) {
+          valid = false;
+          continue;
+        }
+        const key = run.runId + "/" + run.attempt;
+        if (attempts.has(key)) valid = false;
         attempts.add(key);
         const prev = latest.get(run.runId);
         if (!prev || run.attempt > prev.attempt) latest.set(run.runId, run);
       }
-      if (latest.size > 1000) return incomplete();
-      const approvedCurrent = q.observeWorkflowAttempts(
+      if (!latest.size || latest.size > 1000) return null;
+      const current = q.observeWorkflowAttempts(
         p,
         new Map(Array.from(latest, ([id, r]) => [id, r.attempt])),
       );
-      if (latest.size > 100 * limit) return incomplete();
+      return valid && current && latest.size <= 100 * limit
+        ? { history, latest }
+        : null;
+    };
+    function observePage(page: unknown[], count: number) {
+      signal.throwIfAborted();
+      const seen = new Map<number, number>();
+      let valid = true;
+      for (const run of page) {
+        if (!observed(run, p, seen)) valid = false;
+      }
+      // Do not attribute a mixed page's total to this PR.
+      q.observeWorkflowAttempts(p, seen, valid ? count : seen.size);
+      if (!valid) throw Error("Unbound execution");
+      return seen;
+    }
+    const actions = async () => {
       const rows = await actionPages(
         request,
         "/actions/workflows/" + p.workflowId + "/runs?head_sha=" + p.sha +
@@ -123,24 +143,25 @@ export function githubWorkflowRuns(
         "workflow_runs",
         limit,
         signal,
-        (page, count) => {
-          const seen = new Map<number, number>();
-          if (!page.every((run) => observed(run, p, seen))) {
-            throw Error("Unbound execution");
-          }
-          // Persist a newer attempt even when a later page fails or changes.
-          // This subset can only fence older attempts; never authorize from it.
-          q.observeWorkflowAttempts(p, seen, count);
-        },
+        observePage,
       );
-      const observedAttempts = new Map<number, number>();
+      const attempts = observePage(rows, rows.length);
+      return { rows, attempts };
+    };
+    try {
+      const [a, b] = await Promise.allSettled([registry(), actions()]);
       if (
-        signal.aborted || !rows.every((run) =>
-          observed(run, p, observedAttempts)
+        signal.aborted || a.status !== "fulfilled" || !a.value ||
+        b.status !== "fulfilled"
+      ) return incomplete();
+      const { history, latest } = a.value;
+      const { rows, attempts } = b.value;
+      // The other source or another process may have advanced while waiting.
+      if (
+        attempts.size !== latest.size || !rows.every((run) =>
+          agrees(run, latest)
         ) ||
-        !q.observeWorkflowAttempts(p, observedAttempts) ||
-        !approvedCurrent || observedAttempts.size !== latest.size ||
-        !rows.every((run) => agrees(run, latest))
+        !q.observeWorkflowAttempts(p, attempts)
       ) return incomplete();
       return history;
     } catch {

@@ -442,3 +442,58 @@ Deno.test("状態が文字列でない実行履歴を保留として採用しな
     q.close();
   }
 });
+
+Deno.test("承認元の停止・不完全な応答でも観測した新試行を記録し、再起動後に旧合格へ戻さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  for (const kind of ["offline", "partial", "github-offline", "mixed"]) {
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    try {
+      const read = (phase: "initial" | "outage" | "stale" | "recovered") => {
+        const outage = phase === "outage";
+        const fresh = phase === "recovered";
+        const run = {
+          ...row,
+          run_attempt: fresh || (outage && kind !== "github-offline") ? 3 : 2,
+        };
+        const rows = outage && kind === "mixed"
+          ? [{ ...row, id: 19, workflow_id: 42 }, run]
+          : [run];
+        return githubWorkflowRuns(
+          q,
+          () => {
+            if (outage && kind === "github-offline") {
+              return Promise.reject(Error("offline"));
+            }
+            return Promise.resolve(
+              Response.json({ total_count: rows.length, workflow_runs: rows }),
+            );
+          },
+          [binding],
+          () => {
+            if (outage && kind === "offline") throw Error("no decision");
+            return Promise.resolve({
+              complete:
+                !(outage && ["partial", "github-offline"].includes(kind)),
+              executions: [{
+                ...current,
+                attempt: fresh || (outage && kind === "github-offline") ? 3 : 2,
+              }],
+            });
+          },
+        )(binding, new AbortController().signal);
+      };
+      check((await read("initial")).complete);
+      check(!(await read("outage")).complete);
+      q.close();
+      q = new Queue(path);
+      if ((await read("stale")).complete) {
+        throw Error("Stale success after " + kind);
+      }
+      check((await read("recovered")).complete);
+    } finally {
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});
