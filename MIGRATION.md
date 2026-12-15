@@ -139,6 +139,23 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_
 `testing/migration_process.ts` では合成データの切替、切り戻し、再移管後に
 同じ長さの添付の変更を検出し、元の内容で再確認する。
 
+### 切り戻し先を含めて初回の全参照を再計測する
+
+切り戻し先の内容も確認する場合は同モジュールの
+`reviewTransferContent(queue, delivery, checkpoint, inputs, records, sources, signal)`
+を使う。`sources` に控え、旧側、候補側の読み取り元をそれぞれ
+`source`、`legacy`、`candidate` として渡す。各取得元の期限と容量上限は
+個別に適用する。各側の初回の参照を読み直し、案件番号、別名、バイト数、
+照合値が一致することを確認する。確認できなければ後続の取得元には進まない。
+前後で同じ停止コピー、チェックポイント、初回の台帳と照合記録を照合する。
+
+成功時の `transferContentVerified` は、初回の添付・依頼・返信に対する
+三者の内容確認だけを示す。件数には処理済みの項目も含まれる。
+新着の有無、取得元の独立性、計測後の変更は確認できない。
+旧側で進んだ処理は別途、進捗用の控えと照合する。
+この関数は担当を変更せず、投稿許可も発行しない。
+合成試験では旧側だけで同じ長さの返信が変わった場合も切り戻し前と再移管後に検出する。
+
 ## 2. 模擬 DB に登録し、未処理分から再開する
 
 [MockServices](outbox.ts) の `threads` は [LegacyStore](legacy_store.ts)

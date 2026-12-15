@@ -91,37 +91,94 @@ export async function reviewCandidateContent(
   source: MeasurementSource,
   signal: AbortSignal,
 ) {
+  const verified = await reviewContent(
+    queue,
+    delivery,
+    checkpoint,
+    inputs,
+    records,
+    [["candidate", source]],
+    signal,
+  );
+  return verified && { ...verified, candidateContentVerified: true };
+}
+
+// Recheck the rollback destination as well as the proposed destination.
+// No ownership transition or delivery is authorized by this read.
+export async function reviewTransferContent(
+  queue: Copy,
+  delivery: Copy,
+  checkpoint: string,
+  inputs: Measurements,
+  records: Measurements,
+  sources: Record<keyof Measurements, MeasurementSource>,
+  signal: AbortSignal,
+) {
+  try {
+    const verified = await reviewContent(
+      queue,
+      delivery,
+      checkpoint,
+      inputs,
+      records,
+      [
+        ["source", sources.source],
+        ["legacy", sources.legacy],
+        ["candidate", sources.candidate],
+      ],
+      signal,
+    );
+    return verified && { ...verified, transferContentVerified: true };
+  } catch {
+    return null;
+  }
+}
+
+async function reviewContent(
+  queue: Copy,
+  delivery: Copy,
+  checkpoint: string,
+  inputs: Measurements,
+  records: Measurements,
+  sources: [keyof Measurements, MeasurementSource][],
+  signal: AbortSignal,
+) {
   try {
     const q = { ...queue },
       d = { ...delivery },
       inventories = pinCopies(inputs),
       proof = pinCopies(records),
-      reader = { ...source };
+      readers = sources.map(([role, source]) => ({
+        role,
+        reader: { ...source },
+      }));
     const review = () =>
       reviewMeasurements(q, d, checkpoint, inventories, proof);
     if (signal.aborted || !await review()) return null;
-    const current = await measureInventory(
-      inventories.candidate,
-      "candidate",
-      reader,
-      signal,
-    );
-    if (!current || signal.aborted) return null;
-    // reviewMeasurements verifies the exact pinned record format and its
-    // correspondence with both other sources before and after this read.
-    const initial = readInventoryFile(proof.candidate) as typeof current;
-    const expected = new Map(initial.entries.map((e) => [e.id, e]));
-    if (
-      expected.size !== current.entries.length ||
-      !current.entries.every((e) => {
-        const prior = expected.get(e.id);
-        return prior?.issue === e.issue && prior.size === e.size &&
-          prior.digest === e.digest;
-      })
-    ) return null;
+    for (const { role, reader } of readers) {
+      const current = await measureInventory(
+        inventories[role],
+        role,
+        reader,
+        signal,
+      );
+      if (!current || signal.aborted) return null;
+      // reviewMeasurements verifies the exact pinned record format and its
+      // correspondence with both other sources before and after this read.
+      const initial = readInventoryFile(proof[role]) as typeof current;
+      const expected = new Map(initial.entries.map((e) => [e.id, e]));
+      if (
+        expected.size !== current.entries.length ||
+        !current.entries.every((e) => {
+          const prior = expected.get(e.id);
+          return prior?.issue === e.issue && prior.size === e.size &&
+            prior.digest === e.digest;
+        })
+      ) return null;
+    }
     const result = await review();
     if (!result || signal.aborted) return null;
-    return { ...result, candidateContentVerified: true };
+    return result;
   } catch {
     return null;
   }

@@ -1,4 +1,7 @@
-import { reviewCandidateContent } from "../discord_measurement_review.ts";
+import {
+  reviewCandidateContent,
+  reviewTransferContent,
+} from "../discord_measurement_review.ts";
 import type { MeasurementSource } from "../discord_measure_inventory.ts";
 import { measureInventory } from "../discord_measure_inventory.ts";
 import { Queue } from "../queue.ts";
@@ -10,13 +13,16 @@ function check(value: unknown): asserts value {
   if (!value) throw Error("Unexpected migration candidate");
 }
 
-function content(mismatch: boolean): MeasurementSource {
+function content(
+  mismatch: boolean,
+  side: "candidate" | "legacy" = "candidate",
+): MeasurementSource {
   return {
     timeoutMs: 5000,
     maxBytes: 4096,
     open: (ref) => {
-      const changed = mismatch && ref.role === "candidate" &&
-        ref.id === "report-1";
+      const changed = mismatch && ref.role === side &&
+        ref.id === (side === "legacy" ? "reply-2" : "report-1");
       const bytes = new TextEncoder().encode(
         "synthetic-content-" + ref.id + (changed ? "X" : "Y"),
       );
@@ -145,8 +151,41 @@ export async function exerciseMigrationProcess() {
         snapshotDigest(measured.path) === measured.digest &&
         Array.from(Deno.readDirSync(output)).length === 2,
     );
+    const proof = [
+      baseline,
+      copy(legacy),
+      copy(candidate),
+      ...["source", "legacy", "candidate"].map((role) =>
+        copy(dir + "/measurement-" + role)
+      ),
+    ];
+    const set = (i: number) => ({
+      source: proof[i],
+      legacy: proof[i + 1],
+      candidate: proof[i + 2],
+    });
     let current = measured;
+    const verifyTransfer = (changed: boolean) =>
+      reviewTransferContent(
+        initial,
+        current,
+        current.checkpoint,
+        set(0),
+        set(3),
+        {
+          source: content(false),
+          legacy: content(changed, "legacy"),
+          candidate: content(false),
+        },
+        new AbortController().signal,
+      );
     for (const [index, from] of ["legacy", "steward", "legacy"].entries()) {
+      if (from === "steward") check(!await verifyTransfer(true));
+      const matched = await verifyTransfer(false);
+      check(
+        matched?.transferContentVerified && matched.releaseAllowed === false &&
+          matched.replies === 3,
+      );
       const nextDir = dir + "/from-" + index;
       const progress: string[] = [];
       if (index === 2) {
@@ -219,15 +258,9 @@ export async function exerciseMigrationProcess() {
           verified.pendingRequests === (index === 2 ? 0 : 1),
       );
     }
+    check(!await verifyTransfer(true));
+    check((await verifyTransfer(false))?.transferContentVerified);
     // Re-read the initial six inputs after ownership has changed three times.
-    const proof = [
-      baseline,
-      copy(legacy),
-      copy(candidate),
-      ...["source", "legacy", "candidate"].map((role) =>
-        copy(dir + "/measurement-" + role)
-      ),
-    ];
     const review = await new Deno.Command("deno", {
       args: [
         "run",
@@ -248,11 +281,6 @@ export async function exerciseMigrationProcess() {
       stdin: "null",
     }).output();
     check(review.success);
-    const set = (i: number) => ({
-      source: proof[i],
-      legacy: proof[i + 1],
-      candidate: proof[i + 2],
-    });
     const checkContent = (mismatch: boolean) =>
       reviewCandidateContent(
         initial,

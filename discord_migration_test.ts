@@ -5,6 +5,7 @@ import {
 import {
   reviewCandidateContent,
   reviewMeasurements,
+  reviewTransferContent,
 } from "./discord_measurement_review.ts";
 import { prepareDiscordOwnership } from "./discord_ownership.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
@@ -924,6 +925,52 @@ Deno.test("移管後に候補から再読込した内容を初回の控えに結
     verified?.candidateContentVerified && !verified.releaseAllowed &&
       !JSON.stringify(verified).includes("reply-2"),
   );
+  const all = (
+    sources: Parameters<typeof reviewTransferContent>[5],
+    stop = signal,
+  ) =>
+    reviewTransferContent(
+      f.queue,
+      delivery,
+      result.checkpoint,
+      f,
+      records,
+      sources,
+      stop,
+    );
+  const readers = () => ({
+    source: { ...source },
+    legacy: { ...source },
+    candidate: { ...source },
+  });
+  const complete = await all(readers());
+  check(
+    complete?.transferContentVerified && complete.reports === 2 &&
+      complete.requests === 2 && complete.replies === 3 &&
+      complete.releaseAllowed === false &&
+      !JSON.stringify(complete).includes("reply-"),
+  );
+  for (const role of ["source", "legacy", "candidate"] as const) {
+    for (const fault of ["bytes", "issue", "abort", "unavailable"]) {
+      const partial = readers(), stop = new AbortController();
+      let failed = false, later = 0;
+      for (const side of ["source", "legacy", "candidate"] as const) {
+        partial[side].open = async (ref, s) => {
+          if (failed && side !== role) later++;
+          const data = await source.open(ref, s);
+          if (side !== role || ref.id !== "reply-2") return data;
+          failed = true;
+          if (fault === "abort") stop.abort();
+          if (fault === "unavailable") throw Error("private");
+          return fault === "issue"
+            ? { ...data, issue: 900002 }
+            : { ...data, stream: new Blob([Uint8Array.of(8)]).stream() };
+        };
+      }
+      check(!await all(partial, stop.signal));
+      check(failed && later === 0);
+    }
+  }
   value++;
   check(!await review());
   value--;
