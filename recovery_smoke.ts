@@ -1,3 +1,4 @@
+import { exerciseFormalLock } from "./testing/formal_lock.ts";
 import {
   privateRecovery,
   privateSweepRecovery,
@@ -602,6 +603,10 @@ async function exerciseArchiveInspection() {
 
 async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
+  await exerciseFormalLock();
+  console.log(
+    "Formal QA and merge confirmation expired while waiting for a separate SQLite writer OK",
+  );
   await exerciseMigrationProcess();
   console.log(
     "Discord migration OK: read-only inputs, first import, ownership round trip, restart, common omission refused",
