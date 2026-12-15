@@ -46,6 +46,8 @@ const phases = {
   deleted: 81,
   recorded: 82,
   release: 0,
+  untracked: 83,
+  held: 0,
 } as const;
 export async function managerChild(id: string, phase: string, lineage: string) {
   const [channelPath, hostPath] = files(id);
@@ -60,7 +62,7 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       ? 2
       : phase === "cleanup"
       ? 3
-      : phase === "release"
+      : phase === "release" || phase === "held"
       ? 4
       : undefined;
     // The last retirement can predate this process. End only when the
@@ -75,6 +77,12 @@ export async function managerChild(id: string, phase: string, lineage: string) {
     let hideProof = phase === "recorded";
     const runtime: WorkspaceRuntime = {
       list: () => {
+        if (phase === "untracked") {
+          return {
+            complete: false,
+            workspaces: [{ generation: "91/1", profile, accessRevoked: false }],
+          };
+        }
         return {
           complete: true,
           workspaces: db.prepare("SELECT gen FROM synthetic WHERE active=1")
@@ -139,6 +147,13 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       },
     };
     const manager = new WorkspaceManager(db, runtime, { profile, lineage });
+    if (phase === "untracked") {
+      const status = manager.inventory.bind(manager);
+      manager.inventory = () => {
+        check(status().state === "unknown");
+        Deno.exit(phases.untracked);
+      };
+    }
     if (phase === "recorded") {
       const retire = manager.retire.bind(manager);
       manager.retire = (generation) => {
@@ -183,6 +198,10 @@ function verifyCopies(queue: string, manager: string, phase: string) {
   try {
     const q = copy(queue);
     const result = inspectSnapshot(q.path, q.digest, copy(manager));
+    if (phase === "held") {
+      check(!result);
+      return;
+    }
     const slots = result?.workspaces;
     check(
       result && !result.releaseAllowed && slots &&
@@ -239,7 +258,24 @@ export async function exerciseManager() {
       const failures: unknown[] = [];
       try {
         const worker = new Worker(q, client);
-        if (phase === "crash") {
+        if (phase === "untracked") {
+          check(client.inventory().state === "unknown");
+        } else if (phase === "held") {
+          const status = client.inventory();
+          check(status.state === "idle" && status.ready === false);
+          check(
+            worker.start() === null && !q.occupied() &&
+              q.claimCandidate()?.issue === 5,
+          );
+          check(client.start("5/1", defaults).state === "unknown");
+          check(client.retire("91/1").state === "unknown");
+          check(
+            !db.prepare(
+              "SELECT 1 FROM manager_slots WHERE generation IN ('91/1','5/1')",
+            ).get(),
+          );
+          check(!db.prepare("SELECT 1 FROM synthetic WHERE gen='5/1'").get());
+        } else if (phase === "crash") {
           let lost = false;
           try {
             worker.start();
@@ -368,7 +404,7 @@ export async function exerciseManager() {
           `Manager exercise failed during ${phase}`,
         );
       }
-      if (["deleted", "recorded", "release"].includes(phase)) {
+      if (["deleted", "recorded", "release", "held"].includes(phase)) {
         verifyCopies(queuePath, hostPath, phase);
       }
     }
