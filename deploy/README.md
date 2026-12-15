@@ -679,6 +679,68 @@ Discord の受信・配信がある場合は
 と明記する。 現在の掲載内容は `readInvestigation`
 で別途確認する。原本のバイナリや 現在の QA 合格を復元する機能は含まない。
 
+### 正式 QA の本人対応と PR 状態
+
+`formalAuthority({origin, authority, timeoutMs, maxAgeMs})` が返す `actors` と
+`pullState` を同じ `FormalInputs` に組み込む。 `githubFormalInputs` では
+`authority` の二項目に使える。 これは Steward 側の読み取り条件で、GitHub の API
+とは別に独立した確認元が必要。
+実際の提供元、認証、担当者の独立性と承認履歴の網羅性は未確認。
+
+- 構成済みの HTTPS オリジンに対し、正整数の案件番号で
+  `GET /v1/qa/{issue}/actors` と `GET /v1/qa/{issue}/pull` を行う。
+  `X-Steward-Nonce` は照会ごとに変える。本文や利用者の情報を送らない。
+  応答は無圧縮の UTF-8 JSON、HTTP 200、最大 8192 バイト。
+- 共通の応答項目は `authority, repo, issue, nonce, observed, expires, value`
+  のみ。 `repo` は `Floorp-Projects/Floorp`。観測・失効時刻は UNIX ミリ秒。
+  有効期限は `expires` と `observed + maxAgeMs` の早い方。
+- 本人対応の `value` は `revision` と `bindings`。 各行は `role, handle, actor`
+  だけを持つ。役割は `implementer`、`verification`、 `review`。各役割の取得元 ID
+  を同一の本人 ID 体系に対応させる。
+  発行元・オリジンを含む版を判定の照合値に使う。対応先や取得元が変われば再審査する。
+- PR 状態の `value` は `pr, sha, complete, status`。 `complete` は true。状態は
+  `clear`、`merged`、`changes-requested`、
+  `conflict`。修正要求と競合だけは正整数の `eventId` も必須。
+  マージの完了判断には権限と親コミットを別途確認する。
+- 同じ巡回では一番短い期限を保持する。判定と完了はキューの書き込み権取得後に再確認し、
+  Discord
+  のレビュー案内は配信台帳の予約中にも再確認する。期限切れなら合格や通知を
+  確定せず新しい照会を待つ。送信開始後の変化や到達結果は別途確認が必要。
+
+#### 解消・回帰確認と独立レビュー
+
+`formalDecisions` にも同じ構成形式を使う。提供元が異なる場合は別々に構成し、
+それぞれの `verification` と `review` を `FormalInputs` に渡す。
+同じ共通項目・応答制限で `GET /v1/qa/{issue}/verification` と
+`GET /v1/qa/{issue}/review` を照会する。取り消しや保留を含む最新の記録が必要。
+
+- 両方の `value` に判定 ID の `id`、役割別 ID の `actor`、同じ案件・試行・変更・
+  受入条件・QA・必須 CI を対象にした `formalContext` の照合値 `context` が要る。
+- 検証は受入条件順の `criteria` 配列と `regression` を追加する。 各項目は 0
+  始まりの `caseIndex` と `outcome`（`passed`、`failed`、`pending`）。
+- レビューは
+  `verdict`（`approved`、`changes_requested`、`pending`）と未解決の重大指摘数
+  `unresolvedMajor` を追加する。合格には全項目の成功と承認、重大指摘 0
+  件が必要。
+- 確認元の変更は同じ判定 ID
+  でも再審査する。期限を更新しても同一巡回の期限は延長しない。
+  マージ権限の照合中に判定が変われば巡回で承認を取り消す。
+  完了文の言語だけが未確認ならマージ済み案件の完了を保留する。 この通信形式は
+  Steward 側の契約で、実際の判定者・照会先と接続しての検証は未実施。
+
+#### マージ時点の権限
+
+`mergeAuthority` にも同じ構成形式を使い、戻り値を `merge.policy.authority`
+に渡す。 `GET /v1/qa/{issue}/merge` の共通応答の `value` には
+`pr, sha, branch, userId, mergedAt, commit, allowed, reference` を要求する。
+マージ後の観測で、対象
+PR・審査した先端・取り込み先・本人・時刻・マージコミットが GitHub
+の確認内容と一致し、当時の権限が明示的に認められた場合だけ受け付ける。
+権限の監査参照と確認元の照合値を保存し、本人 ID は完了記録に含めない。 正式 QA
+再照合や SQLite の書き込み待ち中に権限確認が失効したら完了を保留する。
+既存の参照文字列だけを返す関数には権限自体の有効期限がない。
+実台帳の有無、時点指定の正しさ、実際のアクセス制御は未確認。
+
 ### QA 原本の取り込み
 
 独立した収集元から受け取った未展開の `<成果物ID>.zip` を、キューの
