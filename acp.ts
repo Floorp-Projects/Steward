@@ -21,7 +21,11 @@ export function devin(
   home: string,
   executable: string,
 ): Transport {
-  if (![cwd, home, executable].every((p) => p.startsWith("/"))) {
+  if (
+    ![cwd, home, executable].every((p) =>
+      Deno.build.os === "windows" ? /^[a-z]:[\\/]/i.test(p) : p.startsWith("/")
+    )
+  ) {
     throw Error("Absolute paths required");
   }
   const child = new Deno.Command(executable, {
@@ -39,8 +43,20 @@ export function devin(
     async stop() {
       try {
         child.kill("SIGKILL");
-      } catch (e) {
-        if (!(e instanceof Deno.errors.NotFound)) throw e;
+      } catch (error) {
+        // The OS may report an already exited child before status settles.
+        // Only a confirmed exit may suppress a signal failure.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            child.status,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(error), 500);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
       await child.status;
     },
