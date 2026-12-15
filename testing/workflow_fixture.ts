@@ -1,3 +1,4 @@
+import { formalRegistry } from "../formal_registry.ts";
 import type { WorkflowBinding } from "../github_workflow_runs.ts";
 import { REPO } from "../queue.ts";
 import type { Execution } from "../formal_sources.ts";
@@ -38,3 +39,45 @@ export const row = {
   status: "completed",
   conclusion: "success",
 };
+export function interruptedRegistry(onNext: () => never) {
+  const { repo, issue, ...identity } = binding;
+  const plan = {
+    authority: "qa",
+    origin: "https://qa.invalid",
+    timeoutMs: 2000,
+    maxAgeMs: 5000,
+    request: (req: Request) => {
+      const page = Number(req.url.split("/").at(-1));
+      if (page === 2) return onNext();
+      const observed = Date.now();
+      return Promise.resolve(
+        Response.json({
+          repo,
+          issue,
+          authority: "qa",
+          nonce: req.headers.get("X-Steward-Nonce"),
+          observed,
+          expires: observed + 3000,
+          value: {
+            ...identity,
+            batch: "synthetic",
+            page,
+            pages: 2,
+            complete: true,
+            executions: [{
+              runId: current.runId,
+              attempt: 3,
+              mode: "enforce",
+              status: "failed",
+            }],
+          },
+        }),
+      );
+    },
+  };
+  return formalRegistry({
+    plan,
+    results: { ...plan, authority: "results" },
+    index: { ...plan, authority: "index" },
+  }, [binding]).runs;
+}

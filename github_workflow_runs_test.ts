@@ -1,7 +1,13 @@
 import { githubWorkflowRuns } from "./github_workflow_runs.ts";
 import { Queue, REPO } from "./queue.ts";
 
-import { binding, current, row, sha } from "./testing/workflow_fixture.ts";
+import {
+  binding,
+  current,
+  interruptedRegistry,
+  row,
+  sha,
+} from "./testing/workflow_fixture.ts";
 function check(value: unknown): asserts value {
   if (!value) throw Error("unexpected workflow history");
 }
@@ -593,3 +599,30 @@ for (const side of ["actions", "approved", "cancelled", "pending"]) {
     },
   );
 }
+Deno.test("承認台帳の次ページ取得前に失敗試行を確定し別接続の旧合格を失効させる", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new Queue(path);
+  try {
+    const old = new Map([[20, 2]]);
+    check(peer.observeWorkflowAttempts(binding, old));
+    let stale: boolean | undefined, conflicting: boolean | undefined;
+    const source = interruptedRegistry(() => {
+      stale = peer.observeWorkflowAttempts(binding, old);
+      conflicting = peer.observeWorkflowAttempts(binding, new Map([[20, 3]]));
+      throw Error("interrupted");
+    });
+    const result = await githubWorkflowRuns(
+      q,
+      () => Promise.reject(Error("offline")),
+      [binding],
+      source,
+    )(binding, new AbortController().signal);
+    check(!result.complete && stale === false && conflicting === false);
+    check(peer.observeWorkflowAttempts(binding, new Map([[20, 4]])));
+  } finally {
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});

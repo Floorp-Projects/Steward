@@ -94,6 +94,8 @@ export interface SchedulingInputs {
   runs(
     selector: Readonly<Selector>,
     signal: AbortSignal,
+    // Retire stale attempts before waiting on another registry page.
+    observePage?: (executions: readonly Execution[]) => void,
   ): Promise<Timed<{ complete: boolean; executions: Execution[] }>>;
 }
 export interface FormalInputs extends SchedulingInputs {

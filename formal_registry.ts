@@ -220,7 +220,7 @@ export function formalRegistry(
         ? { ...definition(obs.value, issue), validUntil: obs.validUntil }
         : null;
     },
-    async runs(selector, signal) {
+    async runs(selector, signal, observePage) {
       const binding = find(selector);
       const executions: Execution[] = [];
       let pages = 1, batch: unknown, validUntil = Infinity;
@@ -257,6 +257,7 @@ export function formalRegistry(
           let consistent = pages === value.pages && batch === value.batch &&
             value.complete;
           validUntil = Math.min(validUntil, obs.validUntil);
+          const offset = executions.length;
           for (const item of value.executions) {
             if (
               !shape(item, ["runId", "attempt", "mode", "status"]) ||
@@ -277,6 +278,10 @@ export function formalRegistry(
               mode: item.mode,
               status: item.status,
             });
+          }
+          if (consistent && page < pages && observePage) {
+            signal.throwIfAborted();
+            observePage(executions.slice(offset));
           }
           if (!consistent) return { complete: false, executions };
         }

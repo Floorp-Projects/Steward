@@ -79,6 +79,9 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "registry-lost") {
+    return await workflowRecovery(local + "-registry", true, true);
+  }
   if (step === "workflow-lost") {
     return await workflowRecovery(local + "-workflow", true);
   }
@@ -693,8 +696,10 @@ async function exercise() {
     await exerciseReceiver(local + "-receiver", run);
     await run("workflow-lost", interruptedWorkflow);
     await workflowRecovery(local + "-workflow", false);
+    await run("registry-lost", interruptedWorkflow);
+    await workflowRecovery(local + "-registry", false);
     console.log(
-      "Workflow recovery OK: partial failed rerun survived child exit, older and conflicting successes refused, fresh attempt accepted",
+      "Workflow recovery OK: failed reruns survived partial Actions response and exit between registry pages, older and conflicting successes refused, fresh attempt accepted",
     );
     await run("branch-lost", branchLost);
     await branchRecovery(local + "-branch", remote + "-branch", false);
@@ -897,6 +902,7 @@ async function exercise() {
     removeExercise(local + "-receiver.receiver.sqlite");
     removeExercise(local + "-receiver");
     removeExercise(local + "-workflow");
+    removeExercise(local + "-registry");
     removeExercise(local + "-branch");
     removeExercise(remote + "-branch");
     removeExercise(local + "-creation");

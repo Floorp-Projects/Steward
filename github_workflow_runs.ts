@@ -98,15 +98,12 @@ export function githubWorkflowRuns(
     ) return incomplete();
     // Collect both sides independently. Either source can retire an older
     // attempt during an outage, but neither can establish success alone.
-    const registry = async () => {
-      const history = structuredClone(
-        await approved(Object.freeze({ ...selector }), signal),
-      );
-      if (signal.aborted || !Array.isArray(history.executions)) return null;
+    const retain = (executions: readonly Execution[]) => {
+      signal.throwIfAborted();
       const latest = new Map<number, Execution>();
       const attempts = new Set<string>();
-      let valid = history.complete === true;
-      for (const run of history.executions) {
+      let valid = true;
+      for (const run of executions) {
         if (
           !run || !sameSelector(run, p) || !positive(run.runId) ||
           !positive(run.attempt)
@@ -122,7 +119,7 @@ export function githubWorkflowRuns(
       }
       if (!latest.size || latest.size > 1000) return null;
       const nonpassing = new Set<number>();
-      for (const run of history.executions) {
+      for (const run of executions) {
         if (
           run?.status === "failed" && sameSelector(run, p) &&
           latest.get(run.runId)?.attempt === run.attempt
@@ -134,9 +131,15 @@ export function githubWorkflowRuns(
         undefined,
         nonpassing,
       );
-      return valid && current && latest.size <= 100 * limit
-        ? { history, latest }
-        : null;
+      return valid && current && latest.size <= 100 * limit ? latest : null;
+    };
+    const registry = async () => {
+      const history = structuredClone(
+        await approved(Object.freeze({ ...selector }), signal, retain),
+      );
+      if (signal.aborted || !Array.isArray(history.executions)) return null;
+      const latest = retain(history.executions);
+      return history.complete === true && latest ? { history, latest } : null;
     };
     function observePage(page: unknown[], count?: number) {
       signal.throwIfAborted();
