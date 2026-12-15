@@ -1,3 +1,4 @@
+import { fake } from "./testing/role_fixture.ts";
 import { contractProvider } from "./contract_provider.ts";
 import { ContractQuota, type Entitlement } from "./contract_quota.ts";
 import { Queue, REPO } from "./queue.ts";
@@ -810,5 +811,90 @@ Deno.test("古い試行の上限超過では現担当を停止せず、照会待
   } finally {
     stop.abort();
     q.close();
+  }
+});
+Deno.test("担当の応答・終了通知と契約元が同時に停止しても、枠を維持して再起動後に同じ試行だけを片付ける", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, host, options, supervisor, driver, stop } = setup(path);
+  const sent = Promise.withResolvers<void>(),
+    finish = Promise.withResolvers<void>();
+  let opened = 0, stops = 0, reads = 0, observations = 0, waits = 0;
+  options.observationMs = 5000;
+  options.preparationMs = 5000;
+  options.contract.read = (n) =>
+    ++reads === 1
+      ? Promise.resolve(entitlement(n, 5000))
+      : new Promise(() => {});
+  options.observe = () =>
+    Promise.resolve({ quotaAvailable: ++observations === 1 });
+  options.prepare = () =>
+    Promise.resolve({
+      ...driver,
+      timeoutMs: 5000,
+      open: () => {
+        opened++;
+        const transport = fake("synthetic-session", [], []);
+        const writer = transport.input.getWriter();
+        return {
+          output: transport.output,
+          input: new WritableStream<Uint8Array>({
+            write(bytes) {
+              const message = JSON.parse(new TextDecoder().decode(bytes));
+              if (message.method === "session/prompt") {
+                sent.resolve();
+                return;
+              }
+              return writer.write(bytes);
+            },
+          }),
+          async stop() {
+            stops++;
+            await finish.promise;
+            writer.releaseLock();
+            await transport.stop();
+          },
+        };
+      },
+    });
+  const deadline = setTimeout(() => stop.abort(), 2000);
+  try {
+    try {
+      await monitorRoles(supervisor, options, async () => {
+        if (++waits === 1) {
+          await sent.promise;
+          host.confirm = false;
+        } else stop.abort();
+      });
+      eq(waits, 2);
+      eq(opened, 1);
+      eq(stops, 1);
+      eq(reads, 2);
+      eq(q.occupied(), true);
+      eq(q.stopPlan(q.workingJob()!)?.ref, "1/1");
+      eq(q.sessionPointer(1, "triage")?.session, "synthetic-session");
+      eq(q.sessionPointer(1, "investigate"), undefined);
+    } finally {
+      clearTimeout(deadline);
+      finish.resolve();
+      q.close();
+    }
+    const restarted = new Queue(path);
+    try {
+      const next = new Supervisor(restarted, host);
+      eq(next.recoverPending(), "stopping");
+      eq(restarted.occupied(), true);
+      host.confirm = true;
+      eq(next.recoverPending(), "stopped");
+      eq(restarted.get(1)?.hold, "quota");
+      eq(restarted.get(1)?.attempt, 1);
+      eq(restarted.get(1)?.checkpoint, "1/1");
+      eq(restarted.occupied(), false);
+      eq(opened, 1);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    Deno.removeSync(path);
   }
 });
