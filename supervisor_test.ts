@@ -302,3 +302,105 @@ Deno.test("契約枠消失と同時の資源超過、終了待ち中の緊急停
     q.close();
   }
 });
+Deno.test("作業環境の確認中に利用枠が撤回されたら復活通知を消費せず保留を維持", async () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  try {
+    q.receive(opened(1));
+    eq(s.tick(ready), "started");
+    eq(s.tick(unavailable), "stopped");
+    let permitted = true;
+    const inventory = host.inventory.bind(host);
+    host.inventory = () => {
+      permitted = false;
+      return inventory();
+    };
+    const restored = { issue: 1, attempt: 1, changeId: "restored" };
+    const verify = () =>
+      s.tickVerified({ ...ready, restored }, {
+        context: s.observationContext(),
+        signal: new AbortController().signal,
+        request: () => {
+          throw Error("unexpected read");
+        },
+        quotaAvailable: () => permitted,
+      });
+    eq(await verify(), "quota");
+    eq(q.get(1)?.hold, "quota");
+    host.inventory = inventory;
+    permitted = true;
+    eq(await verify(), "resumed");
+  } finally {
+    q.close();
+  }
+});
+Deno.test("別接続で復活直前に枠切れを記録しても通常保留・緊急中断の復活確認を消費しない", async () => {
+  for (const interrupted of [false, true]) {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    const q = new Queue(path),
+      peer = new Queue(path),
+      host = new MockGVisor(),
+      s = new Supervisor(q, host);
+    try {
+      q.receive(opened(1));
+      eq(s.tick(ready), "started");
+      host.confirm = !interrupted;
+      eq(s.tick(unavailable), interrupted ? "stopping" : "stopped");
+      if (interrupted) {
+        eq(q.requestMode("emergency"), true);
+        host.confirm = true;
+        eq(s.recoverPending(), "stopped");
+        eq(q.requestMode("running"), true);
+      }
+      const signal = new AbortController().signal;
+      let at = Date.now() - 500;
+      const policy = (remaining: number) => ({
+        contract: "fixture",
+        unit: "credits",
+        maxAgeMs: 60000,
+        read: (nonce: string) =>
+          Promise.resolve({
+            contract: "fixture",
+            unit: "credits",
+            nonce,
+            asOf: at,
+            expires: at + 60000,
+            active: true,
+            paidFallback: false,
+            remaining,
+          }),
+      });
+      const contractGate = s.contractQuota(policy(1));
+      eq(await contractGate.refresh(signal), true);
+      const other = new Supervisor(peer, new MockGVisor()).contractQuota(
+        policy(0),
+      );
+      const before = q.revision(1);
+      const restore = () =>
+        s.tickVerified({
+          quotaAvailable: true,
+          restored: { issue: 1, attempt: 1, changeId: "window-2" },
+        }, {
+          signal,
+          request: () => {
+            throw Error("Unexpected read");
+          },
+          quotaAvailable: () => true,
+          contractGate,
+        });
+      at++;
+      eq(await other.refresh(signal), false);
+      eq(await restore(), "ignored");
+      eq(q.revision(1), before);
+      eq(q.get(1)?.hold, interrupted ? "interrupted" : "quota");
+      at++;
+      eq(await contractGate.refresh(signal), true);
+      eq(await restore(), interrupted ? "quota-confirmed" : "resumed");
+      eq(q.get(1)?.stage, interrupted ? "blocked" : "queued");
+    } finally {
+      peer.close();
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});

@@ -54,6 +54,7 @@ function resultOf(state: Outcome) {
   }
 }
 type MonitorOptions = {
+  contractGate?: import("./contract_quota.ts").ContractQuota;
   readOpening?: import("./github_content.ts").OpeningReader;
   intervalMs: number;
   observationMs: number;
@@ -152,6 +153,7 @@ export async function monitorVerified(
       const state = await supervisor.tickVerified(observation, {
         context,
         readOpening: options.readOpening,
+        contractGate: options.contractGate,
         request,
         quotaAvailable,
         signal: pass,

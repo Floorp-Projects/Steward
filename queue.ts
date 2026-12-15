@@ -37,7 +37,7 @@ import { ServiceObservations, tryObservation } from "./service_observations.ts";
 import { IntakeWriter } from "./intake_writer.ts";
 import { ServiceProgress } from "./service_progress.ts";
 import type { Denial } from "./ui/audit.ts";
-import { ContractObservations } from "./contract_quota.ts";
+import { ContractObservations, type ContractQuota } from "./contract_quota.ts";
 import { knowledgeSource } from "./knowledge_source.ts";
 import { AgingAlerts } from "./aging_alerts.ts";
 import { JiraWorkflowStore } from "./jira_workflow_store.ts";
@@ -2073,6 +2073,7 @@ export class Queue {
     attempt: number,
     changeId: string,
     modeRevision?: number,
+    gate?: ContractQuota,
   ) {
     return this.tx(() => {
       const j = this.get(issue);
@@ -2082,6 +2083,7 @@ export class Queue {
         j?.stage !== "blocked" || j.hold !== "interrupted" ||
         j.attempt !== attempt ||
         this.github.restricted(issue) || !this.pendingQuota(issue, attempt) ||
+        (gate !== undefined && !gate.validFor(this.contracts)) ||
         !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
           issue,
           changeId.trim(),
@@ -2106,6 +2108,7 @@ export class Queue {
     reason: string,
     from: "blocked" | "reporter" | "closed" = "blocked",
     expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
+      gate?: ContractQuota;
       modeRevision?: number;
     },
   ) {
@@ -2175,6 +2178,7 @@ export class Queue {
     reason: string,
     from: "blocked" | "reporter" | "closed",
     expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
+      gate?: ContractQuota;
       modeRevision?: number;
     },
     evidence?: { workspace: string } | {
@@ -2254,6 +2258,8 @@ export class Queue {
       }
       if (
         expected && (
+          (expected.gate !== undefined &&
+            !expected.gate.validFor(this.contracts)) ||
           j.attempt !== expected.attempt ||
           j.hold !== expected.hold || j.reason !== expected.reason
         )

@@ -67,6 +67,8 @@ export class Supervisor {
   private evaluate(
     { quotaAvailable, sample, restored }: Tick,
     context?: ObservationContext,
+    recheck?: () => boolean,
+    gate?: ContractQuota,
   ) {
     const current = this.q.workingJob();
     if (context && context.generation !== (current && key(current))) {
@@ -126,6 +128,11 @@ export class Supervisor {
     }
     if (quotaAvailable !== true) return "quota";
     if (restored) {
+      try {
+        if (recheck && recheck() !== true) return "quota";
+      } catch {
+        return "quota";
+      }
       const { issue, attempt, changeId } = restored;
       if (!changeId.trim()) return "ignored";
       if (
@@ -134,6 +141,7 @@ export class Supervisor {
           attempt,
           changeId,
           context?.modeRevision,
+          gate,
         )
       ) return "quota-confirmed";
       // A restoration only requeues. A later tick applies normal scheduling priority.
@@ -142,7 +150,7 @@ export class Supervisor {
         changeId,
         "contract quota restored",
         "blocked",
-        { attempt, ...quotaHold, modeRevision: context?.modeRevision },
+        { attempt, ...quotaHold, gate, modeRevision: context?.modeRevision },
       );
       return resumed ? "resumed" : "ignored";
     }
@@ -152,11 +160,19 @@ export class Supervisor {
     observation: Tick,
     options: Parameters<typeof startVerified>[2] & {
       context?: ObservationContext;
+      contractGate?: ContractQuota;
       onStarted?: (job: Readonly<Job>, queue: Queue) => void;
     },
   ) {
     if (options.signal.aborted) return "aborted";
-    const state = this.evaluate(observation, options.context);
+    const state = this.evaluate(
+      observation,
+      options.context ?? this.observationContext(),
+      () =>
+        !options.signal.aborted && options.quotaAvailable() === true &&
+        !options.signal.aborted,
+      options.contractGate,
+    );
     if (state !== "ready") return state;
     const started = await startVerified(this.q, this.worker, options);
     if (started.state === "started") {

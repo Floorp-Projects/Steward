@@ -156,6 +156,7 @@ export async function monitorRoles(
     await monitorVerified(supervisor, {
       ...options,
       quotaAvailable: quota,
+      contractGate: contract ?? undefined,
       async observe(s) {
         const owner = refreshDeadline;
         const [tick] = await Promise.all([

@@ -151,6 +151,10 @@ export class ContractQuota {
       Math.min(this.deadline - performance.now(), this.expires - now),
     );
   }
+  // A live allowance can guard a write only on the connection that owns it.
+  validFor(observations: ContractObservations) {
+    return this.observations === observations && this.available();
+  }
   available() {
     return this.remainingMs() > 0;
   }
