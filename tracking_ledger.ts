@@ -161,6 +161,7 @@ export class TrackingLedger {
       end <= start
     ) return;
     return {
+      intent: step.intent,
       fingerprint: step.intent.fingerprint,
       issue: step.intent.issue,
       scope: step.intent.scope,

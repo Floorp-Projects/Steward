@@ -1,3 +1,5 @@
+import { snapshot } from "./controls.ts";
+import { trackingScope } from "./tracking.ts";
 import { DatabaseSync } from "node:sqlite";
 import { snapshotDigest } from "./snapshot.ts";
 import { inspectTracking } from "./tracking_snapshot.ts";
@@ -381,6 +383,43 @@ Deno.test("調査本文と進捗の受領を区別し、CI 原本が失効して
     );
     q = new Queue(path);
     ledger = new TrackingLedger(path);
+    const scope = await trackingScope(site);
+    const links = (canView = () => true) =>
+      snapshot(q, { id: "viewer", grants: ["view"] }, undefined, undefined, {
+        scope,
+        origin: site.origin,
+        ledger,
+        canView,
+      }).jobs[0].links;
+    const page = links().find((l) => l.kind === "confluence");
+    check(
+      page?.notes?.length === 3 &&
+        page.notes.map((n) => n.event).join() === "baseline,proposal,result",
+    );
+    for (const [i, op] of [entries[0], entries[1], entries[3]].entries()) {
+      const note = page.notes[i], step = ledger.investigation(key(op))!;
+      check(
+        note.version === step.result.version &&
+          note.attempt === step.record.attempt &&
+          note.coverage === step.record.coverage,
+      );
+    }
+    check(
+      page.notes[2].coverage === "formal" &&
+        !JSON.stringify(page).includes("curator") &&
+        !JSON.stringify(page).includes("reviewer-"),
+    );
+    let visits = 0;
+    const githubOnly = links().filter((l) =>
+      l.href.startsWith("https://github.com/")
+    );
+    check(
+      githubOnly.length === 3 && JSON.stringify(links(() =>
+            ++visits % 2 === 1
+          )) === JSON.stringify(githubOnly) &&
+        visits === 4,
+    );
+    check(!JSON.stringify(links(() => false)).includes("pageId="));
     const read = { ...mock.options(q), canRead: (n: number) => n === issue };
     for (const op of entries) {
       const saved = await readInvestigation(ledger, key(op), read);

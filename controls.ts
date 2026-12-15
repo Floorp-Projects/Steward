@@ -3,13 +3,9 @@ import {
   handoffSummaries,
 } from "./dashboard_handoffs.ts";
 import { auditReason } from "./ui/audit.ts";
-import { type Job, type Queue, REPO } from "./queue.ts";
-import {
-  reservationDigest,
-  type Service,
-  type TrackingLedger,
-  validTrackingReceipt,
-} from "./tracking_ledger.ts";
+import { publications, trackingLinks } from "./dashboard_references.ts";
+import { type Job, type Queue } from "./queue.ts";
+import { type Service, type TrackingLedger } from "./tracking_ledger.ts";
 import type { Operation } from "./outbox.ts";
 import type { investigationStatus } from "./tracking_investigation.ts";
 import { queueMetrics } from "./metrics.ts";
@@ -128,100 +124,6 @@ export type DashboardTracking = {
     op: Readonly<Operation>,
   ) => ReturnType<typeof investigationStatus>;
 };
-
-type Link = {
-  kind: "pull" | "commit" | "qa" | Service;
-  href: string;
-};
-const positive = (n: unknown): n is number =>
-  typeof n === "number" && Number.isSafeInteger(n) && n > 0;
-
-function publications(q: Queue) {
-  const links = new Map<number, Link[]>();
-  const base = "https://github.com/" + REPO;
-  for (const { issue, sha, publication, formal } of q.dashboardPublications()) {
-    if (
-      !positive(issue) || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)
-    ) continue;
-    const proof = typeof formal === "string" ? JSON.parse(formal) : null;
-    const verified = proof?.enabled === 1 && proof.sha === sha &&
-      positive(proof.pr) &&
-      positive(proof.id) && positive(proof.attempt) &&
-      proof.run === proof.id + "/" + proof.attempt &&
-      typeof proof.context === "string" &&
-      /^sha256:[0-9a-f]{64}$/.test(proof.context);
-    if (verified && positive(publication) && proof.pr !== publication) continue;
-    const pr = verified ? proof.pr : publication;
-    if (!positive(pr)) continue;
-    const refs: Link[] = [
-      { kind: "pull", href: base + "/pull/" + pr },
-      { kind: "commit", href: base + "/commit/" + sha },
-    ];
-    if (verified) {
-      refs.push({
-        kind: "qa",
-        href: base + "/actions/runs/" + proof.id + "/attempts/" + proof.attempt,
-      });
-    }
-    links.set(issue, refs);
-  }
-  return links;
-}
-
-function trackingLinks(
-  q: Queue,
-  config: DashboardTracking,
-  actor: string,
-  issue: number,
-) {
-  const links: Link[] = [];
-  for (const service of ["jira", "confluence"] as const) {
-    try {
-      if (config.canView(actor, service, issue) !== true) continue;
-      const step = config.ledger.confirmed(service, issue);
-      if (!step?.result) continue;
-      const { intent, result } = step;
-      const { id, key, receipt } = result;
-      if (
-        intent.scope !== config.scope || intent.issue !== issue ||
-        intent.service !== service || !positive(intent.serial) ||
-        intent.key !==
-          "Floorp/" + service + "/" + issue + "/" + intent.serial ||
-        !validTrackingReceipt(intent, result) ||
-        !/^[0-9a-f]{64}$/.test(result.bodyHash)
-      ) continue;
-      const op = q.outbox.receivedTracking(
-        issue,
-        intent.serial,
-        service,
-        receipt,
-      );
-      if (
-        !op ||
-        reservationDigest(intent, op.event, op.payload) !== intent.reservation
-      ) continue;
-      if (intent.investigation) {
-        const record = config.ledger.investigation(intent.key);
-        if (
-          !record || record.scope !== config.scope ||
-          record.result.receipt !== receipt || record.record.event !== op.event
-        ) continue;
-      }
-      if (config.canView(actor, service, issue) !== true) continue;
-      if (service === "jira") {
-        links.push({ kind: service, href: config.origin + "/browse/" + key });
-      } else {
-        links.push({
-          kind: service,
-          href: config.origin + "/wiki/pages/viewpage.action?pageId=" + id,
-        });
-      }
-    } catch {
-      // Missing access or an unavailable tracking ledger cannot disable stop controls.
-    }
-  }
-  return links;
-}
 
 type Page = {
   handoffs?: DashboardHandoffs;

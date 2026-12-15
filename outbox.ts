@@ -131,6 +131,8 @@ export class Outbox {
  withdrawn INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS confirmed_discord_reply ON operations(issue,receipt)
     WHERE target='discord' AND event='reply' AND receipt IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS investigation_receipts ON operations(issue,event,id)
+    WHERE target='confluence' AND event IN ('baseline','proposal','result') AND receipt IS NOT NULL;
  CREATE INDEX IF NOT EXISTS github_qa_by_issue ON operations(issue,id)
     WHERE target='github' AND event='qa';
  CREATE INDEX IF NOT EXISTS pending ON operations(target,issue,id) WHERE receipt IS NULL;`);
@@ -313,6 +315,15 @@ export class Outbox {
       .all(issue, attempt);
     if (rows.length !== 1) return null;
     return { id: Number(rows[0].id), receipt: String(rows[0].receipt) };
+  }
+  // Select before checking withdrawal so a revoked receipt cannot make an
+  // older attempt appear to be the latest published investigation.
+  latestInvestigationIds(issue: number) {
+    return this.db.prepare(`SELECT max(id) AS id FROM operations
+      WHERE issue=? AND target='confluence' AND event IN ('baseline','proposal','result')
+      AND receipt IS NOT NULL GROUP BY event ORDER BY id`).all(issue).map((r) =>
+      Number(r.id)
+    );
   }
   receivedInvestigation(
     issue: number,
