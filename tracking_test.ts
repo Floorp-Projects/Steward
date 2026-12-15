@@ -10,7 +10,12 @@ import { type Operation } from "./outbox.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
 import { trackingAdapter } from "./tracking.ts";
-import { TrackingLedger } from "./tracking_ledger.ts";
+import { CloudTracking, hash } from "./tracking_cloud.ts";
+import {
+  type Intent,
+  reservationDigest,
+  TrackingLedger,
+} from "./tracking_ledger.ts";
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Tracking contract mismatch");
@@ -572,4 +577,58 @@ Deno.test("Jira は失敗回数と保留の矛盾を送信せず後続も止め�
     reserve(q, "claimed", ["jira"]);
     await q.outbox.drainAsync(adapter);
     check(mock.writes.length === 1 && q.outbox.pending("jira").length === 2);
+  }));
+Deno.test("旧版が投稿済みの失敗コメントは旧本文の一致だけで受領し、新しい文面で追記しない", () =>
+  withCloud(async (q, ledger, mock) => {
+    const options = mock.options(q), adapter = trackingAdapter(ledger, options);
+    reserve(q, "opened", ["jira"]);
+    await q.outbox.drainAsync(adapter);
+    const head = ledger.head("jira", issue)!;
+    const scope = head.intent.scope, prior = head.result!;
+    q.outbox.reserve(
+      issue,
+      "failure",
+      ["jira"],
+      JSON.stringify({
+        job: { issue, stage: "queued", hold: null, failures: 1, attempt: 1 },
+      }),
+    );
+    const op = q.outbox.pending("jira")[0],
+      key = "Floorp/jira/" + issue + "/" + op.id;
+    const old = [
+      "受付",
+      "1",
+      "https://github.com/Floorp-Projects/Floorp/issues/" + issue,
+      key,
+    ].join(" · ");
+    const cloud = new CloudTracking(options.site, options.send);
+    const write = await cloud.prepare("jira", issue, old, prior);
+    const intent: Intent = {
+      key,
+      scope,
+      service: "jira",
+      issue,
+      serial: op.id,
+      prior,
+      peerId: null,
+      fingerprint: await hash(
+        JSON.stringify([scope, key, op.event, op.payload, "受付"]),
+      ),
+      expectedBodyHash: await hash(old),
+    };
+    intent.reservation = reservationDigest(intent, op.event, op.payload);
+    check(ledger.begin(intent));
+    await cloud.write(write);
+    const original = mock.comments[0].body;
+    mock.comments[0].body = JSON.parse(
+      JSON.stringify(original).replace("受付", "変更済み"),
+    );
+    await q.outbox.drainAsync(adapter);
+    check(q.outbox.pending("jira")[0]?.uncertain && mock.comments.length === 1);
+    mock.comments[0].body = original;
+    await q.outbox.drainAsync(adapter);
+    check(
+      !q.outbox.pending("jira").length && mock.comments.length === 1 &&
+        mock.writes.length === 2,
+    );
   }));
