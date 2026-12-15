@@ -1,3 +1,4 @@
+import { privateHandoffsIntact } from "./private_handoff.ts";
 import { inspectPriorities } from "./priority_evidence.ts";
 import { inspectDeliveryReviews } from "./delivery_review.ts";
 import { inspectRetirements } from "./retirement_snapshot.ts";
@@ -211,7 +212,7 @@ export function inspectSnapshot(
     ) return null;
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      if (!verified(db)) return null;
+      if (!verified(db) || !privateHandoffsIntact(db)) return null;
       const branches = inspectBranches(db);
       const partialSweeps = inspectProgress(db);
       const priorityReviews = inspectPriorities(db);

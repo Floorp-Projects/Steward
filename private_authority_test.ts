@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { privateAuthority } from "./private_authority.ts";
@@ -257,5 +259,92 @@ Deno.test("非公開の受領巡回は送信済みの宛先ごとに分け、先
     );
   } finally {
     q.close();
+  }
+});
+for (
+  const fault of [
+    "DELETE FROM private_dispatches",
+    "UPDATE private_dispatches SET origin='https://other.example.invalid'",
+    "UPDATE private_referrals SET target=NULL",
+  ]
+) {
+  Deno.test(
+    "非公開窓口の保存先に片側欠落・不一致があれば隔離コピーを拒否して再送しない " +
+      fault,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let q: Queue | undefined = new Queue(path);
+      let calls = 0;
+      try {
+        const ref = prepare(q);
+        const request = () => {
+          calls++;
+          return Promise.resolve(new Response(null, { status: 202 }));
+        };
+        const api = privateAuthority({ ...settings, request });
+        check(await api.submit(q, ref, signal) === "unconfirmed");
+        q.close();
+        q = undefined;
+        check(inspectSnapshot(path, snapshotDigest(path)));
+        const db = new DatabaseSync(path);
+        try {
+          db.exec(fault);
+        } finally {
+          db.close();
+        }
+        check(!inspectSnapshot(path, snapshotDigest(path)));
+        q = new Queue(path);
+        check(await api.submit(q, ref, signal) === "held");
+        const other = privateAuthority({
+          ...settings,
+          origin: "https://other.example.invalid",
+          request,
+        });
+        check(await other.submit(q, ref, signal) === "held" && calls === 1);
+      } finally {
+        q?.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+Deno.test("旧版の予約を初回移行で固定し、現行版の再起動では消失した控えを自動補完しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q: Queue | undefined = new Queue(path);
+  try {
+    const ref = prepare(q);
+    const methods: string[] = [];
+    const api = privateAuthority({
+      ...settings,
+      request: (r) => {
+        methods.push(r.method);
+        return Promise.resolve(new Response(null, { status: 202 }));
+      },
+    });
+    check(await api.submit(q, ref, signal) === "unconfirmed");
+    q.close();
+    q = undefined;
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "DROP TRIGGER private_dispatch_target; ALTER TABLE private_referrals DROP COLUMN target",
+      );
+    } finally {
+      db.close();
+    }
+    check(!inspectSnapshot(path, snapshotDigest(path)));
+    q = new Queue(path);
+    check(
+      await api.submit(q, ref, signal) === "unconfirmed" &&
+        methods.join() === "POST,GET",
+    );
+    q.close();
+    q = undefined;
+    check(inspectSnapshot(path, snapshotDigest(path)));
+  } finally {
+    q?.close();
+    Deno.removeSync(path);
   }
 });

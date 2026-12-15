@@ -119,7 +119,7 @@ export class GitHubIntake {
         issue INTEGER PRIMARY KEY,stage TEXT NOT NULL,hold TEXT,reason TEXT,expected TEXT);
       INSERT OR IGNORE INTO github_intake(issue,revision,action,tracked,pending)
         SELECT issue,1,'legacy',1,1 FROM inbox;`);
-    this.referrals = new PrivateHandoffs(db);
+    this.referrals = tx(() => new PrivateHandoffs(db));
     const suspendWorking = (issue: number) => {
       // Fence any planned QA handoff in the same commit as the notice.
       // The worker retains the slot until it proves deletion.

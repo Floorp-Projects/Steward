@@ -36,6 +36,25 @@ export class PrivateHandoffs {
  BEGIN INSERT INTO private_referrals(issue) VALUES(NEW.issue) ON CONFLICT(issue) DO NOTHING; END;
  INSERT INTO private_referrals(issue) SELECT issue FROM jobs WHERE hold='security'
  ON CONFLICT(issue) DO NOTHING;`);
+    // Only backfill on the schema transition. Never repair missing evidence
+    // on reopen by assuming the surviving destination is correct.
+    if (
+      !db.prepare("PRAGMA table_info(private_referrals)").all().some((c) =>
+        c.name === "target"
+      )
+    ) {
+      db.exec(`ALTER TABLE private_referrals ADD COLUMN target TEXT;
+        UPDATE private_referrals AS r SET target=(SELECT json_array(d.authority,d.origin) FROM private_dispatches d
+          WHERE d.id=r.id AND d.issue=r.issue AND d.reference=r.reference);`);
+    }
+    db.exec(
+      `CREATE TRIGGER IF NOT EXISTS private_dispatch_target AFTER INSERT ON private_dispatches
+      BEGIN
+        UPDATE private_referrals SET target=json_array(NEW.authority,NEW.origin)
+        WHERE id=NEW.id AND issue=NEW.issue AND reference=NEW.reference AND target IS NULL;
+        SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Private reservation mismatch') END;
+      END;`,
+    );
   }
   // Persist before transport. A missing response, including a crash just
   // before dispatch, never authorizes a second write or a destination change.
@@ -58,11 +77,11 @@ export class PrivateHandoffs {
       submit &&
       this.db.prepare(
         `INSERT INTO private_dispatches(reference,id,issue,authority,origin)
-      SELECT r.reference,r.id,r.issue,?,? ${eligible} ON CONFLICT DO NOTHING`,
+      SELECT r.reference,r.id,r.issue,?,? ${eligible} AND r.target IS NULL ON CONFLICT DO NOTHING`,
       ).run(authority, origin, id, issue, reference, mode).changes
     ) return "submit";
     return this.db.prepare(`SELECT 1 ${eligible}
-    AND EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=r.reference AND d.issue=r.issue AND d.id=r.id AND d.authority=? AND d.origin=?)`)
+    AND EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=r.reference AND d.issue=r.issue AND d.id=r.id AND d.authority=? AND d.origin=? AND r.target=json_array(d.authority,d.origin))`)
         .get(id, issue, reference, mode, authority, origin)
       ? "lookup"
       : null;
@@ -131,7 +150,9 @@ export class PrivateHandoffs {
  WHERE id=? AND issue=? AND reference=? AND confirmed IS NULL
  AND EXISTS(SELECT 1 FROM jobs WHERE issue=? AND hold='security')
  AND (? IS NULL OR ((SELECT mode FROM settings)='running' AND (SELECT revision FROM mode_revision WHERE id=1)=?))
- AND NOT EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=private_referrals.reference AND d.authority<>?)
+ AND ((target IS NULL AND NOT EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=private_referrals.reference))
+ OR EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=private_referrals.reference AND d.authority=?
+ AND d.id=private_referrals.id AND d.issue=private_referrals.issue AND target=json_array(d.authority,d.origin)))
  AND NOT EXISTS(SELECT 1 FROM private_referrals WHERE authority=? AND record=?)`,
     )
       .run(
@@ -149,4 +170,18 @@ export class PrivateHandoffs {
         proof.record,
       ).changes;
   }
+}
+// Never report individual private records or counts from a general snapshot.
+export function privateHandoffsIntact(db: DatabaseSync) {
+  return !db.prepare(
+    `SELECT 1 FROM private_referrals r LEFT JOIN jobs j USING(issue)
+ LEFT JOIN private_dispatches d USING(id,issue,reference)
+ WHERE j.hold IS NOT 'security' OR r.target IS NOT (CASE WHEN d.id IS NOT NULL THEN json_array(d.authority,d.origin) END)
+ OR (d.id IS NOT NULL AND r.confirmed IS NOT NULL AND r.authority IS NOT d.authority)
+ OR (r.confirmed IS NULL AND (r.authority IS NOT NULL OR r.record IS NOT NULL OR r.recipient IS NOT NULL))
+ OR (r.confirmed IS NOT NULL AND (r.authority IS NULL OR r.record IS NULL OR r.recipient IS NULL OR r.record<=0 OR r.recipient<=0))
+ UNION ALL SELECT 1 FROM private_dispatches d LEFT JOIN private_referrals r USING(id,issue,reference) WHERE r.id IS NULL
+ UNION ALL SELECT 1 FROM jobs j LEFT JOIN private_referrals r USING(issue) WHERE j.hold='security' AND r.id IS NULL
+ LIMIT 1`,
+  ).get();
 }
