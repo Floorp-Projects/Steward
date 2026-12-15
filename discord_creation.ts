@@ -12,13 +12,18 @@ export type ThreadPlan = Omit<DiscordTarget, "generation" | "threadId"> & {
   version: string;
   intakeRevision: number;
 };
-export type Creation = Readonly<ThreadPlan & { key: string; attempt: string }>;
+export type Creation = Readonly<
+  ThreadPlan & { key: string; attempt: string; authority?: string }
+>;
 type Evidence =
   & Creation
   & ({ state: "available" } | { state: "created"; threadId: string } | {
     state: "fenced";
   });
 export type ThreadAuthority = {
+  // HTTP clients bind the origin to the durable attempt. Legacy in-process
+  // providers have no origin and cannot settle an HTTP client's reservation.
+  readonly authority?: string;
   guarantee: "exclusive-conditional-create";
   approved(issue: number): ThreadPlan | null;
   // A complete lookup across both owners. "fenced" permanently prevents
@@ -51,7 +56,17 @@ function same(a: ThreadPlan, b: ThreadPlan) {
     a.thread === b.thread && a.accountId === b.accountId &&
     a.guildId === b.guildId && a.channelId === b.channelId;
 }
-function envelope(p: ThreadPlan, attempt: string): Creation {
+function envelope(
+  p: ThreadPlan,
+  attempt: string,
+  authority?: string,
+): Creation {
+  if (authority !== undefined) {
+    const url = new URL(authority);
+    if (url.protocol !== "https:" || url.origin !== authority) {
+      throw Error("Invalid thread authority");
+    }
+  }
   const {
     issue,
     account,
@@ -75,6 +90,7 @@ function envelope(p: ThreadPlan, attempt: string): Creation {
     intakeRevision,
     key: identity(issue),
     attempt,
+    ...(authority === undefined ? {} : { authority }),
   });
 }
 function validThreadId(p: ThreadPlan, id: unknown): id is string {
@@ -210,13 +226,14 @@ export class ThreadRegistry {
       reserved = !!row;
       const plan = authority.approved(issue);
       if (!plan || plan.issue !== issue || !valid(plan)) return "held";
+      const origin = authority.authority;
       const intent = row
         ? decodeCreation(row)
-        : envelope(plan, crypto.randomUUID());
-      if (!intent) return "held";
+        : envelope(plan, crypto.randomUUID(), origin);
+      if (!intent || intent.authority !== origin) return "held";
       // A later approved Issue edit may allow a read-only recovery of the
       // earlier attempt. Never retarget or resend the original request.
-      const latest = envelope(plan, intent.attempt);
+      const latest = envelope(plan, intent.attempt, origin);
       if (
         latest.intakeRevision < intent.intakeRevision ||
         latest.version < intent.version ||
@@ -236,6 +253,7 @@ export class ThreadRegistry {
         const approval = authority.approved(issue);
         return !!approval && same(latest, approval) &&
           authority.guarantee === "exclusive-conditional-create" &&
+          authority.authority === origin &&
           !signal.aborted && performance.now() < expires &&
           q.mode() === "running" && q.modeRevision() === mode &&
           q.revision(issue) === revision &&
@@ -251,7 +269,7 @@ export class ThreadRegistry {
           signal,
         );
         return evidence && same(intent, evidence) &&
-            intent.key === evidence.key &&
+            evidence.authority === origin && intent.key === evidence.key &&
             intent.attempt === evidence.attempt && current()
           ? evidence
           : null;
@@ -303,8 +321,8 @@ export function decodeCreation(row: Record<string, unknown>): Creation | null {
         /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
           .test(p.attempt) &&
         typeof p.version === "string" && valid(p) &&
-        JSON.stringify(envelope(p, p.attempt)) === row.intent
-      ? p
+        JSON.stringify(envelope(p, p.attempt, p.authority)) === row.intent
+      ? Object.freeze(p)
       : null;
   } catch {
     return null;

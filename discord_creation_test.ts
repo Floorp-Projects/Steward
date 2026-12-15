@@ -621,3 +621,49 @@ Deno.test("スレッド作成予約より古い受付のコピー、宛先や試
     Deno.removeSync(queue);
   }
 });
+
+Deno.test("新規スレッドの未確認予約は元の実行先だけに照会し、切替先の未作成証明では解放しない", async () => {
+  const q = new Queue(),
+    db = new DatabaseSync(":memory:"),
+    store = new DiscordDeliveryStore(db);
+  try {
+    await start(q, await signedDelivery());
+    let origin: string | undefined = "https://first.invalid",
+      reads = 0,
+      writes = 0;
+    const run = () =>
+      store.creations.provision(q, issue, {
+        guarantee: "exclusive-conditional-create",
+        timeoutMs: 1000,
+        get authority() {
+          return origin;
+        },
+        approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
+        inspect: (p) => {
+          reads++;
+          return Promise.resolve({
+            ...p,
+            state: writes ? "fenced" : "available",
+          });
+        },
+        createOnce() {
+          writes++;
+          throw Error("lost");
+        },
+      }, signal);
+    eq(await run(), "uncertain");
+    eq(reads, 1);
+    for (origin of ["https://second.invalid", undefined]) {
+      eq(await run(), "held");
+      eq(store.creations.pending(), true);
+      eq(reads, 1);
+    }
+    origin = "https://first.invalid";
+    eq(await run(), "fenced");
+    eq(reads, 2);
+    eq(writes, 1);
+  } finally {
+    db.close();
+    q.close();
+  }
+});
