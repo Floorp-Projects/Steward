@@ -1,3 +1,4 @@
+import { exactFields as shape } from "./unique_json.ts";
 import { createHash } from "node:crypto";
 import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
 import { type ActorDirectory, actorIndex } from "./formal_actors.ts";
@@ -6,11 +7,6 @@ import type { MergePolicy } from "./github_merge.ts";
 import type { Review, Verification } from "./formal_qa.ts";
 import type { FormalInputs } from "./formal_sources.ts";
 import { REPO } from "./queue.ts";
-function shape(v: unknown, keys: string[]): v is Record<string, unknown> {
-  return !!v && typeof v === "object" && !Array.isArray(v) &&
-    Object.keys(v).length === keys.length &&
-    keys.every((k) => Object.hasOwn(v, k));
-}
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
@@ -27,7 +23,7 @@ function providerDigest(config: FormalAuthorityConfig) {
       JSON.stringify([config.origin, config.authority]),
     ).digest("hex");
 }
-function reader(config: FormalAuthorityConfig) {
+export function qaReader(config: FormalAuthorityConfig) {
   const { authority, origin, maxAgeMs, timeoutMs, request } = config;
   if (
     typeof authority !== "string" || !/^[-\w.:]{1,100}$/.test(authority) ||
@@ -36,7 +32,17 @@ function reader(config: FormalAuthorityConfig) {
   const get = authorityJson(origin, timeoutMs, request);
   return async function read(
     issue: number,
-    kind: "actors" | "pull" | "verification" | "review" | "merge",
+    kind:
+      | "actors"
+      | "pull"
+      | "verification"
+      | "review"
+      | "merge"
+      | "definition"
+      | "change"
+      | `runs/${number}/${number}`
+      | `results/${number}/${number}`
+      | `index/${number}/${number}`,
     signal: AbortSignal,
   ) {
     if (!positive(issue) || signal.aborted) return null;
@@ -70,7 +76,7 @@ export function formalAuthority(
   config: FormalAuthorityConfig,
 ): Required<Pick<FormalInputs, "actors" | "pullState">> {
   const { origin, authority } = config;
-  const read = reader(config);
+  const read = qaReader(config);
   return {
     async actors(issue, signal) {
       const result = await read(issue, "actors", signal);
@@ -154,7 +160,7 @@ function decision(value: unknown, extra: string[]) {
 export function formalDecisions(
   config: FormalAuthorityConfig,
 ): Pick<FormalInputs, "verification" | "review"> {
-  const read = reader(config);
+  const read = qaReader(config);
   const authorityDigest = providerDigest(config);
   return {
     async verification(issue, signal) {
@@ -186,7 +192,7 @@ export function formalDecisions(
 export function mergeAuthority(
   config: FormalAuthorityConfig,
 ): MergePolicy["authority"] {
-  const read = reader(config);
+  const read = qaReader(config);
   const authorityDigest = providerDigest(config);
   return async (
     userId,

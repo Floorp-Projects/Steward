@@ -62,6 +62,7 @@ type PullState =
 export type CaseFileRef = Readonly<Subject & { path: string }>;
 type Timed<T> = T & { validUntil?: number };
 export interface SchedulingInputs {
+  readonly collectorDigest?: string;
   // The deployed GitHub reader resolves numeric IDs from operator bindings.
   // Labels and policy revisions alone do not establish the execution source.
   workflowIdentity?(
@@ -268,6 +269,11 @@ function policy(
       return [ids.repositoryId, ids.headRepositoryId, ids.workflowId];
     })
     : undefined;
+  const collector = source.collectorDigest;
+  ensure(
+    collector === undefined ||
+      typeof collector === "string" && /^sha256:[0-9a-f]{64}$/.test(collector),
+  );
   const commitment = JSON.stringify([
     d.base,
     d.diffDigest,
@@ -282,6 +288,7 @@ function policy(
     d.regression.reference,
     d.regression.caseIndex,
     ...(identities ? [identities] : []),
+    ...(collector ? [collector] : []),
   ]);
   return { d, qa, checks, cases, excluded, commitment };
 }

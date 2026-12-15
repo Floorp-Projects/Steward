@@ -1,3 +1,4 @@
+import { formalConfiguration } from "./formal_configuration.ts";
 import { priorityAuthority } from "./priority_authority.ts";
 import { reassessmentAuthority } from "./reassessment_authority.ts";
 import { transitionAuthority } from "./github_observation.ts";
@@ -21,10 +22,14 @@ function schedule(
   args: string[],
   request: typeof fetch,
   review: AuthorityRequest,
-): Schedule {
+): Schedule | ((q: ReturnType<typeof openExistingIntake>) => Schedule) {
   const [service, path, ms] = args;
   const intervalMs = positive(ms);
   if (!path || intervalMs > 0x7fffffff) throw Error("Invalid queue schedule");
+  if (service === "formal" && args.length === 4) {
+    const bind = formalConfiguration(args[3], request, review);
+    return (q) => ({ formal: { intervalMs, config: bind(q) } });
+  }
   if (
     (service === "answers" || service === "transitions" ||
       service === "reassessments") && args.length === 7
@@ -103,7 +108,12 @@ export async function watchQueue(
   if (signal.aborted) return;
   const q = openExistingIntake(args[1]);
   try {
-    await monitorServices(q, config, signal, ({ state }) => report(state));
+    await monitorServices(
+      q,
+      typeof config === "function" ? config(q) : config,
+      signal,
+      ({ state }) => report(state),
+    );
   } finally {
     q.close();
   }

@@ -1,3 +1,5 @@
+import { formalConfiguration } from "./formal_configuration.ts";
+import { watchQueue } from "./queue_monitor.ts";
 import {
   formalAuthority,
   formalDecisions,
@@ -3221,5 +3223,264 @@ Deno.test("QA 目録の期限切れ後に新しい出所を固定せず、保存
     f.q.close();
     Deno.removeSync(dir + "/9.zip");
     Deno.removeSync(dir);
+  }
+});
+
+Deno.test("正式 QA の単独巡回が承認・GitHub・原本を照合し、必須 CI の片側再実行後に旧レビューを復活させない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const directory = Deno.makeTempDirSync({ dir: ".test" }),
+    path = directory + "/q.sqlite",
+    file = directory + "/config.json";
+  const f = setup(new Queue(path));
+  const { q, definition, verify, review } = f;
+  try {
+    acknowledge(q);
+    Deno.writeTextFileSync(directory + "/9.zip", "abc");
+    const { repo, issue: ticket, ...d } = definition;
+    const bindings = [d.qa, ...d.checks].map(({ authority, workflow }, i) => ({
+      repo,
+      issue: ticket,
+      pr: target.pr,
+      sha,
+      authority,
+      workflow,
+      revision: d.revision,
+      check: i ? d.checks[i - 1].name : null,
+      repositoryId: 7,
+      headRepositoryId: 9,
+      workflowId: 101 + i,
+    }));
+    const providers = Object.fromEntries(
+      ["plan", "actors", "verification", "review", "results", "index"].map(
+        (authority) => [authority, {
+          authority,
+          origin: "https://" + authority + ".invalid",
+        }],
+      ),
+    );
+    const config = {
+      directory,
+      bindings,
+      limit: 2,
+      maxAgeMs: 60000,
+      maxBytes: 3,
+      maxPages: 2,
+      readMs: 3000,
+      timeoutMs: 10000,
+      sources: providers,
+    };
+    Deno.writeTextFileSync(file, JSON.stringify(config));
+    const root = "https://api.github.com/repos/" + REPO;
+    const pins = [[22, 2], [31, 3], [49, 1]];
+    let invalid = false, delay = false, split = false;
+    const github: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      if (req.method !== "GET" || req.body || !req.url.startsWith(root + "/")) {
+        invalid = true;
+      }
+      const reply = (value: unknown) => Promise.resolve(Response.json(value));
+      if (req.url === root + "/contents/" + regression + "?ref=" + sha) {
+        return await reply({
+          type: "file",
+          name: "fixture.yaml",
+          path: regression,
+          encoding: "base64",
+          content: "YWJj",
+          size: 3,
+        });
+      }
+      if (req.url === root + "/actions/runs/22/artifacts?per_page=100") {
+        return await reply({
+          total_count: 1,
+          artifacts: [{
+            id: 9,
+            digest,
+            size_in_bytes: 3,
+            expired: false,
+            workflow_run: {
+              id: 22,
+              head_sha: sha,
+              repository_id: 7,
+              head_repository_id: 9,
+              workflow_id: 101,
+              run_attempt: 2,
+            },
+          }],
+        });
+      }
+      const i = bindings.findIndex((b) =>
+        req.url ===
+          root + "/actions/workflows/" + b.workflowId + "/runs?head_sha=" +
+            sha + "&event=pull_request&per_page=100"
+      );
+      if (i < 0) throw Error("unexpected GitHub path");
+      const [id, run_attempt] = pins[i];
+      return await reply({
+        total_count: 1,
+        workflow_runs: [{
+          id,
+          run_attempt,
+          workflow_id: 101 + i,
+          event: "pull_request",
+          head_sha: sha,
+          status: "completed",
+          conclusion: "success",
+          repository: { id: 7, full_name: REPO },
+          head_repository: { id: 9 },
+          pull_requests: [{
+            number: target.pr,
+            head: { sha, repo: { id: 9 } },
+            base: { repo: { id: 7 } },
+          }],
+        }],
+      });
+    };
+    const nonces = new Set<string>();
+    const request = (req: Request) => {
+      const url = new URL(req.url), nonce = req.headers.get("X-Steward-Nonce");
+      const [kind, first, second] = url.pathname.split("/").slice(4);
+      const authority = ["change", "definition", "runs", "pull"].includes(kind)
+        ? "plan"
+        : kind;
+      if (
+        req.method !== "GET" || req.body || !nonce || nonces.has(nonce) ||
+        url.origin !== providers[authority]?.origin ||
+        !url.pathname.startsWith("/v1/qa/" + issue + "/")
+      ) invalid = true;
+      if (nonce) nonces.add(nonce);
+      const observed = Date.now();
+      const reply = (value: unknown) =>
+        Promise.resolve(
+          Response.json({
+            repo,
+            issue,
+            authority,
+            nonce,
+            observed,
+            expires: observed + 60000,
+            value,
+          }),
+        );
+      if (kind === "change") {
+        return reply({
+          pr: target.pr,
+          sha,
+          base,
+          diffDigest: d.diffDigest,
+          implementers: ["author"],
+        });
+      }
+      if (kind === "definition") return reply(d);
+      if (kind === "pull") {
+        return reply({ pr: target.pr, sha, complete: true, status: "clear" });
+      }
+      if (kind === "actors") {
+        return reply({
+          revision: "one",
+          bindings: [
+            { role: "implementer", handle: "author", actor: "builder" },
+            { role: "verification", handle: "verifier", actor: "qa" },
+            { role: "review", handle: "reviewer", actor: "independent" },
+          ],
+        });
+      }
+      if (kind === "review") return reply(review);
+      if (kind === "verification") return reply(verify);
+      const i = kind === "runs" ? Number(first) - 101 : 0;
+      const { issue: _issue, repo: _repo, ...ids } = bindings[i];
+      const [runId, attempt] = pins[i];
+      if (kind === "runs") {
+        if (i === 1 && delay) return Promise.reject(Error("unavailable"));
+        const page = Number(second);
+        return reply({
+          ...ids,
+          batch: split && page === 2 ? "changed" : "one",
+          complete: true,
+          page,
+          pages: 2,
+          executions: [{
+            runId,
+            attempt: page === 1 ? 1 : attempt,
+            status: "passed",
+            mode: "enforce",
+          }],
+        });
+      }
+      const ref = { ...ids, runId, attempt };
+      if (first !== "22" || second !== "2") invalid = true;
+      if (kind === "index") {
+        return reply({ ...ref, entries: [{ ...artifact, cases }] });
+      }
+      if (kind === "results") {
+        return reply({
+          ...ref,
+          artifacts: cases.map((c) => ({
+            ...artifact,
+            ...c,
+            runId,
+            attempt,
+            sha,
+            status: "passed",
+          })),
+        });
+      }
+      throw Error("unexpected registry path");
+    };
+    const run = async () => {
+      const stop = new AbortController();
+      let state = "";
+      await watchQueue(
+        ["formal", path, "50", file],
+        stop.signal,
+        (r) => {
+          state = r;
+          stop.abort();
+        },
+        github,
+        request,
+      );
+      return state;
+    };
+    const approve = async () => {
+      const inputs = formalConfiguration(file, github, request)(q).inputs;
+      const sources = formalSources(q, issue, inputs, f.stop.signal);
+      const [change, qa, checks] = await Promise.all([
+        sources.change(issue),
+        sources.latestQA(issue),
+        sources.requiredChecks(issue),
+      ]);
+      const context = await formalContext(q, issue, { change, qa, checks });
+      if (!context) throw Error("missing context");
+      verify.context = review.context = context.digest;
+    };
+    pins[2][1] = 2;
+    eq(await run(), "waiting");
+    await approve();
+    eq(await run(), "processed");
+    eq(q.get(issue)?.stage, "review");
+    split = true;
+    await run();
+    eq(q.get(issue)?.stage, "qa");
+    split = false;
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    delay = true;
+    pins[1][1] = 4;
+    await run();
+    eq(q.get(issue)?.stage, "qa");
+    delay = false;
+    pins[1][1] = 3;
+    await run();
+    eq(q.get(issue)?.stage, "qa");
+    pins[1][1] = 4;
+    await run();
+    eq(q.get(issue)?.stage, "qa");
+    await approve();
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    eq(invalid, false);
+  } finally {
+    q.close();
+    Deno.removeSync(directory, { recursive: true });
   }
 });

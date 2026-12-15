@@ -59,6 +59,7 @@ export function githubFormalInputs(options: {
   return {
     workflowIdentity: (selector) => selectors.get(selectorKey(selector)),
     timeoutMs: authority.timeoutMs,
+    collectorDigest: authority.collectorDigest,
     actors: authority.actors?.bind(authority),
     change: authority.change.bind(authority),
     definition: authority.definition.bind(authority),
