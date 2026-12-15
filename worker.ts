@@ -154,7 +154,7 @@ export class Worker {
     issue: number;
     generation: string;
     end: AbortController;
-    handoffFailed?: boolean;
+    pendingHold?: { ref?: string; next: Next };
     expiresAt: number;
     limits: Readonly<Limits>;
   };
@@ -163,13 +163,14 @@ export class Worker {
   cancelHandoff(generation: string) {
     const owner = this.owner;
     if (owner?.generation !== generation) return false;
-    owner.handoffFailed = true;
+    owner.pendingHold ??= {
+      next: { stage: "blocked", reason: "role handoff unconfirmed" },
+    };
     owner.end.abort();
     return true;
   }
-  handoffFailed(generation: string) {
-    return this.owner?.generation === generation &&
-      this.owner.handoffFailed === true;
+  hasPendingHold(generation: string) {
+    return this.owner?.generation === generation && !!this.owner.pendingHold;
   }
   ownedLimits(generation: string) {
     return this.owner?.generation === generation &&
@@ -430,7 +431,18 @@ export class Worker {
     if (this.owner?.generation !== key(j)) {
       throw Error("Unconfirmed workspace owner");
     }
-    this.q.prepareStop(j, ref, next);
+    if (this.owner.pendingHold) throw Error("Workspace hold pending");
+    try {
+      this.q.prepareStop(j, ref, next);
+    } catch (error) {
+      // A subsequent positive reading must not undo a failed hold. Keep
+      // only a local stop intent, never replay a QA or reporting transition.
+      if (next.stage === "blocked" && this.owner?.generation === key(j)) {
+        this.owner.pendingHold ??= { ref, next: { ...next } };
+        this.owner.end.abort();
+      }
+      throw error;
+    }
     return this.recover(key(j));
   }
   // Explicit recovery after a crash before prepareStop. Restarting the
@@ -479,6 +491,18 @@ export class Worker {
     if (!j || (expected !== undefined && key(j) !== expected)) return false;
     const generation = key(j);
     let plan = this.stopPlan(j);
+    const pending = this.owner?.generation === generation
+      ? this.owner.pendingHold
+      : undefined;
+    if (!plan && pending) {
+      this.q.prepareStop(
+        j,
+        pending.ref ?? j.checkpoint ?? generation,
+        pending.next,
+        "if-absent",
+      );
+      plan = this.stopPlan(j);
+    }
     // A restart can separate the durable emergency flag from the stop request.
     if (
       this.q.mode() === "emergency" &&

@@ -1894,7 +1894,12 @@ export class Queue {
        WHERE feature=? AND jobs.hold IS NOT 'security' AND github_intake.pending IS NOT 1 ORDER BY knowledge.id`,
     ).all(feature);
   }
-  prepareStop(job: Job, ref: string, next: Parameters<Queue["release"]>[2]) {
+  prepareStop(
+    job: Job,
+    ref: string,
+    next: Parameters<Queue["release"]>[2],
+    mode: "normal" | "if-absent" = "normal",
+  ) {
     this.tx(() => {
       const j = this.get(job.issue);
       const interrupt = next.stage === "blocked" && next.hold === "interrupted";
@@ -1911,6 +1916,9 @@ export class Queue {
       ) throw Error("Invalid stop");
       const saved = this.stopPlan(job);
       if (saved) {
+        // A retry of a volatile hold has no authority to supersede a
+        // decision committed by another observer before this transaction.
+        if (mode === "if-absent") return;
         if (!interrupt) throw Error("Already stopping");
         if (preserveHold(saved.next)) return;
         // The emergency owns the visible stop reason, but cannot clear

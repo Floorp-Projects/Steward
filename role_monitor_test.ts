@@ -970,7 +970,7 @@ Deno.test("担当準備失敗の保留書込が一度失敗しても監視が同
     });
     eq(opened(), 0);
     eq(writes, 2);
-    eq(q.get(1)?.reason, "role handoff unconfirmed");
+    eq(q.get(1)?.reason, "role preparation unconfirmed");
     eq(q.occupied(), false);
     eq(host.active, undefined);
     eq(JSON.stringify(q.history()).includes("private"), false);

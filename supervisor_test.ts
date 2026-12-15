@@ -404,3 +404,113 @@ Deno.test("別接続で復活直前に枠切れを記録しても通常保留・
     }
   }
 });
+
+for (const fault of ["quota", "resource", "peer", "emergency"]) {
+  Deno.test(
+    "停止記録を書けなくても担当を直ちに取り消し、次の正常観測より先に停止する " +
+      fault,
+    () => {
+      const q = new Queue(),
+        host = new MockGVisor(),
+        s = new Supervisor(q, host);
+      try {
+        q.receive(opened(1));
+        q.receive(opened(2));
+        eq(s.tick(ready), "started");
+        const job = q.get(1)!;
+        const prepare = q.prepareStop.bind(q);
+        let writes = 0;
+        q.prepareStop = (...args) => {
+          if (++writes <= 2) throw Error("fixture");
+          return prepare(...args);
+        };
+        for (let i = 0; i < 2; i++) {
+          let failed = false;
+          try {
+            s.tick(
+              i ? ready : fault === "resource"
+                ? {
+                  ...ready,
+                  sample: {
+                    generation: "1/1",
+                    usage: { ...defaults, cpu: defaults.cpu + 1 },
+                  },
+                }
+                : unavailable,
+            );
+          } catch {
+            failed = true;
+          }
+          eq(failed, true);
+          eq(s.worker.lifetime("1/1").aborted, true);
+          eq(q.occupied(), true);
+          eq(q.stopPlan(job), null);
+        }
+        if (fault === "peer") {
+          prepare(job, "prior", {
+            stage: "blocked",
+            reason: "prior",
+            hold: "spec",
+          });
+        }
+        if (fault === "emergency") q.requestMode("emergency");
+        host.confirm = false;
+        eq(s.tick(ready), "stopping");
+        eq(q.get(2)?.attempt, 0);
+        host.confirm = true;
+        eq(new Supervisor(q, host).recoverPending(), "stopped");
+        eq(
+          q.get(1)?.reason,
+          fault === "resource"
+            ? "resource limit exceeded"
+            : fault === "peer"
+            ? "prior"
+            : fault === "emergency"
+            ? "emergency"
+            : "contract quota exhausted",
+        );
+        eq(
+          q.dashboardJobs().find((j) => j.issue === 1)?.quotaPending,
+          fault === "emergency" ? true : undefined,
+        );
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+
+Deno.test("保存できなかった中断を再試行する直前に別の監視が確定した保留を優先する", () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  try {
+    q.receive(opened(1));
+    const job = s.worker.start()!;
+    const prepare = q.prepareStop.bind(q);
+    let writes = 0;
+    q.prepareStop = (...args) => {
+      if (++writes === 1) throw Error("fixture");
+      if (writes === 2) {
+        prepare(job, "peer", {
+          stage: "blocked",
+          reason: "contract quota exhausted",
+          hold: "quota",
+        });
+      }
+      return prepare(...args);
+    };
+    try {
+      s.worker.stop(job, "local", {
+        stage: "blocked",
+        reason: "role flow cancelled",
+        hold: "interrupted",
+      });
+    } catch {
+      eq(writes, 1);
+    }
+    eq(s.recoverPending(), "stopped");
+    eq(q.get(1)?.hold, "quota");
+    eq(q.get(1)?.checkpoint, "peer");
+  } finally {
+    q.close();
+  }
+});

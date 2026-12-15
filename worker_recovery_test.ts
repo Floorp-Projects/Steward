@@ -716,3 +716,63 @@ for (const source of ["monitor", "interrupt", "recovery"]) {
     },
   );
 }
+
+for (const crash of [false, true]) {
+  disk(
+    "停止保存をSQLiteが拒否した後の復旧と所有者消失 crash=" + crash,
+    (q, restart, path) => {
+      const host = new MockGVisor(),
+        owner = new Supervisor(q, host),
+        job = owner.worker.start()!;
+      const peer = new DatabaseSync(path);
+      try {
+        peer.exec(
+          "CREATE TRIGGER fail_stop BEFORE INSERT ON stops BEGIN SELECT RAISE(ABORT,'synthetic failure'); END",
+        );
+        let failed = false;
+        try {
+          owner.tick({ quotaAvailable: false });
+        } catch {
+          failed = true;
+        }
+        eq(failed, true);
+        eq(owner.worker.lifetime(key(job)).aborted, true);
+        eq(q.stopPlan(job), null);
+        eq(q.claim(), null);
+        peer.exec("DROP TRIGGER fail_stop");
+      } finally {
+        peer.close();
+      }
+      host.confirm = false;
+      if (!crash) {
+        let refused = false;
+        try {
+          owner.worker.stop(job, "late", { stage: "qa", sha: "a".repeat(40) });
+        } catch {
+          refused = true;
+        }
+        eq(refused, true);
+        eq(owner.recoverPending(), "stopping");
+      }
+      q = restart();
+      const next = new Supervisor(q, host);
+      if (crash) {
+        eq(next.tick(ready), "unconfirmed");
+        eq(next.worker.reconcileOrphan(key(job)), false);
+        eq(q.stopPlan(job), null);
+        host.loseOwner(key(job));
+        eq(next.worker.reconcileOrphan(key(job)), false);
+      }
+      eq(q.claim(), null);
+      eq(q.get(2)?.attempt, 0);
+      host.confirm = true;
+      eq(next.recoverPending(), "stopped");
+      eq(q.get(1)?.stage, "blocked");
+      eq(
+        q.get(1)?.reason,
+        crash ? "workspace owner lost" : "contract quota exhausted",
+      );
+      eq(host.active, undefined);
+    },
+  );
+}
