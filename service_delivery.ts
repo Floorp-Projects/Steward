@@ -33,7 +33,7 @@ import {
   retainedChecks,
 } from "./knowledge_delivery.ts";
 import { githubPullRequests, type Publication } from "./github_pull_request.ts";
-import type { Operation, Target } from "./outbox.ts";
+import { BeforeDispatch, type Operation, type Target } from "./outbox.ts";
 import { type Queue, REPO } from "./queue.ts";
 import {
   investigationReady,
@@ -79,6 +79,27 @@ export type Services = {
   github?: GitHub;
   discord?: Discord;
 };
+
+// A new write may refer to the existing page or include its peer's URL.
+// The two services can complete in either order; only require the peer
+// when this operation would render it. Receipt lookups bypass this gate.
+function trackingSource(
+  q: Queue,
+  ledger: TrackingLedger,
+  scope: string,
+  op: Readonly<Operation>,
+) {
+  if (op.target !== "jira" && op.target !== "confluence") return false;
+  const prior = ledger.head(op.target, op.issue);
+  if (
+    prior &&
+    !ledger.verifiedReference(q.outbox, op.target, op.issue, scope, "current")
+  ) return false;
+  if (prior && op.event !== "tracking-link") return true;
+  const peer = op.target === "jira" ? "confluence" : "jira";
+  if (!ledger.confirmed(peer, op.issue)) return op.event !== "tracking-link";
+  return !!ledger.verifiedReference(q.outbox, peer, op.issue, scope, "history");
+}
 
 // Publishing a private tracker link requires both explicit approval of the
 // rendering and matching confirmed objects in the configured tenant.
@@ -233,7 +254,10 @@ async function deliverPass(
           return false;
         }
       }
-      if (!tracking || !investigationReady(op, tracking)) return false;
+      if (
+        !tracking || !scope || !investigationReady(op, tracking) ||
+        !trackingSource(q, tracking.ledger, scope, op)
+      ) return false;
       approvedPriority(op, tracking);
       if (op.event === "tracking-link") return true;
       const stage = JSON.parse(op.payload)?.job?.stage;
@@ -327,8 +351,13 @@ async function deliverPass(
           ? trackingAdapter(tracking.ledger, {
             ...tracking,
             outbox: q.outbox,
-            canWrite: (op, creating) =>
-              tracking.canWrite({ ...op }, creating) === true && canPublish(op),
+            canWrite: (op, creating) => {
+              if (tracking.canWrite({ ...op }, creating) !== true) return false;
+              if (!canPublish(op)) {
+                throw new BeforeDispatch("Tracking authorization changed");
+              }
+              return true;
+            },
           })
           : undefined,
         discord: (target === undefined || target === "discord") && discord

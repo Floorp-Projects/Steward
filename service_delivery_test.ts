@@ -259,6 +259,39 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     }
     eq((await counts(true)).waiting, 0);
     eq((await counts(true)).mismatch, 0);
+    // The page still exists, but the queue has lost the acknowledgement.
+    const page = db.ledger.head("confluence", issue)!;
+    const connection = new DatabaseSync(path);
+    const replace = connection.prepare(
+      "UPDATE operations SET receipt=? WHERE id=?",
+    );
+    try {
+      const before = cloud.writes.length;
+      eq(replace.run("detached", page.intent.serial).changes, 1);
+      await deliverServices(db.q, services(), signal, "confluence");
+      eq(cloud.writes.length, before);
+      replace.run(page.result!.receipt, page.intent.serial);
+      const interrupted = services();
+      const send = interrupted.tracking!.send;
+      let interruptedRead = false;
+      interrupted.tracking!.send = async (req) => {
+        const response = await send(req);
+        if (req.method === "GET" && !interruptedRead) {
+          interruptedRead = true;
+          replace.run("detached", page.intent.serial);
+        }
+        return response;
+      };
+      await deliverServices(db.q, interrupted, signal, "confluence");
+      eq(interruptedRead, true);
+      eq(cloud.writes.length, before);
+      for (const record of pendingRecords) {
+        eq(db.q.outbox.pending().find((o) => o.id === record.id)?.tries, 0);
+      }
+    } finally {
+      replace.run(page.result!.receipt, page.intent.serial);
+      connection.close();
+    }
     restart();
     await replay();
     discord.loseReply = false;
