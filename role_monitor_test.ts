@@ -685,3 +685,130 @@ Deno.test("独立した契約照会が準備中に枯渇を検出したら保存
     q.close();
   }
 });
+for (const cause of ["local", "observed", "cpu", "network"]) {
+  Deno.test(
+    "契約元の照会が停止しても現在の作業の停止条件を先に反映する " + cause,
+    async () => {
+      const { q, host, options, supervisor, stop, opened } = setup();
+      let reads = 0, ticks = 0, waits = 0, aborted = false, available = true;
+      options.observationMs = 5000;
+      options.preparationMs = 5000;
+      options.contract.read = (n, signal) => {
+        if (++reads === 1) return Promise.resolve(entitlement(n, 5000));
+        signal.addEventListener("abort", () => aborted = true, { once: true });
+        return new Promise(() => {});
+      };
+      options.quotaAvailable = () => available;
+      options.observe = () =>
+        Promise.resolve(
+          ++ticks === 1 ? { quotaAvailable: true } : {
+            quotaAvailable: cause !== "observed",
+            sample: {
+              generation: "1/1",
+              usage: {
+                cpu: cause === "cpu" ? 100 : 1,
+                memoryMiB: 1,
+                diskMiB: 1,
+                seconds: 1,
+              },
+              network: cause === "network",
+            },
+          },
+        );
+      const timer = setTimeout(() => stop.abort(), 800);
+      try {
+        await monitorRoles(supervisor, options, () => {
+          if (++waits === 1) available = cause !== "local";
+          else stop.abort();
+          return Promise.resolve();
+        });
+        eq(waits, 2);
+        eq(aborted, true);
+        eq(host.active, undefined);
+        eq(opened(), 0);
+        eq(q.get(1)?.checkpoint, "1/1");
+        eq(
+          q.get(1)?.reason,
+          cause === "cpu"
+            ? "resource limit exceeded"
+            : cause === "network"
+            ? "network not permitted"
+            : "contract quota exhausted",
+        );
+      } finally {
+        clearTimeout(timer);
+        q.close();
+      }
+    },
+  );
+}
+Deno.test("観測と契約元の両方が停止してもローカルの利用取消で保存して停止する", async () => {
+  const { q, host, options, supervisor, stop } = setup();
+  let reads = 0, observations = 0, allowed = true, retired = false;
+  options.observationMs = 5000;
+  options.preparationMs = 5000;
+  options.contract.read = (n) =>
+    ++reads === 1
+      ? Promise.resolve(entitlement(n, 5000))
+      : new Promise(() => {});
+  options.observe = () =>
+    ++observations === 1
+      ? Promise.resolve({ quotaAvailable: true })
+      : new Promise(() => {});
+  options.quotaAvailable = () => allowed;
+  options.prepare = (_, signal) =>
+    new Promise(() =>
+      signal.addEventListener("abort", () => {
+        retired = !stop.signal.aborted;
+        stop.abort();
+      }, { once: true })
+    );
+  const timer = setTimeout(() => stop.abort(), 1300);
+  try {
+    await monitorRoles(supervisor, options, () => {
+      allowed = false;
+      return Promise.resolve();
+    });
+    eq(retired, true);
+    eq(reads, 2);
+    eq(observations, 2);
+    eq(host.active, undefined);
+    eq(q.get(1)?.checkpoint, "1/1");
+    eq(q.get(1)?.hold, "quota");
+  } finally {
+    clearTimeout(timer);
+    q.close();
+  }
+});
+Deno.test("古い試行の上限超過では現担当を停止せず、照会待ち中の観測オブジェクトの変更を反映しない", async () => {
+  const { q, host, options, supervisor, stop } = setup();
+  let n = 0, waits = 0;
+  const sample = {
+    generation: "1/0",
+    network: true,
+    usage: { cpu: 100, memoryMiB: 1, diskMiB: 1, seconds: 1 },
+  };
+  options.observe = () => Promise.resolve({ quotaAvailable: true, sample });
+  options.contract.read = async (nonce) => {
+    if (++n === 2) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      sample.generation = "1/1";
+    }
+    return entitlement(nonce, 5000);
+  };
+  try {
+    await monitorRoles(supervisor, options, () => {
+      if (++waits === 2) {
+        eq(q.get(1)?.stage, "working");
+        eq(host.active?.id, "1/1");
+        stop.abort();
+      }
+      return Promise.resolve();
+    });
+    eq(n, 2);
+    eq(q.get(1)?.hold, "interrupted");
+  } finally {
+    stop.abort();
+    q.close();
+  }
+});

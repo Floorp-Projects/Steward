@@ -155,9 +155,16 @@ export class Worker {
     generation: string;
     end: AbortController;
     expiresAt: number;
+    limits: Readonly<Limits>;
   };
   private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  ownedLimits(generation: string) {
+    return this.owner?.generation === generation &&
+        !this.owner.end.signal.aborted
+      ? this.owner.limits
+      : undefined;
+  }
   deadlineExceeded(generation: string) {
     const owner = this.owner;
     return !!owner && owner.generation === generation &&
@@ -274,8 +281,10 @@ export class Worker {
     // The manager also enforces its own physical limit if this process stalls.
     const began = performance.now();
     let expiresAt = began;
+    let profile: Readonly<Limits> | undefined;
     const receipt = observe(() => {
       const limits = { ...this.host.limits ?? defaults };
+      profile = Object.freeze({ ...limits });
       expiresAt = began + Math.min(limits.seconds, defaults.seconds) * 1000;
       if (!(expiresAt > began)) throw Error("Invalid workspace deadline");
       return this.host.start(id, limits);
@@ -294,11 +303,12 @@ export class Worker {
       !this.stopPlan(j)
     ) {
       if (this.q.mode() === "emergency") this.prepareInterrupt(j);
-      else if (!failure && performance.now() < expiresAt) {
+      else if (profile && !failure && performance.now() < expiresAt) {
         this.owner?.end.abort();
         this.owner = {
           issue: j.issue,
           generation: id,
+          limits: profile,
           expiresAt,
           end: new AbortController(),
         };

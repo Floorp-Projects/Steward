@@ -1,3 +1,4 @@
+import { within } from "./workspace_manager.ts";
 import { quotaHold } from "./stop_policy.ts";
 import { type ContractPolicy } from "./contract_quota.ts";
 import { monitorVerified } from "./loop.ts";
@@ -39,14 +40,14 @@ export async function monitorRoles(
       return null;
     }
   })();
-  const quota = () => {
+  const localQuota = () => {
     try {
-      return options.quotaAvailable() === true &&
-        contract?.available() === true;
+      return options.quotaAvailable() === true;
     } catch {
       return false;
     }
   };
+  const quota = () => localQuota() && contract?.available() === true;
   let refreshDeadline: (() => void) | undefined;
   async function drive(job: Readonly<Job>, q: Queue) {
     const generation = key(job), owner = worker.lifetime(generation);
@@ -72,7 +73,7 @@ export async function monitorRoles(
       clearTimeout(expiry);
       if (!contract || lifetime.aborted) return;
       try {
-        const ms = contract.remainingMs();
+        const ms = localQuota() ? contract.remainingMs() : 0;
         if (ms > 0) {
           expiry = setTimeout(enforceExpiry, Math.min(250, Math.ceil(ms)));
         } else hold(quotaHold.reason, quotaHold.hold);
@@ -159,12 +160,28 @@ export async function monitorRoles(
       contractGate: contract ?? undefined,
       async observe(s) {
         const owner = refreshDeadline;
-        const [tick] = await Promise.all([
-          options.observe(s),
-          contract?.refresh(s).then(() => {
-            if (!s.aborted && owner && owner === refreshDeadline) owner();
-          }),
-        ]);
+        const observation = options.observe(s);
+        const refreshing = contract?.refresh(s).then(() => {
+          if (!s.aborted && owner && owner === refreshDeadline) owner();
+        });
+        const result = await observation;
+        s.throwIfAborted();
+        // Providers may reuse mutable buffers for later generations.
+        const tick = structuredClone(result);
+        // A denial is sufficient to stop. Only permission needs agreement
+        // from both sources. The supervisor still verifies the generation,
+        // enforces its resource policy and prioritizes a durable stop.
+        const sample = tick.sample;
+        const limits = sample && worker.ownedLimits(sample.generation);
+        if (
+          tick.quotaAvailable !== true ||
+          (limits && sample &&
+            !within(sample.usage, limits, sample.network ?? false)) ||
+          (owner && owner === refreshDeadline && !localQuota())
+        ) {
+          return { ...tick, quotaAvailable: false };
+        }
+        await refreshing;
         return {
           ...tick,
           quotaAvailable: tick.quotaAvailable === true && quota(),
