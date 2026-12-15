@@ -59,3 +59,20 @@ to retry an uncertain result. No further inference is authorized. The following
 command repeats only the offline fixture with a local reply.
 
     sudo -n systemd-run --unit=steward-synthetic --pipe --wait --collect -p MemoryMax=4G -p MemorySwapMax=0 -p CPUQuota=200% -p TasksMax=256 -p RuntimeMaxSec=150 -p RuntimeDirectory=steward-synthetic -p RuntimeDirectoryMode=0700 -p WorkingDirectory=/run/steward-synthetic -p PrivateTmp=yes /usr/bin/python3 -I /opt/floorp-steward/sandbox/synthetic.py
+
+## Receipt-gated check, 2026-12-16 JST
+
+A separate approval covered one public test and one additional synthetic
+inference. Issue #3321 was opened at 2026-12-15T15:12:03Z. The first offline
+attempt stopped before the webhook arrived. After receipt, --opening with the
+number and creation timestamp passed using a local reply. The single
+--live-opening invocation returned exactly UI_STATE. The issue was closed at
+15:12:40Z. Both deliveries had receipts. The production database then held six
+deliveries, three pending records, zero jobs and zero operations.
+
+Both opening modes verify the installation, opening and time before starting
+and again just before the prompt. The worker uses only the issue number and the
+pinned fictional report. The live mode consumes the same exclusive, durable
+/etc/floorp-steward/opening-probe-20261216.dispatched marker across all issue
+numbers. Never remove it or retry an uncertain dispatch. Approval is spent.
+No public reply, automatic claim or live user report processing was tested.

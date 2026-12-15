@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+verify=false
+if [[ ${1:-} == --verify-only ]]; then verify=true; shift; fi
 [[ $# == 3 && $1 =~ ^[1-9][0-9]*$ && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || exit 2
 cd /opt/floorp-steward/sandbox
 read_opening() {
@@ -14,6 +16,7 @@ read_opening() {
 }
 issue=$(read_opening "$@")
 [[ "$issue" == "$2" ]] || exit 1
+if $verify; then exit 0; fi
 systemd-run --wait --pipe --collect --unit=steward-test-issue \
   -p PrivateNetwork=yes -p PrivateTmp=yes -p CPUQuota=200% \
   -p MemoryMax=4G -p MemorySwapMax=0 -p TasksMax=256 -p RuntimeMaxSec=60 \

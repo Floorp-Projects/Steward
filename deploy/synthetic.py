@@ -16,13 +16,26 @@ cfg["process"]["args"] = [
     "--allow-sys=uid",
     "/opt/steward/deploy/acp_synthetic.ts",
 ]
-if Path.cwd() != Path("/run/steward-synthetic") or sys.argv[1:] not in ([], ["--live"]):
+args = sys.argv[1:]
+if Path.cwd() != Path("/run/steward-synthetic"):
     raise SystemExit("Expected a dedicated transient unit")
+marker = Path("/etc/floorp-steward/synthetic-900001.dispatched")
+issue = "900001"
+gate = []
+if len(args) == 3 and args[0] in ("--opening", "--live-opening"):
+    _, issue, created = args
+    gate = [str(base / "check-test-issue.sh"), "--verify-only", "100000001", issue, created]
+    marker = marker.with_name("opening-probe-20261216.dispatched")
+    cfg["process"]["args"].append(issue)
+elif args not in ([], ["--live"]):
+    raise SystemExit("Invalid mode")
+live = bool(args) and args[0] in ("--live", "--live-opening")
+if live and marker.exists():
+    raise SystemExit("Already dispatched; not starting the authenticated client")
+if gate:
+    subprocess.run(gate, check=True, timeout=20)
 with Path("config.json").open("x") as config:
     json.dump(cfg, config)
-live = sys.argv[1:] == ["--live"]
-if live and Path("/etc/floorp-steward/synthetic-900001.dispatched").exists():
-    raise SystemExit("Already dispatched; not starting the authenticated client")
 worker = subprocess.Popen(
     [
         "/usr/bin/unshare",
@@ -82,8 +95,15 @@ try:
                 raise SystemExit("Unexpected prompt")
             import hashlib
 
+            ref = '"ref":"' + issue + '/1"'
+            text = prompt[0]["text"]
+            if text.count(ref) != 1 or req["params"] != {
+                "sessionId": session, "prompt": [{"type": "text", "text": text}]
+            } or set(req) != {"method", "id", "params", "jsonrpc"} or req["jsonrpc"] != "2.0":
+                raise SystemExit("Unexpected envelope")
+            fixed = text.replace(ref, '"ref":"900001/1"')
             if (
-                hashlib.sha256(prompt[0]["text"].encode()).hexdigest()
+                hashlib.sha256(fixed.encode()).hexdigest()
                 != "101ba6966f1d36343b97d0537e04e6b77e8dadd468894d455b97d09e366b9dc8"
             ):
                 if not live:
@@ -92,10 +112,20 @@ try:
                         hashlib.sha256(prompt[0]["text"].encode()).hexdigest(),
                     )
                 raise SystemExit("Unapproved prompt")
+            if gate:
+                subprocess.run(gate, check=True, timeout=20)
             if live:
-                Path("/etc/floorp-steward/synthetic-900001.dispatched").touch(
-                    exist_ok=False
-                )
+                import os
+
+                with marker.open("x") as record:
+                    record.write(issue + "\n")
+                    record.flush()
+                    os.fsync(record.fileno())
+                directory = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         if agent:
             send(agent.stdin, req)
             while True:
@@ -158,7 +188,7 @@ try:
     worker.stdin.close()
     code = worker.wait(timeout=12)
     summary = worker.stderr.read()
-    if code or b"STEW-RESULT UI_STATE" not in summary:
+    if code or b"STEW-RESULT UI_STATE exact" not in summary:
         raise SystemExit("Response did not pass classification check")
     print("UI_STATE", "exact" if b"UI_STATE exact" in summary else "extra-text")
 finally:

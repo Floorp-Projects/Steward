@@ -2,7 +2,11 @@ import { runACP } from "../acp.ts";
 import { Queue, REPO } from "../queue.ts";
 
 // Fixed, synthetic one-turn probe only. Standard I/O is the ACP channel.
-if (Deno.uid() !== 10001 || Deno.args.length) throw Error("Unexpected context");
+if (Deno.uid() !== 10001 || Deno.args.length > 1) {
+  throw Error("Unexpected context");
+}
+const issue = Number(Deno.args[0] ?? "900001");
+if (!Number.isSafeInteger(issue) || issue < 1) throw Error("Invalid issue");
 const q = new Queue();
 const input = Deno.stdout.writable;
 const output = Deno.stdin.readable;
@@ -12,10 +16,10 @@ try {
   q.receive({
     action: "opened",
     repository: { full_name: REPO },
-    issue: { number: 900001, state: "open" },
+    issue: { number: issue, state: "open" },
   });
   const job = q.claim();
-  if (job?.issue !== 900001) throw Error("Claim failed");
+  if (job?.issue !== issue) throw Error("Claim failed");
   const result = await runACP(
     q,
     job,
