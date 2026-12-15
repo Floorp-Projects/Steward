@@ -1,3 +1,4 @@
+import { measureInventory } from "../discord_measure_inventory.ts";
 import { Queue } from "../queue.ts";
 import { inspectDiscord } from "../discord_snapshot.ts";
 import { snapshotDigest } from "../snapshot.ts";
@@ -33,36 +34,34 @@ export async function exerciseMigrationProcess() {
         Deno.writeTextFileSync(path, JSON.stringify({ ...inventory, threads }));
       }
       const inputs = [initial, baseline, copy(legacy), copy(candidate)];
-      const readings = measured
-        ? ["source", "legacy", "candidate"].map((role, index) => {
-          const entries = fixture.legacy.threads.flatMap((t) =>
-            [
-              ...t.reports,
-              ...t.requests.map((r) => r.id),
-              ...t.replies.map((r) => r.id),
-            ].map((id) => ({
-              issue: t.issue,
-              id,
-              size: 3,
-              digest: "sha256:" +
-                (mismatch && role === "candidate" && id === "report-1"
-                  ? "a"
-                  : "b").repeat(64),
-            }))
-          );
+      const readings = [];
+      if (measured) {
+        for (
+          const [index, role] of (["source", "legacy", "candidate"] as const)
+            .entries()
+        ) {
+          const record = await measureInventory(inputs[index + 1], role, {
+            timeoutMs: 5000,
+            maxBytes: 4096,
+            open: (ref) => {
+              const changed = mismatch && role === "candidate" &&
+                ref.id === "report-1";
+              const bytes = new TextEncoder().encode(
+                "synthetic-content-" + ref.id + (changed ? "X" : "Y"),
+              );
+              return Promise.resolve({
+                ...ref,
+                size: bytes.byteLength,
+                stream: new Blob([bytes]).stream(),
+              });
+            },
+          }, new AbortController().signal);
+          check(record);
           const path = dir + "/measurement-" + role;
-          Deno.writeTextFileSync(
-            path,
-            JSON.stringify({
-              version: 1,
-              role,
-              inventory: inputs[index + 1].digest,
-              entries,
-            }),
-          );
-          return copy(path);
-        })
-        : [];
+          Deno.writeTextFileSync(path, JSON.stringify(record));
+          readings.push(copy(path));
+        }
+      }
       const result = await new Deno.Command("deno", {
         args: [
           "run",
@@ -85,7 +84,15 @@ export async function exerciseMigrationProcess() {
       }
       const text = new TextDecoder().decode(result.stdout);
       const err = new TextDecoder().decode(result.stderr);
-      for (const marker of [dir, "bot-1", "thread-1", "reply-1"]) {
+      for (
+        const marker of [
+          dir,
+          "bot-1",
+          "thread-1",
+          "reply-1",
+          "synthetic-content-",
+        ]
+      ) {
         check(!text.includes(marker) && !err.includes(marker));
       }
       if (short || mismatch) {
