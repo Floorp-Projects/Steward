@@ -1,3 +1,4 @@
+import { review } from "./dashboard_review.ts";
 import { stageTransition } from "./dashboard_jira.ts";
 import { dashboardAuthority } from "./dashboard_authority.ts";
 import { config as rankingFixture } from "./ranking.ts";
@@ -34,6 +35,8 @@ const worker = new Worker(queue, host);
 const retirement = Deno.args[0] === "--retirement";
 const trackingLedger = new TrackingLedger(":memory:");
 let jiraVisible = "recent";
+const workflowTest = Deno.args[0] === "--workflow";
+if (workflowTest) await review(queue);
 queue.receive(opened(7));
 await stageTransition(queue, trackingLedger, 7);
 const active = worker.start()!;
@@ -735,6 +738,18 @@ Deno.serve({
   const u = new URL(req.url);
   if (u.origin !== local) return new Response(null, { status: 400 });
   const headers = new Headers(req.headers);
+  if (
+    workflowTest && u.pathname === "/api" && req.method === "GET" &&
+    headers.get("X-Fixture-CI") === "failed"
+  ) {
+    queue.observeWorkflowAttempts(
+      { pr: 240, sha: "a".repeat(40), repositoryId: 7, workflowId: 11 },
+      new Map([[801, 1]]),
+      1,
+      new Set([801]),
+    );
+  }
+  headers.delete("X-Fixture-CI");
   if (
     withdraw && req.method === "GET" && u.pathname === "/api" &&
     headers.get("X-Fixture-Review") === "withdraw"

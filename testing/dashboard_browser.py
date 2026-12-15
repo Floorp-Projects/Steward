@@ -1097,6 +1097,47 @@ def exercise_backlog(browser, root, command, screenshots=None):
             process.wait(timeout=5)
 
 
+def exercise_workflow(browser, root, command, screenshots):
+    process = subprocess.Popen(command + ["--workflow"], cwd=root, stdout=subprocess.PIPE, text=True)
+    context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
+    try:
+        base = process.stdout.readline().strip()
+        assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
+        failed = False
+        def dispatch(route):
+            req = route.request
+            if not req.url.startswith(base + "/"):
+                return route.abort()
+            if failed and req.url == base + "/api" and req.method == "GET":
+                return route.continue_(headers={**req.headers, "X-Fixture-CI": "failed"})
+            return route.continue_()
+        context.route("**/*", dispatch)
+        page = context.new_page()
+        page.goto(base)
+        page.get_by_role("button", name="Google でログイン").click()
+        job = page.locator(".jobs tr").filter(has=page.get_by_text("#88", exact=True))
+        qa = job.locator('a[href$="/actions/runs/933/attempts/2"]')
+        expect(qa).to_be_visible()
+        failed = True
+        page.get_by_role("button", name="更新", exact=True).click()
+        expect(job).to_contain_text("QA 再確認待ち")
+        expect(qa).to_have_count(0)
+        expect(job.locator('a[href$="/pull/240"]')).to_be_visible()
+        job.locator(".qa-guide summary").click()
+        expect(job.locator(".qa-guide p")).to_contain_text("マージを見合わせて")
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            assert job.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots:
+                job.screenshot(path=screenshots / f"Steward-Workflow-{width}.png")
+        print(browser.version, "Workflow failure suppresses outdated link OK")
+    finally:
+        context.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def exercise_private_review(browser, root, command):
     process = subprocess.Popen(command + ["--authority"], cwd=root, stdout=subprocess.PIPE, text=True)
     context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
@@ -1167,6 +1208,7 @@ def main():
             for width in (320, 390, 1366):
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
+            exercise_workflow(browser, root, command, args.screenshots)
             exercise_delivery_pages(browser, root, command, args.screenshots)
             exercise_retirement(browser, root, command, args.screenshots)
             exercise_backlog(browser, root, command, args.screenshots)

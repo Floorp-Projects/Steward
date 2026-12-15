@@ -9,14 +9,9 @@ import { type Principal, snapshot } from "./controls.ts";
 import { trackingAdapter } from "./tracking.ts";
 import { TrackingLedger } from "./tracking_ledger.ts";
 import { site, TrackingFixture } from "./testing/services.ts";
-import { type Plan, rescheduleCheck, schedule } from "./actions.ts";
-import {
-  assessFormalQA,
-  formalContext,
-  type FormalFacts,
-  type FormalSources,
-} from "./formal_qa.ts";
-import { recordBaseline, recordProposal } from "./case_record.ts";
+import { rescheduleCheck } from "./actions.ts";
+import { recordBaseline } from "./case_record.ts";
+import { review } from "./testing/dashboard_review.ts";
 
 const viewer: Principal = { id: "google/fixture", grants: ["view"] };
 const issue = 88;
@@ -99,116 +94,6 @@ Deno.test("未送信の変更や確認できない PR 番号を表示せず、�
     }
   }
 });
-
-async function review(q: Queue) {
-  q.receive(opened(issue));
-  const job = q.claim()!;
-  check(recordBaseline(q, job, {
-    os: "Windows",
-    version: "12",
-    steps: ["restore tab"],
-    actual: "hidden",
-    expected: "visible",
-    impact: "tabs",
-    reproduced: true,
-    before: "failed",
-    criteria: ["visible"],
-  }));
-  check(recordProposal(q, job, {
-    cause: "selection",
-    approaches: [
-      {
-        plan: "restore",
-        accepted: true,
-        reason: "consistent",
-        decidedBy: "excluded-actor",
-      },
-    ],
-    fix: "restore selection",
-    after: "visible",
-    risks: "order",
-    sha,
-    regression: "_qa/tabs.yaml",
-  }));
-  q.release(job, "local-reference", { stage: "qa", sha });
-  const run = { sha, runId: 933, attempt: 2 };
-  const ci = { runId: 801, attempt: 1 };
-  const plan: Plan = {
-    ...run,
-    enabled: true,
-    version: "12",
-    build: "42",
-    required: ["build"],
-    checkRuns: { build: ci },
-    cases: [{ os: "windows", name: "restore" }],
-    excluded: { macos: "not affected", linux: "not affected" },
-  };
-  check(schedule(q, issue, plan));
-  check(!snapshot(q, viewer).jobs[0].links.length);
-  const digest =
-    "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-  const facts: FormalFacts = {
-    change: {
-      repo: REPO,
-      issue,
-      pr: 240,
-      sha,
-      base: "b".repeat(40),
-      diffDigest: "sha256:" + "c".repeat(64),
-      implementers: ["excluded-actor"],
-    },
-    qa: {
-      repo: REPO,
-      issue,
-      mode: "enforce",
-      conclusion: "passed",
-      plan,
-      artifacts: [{
-        ...run,
-        ...plan.cases[0],
-        id: 19,
-        digest,
-        version: "12",
-        build: "42",
-        status: "passed",
-      }],
-    },
-    checks: [{ ...ci, repo: REPO, name: "build", sha, status: "passed" }],
-  };
-  const context = (await formalContext(q, issue, facts))!.digest;
-  const evidence = { caseIndex: 0, outcome: "passed" } as const;
-  const sources: FormalSources = {
-    change: () => Promise.resolve(facts.change),
-    latestQA: () => Promise.resolve(facts.qa),
-    requiredChecks: () => Promise.resolve(facts.checks),
-    verification: () =>
-      Promise.resolve({
-        context,
-        id: "verify-ref",
-        actor: "excluded-verifier",
-        criteria: [evidence],
-        regression: evidence,
-      }),
-    review: () =>
-      Promise.resolve({
-        context,
-        id: "review-ref",
-        actor: "excluded-reviewer",
-        verdict: "approved",
-        unresolvedMajor: 0,
-      }),
-    archive: () =>
-      Promise.resolve({
-        ...run,
-        id: 19,
-        digest,
-        repo: REPO,
-        bytes: new TextEncoder().encode("abc"),
-      }),
-  };
-  check(await assessFormalQA(q, issue, sources) === "review");
-  return run;
-}
 
 Deno.test("正式 QA のみ実行と試行にリンクし、必須 CI の再実行後は旧結果を表示しない", async () => {
   const q = new Queue();
@@ -517,3 +402,35 @@ Deno.test("送信記録が矛盾した PR は正式 QA から補完せず、記�
     Deno.removeSync(path);
   }
 });
+
+for (const reason of ["failed", "rerun", "partial"]) {
+  Deno.test(
+    "正式巡回前でも失効したレビューの QA リンクを隠す " + reason,
+    async () => {
+      const q = new Queue();
+      try {
+        await review(q);
+        const revision = q.revision(issue);
+        const id = { repositoryId: 7, workflowId: 11, pr: 240, sha };
+        q.observeWorkflowAttempts(
+          id,
+          new Map([[801, reason === "rerun" ? 2 : 1]]),
+          reason === "partial" ? 101 : 1,
+          reason === "failed" ? new Set([801]) : undefined,
+        );
+        const job = snapshot(q, viewer).jobs[0];
+        check(
+          job.qaWait === (reason === "failed" ? "workflowFailed" : "checks"),
+        );
+        check(job.links.map((x) => x.kind).join() === "pull,commit");
+        check(job.stage === "review" && q.revision(issue) === revision);
+        check(
+          snapshot(q, viewer, undefined, undefined, false).jobs[0].qaWait ===
+            job.qaWait,
+        );
+      } finally {
+        q.close();
+      }
+    },
+  );
+}

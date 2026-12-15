@@ -1212,6 +1212,12 @@ export class Queue {
       WHEN ${pendingTransition("reopened")} THEN 'reopened'
       END AS event FROM jobs j WHERE j.issue=?`).get(issue)?.event;
   }
+  private reviewWait(issue: number) {
+    const proof = this.reviewProof(issue);
+    if (!proof) return;
+    if (proof.originsChanged) return "checks" as const;
+    return this.workflowWait(issue, proof.run, proof.sha, proof.pr);
+  }
   dashboardJobs(showProposals = false) {
     // Batch revisions and roles. Only return roles for the current attempt,
     // preserving their original registration order without loading session IDs.
@@ -1263,7 +1269,10 @@ export class Queue {
       workspaceStop: workspaceStop(
         row.stage === "blocked" ? row.reason : row.stop_reason,
       ),
-      qaWait: qaWait(row.observation, row.reason, row.stage),
+      qaWait:
+        (row.stage === "review"
+          ? this.reviewWait(Number(row.issue))
+          : undefined) ?? qaWait(row.observation, row.reason, row.stage),
       workspaceReview: showProposals && row.stage === "blocked" &&
           workspaceRecovery(row.reason, row.hold)
         ? this.workspaceReview(Number(row.issue))
@@ -2454,17 +2463,25 @@ export class Queue {
     sha: string,
     pr: number,
   ) {
+    return this.workflowWait(issue, run, sha, pr) !== undefined;
+  }
+  private workflowWait(
+    issue: number,
+    run: string,
+    sha: string,
+    pr: number,
+  ): "checks" | "workflowFailed" | undefined {
     const plan = this.plan(issue, run) as
       | import("./actions.ts").Plan
       | undefined;
-    if (!plan) return false;
-    const newer = this.db.prepare(`SELECT 1 FROM workflow_attempts pin
-      WHERE pin.pr=? AND pin.sha=? AND pin.run=? AND
-        (pin.attempt>? OR ${ambiguousRun} OR EXISTS(
-          SELECT 1 FROM workflow_nonpassing f WHERE f.repository=pin.repository
+    if (!plan) return;
+    const newer = this.db.prepare(
+      `SELECT f.attempt AS failed FROM workflow_attempts pin
+      LEFT JOIN workflow_nonpassing f ON f.repository=pin.repository
           AND f.workflow=pin.workflow AND f.pr=pin.pr AND f.sha=pin.sha
           AND f.run=pin.run AND f.attempt=pin.attempt
-        ) OR EXISTS(
+      WHERE pin.pr=? AND pin.sha=? AND pin.run=? AND
+        (pin.attempt>? OR ${ambiguousRun} OR f.attempt IS NOT NULL OR EXISTS(
           SELECT 1 FROM workflow_attempts other WHERE other.repository=pin.repository
           AND other.workflow=pin.workflow AND other.pr=pin.pr AND other.sha=pin.sha
           AND other.run>pin.run
@@ -2474,10 +2491,16 @@ export class Queue {
           AND c.total>(SELECT count(*) FROM workflow_attempts a
             WHERE a.repository=c.repository AND a.workflow=c.workflow
             AND a.pr=c.pr AND a.sha=c.sha)
-        )) LIMIT 1`);
-    return [plan, ...Object.values(plan.checkRuns ?? {})].some((p) =>
-      p && newer.get(pr, sha, p.runId, p.attempt)
+        )) ORDER BY f.attempt DESC LIMIT 1`,
     );
+    let changed = false;
+    for (const p of [plan, ...Object.values(plan.checkRuns ?? {})]) {
+      if (!p) continue;
+      const status = newer.get(pr, sha, p.runId, p.attempt);
+      if (status?.failed === p.attempt && status) return "workflowFailed";
+      if (status) changed = true;
+    }
+    return changed ? "checks" : undefined;
   }
   // GitHub's run-level list can include earlier attempts. A previously
   // corroborated ID must not migrate to another attempt, even after restart.

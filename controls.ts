@@ -228,7 +228,10 @@ function readSnapshot(
       ? q.roles.pendingChoice(job.issue)
       : undefined,
     links: [
-      ...(published?.get(job.issue) ?? []),
+      ...(published?.get(job.issue) ?? []).filter((link) =>
+        link.kind !== "qa" || job.stage !== "review" ||
+        (job.qaWait !== "workflowFailed" && job.qaWait !== "checks")
+      ),
       ...(tracking
         ? trackingLinks(q, tracking, user.id, job.issue).map((link) => {
           const state = workflow?.states.get(job.issue);

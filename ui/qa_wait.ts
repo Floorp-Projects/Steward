@@ -26,7 +26,11 @@ export const qaWaitLabels = {
   policy: "QA の定義変更を再確認中",
   approval: "承認の変更を再確認中",
   head: "PR の変更を再確認中",
+  workflowFailed: "QA または必須 CI の合格が失効しました",
   checks: "QA または必須 CI の合格を再確認中",
   incomplete: "検証とレビューの確認待ち",
 };
 export type QAWait = keyof typeof qaWaitLabels;
+export function requiresRecheck(reason?: QAWait) {
+  return reason === "workflowFailed" || reason === "checks";
+}
