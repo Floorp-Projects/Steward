@@ -395,6 +395,25 @@ def exercise(browser, base, width, screenshots=None):
         assert len(commands) == 3
         page.get_by_role("button", name=re.compile("再開")).click()
         expect(page.get_by_text("稼働中", exact=True)).to_be_visible()
+        def drop_denial(route):
+            headers = {**route.request.headers, "x-steward-revision": "888888"}
+            assert route.fetch(headers=headers).status == 409
+            route.abort()
+
+        before = len(commands)
+        faults.append(drop_denial)
+        pause.click()
+        expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
+        page.reload()
+        expect(page.get_by_role("alert")).to_contain_text("未確認 2 件")
+        refresh.click()
+        receipt = page.get_by_text(re.compile("一時停止は拒否されました（確認後に状態が変更）"))
+        expect(receipt).to_be_visible()
+        expect(page.get_by_text("稼働中", exact=True)).to_be_visible()
+        assert len(commands) == before + 1
+        assert receipt.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            receipt.screenshot(path=screenshots / f"Steward-Denial-{width}.png")
         reason = page.get_by_role("combobox", name="#900001 再開理由")
         if not reason.count():
             page.get_by_role("button", name=re.compile("^(すべて見る|履歴を開く)")).click()

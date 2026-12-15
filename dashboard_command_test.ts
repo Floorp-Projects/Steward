@@ -1253,3 +1253,80 @@ Deno.test("時間切れは作業枠・準備・実行を区別し、別案件や
     q.close();
   }
 });
+
+Deno.test("応答消失後の拒否理由は本人の同じ操作の監査だけから再起動後も照合する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const db = new DatabaseSync(path);
+  db.exec(
+    "CREATE TABLE dashboard_commands(actor TEXT NOT NULL,id TEXT NOT NULL,action TEXT NOT NULL,intent TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(actor,id))",
+  );
+  const old = crypto.randomUUID();
+  db.prepare("INSERT INTO dashboard_commands VALUES(?,?,?,?,?)").run(
+    admin.id,
+    old,
+    "pause",
+    "legacy",
+    "conflict",
+  );
+  db.close();
+  let q = new Queue(path);
+  let who = admin;
+  const connect = () =>
+    dashboardApi({
+      origin,
+      queue: q,
+      worker: "supervised",
+      identify: () => who,
+    });
+  const stale = crypto.randomUUID(),
+    emergency = crypto.randomUUID(),
+    stopping = crypto.randomUUID();
+  try {
+    let api = connect();
+    q.receive(opened(1));
+    q.claim();
+    check((await api(request(stale, "/pause", 1))).status === 409);
+    q.requestMode("emergency");
+    check(
+      (await api(request(emergency, "/pause", q.modeRevision()))).status ===
+        409,
+    );
+    check(
+      (await api(request(stopping, "/resume", q.modeRevision()))).status ===
+        409,
+    );
+    q.close();
+    q = new Queue(path);
+    api = connect();
+    const read = async (id: string) =>
+      (await (await api(request(id))).json()).commandDenial;
+    for (
+      const [id, reason] of [[stale, "stale"], [emergency, "emergency"], [
+        stopping,
+        "stopping",
+      ]]
+    ) {
+      check((await result(api, id)).reason === "conflict");
+      check(await read(id) === reason);
+    }
+    check(await read(old) === undefined);
+    who = { ...admin, id: "google/other" };
+    check(await read(stale) === undefined);
+    who = admin;
+    const peer = new DatabaseSync(path);
+    try {
+      peer.exec(
+        "UPDATE audit SET reason='private' WHERE reason='stale'; UPDATE audit SET actor='google/other' WHERE reason='emergency';DELETE FROM audit WHERE reason='stopping'",
+      );
+    } finally {
+      peer.close();
+    }
+    for (const id of [stale, emergency, stopping]) {
+      check(await read(id) === undefined);
+    }
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});

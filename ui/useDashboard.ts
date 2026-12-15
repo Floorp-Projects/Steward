@@ -1,3 +1,4 @@
+import { auditReason } from "./audit.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type RequestState = { controller: AbortController; command?: string };
@@ -23,7 +24,9 @@ function restored(): string[] {
   } catch { /* Storage is optional for the current tab. */ }
   return [];
 }
-export function useDashboard<T extends { commandResult?: Outcome | null }>() {
+export function useDashboard<
+  T extends { commandResult?: Outcome | null; commandDenial?: unknown },
+>() {
   const [data, set] = useState<T>();
   const [updated, stamp] = useState("");
   const [error, warn] = useState("");
@@ -123,6 +126,7 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {
             set(undefined);
+            resolve(undefined);
             warn(
               res.status === 401
                 ? "ログインが必要です。"
@@ -142,7 +146,16 @@ export function useDashboard<T extends { commandResult?: Outcome | null }>() {
         if (active.current !== request) return;
         if (command || (id && fresh.commandResult?.id === id)) {
           remember(ids.current.filter((x) => x !== id));
-          if (!command && fresh.commandResult) resolve(fresh.commandResult);
+          if (!command && fresh.commandResult) {
+            const receipt = fresh.commandResult;
+            const detail = auditReason(fresh.commandDenial);
+            resolve(
+              !receipt.allowed && receipt.reason === "conflict" && detail &&
+                detail !== "applied" && detail !== "forbidden"
+                ? { ...receipt, reason: detail }
+                : receipt,
+            );
+          }
         } else if (id && ids.current.length > 1) {
           // An earlier operation may have stopped before reaching the server.
           // Keep its ID, but allow a later confirmed operation to be reconciled.

@@ -7,7 +7,7 @@ import {
 import { isMergeWait, type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { PublicationCounts } from "./PublicationStatus.tsx";
 import type { MonitorRow } from "./monitor_types.ts";
-import { type Denial, denialReasons } from "./audit.ts";
+import { auditReason, type Denial, denialReasons } from "./audit.ts";
 import type { QuotaObservation, QuotaRead } from "./QuotaReport.tsx";
 import type { DecisionJob } from "./Decisions.tsx";
 import { createRoot } from "react-dom/client";
@@ -285,6 +285,12 @@ function countOther(jobs: State["jobs"]) {
     queuedHold(j) || (j.stage === "blocked" && j.hold !== "spec")
   );
 }
+function refusal(reason: string) {
+  const code = auditReason(reason);
+  return code && code !== "applied"
+    ? "拒否されました（" + denialReasons[code] + "）。"
+    : "拒否されました。操作履歴を確認してください。";
+}
 function App() {
   const {
     data,
@@ -456,9 +462,7 @@ function App() {
               ? resolved.action === "delivery-retry"
                 ? "受付済みです。配信結果は別途確認してください。"
                 : "実行済みです。"
-              : resolved.reason === "forbidden"
-              ? "権限不足で拒否されました。"
-              : "状態の変更により拒否されました。"}
+              : refusal(resolved.reason)}
           </p>
         )}
         {error ? null : (

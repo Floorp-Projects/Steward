@@ -422,7 +422,10 @@ export function dashboardApi(
         return fail(forbidden ? 403 : 409);
       }
       const result = !command && id
-        ? { commandResult: queue.commandResult(user.id, id) }
+        ? queue.readView(() => ({
+          commandResult: queue.commandResult(user.id, id),
+          commandDenial: queue.commandDenial(user.id, id),
+        }))
         : {};
       const measurement = currentSample();
       return Response.json({

@@ -37,7 +37,7 @@ import {
 import { ServiceObservations, tryObservation } from "./service_observations.ts";
 import { IntakeWriter } from "./intake_writer.ts";
 import { ServiceProgress } from "./service_progress.ts";
-import type { Denial } from "./ui/audit.ts";
+import { auditReason, type Denial } from "./ui/audit.ts";
 import { ContractObservations, type ContractQuota } from "./contract_quota.ts";
 import { knowledgeSource } from "./knowledge_source.ts";
 import { AgingAlerts } from "./aging_alerts.ts";
@@ -322,6 +322,16 @@ export class Queue {
     `);
     this.tx(() => {
       // A legacy refusal alone cannot establish its reason.
+      const columns = this.db.prepare("PRAGMA table_info(dashboard_commands)")
+        .all();
+      if (!columns.some((c) => c.name === "audit_id")) {
+        this.db.exec(
+          "ALTER TABLE dashboard_commands ADD COLUMN audit_id INTEGER",
+        );
+      }
+      if (!columns.some((c) => c.name === "denial")) {
+        this.db.exec("ALTER TABLE dashboard_commands ADD COLUMN denial TEXT");
+      }
       if (
         !this.db.prepare("PRAGMA table_info(audit)").all().some((c) =>
           c.name === "reason"
@@ -705,6 +715,16 @@ export class Queue {
       reason: String(row.reason),
     };
   }
+  commandDenial(actor: string, id: string) {
+    // Keep the existing receipt contract. Supply detail only when the two
+    // records written together still agree, including after row ID reuse.
+    const row = this.db.prepare(`SELECT a.reason FROM dashboard_commands d
+      JOIN audit a ON a.id=d.audit_id AND a.action=d.action AND a.actor=d.actor
+      WHERE d.actor=? AND d.id=? AND d.reason='conflict' AND a.allowed=0 AND d.denial=a.reason`)
+      .get(actor, id);
+    const reason = auditReason(row?.reason);
+    return reason === "applied" || reason === "forbidden" ? undefined : reason;
+  }
   discordDecision(receipt: CommandReceipt) {
     return readDecision(this.db, receipt);
   }
@@ -765,8 +785,16 @@ export class Queue {
             ? "forbidden"
             : "conflict";
           const recorded = this.db.prepare(
-            "INSERT INTO dashboard_commands(actor,id,action,intent,reason) VALUES(?,?,?,?,?)",
-          ).run(actor, request.id, action, request.intent, reason);
+            "INSERT INTO dashboard_commands(actor,id,action,intent,reason,audit_id,denial) VALUES(?,?,?,?,?,?,?)",
+          ).run(
+            actor,
+            request.id,
+            action,
+            request.intent,
+            reason,
+            audit,
+            ok ? null : denial,
+          );
           if (recorded.changes !== 1) {
             throw Error("Missing dashboard command result");
           }
