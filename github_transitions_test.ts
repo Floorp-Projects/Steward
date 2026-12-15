@@ -1367,3 +1367,61 @@ scenario(
     }
   },
 );
+
+scenario(
+  "終了案件の審査記録を非同期で二度確認し、読取中の停止・取消・変更で再開しない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    eq(await certify(s, 31), true);
+    const { source, review } = sourceFor(s);
+    for (const phase of [1, 2]) {
+      const stop = new AbortController();
+      let reads = 0, publicReads = 0;
+      eq(
+        await reassessClosed(s.q, 1, 17, {
+          ...source,
+          request: (req) => {
+            publicReads++;
+            return source.request(req);
+          },
+          reviewed: (_, signal) => {
+            if (++reads !== phase) return Promise.resolve(review);
+            stop.abort();
+            eq(signal.aborted, true);
+            return new Promise(() => {});
+          },
+        }, stop.signal),
+        "held",
+      );
+      eq(reads, phase);
+      eq(publicReads, phase === 1 ? 0 : 2);
+    }
+    for (
+      const patch of [null, { event: 42 }, { reason: "regression" as const }]
+    ) {
+      let reads = 0;
+      eq(
+        await reassessClosed(s.q, 1, 17, {
+          ...source,
+          reviewed: () =>
+            Promise.resolve(
+              ++reads === 1 ? review : patch ? { ...review, ...patch } : null,
+            ),
+        }),
+        "held",
+      );
+      eq(reads, 2);
+      eq(s.pending().length, 0);
+    }
+    eq(
+      await reassessClosed(s.q, 1, 17, {
+        ...source,
+        reviewed: () => Promise.resolve(review),
+      }),
+      "queued",
+    );
+    eq(s.pending().length, 1);
+  },
+);

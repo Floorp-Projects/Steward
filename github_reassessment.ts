@@ -10,36 +10,41 @@ import {
   sameClosedTarget,
 } from "./queue.ts";
 
+export type ReassessmentReview =
+  | Readonly<
+    ClosedTarget & {
+      repo: string;
+      record: number;
+      reason: "security";
+      comment: number;
+    }
+  >
+  | Readonly<
+    ClosedTarget & {
+      repo: string;
+      record: number;
+      event: number;
+      followup?: FollowupProof;
+      actor: number;
+      reason:
+        | "unrelated"
+        | "recurrence"
+        | "additional-info"
+        | "regression"
+        | "misclassification";
+    }
+  >
+  | null;
+
 // One trusted, append-only review register. Records are never supplied by
 // webhook text. "latest" must include transitions within the same second.
 export interface ReassessmentSource {
   botId: number;
   request: GitHubTransport;
-  reviewed(record: number):
-    | Readonly<
-      ClosedTarget & {
-        repo: string;
-        record: number;
-        reason: "security";
-        comment: number;
-      }
-    >
-    | Readonly<
-      ClosedTarget & {
-        repo: string;
-        record: number;
-        event: number;
-        followup?: FollowupProof;
-        actor: number;
-        reason:
-          | "unrelated"
-          | "recurrence"
-          | "additional-info"
-          | "regression"
-          | "misclassification";
-      }
-    >
-    | null;
+  reviewed(
+    record: number,
+    signal: AbortSignal,
+  ): ReassessmentReview | Promise<ReassessmentReview>;
   latest(issue: number, signal: AbortSignal): Promise<
     {
       repo: string;
@@ -147,8 +152,14 @@ export async function reassessClosed(
     return "held";
   }
   try {
-    const original = source.reviewed(record);
-    if (!original) return "held";
+    const current = () => {
+      const now = q.closedTarget(issue);
+      return !!now && sameClosedTarget(now, target);
+    };
+    const read = () =>
+      bounded(async (signal) => await source.reviewed(record, signal), stop);
+    const original = await read();
+    if (!original || stop?.aborted || !current()) return "held";
     const review = { ...original };
     if (
       review.repo !== REPO || review.record !== record ||
@@ -174,10 +185,6 @@ export async function reassessClosed(
         ? review.actor === botId
         : review.actor !== botId || review.event !== target.ownedEvent)
     ) return "held";
-    const current = () => {
-      const now = q.closedTarget(issue);
-      return !!now && sameClosedTarget(now, target);
-    };
     const send = stop
       ? deliveryTransport(source.request, stop, current)
       : source.request;
@@ -213,9 +220,11 @@ export async function reassessClosed(
         await githubJson(send, "/issues/" + issue),
       )
     ) return "held";
-    const confirmed = source.reviewed(record);
+    if (!current() || stop?.aborted) return "held";
+    const confirmed = await read();
     if (
-      stop?.aborted || latest?.repo !== REPO || latest.issue !== issue ||
+      stop?.aborted || !current() || latest?.repo !== REPO ||
+      latest.issue !== issue ||
       latest.updatedAt !== target.closedAt ||
       latest.actor !== review.actor || latest.action !== "closed" ||
       latest.event !== review.event ||
