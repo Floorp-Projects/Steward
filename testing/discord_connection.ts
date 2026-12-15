@@ -32,7 +32,7 @@ export function fixture(timeoutMs = 3000, path = ":memory:", failOpen = false) {
     owner = new AbortController(),
     peers: Peer[] = [],
     outcomes: string[] = [];
-  const connections = discordConnections(s.q, s.worker, s.inbox, s.options, {
+  const options: Parameters<typeof discordConnections>[4] = {
     accountId: initial.accountId,
     guildId: initial.guildId,
     signal: owner.signal,
@@ -54,6 +54,13 @@ export function fixture(timeoutMs = 3000, path = ":memory:", failOpen = false) {
     observe: (kind) => {
       outcomes.push(kind);
     },
-  });
-  return { s, owner, peers, outcomes, connections };
+  };
+  const connections = discordConnections(
+    s.q,
+    s.worker,
+    s.inbox,
+    s.options,
+    options,
+  );
+  return { s, owner, peers, outcomes, connections, options };
 }

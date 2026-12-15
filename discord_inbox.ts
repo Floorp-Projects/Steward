@@ -1,3 +1,4 @@
+import { DiscordRetryWindow } from "./discord_retry_window.ts";
 import { reserveReceiver } from "./discord_receiver.ts";
 import { replyBinding } from "./discord_reply_evidence.ts";
 import {
@@ -28,8 +29,10 @@ const ownsIssue = `EXISTS (
 // Share the Discord migration database, not a second copy of its ownership.
 // IDs and pending template replies only. No incoming text, URLs, file names or files.
 export class DiscordInbox {
+  readonly retries: DiscordRetryWindow;
   readonly delivery: DiscordDeliveryStore;
   constructor(private db: DatabaseSync) {
+    this.retries = new DiscordRetryWindow(db);
     this.delivery = new DiscordDeliveryStore(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS discord_incoming(

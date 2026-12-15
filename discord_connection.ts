@@ -24,6 +24,7 @@ export function discordConnections(
   inbox: DiscordInbox,
   inputs: DiscordInputs,
   options: Options,
+  pacing?: { reserve: () => boolean; finish: () => void },
 ) {
   const { accountId, guildId, signal, open, identify, timeoutMs, observe } =
     options;
@@ -54,13 +55,25 @@ export function discordConnections(
     const finish = () => {
       if (done) return;
       done = true;
-      relinquish();
-      busy = false;
+      try {
+        pacing?.finish();
+      } finally {
+        relinquish();
+        busy = false;
+      }
       try {
         observe("disconnected");
       } catch { /* Already closed. */ }
     };
     try {
+      if (
+        (pacing && pacing.reserve() !== true) || gateway.signal.aborted ||
+        performance.now() >= deadline
+      ) {
+        gateway.close();
+        finish();
+        return null;
+      }
       socket = open();
     } catch {
       gateway.close();
