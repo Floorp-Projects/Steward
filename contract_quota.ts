@@ -1,3 +1,4 @@
+import { beforeDeadline } from "./service_deadline.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 // Normalized observation from the approved contract provider. No automatic
@@ -51,6 +52,30 @@ export class ContractObservations {
     db.exec(
       "CREATE TABLE IF NOT EXISTS contract_reports(scope TEXT PRIMARY KEY, observed INTEGER NOT NULL, outcome TEXT NOT NULL, expires INTEGER NOT NULL)",
     );
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS contract_reads(scope TEXT PRIMARY KEY,attempt TEXT NOT NULL,started INTEGER NOT NULL,failed INTEGER NOT NULL)",
+    );
+  }
+  begin(scope: string, attempt: string) {
+    this.db.prepare("INSERT OR REPLACE INTO contract_reads VALUES(?,?,?,0)")
+      .run(scope, attempt, Date.now());
+  }
+  fail(scope: string, attempt: string) {
+    this.db.prepare(
+      "UPDATE contract_reads SET failed=1 WHERE scope=? AND attempt=? AND failed=0",
+    ).run(scope, attempt);
+  }
+  readStatus(scope: ContractScope) {
+    const row = this.db.prepare(
+      "SELECT started,failed FROM contract_reads WHERE scope=?",
+    ).get(fingerprint(scope));
+    if (!row) return null;
+    const started = Number(row.started);
+    if (
+      !Number.isSafeInteger(started) || started <= 0 ||
+      started > 8640000000000000
+    ) throw Error("Invalid observation time");
+    return { started, state: row.failed === 0 ? "pending" : "failed" };
   }
   // A historical observation is not a live entitlement. Never expose the
   // contract name, balance, unit, challenge or a provider error.
@@ -77,13 +102,19 @@ export class ContractObservations {
       return null;
     }
   }
-  accept(scope: string, at: number, outcome: Outcome, expires: number) {
+  accept(
+    scope: string,
+    at: number,
+    outcome: Outcome,
+    expires: number,
+    attempt?: string,
+  ) {
     return this.tx(() => {
       const available = outcome === "positive";
       const accepted =
         this.db.prepare(`INSERT INTO contract_observations VALUES(?,?,?)
       ON CONFLICT(scope) DO UPDATE SET observed=excluded.observed,available=excluded.available
-      WHERE excluded.observed>observed OR (excluded.observed=observed AND available=1)`)
+      WHERE excluded.observed>observed OR (excluded.observed=observed AND (available=1 OR excluded.available=0))`)
           .run(scope, at, Number(available)).changes === 1;
       if (accepted) {
         this.db.prepare(
@@ -92,6 +123,11 @@ export class ContractObservations {
           expires=CASE WHEN observed=excluded.observed THEN min(expires,excluded.expires)
           ELSE excluded.expires END`,
         ).run(scope, at, outcome, expires);
+        if (attempt) {
+          this.db.prepare(
+            "DELETE FROM contract_reads WHERE scope=? AND attempt=?",
+          ).run(scope, attempt);
+        }
       }
       return accepted;
     });
@@ -160,11 +196,28 @@ export class ContractQuota {
   }
   async refresh(signal: AbortSignal) {
     const nonce = this.latest = crypto.randomUUID();
+    const attempt = crypto.randomUUID();
+    try {
+      this.observations?.begin(this.scope, attempt);
+      const recorded = await this.observe(signal, nonce, attempt);
+      if (recorded !== null) return recorded;
+    } catch {
+      if (nonce === this.latest) this.deadline = 0;
+    }
+    // A storage outage leaves an unresolved marker for the operator.
+    try {
+      this.observations?.fail(this.scope, attempt);
+    } catch { /* unavailable */ }
+    return false;
+  }
+  private async observe(signal: AbortSignal, nonce: string, attempt: string) {
     const { read, contract, unit, maxAgeMs } = this.policy;
     const start = performance.now();
     let entry: Entitlement | null = null;
     try {
-      if (!signal.aborted) entry = structuredClone(await read(nonce, signal));
+      entry = structuredClone(
+        await beforeDeadline(start + maxAgeMs, (s) => read(nonce, s), signal),
+      );
     } catch { /* Missing evidence cannot renew an allowance. */ }
     const superseded = nonce !== this.latest;
     const previousDeadline = this.deadline;
@@ -176,10 +229,11 @@ export class ContractQuota {
       entry.unit !== unit ||
       !Number.isSafeInteger(entry.asOf) || entry.asOf <= 0 ||
       entry.asOf < this.asOf ||
-      entry.asOf > now || entry.asOf <= this.unavailableAt
-    ) return false;
+      entry.asOf > now || entry.asOf < this.unavailableAt
+    ) return null;
     const same = entry.asOf === this.asOf && this.expires > 0;
     const outcome = assess(entry, now), permitted = outcome === "positive";
+    if (permitted && entry.asOf === this.unavailableAt) return null;
     const until = Number.isSafeInteger(entry.expires)
       ? Math.max(entry.asOf, Math.min(entry.expires, entry.asOf + maxAgeMs))
       : entry.asOf;
@@ -194,7 +248,7 @@ export class ContractQuota {
         );
         this.observations?.accept(this.scope, entry.asOf, outcome, until);
       }
-      return false;
+      return null;
     }
     this.asOf = entry.asOf;
     if (!permitted) {
@@ -203,8 +257,8 @@ export class ContractQuota {
     }
     if (
       this.observations &&
-      !this.observations.accept(this.scope, this.asOf, outcome, until)
-    ) return false;
+      !this.observations.accept(this.scope, this.asOf, outcome, until, attempt)
+    ) return null;
     if (!permitted) return false;
     this.expires = same ? Math.min(this.expires, until) : until;
     // A backwards wall-clock jump cannot lengthen a grant.

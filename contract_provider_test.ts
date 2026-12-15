@@ -176,3 +176,70 @@ Deno.test("先行照会で届いた同時刻以降の枠切れと短い期限は
     }
   }
 });
+Deno.test("照会中断と照会失敗を最終観測から分離し、遅い旧応答で警告を消さない", async () => {
+  const q = new Queue();
+  const status = () => q.contracts.readStatus(settings)?.state;
+  const hung = new ContractQuota({
+    ...settings,
+    read: () => new Promise(() => {}),
+  }, q.contracts);
+  const ac = new AbortController();
+  try {
+    const interrupted = hung.refresh(ac.signal);
+    check(status() === "pending" && !q.contracts.report(settings));
+    ac.abort();
+    check(!await interrupted && status() === "failed");
+    const delay = Promise.withResolvers<void>();
+    const gate = (slow = false) =>
+      new ContractQuota(
+        contractProvider({
+          ...settings,
+          request: async (req) => {
+            if (slow) await delay.promise;
+            return Response.json(entry(req));
+          },
+        }),
+        q.contracts,
+      );
+    check(await gate().refresh(signal) && !status());
+    const older = gate(true).refresh(signal);
+    const bad = new ContractQuota({
+      ...settings,
+      read: () => Promise.reject(Error("synthetic")),
+    }, q.contracts);
+    check(!await bad.refresh(signal) && status() === "failed");
+    check(!q.contracts.readStatus({ ...settings, unit: "other" }));
+    delay.resolve();
+    await older;
+    check(
+      status() === "failed" &&
+        q.contracts.report(settings)?.outcome === "positive",
+    );
+    check(await gate().refresh(signal) && !status());
+  } finally {
+    q.close();
+  }
+});
+Deno.test("同じ観測時刻の枠切れを再確認した場合は照会障害として扱わない", async () => {
+  const q = new Queue();
+  const asOf = Date.now() - 20;
+  try {
+    const gate = new ContractQuota(
+      contractProvider({
+        ...settings,
+        request: (req) =>
+          Promise.resolve(Response.json({ ...entry(req), asOf, remaining: 0 })),
+      }),
+      q.contracts,
+    );
+    for (let i = 0; i < 2; i++) {
+      check(!await gate.refresh(signal));
+      check(
+        !q.contracts.readStatus(settings) &&
+          q.contracts.report(settings)?.outcome === "exhausted",
+      );
+    }
+  } finally {
+    q.close();
+  }
+});

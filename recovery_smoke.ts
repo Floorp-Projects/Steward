@@ -1,3 +1,4 @@
+import { quotaRecovery } from "./testing/quota_recovery.ts";
 import { openingRecovery } from "./testing/opening_recovery.ts";
 import { exerciseMigrationProcess } from "./testing/migration_process.ts";
 import { autoLost, automaticRecovery } from "./testing/automatic_recovery.ts";
@@ -61,6 +62,7 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "quota-lost") return await quotaRecovery(local + "-quota", true);
   if (step === "opening-lost") {
     return await openingRecovery(local + "-opening", true);
   }
@@ -629,6 +631,8 @@ async function exercise() {
   };
   try {
     await exerciseIntake(local + "-intake", run);
+    await run("quota-lost", 90);
+    await quotaRecovery(local + "-quota", false);
     await run("opening-lost", 89);
     await openingRecovery(local + "-opening", false);
     await run("automatic-receipt", autoLost);
@@ -812,6 +816,7 @@ async function exercise() {
     }
   } finally {
     removeExercise(local + "-opening-receipt");
+    removeExercise(local + "-quota");
     removeExercise(local + "-opening");
     removeExercise(local + "-intake-journal");
     removeExercise(local + "-automatic");
@@ -841,7 +846,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: private opening decision recovered by lookup only, missed active Issue closure with durable QA cancellation, automatic intake edit after remote Jira commit without replay, signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: interrupted entitlement lookup without grant restoration, private opening decision recovered by lookup only, missed active Issue closure with durable QA cancellation, automatic intake edit after remote Jira commit without replay, signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
