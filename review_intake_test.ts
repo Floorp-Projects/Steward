@@ -297,3 +297,38 @@ Deno.test("担当者の順番に依存せず交代を検出し、不完全な原
     q.close();
   }
 });
+Deno.test("事前に終了を記録していない案件も確認から承認までの再終了で旧参照を拒否する", async () => {
+  const q = new Queue();
+  try {
+    q.github.observe(opened);
+    const read = (closed_at: string | null) => () =>
+      current({
+        state: "closed",
+        updated_at: "2026-12-10T12:00:05Z",
+        closed_at,
+      });
+    const initial = await reviewIntake(
+      q,
+      ["inspect", "7"],
+      read("2026-12-10T12:00:01Z"),
+    );
+    if (!initial.ok || !("ref" in initial)) throw Error("Expected inspect");
+    for (const value of [null, "2026-12-10T12:00:04Z"]) {
+      const result = await reviewIntake(
+        q,
+        ["accept", initial.ref],
+        read(value),
+      );
+      check(!result.ok && result.error === "stale");
+      check(!!q.github.get(7) && !q.get(7));
+    }
+    const exact = await reviewIntake(
+      q,
+      ["accept", initial.ref],
+      read("2026-12-10T12:00:01Z"),
+    );
+    check(exact.ok && "result" in exact && exact.result === "closed");
+  } finally {
+    q.close();
+  }
+});

@@ -58,6 +58,23 @@ export class Followups {
        CREATE INDEX IF NOT EXISTS early_by_issue ON github_early_followups(issue,prior);
        CREATE INDEX IF NOT EXISTS followups_by_issue ON github_followups(issue,intake);`);
   }
+  // A superseded review reference must expire even for a late delivery.
+  // Carry its comments only when the pending closure itself is unchanged.
+  advancePending(issue: number, prior: number, closedAt?: string) {
+    const bound = this.db.prepare(`UPDATE github_followup_closures SET intake=?
+      WHERE issue=? AND intake=? AND (? IS NULL OR closed_at=?)`).run(
+      prior + 1,
+      issue,
+      prior,
+      closedAt ?? null,
+      closedAt ?? null,
+    );
+    if (!bound.changes) return false;
+    this.db.prepare(
+      "UPDATE github_followups SET intake=? WHERE issue=? AND intake=?",
+    ).run(prior + 1, issue, prior);
+    return true;
+  }
   // Called inside the signed Issue notice transaction. Zero is reserved for
   // comments that cannot be reviewed until the immediately following close.
   bindClosure(issue: number, intake: number, closedAt: string) {

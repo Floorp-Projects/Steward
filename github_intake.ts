@@ -321,11 +321,14 @@ export class GitHubIntake {
     issue: number,
     revision: number,
     closedAt: string | undefined,
+    required: boolean,
   ) {
-    return timestamp(closedAt) &&
-      !!this.db.prepare(
-        "SELECT 1 FROM github_followup_closures WHERE issue=? AND intake=? AND closed_at=?",
-      ).get(issue, revision, closedAt);
+    const bound = this.db.prepare(
+      "SELECT closed_at FROM github_followup_closures WHERE issue=? AND intake=?",
+    ).get(issue, revision);
+    return bound
+      ? timestamp(closedAt) && bound.closed_at === closedAt
+      : !required;
   }
   activeReviewPending() {
     return !!this.db.prepare(
@@ -696,7 +699,15 @@ export class GitHubIntake {
           Number(tracked),
         );
       if (!tracked) return true;
-      if (!retain && action === "closed" && state === "closed") {
+      const continued = old?.pending === 1 && old.state === "closed" &&
+        (retain || (state === "closed" && n.closedAt !== undefined &&
+          ["closed", "edited", "assigned", "unassigned"].includes(action))) &&
+        this.followups.advancePending(
+          issue,
+          revision - 1,
+          retain ? undefined : n.closedAt,
+        );
+      if (!continued && !retain && action === "closed" && state === "closed") {
         this.followups.bindClosure(issue, revision, n.closedAt ?? updatedAt);
       }
       if (
@@ -778,9 +789,15 @@ export class GitHubIntake {
       if (current?.stage === "working" && !confidential) return "stopping";
       if (!confidential) {
         if (
-          row.action === "closure-check" &&
-          (!manualDigest ||
-            !this.matchesClosure(issue, revision, snapshot?.closedAt))
+          (row.action === "closure-check" && !manualDigest) ||
+          ((row.action === "active-check" || manualDigest !== undefined ||
+            snapshot?.closedAt !== undefined) &&
+            !this.matchesClosure(
+              issue,
+              revision,
+              snapshot?.closedAt,
+              row.action === "closure-check",
+            ))
         ) return "stale";
         const transition = this.db.prepare(
           "SELECT state FROM github_transitions WHERE issue=?",

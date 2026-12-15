@@ -28,7 +28,12 @@ function positive(value: string) {
 }
 
 // A public comparison value for the operator, not an authorization credential.
-function reference(s: IssueState, revision: number, digest: string) {
+function reference(
+  s: IssueState,
+  revision: number,
+  digest: string,
+  closedAt?: string,
+) {
   return [
     s.issue,
     revision,
@@ -37,6 +42,7 @@ function reference(s: IssueState, revision: number, digest: string) {
     s.updatedAt,
     s.author,
     digest,
+    ...(closedAt ? [closedAt] : []),
   ].join("/");
 }
 
@@ -60,7 +66,10 @@ function parse(args: readonly string[]) {
   const parts = arg.split("/");
   const [issue, revision, state, assigned, updatedAt, author, digest] = parts;
   if (
-    parts.length !== 7 || !/^sha256:[a-f0-9]{64}$/.test(digest) ||
+    (parts.length !== 7 &&
+      !(parts.length === 8 && state === "closed" && timestamp(parts[7]) &&
+        parts[7] <= updatedAt)) ||
+    !/^sha256:[a-f0-9]{64}$/.test(digest) ||
     !positive(issue) || !positive(revision) ||
     !["open", "closed"].includes(state) ||
     !["assigned", "unassigned"].includes(assigned) ||
@@ -145,15 +154,19 @@ export async function reviewIntake(
     // A new webhook can arrive while the GET is pending.
     const latest = q.github.get(issue);
     if (
-      (pending.action === "closure-check" &&
-        !q.github.matchesClosure(issue, revision, closedAt)) ||
+      !q.github.matchesClosure(
+        issue,
+        revision,
+        closedAt,
+        pending.action === "closure-check",
+      ) ||
       !latest || latest.issue !== issue || latest.revision !== revision ||
       (latest.updatedAt !== null &&
         (!timestamp(latest.updatedAt) || state.updatedAt < latest.updatedAt))
     ) {
       return stale;
     }
-    const ref = reference(state, revision, contentDigest);
+    const ref = reference(state, revision, contentDigest, closedAt);
     if (op.command === "inspect") {
       return { ok: true, revision, ...state, ref } as const;
     }

@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { watchActiveIssue } from "./active_issue_monitor.ts";
 import { Queue } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
@@ -166,6 +167,7 @@ Deno.test("個別照会で確認した終了時刻より後、最終更新より
         assigned: false,
         state: "closed",
         updatedAt: latest,
+        closedAt: closed,
         author: "User",
       }),
       "closed",
@@ -552,5 +554,139 @@ Deno.test("追記の照合中の運転切替、別の終了時刻や正式通知
     } finally {
       q.close();
     }
+  }
+});
+Deno.test("作業中に確認した終了と別の終了を同じ更新時刻だけで承認しない", async () => {
+  const q = new Queue();
+  try {
+    const { worker } = await setup(q);
+    eq(await once(q, reply(closedReport)), "unconfirmed");
+    eq(q.github.followups.observe(earlyNotice, true, closeTime), true);
+    eq(worker.recover(), true);
+    const inspected = await reviewIntake(
+      q,
+      ["inspect", String(issue)],
+      reply(closedReport),
+    );
+    if (!inspected.ok || !("ref" in inspected)) throw Error("Expected review");
+    for (const closed_at of [laterTime, null]) {
+      const changed = reply({ ...closedReport, closed_at });
+      eq((await reviewIntake(q, ["accept", inspected.ref], changed)).ok, false);
+      eq(
+        (await reviewIntake(q, ["inspect", String(issue)], changed)).ok,
+        false,
+      );
+      eq(q.github.followups.list().length, 0);
+    }
+    eq(
+      (await reviewIntake(q, ["accept", inspected.ref], reply(closedReport)))
+        .ok,
+      true,
+    );
+    eq(q.github.followups.list()[0]?.comment, 33);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("照合後に古い通知または同じ終了の通知が届いても受付版だけを更新し、別の終了には追記を移さない", async () => {
+  for (const order of ["older", "same", "different", "reopened"]) {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    try {
+      const { worker } = await setup(q);
+      eq(q.github.followups.observe(earlyNotice, true, closeTime), true);
+      eq(worker.recover(), true);
+      eq((await reviewIntake(q, recoverClose, reply(closedReport))).ok, true);
+      const inspect = ["inspect", String(issue)];
+      const prior = await reviewIntake(q, inspect, reply(closedReport));
+      if (!prior.ok || !("ref" in prior)) throw Error("Expected review");
+      const open = order === "older" || order === "reopened";
+      const boundary = order === "different" ? laterTime : closeTime;
+      eq(
+        q.github.observe({
+          issue,
+          delivery: "delayed",
+          action: open ? (order === "older" ? "edited" : "reopened") : "closed",
+          state: open ? "open" : "closed",
+          assigned: false,
+          updatedAt: order === "older" ? updatedAt : laterTime,
+          closedAt: open ? undefined : boundary,
+        }),
+        true,
+      );
+      q.close();
+      q = new Queue(path);
+      eq(
+        (await reviewIntake(q, ["accept", prior.ref], reply(closedReport))).ok,
+        false,
+      );
+      const request = order === "reopened"
+        ? reply({ updated_at: laterTime })
+        : reply({ ...closedReport, closed_at: boundary });
+      const latest = await reviewIntake(q, inspect, request);
+      if (!latest.ok || !("ref" in latest)) {
+        throw Error("Lost review after " + order);
+      }
+      eq(latest.revision, 3);
+      eq((await reviewIntake(q, ["accept", latest.ref], request)).ok, true);
+      eq(
+        q.github.followups.list().length,
+        order === "older" || order === "same" ? 1 : 0,
+      );
+      eq(q.outbox.pending("github").length, 0);
+    } finally {
+      q.close();
+      Deno.removeSync(path);
+    }
+  }
+});
+Deno.test("遅れた終了通知の追記引継ぎが中断したら配送記録も取消し、再起動後の再配送で一度だけ反映する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    const { worker } = await setup(q);
+    eq(q.github.followups.observe(earlyNotice, true, closeTime), true);
+    eq(worker.recover(), true);
+    eq((await reviewIntake(q, recoverClose, reply(closedReport))).ok, true);
+    const late = await signedDelivery("issues", {
+      action: "closed",
+      repository: { full_name: "Floorp-Projects/Floorp" },
+      issue: { ...report, ...closedReport },
+      sender: { id: 321, type: "User" },
+    });
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "CREATE TRIGGER fail_carry BEFORE UPDATE OF intake ON github_followups BEGIN SELECT RAISE(ABORT,'stop'); END;",
+      );
+      eq((await late(q, "late")).status, 503);
+      eq(q.github.get(issue)?.revision, 2);
+      eq(q.github.matchesClosure(issue, 2, closeTime, true), true);
+      db.exec("DROP TRIGGER fail_carry");
+    } finally {
+      db.close();
+    }
+    q.close();
+    q = new Queue(path);
+    eq((await late(q, "late")).status, 202);
+    eq((await late(q, "late")).status, 204);
+    eq(q.github.get(issue)?.revision, 3);
+    const inspect = await reviewIntake(
+      q,
+      ["inspect", String(issue)],
+      reply(closedReport),
+    );
+    if (!inspect.ok || !("ref" in inspect)) throw Error("Expected review");
+    eq(
+      (await reviewIntake(q, ["accept", inspect.ref], reply(closedReport))).ok,
+      true,
+    );
+    eq(q.github.followups.list().length, 1);
+    eq(q.github.followups.list()[0]?.comment, 33);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
   }
 });

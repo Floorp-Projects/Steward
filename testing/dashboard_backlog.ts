@@ -3,7 +3,8 @@ import { importBacklogPage, reviewActiveIssue } from "../github_scheduling.ts";
 import type { Worker } from "../worker.ts";
 import { reviewIntake } from "../review_intake.ts";
 import type { Queue } from "../queue.ts";
-import { eq, signal, state } from "./signed_case.ts";
+import { REPO } from "../queue.ts";
+import { eq, signal, signedDelivery, state } from "./signed_case.ts";
 
 // Keep private review outside the dashboard. Only synthetic fixture stdin
 // can advance the simulated missing-webhook and subsequent approval.
@@ -119,6 +120,15 @@ export async function dashboardBacklog(
     eq(q.github.get(early.number)?.action, "closure-check");
     console.log("checking");
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
+    const delayed = await signedDelivery("issues", {
+      action: "closed",
+      repository: { full_name: REPO },
+      issue: early,
+      sender: { type: "User", id: 146 },
+    });
+    eq((await delayed(q, "delayed-close")).status, 202);
+    eq((await delayed(q, "delayed-close")).status, 204);
+    eq(q.github.get(early.number)?.revision, 3);
     await approve(recovered);
     eq(
       q.github.followups.list().filter((f) => f.issue === early.number).length,
