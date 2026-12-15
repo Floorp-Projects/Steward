@@ -28,6 +28,7 @@ export const pendingActions = [
   "preflight",
   "unavailable",
   "active-check",
+  "private-check",
   "closure-check",
   "answer",
 ] as const;
@@ -377,33 +378,55 @@ export class GitHubIntake {
         "INSERT INTO github_opening_revocations VALUES(?,?,?,?,?)",
       ).run(issue, revision, authority, record, contentDigest);
       if (job.stage === "working") this.suspend(job);
-      this.db.prepare(
-        `UPDATE jobs SET stage=CASE WHEN stage='working' THEN stage ELSE 'blocked' END,
-        hold='security',reason='security',expected=NULL WHERE issue=?`,
-      ).run(issue);
       this.db.prepare("DELETE FROM github_waits WHERE issue=?").run(issue);
       this.db.prepare(
         "UPDATE operations SET withdrawn=1 WHERE issue=? AND receipt IS NULL",
       ).run(issue);
       this.db.prepare(
-        "UPDATE github_intake SET revision=revision+1 WHERE issue=?",
+        "UPDATE github_intake SET revision=revision+1,action='private-check',pending=1 WHERE issue=?",
       ).run(issue);
+      // A failed referral must not undo suspension or restore the prior
+      // approval. Only an explicit quarantine can complete the pending case.
+      this.db.exec("SAVEPOINT private_registration");
+      try {
+        this.db.prepare(
+          `UPDATE jobs SET stage=CASE WHEN stage='working' THEN stage ELSE 'blocked' END,
+          hold='security',reason='security',expected=NULL WHERE issue=?`,
+        ).run(issue);
+        this.requireReferral(issue);
+        this.db.prepare("UPDATE github_intake SET pending=0 WHERE issue=?").run(
+          issue,
+        );
+        this.db.exec("RELEASE private_registration");
+      } catch {
+        this.db.exec(
+          "ROLLBACK TO private_registration; RELEASE private_registration",
+        );
+      }
+      const result = this.get(issue) ? "private-check" : "security";
       const before = JSON.stringify({ issue, revision });
       this.log(
         issue,
         "intake-reviewed",
-        JSON.stringify({ revision: revision + 1, result: "security" }),
+        JSON.stringify({ revision: revision + 1, result }),
       );
       this.db.prepare(
-        "INSERT INTO audit(actor,action,before,after,allowed) VALUES('automatic/intake','classify',?,'security',1)",
-      ).run(before);
+        "INSERT INTO audit(actor,action,before,after,allowed) VALUES('automatic/intake','classify',?,?,1)",
+      ).run(before, result);
       return true;
     });
+  }
+  private requireReferral(issue: number) {
+    if (
+      !this.db.prepare(
+        "SELECT 1 FROM private_referrals r JOIN jobs j USING(issue) WHERE r.issue=? AND j.hold='security'",
+      ).get(issue)
+    ) throw Error("Private referral unavailable");
   }
   activeReviewPending() {
     return !!this.db.prepare(
       `SELECT 1 FROM github_intake g JOIN jobs j USING(issue)
-      WHERE g.pending=1 AND g.tracked=1 AND g.action IN ('active-check','unavailable')
+      WHERE g.pending=1 AND g.tracked=1 AND g.action IN ('active-check','unavailable','private-check')
       AND j.hold IS NOT 'security' LIMIT 1`,
     ).get();
   }
@@ -710,7 +733,10 @@ export class GitHubIntake {
     ) return false;
     return this.tx(() => {
       const current = this.job(issue);
-      if (current?.hold === "security") return false;
+      if (
+        current?.hold === "security" ||
+        this.get(issue)?.action === "private-check"
+      ) return false;
       if (
         expectedRevision !== undefined &&
         !this.db.prepare(
@@ -854,7 +880,8 @@ export class GitHubIntake {
       const confidential = decision === "security";
       if (
         !confidential &&
-        (current?.hold === "security" || row.action === "answer")
+        (current?.hold === "security" || row.action === "answer" ||
+          row.action === "private-check")
       ) return "stale";
       let cancelledClose: number | undefined;
       if (current?.stage === "working" && !confidential) return "stopping";
@@ -1037,6 +1064,7 @@ export class GitHubIntake {
           snapshot ? Number(snapshot.assigned) : null,
           issue,
         );
+      if (confidential) this.requireReferral(issue);
       // Suppress obsolete publications. Keep uncertain attempts available for receipt lookup.
       const reopened = current?.stage === "closed" && !closed && !confidential;
       if (

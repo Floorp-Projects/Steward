@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { reviewActiveIssue } from "./github_scheduling.ts";
+import { reviewIntake } from "./review_intake.ts";
 import { monitorServices } from "./service_monitor.ts";
 import { openingAuthority } from "./opening_authority.ts";
 import { reviewOpenings } from "./github_openings.ts";
@@ -416,5 +419,75 @@ Deno.test("判定本文の受信中断と期限後に届いた応答は破棄し
     check(
       cancelled && (await readOpening.automatic(issue, signal))?.record === 11,
     );
+  }
+});
+Deno.test("非公開引継ぎの記録失敗時は通常承認と公開を止め、再起動後の隔離で一度だけ登録", async () => {
+  for (const fault of ["IGNORE", "ABORT, 'offline'"]) {
+    Deno.mkdirSync(".test", { recursive: true });
+    const path = Deno.makeTempFileSync({ dir: ".test" });
+    let q = new Queue(path);
+    const db = new DatabaseSync(path);
+    try {
+      receive(q);
+      const { openings, activeIssue } = openingAuthority({
+        ...config,
+        request: (req) =>
+          Promise.resolve(Response.json(
+            req.method === "POST"
+              ? answer(req)
+              : { ...decision, record: 54, verdict: "security" },
+          )),
+      });
+      check((await reviewOpenings(q, openings, signal)).queued === 1);
+      const host = new MockGVisor(), worker = new Worker(q, host);
+      const job = worker.start()!;
+      db.exec(
+        "CREATE TRIGGER fail_private BEFORE INSERT ON private_referrals BEGIN SELECT RAISE(" +
+          fault + "); END",
+      );
+      check(
+        await reviewActiveIssue(q, { ...activeIssue, signal }) ===
+          "unconfirmed",
+      );
+      check(
+        q.github.referrals.pending().length === 0 &&
+          q.stopPlan(job)?.next.stage === "blocked" &&
+          !q.dashboardJobs().length,
+      );
+      check(
+        worker.recover() && q.github.get(issue)?.action === "private-check",
+      );
+      check(
+        q.github.confirm(issue, 2, "normal", subject) === "stale" &&
+          !q.claimCandidate(),
+      );
+      check(
+        !q.github.observe({ ...subject, action: "edited", delivery: "later" }),
+      );
+      let reads = 0;
+      check(
+        !(await reviewIntake(q, ["inspect", String(issue)], () => {
+          reads++;
+          return manual();
+        })).ok && !reads,
+      );
+      check(
+        !(await reviewIntake(q, ["quarantine", String(issue), "2"])).ok &&
+          q.github.get(issue)?.revision === 2,
+      );
+      db.exec("DROP TRIGGER fail_private");
+      q.close();
+      q = new Queue(path);
+      check((await reviewIntake(q, ["quarantine", String(issue), "2"])).ok);
+      check(
+        q.github.referrals.pending().length === 1 &&
+          !q.outbox.pending().length && q.get(issue)?.hold === "security",
+      );
+      check(!(await reviewIntake(q, ["quarantine", String(issue), "2"])).ok);
+    } finally {
+      db.close();
+      q.close();
+      Deno.removeSync(path);
+    }
   }
 });

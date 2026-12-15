@@ -146,6 +146,7 @@ export async function reviewIntake(
     if (op.command === "quarantine") {
       return confirmed(q.github.confirm(issue, revision, "security"));
     }
+    if (pending.action === "private-check") return stale;
     const { state, contentDigest, closedAt } = await readReviewedIssue(
       issue,
       signal,
