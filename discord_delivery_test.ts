@@ -25,6 +25,79 @@ const operation: Operation = {
   }),
 };
 const key = "Floorp/discord/900001/1";
+Deno.test("予約前の書き込み競合だけ再試行し、投稿後の競合は再起動しても照合だけで確定する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" }), local = path + ".queue";
+  const peer = new DatabaseSync(path), remote = new DiscordFixture();
+  async function pass(phase: "before" | "after" | "missing" | "confirmed") {
+    const q = new Queue(local), db = new DatabaseSync(path);
+    try {
+      const store = new DiscordDeliveryStore(db);
+      db.exec("PRAGMA busy_timeout=0");
+      if (phase === "before") {
+        eq(store.threads.import(data.legacy, data.candidate).ok, true);
+        eq(store.threads.switchOwner(issue, "legacy", 0), true);
+        q.receive(opened(issue));
+        peer.exec("BEGIN IMMEDIATE");
+      }
+      const send = () =>
+        deliverServices(
+          q,
+          {
+            discord: {
+              store,
+              reviewed: () => target,
+              request: (r) => remote.request(r),
+            },
+          },
+          new AbortController().signal,
+          "discord",
+        );
+      await send();
+      if (phase === "before") {
+        eq(remote.calls.length, 2);
+        eq(remote.posts.length, 0);
+        eq(db.prepare("SELECT 1 FROM discord_posts").get(), undefined);
+        const op = q.outbox.pending("discord")[0];
+        eq(op.uncertain, false);
+        eq(op.tries, 0);
+      } else if (phase !== "confirmed") {
+        eq(remote.posts.length, 1);
+        eq(
+          db.prepare("SELECT receipt FROM discord_posts").get()?.receipt,
+          null,
+        );
+        const op = q.outbox.pending("discord")[0];
+        eq(op.uncertain, true);
+        eq(op.tries, 1);
+      } else {
+        await send();
+        eq(remote.posts.length, 1);
+        eq(q.outbox.pending("discord").length, 0);
+      }
+    } finally {
+      q.close();
+      db.close();
+    }
+  }
+  try {
+    await pass("before");
+    peer.exec("ROLLBACK");
+    remote.duringPost = () => peer.exec("BEGIN IMMEDIATE");
+    await pass("after");
+    peer.exec("ROLLBACK");
+    remote.duringPost = () => {};
+    remote.hideRecent = true;
+    await pass("missing");
+    remote.hideRecent = false;
+    await pass("confirmed");
+  } finally {
+    peer.close();
+    Deno.removeSync(path);
+    Deno.removeSync(local);
+  }
+});
+
 Deno.test("空の SQLite から模擬サービスを介さずに継承と配信を初期化できる", () => {
   const db = new DatabaseSync(":memory:");
   try {

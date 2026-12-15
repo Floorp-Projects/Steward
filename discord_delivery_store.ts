@@ -1,6 +1,7 @@
 import { formalExpired, type FormalWindow } from "./formal_window.ts";
 import { ReplyAudit, replyMatches } from "./discord_reply_evidence.ts";
-import type { Outbox } from "./outbox.ts";
+import { BeforeDispatch, type Outbox } from "./outbox.ts";
+import { contention } from "./sqlite_contention.ts";
 import { ThreadRegistry } from "./discord_creation.ts";
 import { currentRendering } from "./discord_guidance.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -207,7 +208,14 @@ export class DiscordDeliveryStore {
     reviewWindow?: FormalWindow,
     assertReservation?: () => void,
   ) {
-    this.db.exec("BEGIN IMMEDIATE");
+    // Only a failed BEGIN proves this attempt never obtained a reservation.
+    // Receipt writes and unknown outcomes must still go through lookup.
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      if (contention(error)) throw new BeforeDispatch("Discord ledger busy");
+      throw error;
+    }
     try {
       if (
         !this.bind(t) ||
