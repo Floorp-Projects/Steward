@@ -15,6 +15,10 @@ deno test --allow-read=./.test --allow-write=./.test legacy_migration_test.ts ou
 ## 1. 旧側と候補側を照合する
 
 同じ時点・同じ別名対応で旧側と引継ぎ候補を独立に作る。
+台帳、進捗、内容の照合記録はいずれも UTF-8 の JSON で保存する。
+同一オブジェクト内に同じ項目名が複数あれば、内容が一致していても
+照合を保留する。Unicode エスケープを展開して同名になる場合も含む。
+該当する記録は取得元で確認し直し、先頭または末尾の値を独断で採用しない。
 [照合関数](legacy_migration.ts) はどちらの台帳も変更せず、DB に登録しない。
 `previewMigration(legacy, candidate)` は一致時に件数を返す。
 `matchMigration(legacy, candidate)` は登録用に Bot の別名と Issue

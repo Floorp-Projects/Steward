@@ -1190,3 +1190,90 @@ Deno.test("切り戻しの最新全件照合で新着・巻戻し・処理飛ば
   );
   check(snapshotDigest(d.path) === d.digest);
 });
+
+Deno.test("移行JSONで重複した項目を後の値だけで照合せず、別の行の同名項目と区別する", async () => {
+  using f = files();
+  const raw = JSON.stringify(fixture.legacy);
+  for (
+    const [field, prior] of [
+      ['"threads":', '"threads":[]'],
+      ['"replies":', '"repl\\u0069es" : [{"id":"reply-9","state":"pending"}]'],
+      ['"state":', '"state":"done"'],
+      ['"issue":', '"issue":900002'],
+      ['"account":', '"account":"bot-2"'],
+    ]
+  ) {
+    const duplicate = raw.replace(field, prior + "," + field);
+    check(duplicate !== raw);
+    Deno.writeTextFileSync(f.legacy.path, duplicate);
+    check(!await f.prepare(copy(f.legacy.path)));
+  }
+  check(f.outputs().length === 0);
+  Deno.writeTextFileSync(
+    f.legacy.path,
+    JSON.stringify(fixture.legacy, null, 2).replace(
+      '"threads"',
+      '"thr\\u0065ads"',
+    ),
+  );
+  check((await f.prepare(copy(f.legacy.path)))?.pendingReplies === 2);
+});
+
+Deno.test("内容記録と進捗に重複があると正しい後続項目があっても台帳を作成しない", async () => {
+  using f = files();
+  const r = records(f);
+  const bad = (name: string, item: unknown, key: string, earlier: unknown) => {
+    const path = f.dir + "/" + name, text = JSON.stringify(item);
+    const field = JSON.stringify(key) + ":";
+    const duplicate = text.replace(
+      field,
+      field + JSON.stringify(earlier) + "," + field,
+    );
+    check(duplicate !== text);
+    Deno.writeTextFileSync(path, duplicate);
+    return copy(path);
+  };
+  const partial = bad("bad", r.candidate, "digest", 'sha256:fake"\\:discard');
+  check(
+    !await prepareDiscordMigration(
+      f.queue,
+      f.source,
+      f.legacy,
+      f.candidate,
+      f.dir,
+      {
+        source: f.save("a", r.source),
+        legacy: f.save("b", r.legacy),
+        candidate: partial,
+      },
+    ),
+  );
+  check(f.outputs().length === 0);
+  const start = await compare(f, r);
+  check(start);
+  const progress = { checkpoint: start.checkpoint, inventory: fixture.legacy };
+  check(
+    !await prepareDiscordOwnership(
+      f.queue,
+      copy(f.dir + "/" + start.file),
+      f.dir,
+      f.source,
+      start.checkpoint,
+      "legacy",
+      {
+        exported: f.save("latest", progress),
+        reviewed: bad(
+          "old",
+          progress,
+          "checkpoint",
+          "sha256:" + "0".repeat(64),
+        ),
+      },
+    ),
+  );
+  check(
+    ![...Deno.readDirSync(f.dir)].some((row) =>
+      row.name.startsWith("ownership-")
+    ),
+  );
+});
