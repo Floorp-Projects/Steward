@@ -1,5 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import type { MeasurementSource } from "./discord_measure_inventory.ts";
+import {
+  measureInventory,
+  type MeasurementSource,
+} from "./discord_measure_inventory.ts";
 import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
 import { type Measurements, pinCopies } from "./discord_measurements.ts";
 import { inventory } from "./legacy_migration.ts";
@@ -143,6 +146,90 @@ function reader(
   };
 }
 
+type MeasurementPlan = {
+  role: Role;
+  inventory: Copy;
+  archive: Copy;
+  maxBytes: number;
+  timeoutMs: number;
+  signal: AbortSignal;
+};
+
+function limits(maxBytes: number, timeoutMs: number) {
+  return Number.isSafeInteger(maxBytes) && maxBytes >= 0 &&
+    Number.isSafeInteger(timeoutMs) && timeoutMs >= 1 &&
+    timeoutMs <= 2147483647;
+}
+
+// Keep role-specific inputs separate. Publish only a new measurement record,
+// never the BLOBs, and never replace a previous operator-approved file.
+export async function recordDiscordArchive(
+  input: MeasurementPlan,
+  directory: string,
+) {
+  let partial: string | undefined;
+  try {
+    const { role, maxBytes, timeoutMs, signal } = input;
+    const copy = { ...input.inventory }, archive = { ...input.archive };
+    const current = () =>
+      !signal.aborted && distinctCopies([copy, archive]) &&
+      snapshotDigest(archive.path) === archive.digest &&
+      snapshotDigest(copy.path) === copy.digest;
+    if (!limits(maxBytes, timeoutMs) || !current()) return null;
+    const db = new DatabaseSync(archive.path, { readOnly: true });
+    let result;
+    try {
+      result = await measureInventory(
+        copy,
+        role,
+        reader(db, role, copy, maxBytes, timeoutMs),
+        signal,
+      );
+    } finally {
+      db.close();
+    }
+    if (!result || !current()) return null;
+    const bytes = new TextEncoder().encode(JSON.stringify(result));
+    const file = "measurement-" + crypto.randomUUID() + ".json";
+    const path = directory + "/" + file;
+    {
+      using output = Deno.openSync(path, {
+        createNew: true,
+        write: true,
+        mode: 0o600,
+      });
+      partial = path;
+      let offset = 0;
+      while (offset < bytes.length) {
+        const n = output.writeSync(bytes.subarray(offset));
+        check(n > 0);
+        offset += n;
+      }
+      output.syncSync();
+    }
+    const digest = snapshotDigest(path);
+    if (
+      JSON.stringify(readInventoryFile({ path, digest })) !==
+        JSON.stringify(result) || !current()
+    ) return null;
+    partial = undefined;
+    return {
+      file,
+      digest,
+      entries: result.entries.length,
+      releaseAllowed: false as const,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (partial) {
+      try {
+        Deno.removeSync(partial);
+      } catch { /* Unverified output is not a receipt. */ }
+    }
+  }
+}
+
 export async function reviewDiscordArchives(
   input: ArchiveReview,
   transfer?: Transfer,
@@ -164,9 +251,7 @@ export async function reviewDiscordArchives(
       distinctCopies([...copies, delivery]) &&
       Object.values(archives).every((c) => snapshotDigest(c.path) === c.digest);
     if (
-      !Number.isSafeInteger(maxBytes) || maxBytes < 0 ||
-      !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 ||
-      timeoutMs > 2147483647 || !current()
+      !limits(maxBytes, timeoutMs) || !current()
     ) return null;
     const source = (role: Role) => {
       const db = new DatabaseSync(archives[role].path, { readOnly: true });

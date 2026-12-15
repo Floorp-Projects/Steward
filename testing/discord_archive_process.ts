@@ -27,24 +27,6 @@ export async function exerciseArchivedTransfer() {
       candidate: save("new", fixture.candidate),
     };
     const data = syntheticArchives(dir, inventories);
-    const initial = await prepareDiscordMigration(
-      queue,
-      inventories.source,
-      inventories.legacy,
-      inventories.candidate,
-      dir,
-      data.records,
-    );
-    check(initial);
-    const plan = {
-      version: 1,
-      queue,
-      delivery: copy(dir + "/" + initial.file),
-      checkpoint: initial.checkpoint,
-      inventories,
-      ...data,
-      timeoutMs: 5000,
-    };
     const run = async (mode: string, input: object, fail = false) => {
       const spec = save("plan.json", input);
       const review = mode === "review";
@@ -76,7 +58,7 @@ export async function exerciseArchivedTransfer() {
           "reply-",
           "synthetic:",
           "bot-1",
-          plan.archives.legacy.digest,
+          data.archives.legacy.digest,
         ]
       ) check(!(out + err).includes(marker));
       check(snapshotDigest(spec.path) === spec.digest);
@@ -88,7 +70,13 @@ export async function exerciseArchivedTransfer() {
       }
       check(result.success);
       const value = JSON.parse(out);
-      check(value.transferContentVerified && value.releaseAllowed === false);
+      check(value.releaseAllowed === false);
+      if (mode === "measure") {
+        check(
+          value.entries === 7 &&
+            /^measurement-[a-f0-9-]+\.json$/.test(value.file),
+        );
+      } else check(value.transferContentVerified);
       if (review) {
         check(
           value.reports === 2 && value.replies === 3 && value.requests === 2 &&
@@ -97,10 +85,53 @@ export async function exerciseArchivedTransfer() {
       }
       return value;
     };
+    const produced = { ...data.records };
+    for (const role of ["source", "legacy", "candidate"] as const) {
+      const spec = {
+        version: 1,
+        role,
+        inventory: inventories[role],
+        archive: data.archives[role],
+        maxBytes: data.maxBytes,
+        timeoutMs: 5000,
+      };
+      await run("measure", { ...spec, maxBytes: spec.maxBytes - 1 }, true);
+      await run("measure", {
+        ...spec,
+        role: role === "candidate" ? "source" : "candidate",
+      }, true);
+      const result = await run("measure", spec);
+      const record = copy(output + "/" + result.file);
+      check(
+        record.digest === result.digest &&
+          record.digest === data.records[role].digest,
+      );
+      produced[role] = record;
+    }
+    check([...Deno.readDirSync(output)].length === 3);
+    const initial = await prepareDiscordMigration(
+      queue,
+      inventories.source,
+      inventories.legacy,
+      inventories.candidate,
+      dir,
+      produced,
+    );
+    check(initial);
+    const plan = {
+      version: 1,
+      queue,
+      delivery: copy(dir + "/" + initial.file),
+      checkpoint: initial.checkpoint,
+      inventories,
+      ...data,
+      records: produced,
+      timeoutMs: 5000,
+    };
     await run("review", plan);
     await run("review", { ...plan, extra: true }, true);
     await run("review", { ...plan, maxBytes: plan.maxBytes - 1 }, true);
-    let count = 0;
+    let count = 3;
     for (const from of ["legacy", "steward", "legacy"]) {
       const progress = {
         checkpoint: plan.checkpoint,

@@ -1,4 +1,7 @@
-import { reviewDiscordArchives } from "./discord_archive.ts";
+import {
+  recordDiscordArchive,
+  reviewDiscordArchives,
+} from "./discord_archive.ts";
 import { readInventoryFile } from "./discord_inventory_file.ts";
 import { exactFields } from "./unique_json.ts";
 import type { Copy } from "./snapshot.ts";
@@ -21,11 +24,35 @@ async function run(args: string[]) {
   const review = mode === "review";
   if (
     review ? args.length !== 3 : args.length !== 4 || !directory.trim() ||
-      (mode !== "legacy" && mode !== "steward")
+      (mode !== "legacy" && mode !== "steward" && mode !== "measure")
   ) return null;
   const source = { path, digest };
   if (!file(source)) return null;
   const plan = readInventoryFile(source);
+  if (mode === "measure") {
+    if (
+      !exactFields(plan, [
+        "version",
+        "role",
+        "inventory",
+        "archive",
+        "maxBytes",
+        "timeoutMs",
+      ]) || plan.version !== 1 ||
+      !file(plan.inventory) || !file(plan.archive) ||
+      typeof plan.maxBytes !== "number" || typeof plan.timeoutMs !== "number" ||
+      (plan.role !== "source" && plan.role !== "candidate" &&
+        plan.role !== "legacy")
+    ) return null;
+    return await recordDiscordArchive({
+      role: plan.role,
+      inventory: plan.inventory,
+      archive: plan.archive,
+      maxBytes: plan.maxBytes,
+      timeoutMs: plan.timeoutMs,
+      signal: new AbortController().signal,
+    }, directory);
+  }
   const fields = [
     "version",
     "queue",

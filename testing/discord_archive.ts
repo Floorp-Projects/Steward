@@ -40,8 +40,8 @@ export function syntheticArchives(
               : new TextEncoder().encode("synthetic:" + ref);
             total += bytes.length;
             entries.push({
-              issue: row.issue,
               id: ref,
+              issue: row.issue,
               size: bytes.length,
               digest: "sha256:" +
                 createHash("sha256").update(bytes).digest("hex"),
