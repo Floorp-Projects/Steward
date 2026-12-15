@@ -427,6 +427,70 @@ def exercise(browser, base, width, screenshots=None):
         context.close()
 
 
+def exercise_hours(page, base, screenshots):
+    panel = page.get_by_role("region", name="週次工数")
+    panel.locator("summary").click()
+    start = panel.get_by_label("週の開始日")
+    submit = panel.get_by_role("button", name="工数を登録する")
+    start.fill("2026-01-07")
+    expect(panel).to_contain_text("登録と重なります")
+    expect(submit).to_be_disabled()
+    start.fill("2026-01-29")
+    for name, value in zip(["調査", "レビュー", "手直し", "AI 監督", "研究開発", "リリース"],
+                           [60, 30, 10, 0, 150, 50]):
+        panel.get_by_label(name + "（分）", exact=True).fill(str(value))
+    expect(submit).to_be_disabled()
+    confirm = panel.get_by_role("checkbox")
+    confirm.check()
+    expect(submit).to_be_enabled()
+    panel.get_by_label("AI 監督（分）").fill("")
+    expect(confirm).not_to_be_checked()
+    expect(confirm).to_be_disabled()
+    panel.get_by_label("AI 監督（分）").fill("0")
+    confirm.check()
+    for width in (320, 390, 1366):
+        page.set_viewport_size({"width": width, "height": 900})
+        assert panel.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        if screenshots:
+            panel.locator("form").screenshot(path=screenshots / f"Steward-Hours-Form-{width}.png")
+
+    writes = []
+    def lose_receipt(route):
+        if route.request.method != "POST":
+            return route.continue_()
+        writes.append(1)
+        assert route.fetch().status == 200
+        route.abort()
+    page.route(base + "/api", lose_receipt)
+    submit.click()
+    expect(page.get_by_role("alert").filter(has_text="操作結果が不明")).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(re.compile("週次工数の登録は実行済み"))).to_be_visible()
+    expect(panel.locator("summary")).to_contain_text("3 週分")
+    panel.locator("summary").click()
+    expect(panel.locator(".weekly-stats")).to_have_count(0)
+    panel.get_by_label("登録済みの週").select_option("2026-01-29")
+    expect(panel.locator(".weekly-record")).to_contain_text("調査60 分")
+    expect(panel.locator(".weekly-record")).to_contain_text("AI 監督0 分")
+    panel.get_by_label("導入前の最初の週").select_option("2026-01-01")
+    expect(panel.locator(".weekly-stats")).to_have_count(0)
+    panel.get_by_label("導入後の最初の週").select_option("2026-01-29")
+    expect(panel.locator(".weekly-stats")).to_contain_text("差 -120 分")
+    expect(panel.locator(".weekly-stats")).to_contain_text("差 +100 分")
+    panel.get_by_label("導入前の最後の週").select_option("2026-01-15")
+    expect(panel.get_by_role("alert")).to_contain_text("未登録の週")
+    expect(panel.locator(".weekly-stats")).to_have_count(0)
+    panel.get_by_label("導入前の最後の週").select_option("2026-01-01")
+    for width in (320, 390, 1366):
+        page.set_viewport_size({"width": width, "height": 900})
+        assert panel.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            panel.screenshot(path=screenshots / f"Steward-Hours-{width}.png")
+    assert writes == [1]
+    page.unroute(base + "/api", lose_receipt)
+
+
 def exercise_retirement(browser, root, command, screenshots=None):
     process = subprocess.Popen(command + ["--retirement"], cwd=root,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -442,6 +506,7 @@ def exercise_retirement(browser, root, command, screenshots=None):
 
         context.route("**/*", retirement_route)
         context.route(base + "/assets/QuotaReport-*", lambda route: route.abort(), times=1)
+        context.route(base + "/assets/Flow-*", lambda route: route.abort(), times=1)
         context.route(base + "/assets/Outcomes-*", lambda route: route.abort(), times=1)
         page = context.new_page()
         page.goto(base)
@@ -457,6 +522,7 @@ def exercise_retirement(browser, root, command, screenshots=None):
         expect(page.get_by_text(re.compile("保管先と測定権限を確認"))).to_be_visible()
         storage_toggle.click()
         expect(page.get_by_text(re.compile("^契約枠の表示を読み込めません"))).to_be_visible()
+        expect(page.get_by_text(re.compile("^滞留とレビュー待ちの集計を読み込めません"))).to_be_visible()
         expect(page.get_by_text(re.compile("^月別集計の操作を読み込めません"))).to_be_visible()
         expect(emergency).to_be_enabled()
         emergency.click()
@@ -578,6 +644,7 @@ def exercise_retirement(browser, root, command, screenshots=None):
         page.reload()
         expect(page.locator(".jobs tr").filter(has=page.get_by_text("#22", exact=True))).to_contain_text("着手待ち")
         expect(pending).to_be_visible()
+        exercise_hours(page, base, screenshots)
         print(browser.version, "Retirement confirmation and emergency resume OK")
     finally:
         context.close()

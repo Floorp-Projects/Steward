@@ -1,0 +1,116 @@
+.weekly summary {
+  cursor: pointer;
+  font-size: 17px;
+  font-weight: 650;
+}
+.weekly summary span {
+  font-weight: 500;
+  color: #475772;
+  margin-left: 10px;
+  font-size: 14px;
+}
+.weekly h3 {
+  margin: 20px 0 6px;
+}
+.weekly form {
+  padding: 14px 0 20px;
+  border-bottom: 1px solid #d8e0ec;
+}
+.weekly fieldset {
+  min-width: 0;
+}
+.weekly label {
+  font-size: 14px;
+}
+.weekly-grid,
+.weekly-stats {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,164px),1fr));
+  margin: 12px 0;
+}
+.weekly form .weekly-grid {
+  grid-template-columns: repeat(3,minmax(0,1fr));
+}
+.weekly input:not([type=checkbox]),
+.weekly select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #9eacc0;
+  padding: 9px 8px;
+  margin-top: 5px;
+  font-size: 16px;
+  border-radius: 7px;
+  background: white;
+}
+.weekly input[type=date] {
+  max-width: 220px;
+}
+.weekly input:focus-visible,
+.weekly select:focus-visible {
+  outline: 2px solid #2453a4;
+  outline-offset: 2px;
+}
+.weekly p[role] {
+  padding: 10px;
+  background: #fff8df;
+  color: #663b08;
+  margin: 10px 0;
+  border-radius: 6px;
+}
+.weekly-stats {
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,225px),1fr));
+}
+.weekly-stats > div {
+  border: 1px solid #d8e0ec;
+  border-radius: 9px;
+  padding: 13px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.weekly-stats > div:nth-child(-n+2) {
+  background: #eef8f6;
+  border-color: #8ac4bd;
+}
+.weekly-stats dt {
+  font-weight: 650;
+}
+.weekly-stats dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+  font-size: 14px;
+}
+.weekly-stats strong {
+  width: 100%;
+  font-size: 17px;
+  color: #075f57;
+}
+@media (max-width:650px) {
+  .weekly form .weekly-grid {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+}
+.weekly-record {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,140px),1fr));
+  gap: 6px 18px;
+  background: #f3f6fb;
+  padding: 12px;
+  border-radius: 8px;
+  margin: 8px 0;
+}
+.weekly-record > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+.weekly-record dd {
+  font-weight: 600;
+}
+.weekly form + h3 + label select {
+  max-width: 220px;
+}

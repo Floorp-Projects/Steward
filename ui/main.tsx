@@ -17,6 +17,15 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const Flow = lazy(() =>
+  import("./Flow.tsx").catch(() => ({
+    default: () => (
+      <p role="status">
+        滞留とレビュー待ちの集計を読み込めません。再読み込みしてください。
+      </p>
+    ),
+  }))
+);
 const Outcomes = lazy(() =>
   import("./Outcomes.tsx").then(({ Outcomes }) => ({ default: Outcomes }))
     .catch(() => ({
@@ -117,6 +126,7 @@ const labels: Record<string, string> = {
   head: "変更を検出",
   expect: "検証を予約",
   result: "検証結果を記録",
+  hours: "週次工数の登録",
   decision: "判断の記録",
   view: "状況確認",
   triage: "分類",
@@ -187,6 +197,7 @@ type State = summary.Summary & {
   modeRevision: number;
   limit: number;
   grants: string[];
+  hours?: import("./hours.ts").Week[] | null;
   measurementFailed?: boolean;
   jobs: (DecisionJob & {
     stage: string;
@@ -239,65 +250,6 @@ type State = summary.Summary & {
     allowed: boolean;
   }[];
 };
-function Flow({ metrics }: Pick<summary.Summary, "metrics">) {
-  const { queues, review, activity } = summary.flowSummary(metrics);
-  return (
-    <section className="flow">
-      <div>
-        <h2>未完了案件の滞留</h2>
-        <div className="scroll">
-          <table className="summary" aria-label="新規・既存別の未完了案件">
-            <thead>
-              <tr>
-                <th scope="col">区分</th>
-                <th scope="col">未完了</th>
-                <th scope="col">最長滞留</th>
-                <th scope="col">時間不明</th>
-              </tr>
-            </thead>
-            <tbody>
-              {queues.map((q) => (
-                <tr key={q.name}>
-                  <th scope="row">{q.name}</th>
-                  <td>{q.open} 件</td>
-                  <td>{q.oldest}</td>
-                  <td>{q.unknownAge} 件</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <p>最長滞留は、受付時刻が分かる案件の経過時間です。</p>
-      </div>
-      <div>
-        <h2>
-          初回レビュー待ちまで<small>
-            平均・{metrics.firstReview.count} 件
-          </small>
-        </h2>
-        <dl className="review-times">
-          {review.map(({ label, value }) => (
-            <div key={label}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
-            </div>
-          ))}
-        </dl>
-        <p>
-          作業枠の占有時間と待機時間を集計します。人の作業時間は計測していません。
-        </p>
-      </div>
-      <dl className="activity" aria-label="累計回数">
-        {activity.map(({ label, value }) => (
-          <div key={label}>
-            <dt>{label}（累計）</dt>
-            <dd>{value}</dd>
-          </div>
-        ))}
-      </dl>
-    </section>
-  );
-}
 function SessionSummary(
   { job }: { job: State["jobs"][number] },
 ) {
@@ -542,9 +494,10 @@ function App() {
               </p>
             )}
             {!grants.some((g) =>
-              ["pause", "resume", "emergency", "priority", "decision"].includes(
-                g,
-              )
+              ["pause", "resume", "emergency", "priority", "decision", "hours"]
+                .includes(
+                  g,
+                )
             ) && <p className="notice">閲覧専用です。</p>}
             <section>
               <div className="metrics">
@@ -742,9 +695,23 @@ function App() {
                   />
                 </Suspense>
               )}
-            <Flow metrics={data.metrics} />
+            <Suspense fallback={<p>滞留を集計しています…</p>}>
+              <Flow metrics={data.metrics} />
+            </Suspense>
             <Suspense fallback={<p>月別集計の操作を読み込んでいます…</p>}>
-              <Outcomes data={data.outcomes} busy={!!busy} change={period} />
+              <Outcomes
+                hours={!error && data.hours !== undefined
+                  ? {
+                    weeks: data.hours,
+                    disabled: locked || mode === "emergency",
+                    revision: data.modeRevision,
+                    send: load,
+                  }
+                  : undefined}
+                data={data.outcomes}
+                busy={!!busy}
+                change={period}
+              />
             </Suspense>
             <section>
               <h2>
