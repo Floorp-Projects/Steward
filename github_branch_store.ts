@@ -130,6 +130,11 @@ export class BranchStore {
         : [];
     });
   }
+  isPending(intent: BranchIntent) {
+    const history = this.checkedHistory(intent.operation);
+    return !!history?.intent && !history.confirmed &&
+      matches(intent, history.intent);
+  }
   reserved(op: Readonly<Operation>) {
     return !!this.db.prepare(
       "SELECT 1 FROM github_branch_writes WHERE operation=? OR (issue=? AND confirmed=0)",
@@ -174,6 +179,7 @@ export class BranchStore {
     intent: BranchIntent,
     revision: number,
     retry?: BranchRetry,
+    approved: () => boolean = () => true,
   ) {
     if (intent.operation !== op.id || intent.issue !== op.issue) return false;
     return recordBranch(
@@ -181,6 +187,7 @@ export class BranchStore {
       intent.operation,
       () =>
         this.otherBranchesSettled(op) && priorMatches(this.db, intent) &&
+        approved() &&
         !!this.db.prepare(
           `INSERT OR IGNORE INTO github_branch_writes(operation,issue,intent)
       SELECT o.id,o.issue,? FROM operations o JOIN jobs j USING(issue)
@@ -209,7 +216,8 @@ export class BranchStore {
             retry?.key ?? null,
             retry?.fence ?? null,
             intent.previousReceipt,
-          ).changes,
+          ).changes &&
+        approved(),
     );
   }
   confirm(intent: BranchIntent, receipt: BranchIntent | null) {

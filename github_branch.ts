@@ -109,17 +109,20 @@ export async function prepareBranches(
       if (proof && !await verifyOpening(q, proof, readOpening, signal)) {
         continue;
       }
-      const latest = policy.approval(op.id);
-      if (
-        stopped() || !ready(op) ||
-        reviewed(op.id)?.approvedDigest !== a.digest ||
-        latest?.digest !== a.digest || latest.sha !== a.sha ||
-        latest.retry?.key !== a.retry?.key ||
-        latest.retry?.fence !== a.retry?.fence ||
-        latest.botId !== botId || latest.baseSha !== a.baseSha
-      ) {
-        continue;
-      }
+      const approved = () => {
+        if (
+          stopped() || shutdown.aborted ||
+          policy.guarantee !== "atomic-fast-forward"
+        ) return false;
+        const latest = policy.approval(op.id);
+        return reviewed(op.id)?.approvedDigest === a.digest &&
+          latest?.digest === a.digest && latest.sha === a.sha &&
+          latest.retry?.key === a.retry?.key &&
+          latest.retry?.fence === a.retry?.fence &&
+          latest.botId === botId && latest.baseSha === a.baseSha &&
+          !stopped() && !shutdown.aborted;
+      };
+      if (stopped() || !ready(op) || !approved()) continue;
       const intent: BranchIntent = Object.freeze({
         key: "Floorp/branch/" + op.issue + "/" + op.id +
           (a.retry ? "/" + crypto.randomUUID() : ""),
@@ -136,7 +139,10 @@ export async function prepareBranches(
         baseSha: a.baseSha,
         sha: a.sha,
       });
-      if (store.reserve(op, intent, mode, a.retry)) {
+      if (
+        store.reserve(op, intent, mode, a.retry, approved) && !stopped() &&
+        ready(op) && approved() && store.isPending(intent)
+      ) {
         await bounded((s) =>
           policy.publishIfUnchanged(intent, AbortSignal.any([s, shutdown]))
         );

@@ -1119,3 +1119,92 @@ Deno.test("作成済み PR 番号の保存失敗は照合待ち。再起動後�
     Deno.removeSync(path);
   }
 });
+
+async function branchCase(
+  test: (
+    q: Queue,
+    doc: Publication,
+    run: (policy: BranchPolicy) => Promise<void>,
+    db: DatabaseSync,
+    path: string,
+  ) => Promise<void>,
+) {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), db = new DatabaseSync(path);
+  try {
+    db.prepare("INSERT INTO jobs(issue,stage,backlog,sha) VALUES(1,'qa',0,?)")
+      .run(sha);
+    db.prepare(
+      "INSERT INTO operations(id,issue,target,event,payload) VALUES(10,1,'github','qa',?)",
+    ).run(op.payload);
+    const doc = await approve(op, target);
+    const run = (policy: BranchPolicy) =>
+      prepareBranches(
+        q,
+        policy,
+        8,
+        () =>
+          Promise.resolve(Response.json({
+            number: 1,
+            state: "open",
+            assignees: [],
+            user: { type: "User" },
+            repository_url: api,
+            updated_at: target.issueUpdatedAt,
+          })),
+        () => doc,
+        () => true,
+        undefined,
+        new AbortController().signal,
+      );
+    await test(q, doc, run, db, path);
+  } finally {
+    db.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+}
+for (const when of ["before", "after"] as const) {
+  Deno.test(
+    "専用ブランチの予約前後で承認が撤回されたら送信しない " + when,
+    () =>
+      branchCase(async (q, doc, run) => {
+        let valid = true, writes = 0, interrupted = false;
+        const policy: BranchPolicy = {
+          guarantee: "atomic-fast-forward",
+          approval: () =>
+            valid
+              ? {
+                botId: 8,
+                digest: doc.approvedDigest,
+                sha,
+                baseSha: "c".repeat(40),
+              }
+              : null,
+          publishIfUnchanged() {
+            writes++;
+            return Promise.resolve();
+          },
+          lookup: () => Promise.resolve(null),
+        };
+        const store = q.github.branches, reserve = store.reserve.bind(store);
+        store.reserve = (...args) => {
+          interrupted = true;
+          if (when === "before") valid = false;
+          const result = reserve(...args);
+          if (when === "after") valid = false;
+          return result;
+        };
+        await run(policy);
+        eq(interrupted, true);
+        eq(writes, 0);
+        eq(store.waiting(), when === "before" ? 0 : 1);
+        store.reserve = reserve;
+        valid = true;
+        await run(policy);
+        eq(writes, when === "before" ? 1 : 0);
+        eq(store.waiting(), 1);
+      }),
+  );
+}
