@@ -84,8 +84,24 @@ export function inspectPriorities(db: DatabaseSync) {
   verify(tables.length === 2);
   const read = reader(db);
   let checked = 0, changed = 0;
+  const receipts = new Map<string, Set<string>>();
+  const last = new Map<number, { revision: number; priority: number }>();
+  const history = new Set<number>();
   for (const row of db.prepare(projection).iterate()) {
-    if (read(row).changed) changed++;
+    const result = read(row);
+    const issue = Number(row.issue), revision = Number(row.result_revision);
+    if (result.changed) {
+      verify(
+        typeof row.change === "string" && !history.has(revision) &&
+          !receipts.has(row.change),
+      );
+      history.add(revision);
+      receipts.set(row.change, new Set(["jira", "confluence", "discord"]));
+      changed++;
+    }
+    if ((last.get(issue)?.revision ?? 0) < revision) {
+      last.set(issue, { revision, priority: result.priority });
+    }
     checked++;
   }
   verify(
@@ -93,12 +109,52 @@ export function inspectPriorities(db: DatabaseSync) {
       "SELECT 1 FROM priority_models m WHERE NOT EXISTS(SELECT 1 FROM priority_reviews r WHERE r.policy=m.policy)",
     ).get(),
   );
-  const events = db.prepare(
-    `SELECT count(*) n FROM history WHERE event='priority' AND json_valid(detail)
- AND json_extract(detail,'$.source')='agent' AND json_valid(json_extract(detail,'$.reason'))
- AND CASE WHEN json_valid(json_extract(detail,'$.reason')) THEN json_type(json_extract(detail,'$.reason'),'$.policy') END='text'`,
-  ).get();
-  verify(events?.n === changed);
+  // Local ranking and the three publication reservations are one decision.
+  // A later manual override changes jobs.manual, not the stored automatic score.
+  // An older queue may also have explicitly applied decisions without a model.
+  for (
+    const row of db.prepare(
+      "SELECT issue,id,detail FROM history WHERE event='priority' ORDER BY id",
+    ).iterate()
+  ) {
+    const action = JSON.parse(String(row.detail));
+    if (action.source !== "agent") continue;
+    let evidence;
+    try {
+      evidence = JSON.parse(action.reason);
+    } catch { /* Older decisions have free-form reasons. */ }
+    const issue = Number(row.issue), revision = Number(row.id);
+    if (evidence?.policy !== undefined && evidence?.record !== undefined) {
+      verify(history.delete(revision));
+    }
+    if (last.has(issue) && last.get(issue)!.revision < revision) {
+      last.set(issue, { revision, priority: action.priority });
+    }
+  }
+  verify(!history.size);
+  for (const row of db.prepare("SELECT issue,priority FROM jobs").iterate()) {
+    const issue = Number(row.issue);
+    if (!last.has(issue)) continue;
+    verify(last.get(issue)!.priority === row.priority);
+    last.delete(issue);
+  }
+  verify(!last.size);
+  for (
+    const row of db.prepare(
+      "SELECT issue,target,payload FROM operations WHERE event='priority'",
+    ).iterate()
+  ) {
+    const { job, detail } = JSON.parse(String(row.payload));
+    const pending = receipts.get(detail);
+    if (!pending) continue;
+    const decision = JSON.parse(detail);
+    verify(
+      pending.delete(String(row.target)) && job.issue === row.issue &&
+        job.issue === JSON.parse(decision.reason).issue &&
+        job.priority === decision.priority && job.manual === null,
+    );
+  }
+  for (const pending of receipts.values()) verify(!pending.size);
   return { checked, changed };
 }
 

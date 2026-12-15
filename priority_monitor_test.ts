@@ -277,6 +277,10 @@ Deno.test("審査した順位の内訳は判断権限に限定し、隔離コピ
     );
     for (
       const sql of [
+        "UPDATE jobs SET priority=2 WHERE issue=1",
+        "UPDATE jobs SET priority=1 WHERE issue=2",
+        "DELETE FROM operations WHERE event='priority' AND target='discord'",
+        "UPDATE operations SET payload=json_set(payload,'$.job.priority',4) WHERE event='priority' AND target='jira'",
         "UPDATE priority_models SET definition='{}'",
         "UPDATE priority_reviews SET decision=json_set(decision,'$.points.impact',50) WHERE issue=2",
         "UPDATE history SET detail='{}' WHERE event='priority'",
@@ -287,6 +291,10 @@ Deno.test("審査した順位の内訳は判断権限に限定し、隔離コピ
     ) check(inspect(sql) === null);
     check(
       q.rank(1, 4, "operator", "human") && see(true) === undefined &&
+        inspect()?.priorityReviews?.checked === 2,
+    );
+    check(
+      q.rank(2, 2, "legacy decision", "agent") &&
         inspect()?.priorityReviews?.checked === 2,
     );
   } finally {
