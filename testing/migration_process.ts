@@ -88,8 +88,28 @@ export async function exerciseMigrationProcess() {
         Array.from(Deno.readDirSync(output)).length === 1,
     );
     let current = saved;
-    for (const from of ["legacy", "steward"]) {
-      const nextDir = dir + "/from-" + from;
+    for (const [index, from] of ["legacy", "steward", "legacy"].entries()) {
+      const nextDir = dir + "/from-" + index;
+      const progress: string[] = [];
+      if (index === 2) {
+        for (
+          const [name, data] of [["export", fixture.legacy], [
+            "review",
+            fixture.candidate,
+          ]] as const
+        ) {
+          const inventory = structuredClone(data);
+          const row = inventory.threads.find((t) => t.replies.length)!;
+          row.replies[1].state = "handled";
+          row.requests.find((r) => r.state === "pending")!.state = "done";
+          const path = dir + "/progress-" + name;
+          Deno.writeTextFileSync(
+            path,
+            JSON.stringify({ checkpoint: current.checkpoint, inventory }),
+          );
+          progress.push(path, snapshotDigest(path));
+        }
+      }
       Deno.mkdirSync(nextDir);
       const result = await new Deno.Command("deno", {
         args: [
@@ -109,6 +129,7 @@ export async function exerciseMigrationProcess() {
           baseline.digest,
           current.checkpoint,
           from,
+          ...progress,
         ],
         clearEnv: true,
         env: { DENO_NO_UPDATE_CHECK: "1" },
@@ -118,7 +139,9 @@ export async function exerciseMigrationProcess() {
       const report = JSON.parse(new TextDecoder().decode(result.stdout));
       check(
         /^ownership-[a-f0-9-]+\.sqlite$/.test(report.file) &&
-          report.transferred === 2 && report.releaseAllowed === false,
+          report.transferred === 2 && report.releaseAllowed === false &&
+          report.legacyProgressCompared === (index === 2) &&
+          report.completedOnLegacy === (index === 2 ? 2 : 0),
       );
       current = {
         ...copy(nextDir + "/" + report.file),
@@ -133,7 +156,8 @@ export async function exerciseMigrationProcess() {
       check(
         current.digest === report.digest && verified?.checkpointVerified &&
           verified.steward === (from === "legacy" ? 2 : 0) &&
-          verified.pendingReplies === 2,
+          verified.pendingReplies === (index === 2 ? 1 : 2) &&
+          verified.pendingRequests === (index === 2 ? 0 : 1),
       );
     }
   } finally {

@@ -1,9 +1,15 @@
+import {
+  planTransfer,
+  type ProgressEvidence,
+  type Transfer,
+} from "./discord_progress.ts";
+import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
 import { DatabaseSync } from "node:sqlite";
 import { discordCheckpoint } from "./discord_checkpoint.ts";
 import { clone } from "./discord_recovery.ts";
-import { inspectDiscord, readInventoryFile } from "./discord_snapshot.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
 import { inventory } from "./legacy_migration.ts";
-import { readHandoff } from "./legacy_store.ts";
+import { completeInherited, readHandoff } from "./legacy_store.ts";
 import { type Copy, inspectPair, snapshotDigest } from "./snapshot.ts";
 type Owner = "legacy" | "steward";
 
@@ -11,21 +17,30 @@ type Owner = "legacy" | "steward";
 // unexpected write, including ignored updates or a missing generation change.
 function apply(
   path: string,
-  issues: ReadonlySet<number>,
+  plan: Transfer,
   from: Owner,
-  to: Owner,
 ) {
   const db = new DatabaseSync(path);
   try {
     db.exec("BEGIN IMMEDIATE");
+    const { issues, owner: to, completions } = plan;
+    const byIssue = new Map<number, string[]>();
+    for (const { issue, ref } of completions) {
+      const refs = byIssue.get(issue) ?? [];
+      refs.push(ref);
+      byIssue.set(issue, refs);
+    }
     const transfer = db.prepare(
       "UPDATE legacy SET owner=? WHERE issue=? AND owner=?",
     );
     for (const issue of issues) {
       const before = readHandoff(db, issue);
+      const refs = byIssue.get(issue);
       if (
         !before || before.owner !== from ||
         !Number.isSafeInteger(before.generation + 1) ||
+        (refs &&
+          !completeInherited(db, issue, from, before.generation, refs)) ||
         transfer.run(to, issue, from).changes !== 1
       ) throw Error("Transfer conflict");
       const after = readHandoff(db, issue);
@@ -34,7 +49,8 @@ function apply(
       }
     }
     if (
-      db.prepare("SELECT total_changes() AS n").get()?.n !== issues.size * 2
+      db.prepare("SELECT total_changes() AS n").get()?.n !==
+        issues.size * 2 + completions.length * 3
     ) throw Error("Unexpected writes");
     db.exec("COMMIT");
   } finally {
@@ -52,10 +68,15 @@ export async function prepareDiscordOwnership(
   source: Copy,
   expected: string,
   from: Owner,
+  evidence?: ProgressEvidence,
 ) {
   let partial: string | undefined;
   try {
     if (from !== "legacy" && from !== "steward") return null;
+    const inputs = evidence
+      ? [source, evidence.exported, evidence.reviewed]
+      : [];
+    if (!distinctCopies(inputs)) return null;
     const state = await inspectDiscord(queue, delivery, source, expected);
     if (
       !state?.checkpointVerified || !state.registrationsVerified ||
@@ -71,16 +92,23 @@ export async function prepareDiscordOwnership(
       return null;
     }
     const issues = new Set(original.threads.keys());
-    const owner = from === "legacy" ? "steward" : "legacy";
-    const point = await inspectPair(
-      queue,
-      delivery,
-      (q, d) =>
-        discordCheckpoint(q, d, source.digest, new Map(), undefined, {
-          issues,
-          owner,
-        }),
-    );
+    const proposal = await inspectPair(queue, delivery, (q, d) => {
+      const plan = planTransfer(d, issues, from, expected, evidence);
+      return {
+        plan,
+        point: discordCheckpoint(
+          q,
+          d,
+          source.digest,
+          new Map(),
+          undefined,
+          plan,
+        ),
+      };
+    });
+    if (!proposal) return null;
+    const { plan, point } = proposal;
+    const { owner } = plan;
     if (
       !point || point.checkpoint !== expected ||
       point.expectedCandidate === expected
@@ -97,7 +125,7 @@ export async function prepareDiscordOwnership(
       clone(delivery.path, output);
     }
     if (snapshotDigest(path) !== delivery.digest) return null;
-    apply(path, issues, from, owner);
+    apply(path, plan, from);
     const candidate = { path, digest: snapshotDigest(path) };
     const combined = queue.digest === delivery.digest;
     const after = await inspectDiscord(
@@ -110,6 +138,9 @@ export async function prepareDiscordOwnership(
       !after?.checkpointVerified || after.confirmed !== state.confirmed ||
       after.steward !==
         state.steward + (owner === "legacy" ? -issues.size : issues.size) ||
+      !distinctCopies(inputs) || inputs.some((c) =>
+        snapshotDigest(c.path) !== c.digest
+      ) ||
       snapshotDigest(queue.path) !== queue.digest ||
       snapshotDigest(delivery.path) !== delivery.digest
     ) return null;
@@ -120,6 +151,8 @@ export async function prepareDiscordOwnership(
       combined,
       owner,
       transferred: issues.size,
+      legacyProgressCompared: !!evidence,
+      completedOnLegacy: plan.completions.length,
       checkpoint: point.expectedCandidate,
       confirmed: after.confirmed,
       pendingUnsent: after.pendingUnsent,
@@ -138,19 +171,38 @@ export async function prepareDiscordOwnership(
   }
 }
 if (import.meta.main) {
-  const [q, qHash, d, dHash, directory, source, sHash, checkpoint, from] =
-    Deno.args;
-  const result =
-    Deno.args.length === 9 && (from === "legacy" || from === "steward")
-      ? await prepareDiscordOwnership(
-        { path: q, digest: qHash },
-        { path: d, digest: dHash },
-        directory,
-        { path: source, digest: sHash },
-        checkpoint,
-        from,
-      )
-      : null;
+  const [
+    q,
+    qHash,
+    d,
+    dHash,
+    directory,
+    source,
+    sHash,
+    checkpoint,
+    from,
+    exported,
+    exportHash,
+    reviewed,
+    reviewHash,
+  ] = Deno.args;
+  const result = [9, 13].includes(Deno.args.length) &&
+      (from === "legacy" || from === "steward")
+    ? await prepareDiscordOwnership(
+      { path: q, digest: qHash },
+      { path: d, digest: dHash },
+      directory,
+      { path: source, digest: sHash },
+      checkpoint,
+      from,
+      Deno.args.length === 13
+        ? {
+          exported: { path: exported, digest: exportHash },
+          reviewed: { path: reviewed, digest: reviewHash },
+        }
+        : undefined,
+    )
+    : null;
   if (result) console.log(JSON.stringify(result));
   else {
     console.error("No verified ownership candidate. Keep delivery stopped.");

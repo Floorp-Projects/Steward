@@ -245,30 +245,7 @@ export class LegacyStore {
 
   // Acknowledgement after processing, never a command to send a message.
   complete(issue: number, owner: Owner, generation: number, ref: string) {
-    return this.guarded(issue, () => {
-      const changed = this.db.prepare(
-        `UPDATE inherited SET pending=0 WHERE issue=? AND ref=? AND pending=1
-       AND EXISTS (SELECT 1 FROM legacy JOIN handoffs USING(issue)
-                   WHERE issue=inherited.issue AND owner=? AND generation=?)
-       AND (kind='request' OR (kind='reply' AND NOT EXISTS (
-         SELECT 1 FROM inherited earlier WHERE earlier.issue=inherited.issue
-         AND earlier.kind='reply' AND earlier.pending=1 AND earlier.position<inherited.position)))`,
-      ).run(issue, ref, owner, generation).changes;
-      if (changed) {
-        if (
-          !this.db.prepare(
-            "INSERT INTO inherited_completions(ref,issue,generation) VALUES(?,?,?)",
-          )
-            .run(ref, issue, generation).changes ||
-          !this.db.prepare(
-            "UPDATE handoffs SET completed=completed+1 WHERE issue=?",
-          ).run(issue).changes
-        ) {
-          throw Error("Missing inherited completion");
-        }
-      }
-      return !!changed;
-    });
+    return completeInherited(this.db, issue, owner, generation, [ref]);
   }
 
   switchOwner(issue: number, from: Owner, generation?: number) {
@@ -381,4 +358,42 @@ function checkedThread(db: DatabaseSync, issue: number) {
     owner: row.owner as Owner,
     generation,
   };
+}
+// Also used on a detached, already validated delivery copy. Do not run
+// schema initialization or migrations in the middle of an ownership change.
+export function completeInherited(
+  db: DatabaseSync,
+  issue: number,
+  owner: Owner,
+  generation: number,
+  refs: readonly string[],
+) {
+  return atomic(db, () => {
+    if (!refs.length || !readHandoff(db, issue)) return false;
+    const complete = db.prepare(
+      `UPDATE inherited SET pending=0 WHERE issue=? AND ref=? AND pending=1
+       AND EXISTS (SELECT 1 FROM legacy JOIN handoffs USING(issue)
+                   WHERE issue=inherited.issue AND owner=? AND generation=?)
+       AND (kind='request' OR (kind='reply' AND NOT EXISTS (
+         SELECT 1 FROM inherited earlier WHERE earlier.issue=inherited.issue
+         AND earlier.kind='reply' AND earlier.pending=1 AND earlier.position<inherited.position)))`,
+    );
+    const receipt = db.prepare(
+      "INSERT INTO inherited_completions(ref,issue,generation) VALUES(?,?,?)",
+    );
+    const record = db.prepare(
+      "UPDATE handoffs SET completed=completed+1 WHERE issue=?",
+    );
+    for (const [i, ref] of refs.entries()) {
+      if (!complete.run(issue, ref, owner, generation).changes) {
+        if (!i) return false;
+        throw Error("Incomplete inherited batch");
+      }
+      if (
+        !receipt.run(ref, issue, generation).changes ||
+        !record.run(issue).changes
+      ) throw Error("Missing inherited completion");
+    }
+    return true;
+  });
 }

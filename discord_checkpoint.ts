@@ -1,3 +1,4 @@
+import type { Transfer } from "./discord_progress.ts";
 import { createHash } from "node:crypto";
 import { registrationSchema } from "./legacy_store.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -37,8 +38,9 @@ export function discordCheckpoint(
     number,
     { receipt: string; error: null } | { withdrawn: 1 }
   >,
-  transfer?: { issues: ReadonlySet<number>; owner: "legacy" | "steward" },
+  transfer?: Transfer,
 ) {
+  const completed = new Set(transfer?.completions.map((c) => c.ref));
   const hash = createHash("sha256");
   // Registration rows are already checked against the hashed handoffs.
   // Preserve existing anchors for complete ledgers, but distinguish loss
@@ -74,6 +76,23 @@ export function discordCheckpoint(
       ) {
         candidate = hash.copy();
       }
+      // Completion refs are ASCII aliases. Merge new rows into the same
+      // binary ordering as SQLite without touching the original digest.
+      const inserts = table === "inherited_completions" && transfer
+        ? transfer.completions.slice().sort((a, b) =>
+          a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0
+        )
+        : [];
+      let index = 0;
+      const appendBefore = (ref?: string) => {
+        while (
+          index < inserts.length &&
+          (ref === undefined || inserts[index].ref < ref)
+        ) {
+          if (!candidate) throw Error("Missing projected checkpoint");
+          candidate.update(JSON.stringify(inserts[index++]) + "\n");
+        }
+      };
       const columns = table === "discord_reply_queue"
         ? "rowid AS position,*"
         : "*";
@@ -83,6 +102,7 @@ export function discordCheckpoint(
             " ORDER BY " + key,
         ).iterate()
       ) {
+        if (inserts.length) appendBefore(String(row.ref));
         const outcome = table === "discord_incoming"
           ? decisions.get(String(row.message))
           : undefined;
@@ -92,9 +112,14 @@ export function discordCheckpoint(
         const switched =
           transfer && (table === "legacy" || table === "handoffs") &&
             transfer.issues.has(Number(row.issue))
-            ? table === "legacy"
-              ? { ...row, owner: transfer.owner }
-              : { ...row, generation: Number(row.generation) + 1 }
+            ? table === "legacy" ? { ...row, owner: transfer.owner } : {
+              ...row,
+              generation: Number(row.generation) + 1,
+              completed: Number(row.completed) +
+                (transfer.counts.get(Number(row.issue)) ?? 0),
+            }
+            : table === "inherited" && completed.has(String(row.ref))
+            ? { ...row, pending: 0 }
             : undefined;
         add(
           row,
@@ -105,6 +130,7 @@ export function discordCheckpoint(
             : switched,
         );
       }
+      appendBefore();
     }
   }
   const checkpoint = "sha256:" + hash.digest("hex");

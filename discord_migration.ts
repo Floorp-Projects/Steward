@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { DiscordInbox } from "./discord_inbox.ts";
-import { inspectDiscord, readInventoryFile } from "./discord_snapshot.ts";
+import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
 import { previewMigration } from "./legacy_migration.ts";
 import { type Copy, snapshotDigest, verified } from "./snapshot.ts";
 
@@ -23,17 +24,6 @@ function initialQueue(queue: Copy) {
   } finally {
     db.close();
   }
-}
-
-function distinctCopies(inputs: Copy[]) {
-  const paths = new Set<string>();
-  for (const { path } of inputs) {
-    const info = Deno.lstatSync(path);
-    if (!info.isFile || (info.nlink !== null && info.nlink !== 1)) return false;
-    const real = Deno.realPathSync(path);
-    paths.add(Deno.build.os === "windows" ? real.toLowerCase() : real);
-  }
-  return paths.size === inputs.length;
 }
 
 // Inputs must be static, separately prepared copies. Distinct paths are

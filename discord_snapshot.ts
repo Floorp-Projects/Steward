@@ -1,6 +1,6 @@
 import { discordCheckpoint } from "./discord_checkpoint.ts";
 import { replyBinding } from "./discord_reply_evidence.ts";
-import { createHash } from "node:crypto";
+import { readInventoryFile } from "./discord_inventory_file.ts";
 import { inventory } from "./legacy_migration.ts";
 import { timestamp } from "./github_intake.ts";
 import { decodeCreation, matchesCreation } from "./discord_creation.ts";
@@ -216,18 +216,6 @@ function creationSummary(
     throw Error("Conflicting Discord account");
   }
   return count;
-}
-
-export function readInventoryFile(source: Copy): unknown {
-  if (snapshotDigest(source.path) !== source.digest) {
-    throw Error("Inventory changed");
-  }
-  const bytes = Deno.readFileSync(source.path);
-  if (
-    "sha256:" + createHash("sha256").update(bytes).digest("hex") !==
-      source.digest
-  ) throw Error("Unexpected inventory");
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
 // Compare immutable import rows, before overlaying ownership or progress.

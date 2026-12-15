@@ -246,14 +246,16 @@ Deno.test("コピー全件を切替、外部成功直後は切り戻しを拒否
             "reply-2",
           ),
         );
-      } else {check(
+      } else {
+        check(
           !store.threads.complete(
             target.issue,
             "steward",
             generation,
             "reply-2",
           ),
-        );}
+        );
+      }
       await q.outbox.drainRoutes(() => adapter, false, "discord");
       check(remote.posts.length === 1);
     } finally {
@@ -276,11 +278,46 @@ Deno.test("コピー全件を切替、外部成功直後は切り戻しを拒否
     back && back.owner === "legacy" && back.confirmed === 1 &&
       back.pendingReplies === 1,
   );
-  const three = await transfer(
-    copy(f.dir + "/" + back.file),
+  const previous = copy(f.dir + "/" + back.file);
+  check(!await transfer(previous, back.checkpoint, "legacy"));
+  const latest = structuredClone(fixture.legacy);
+  latest.threads[0].replies[1].state = "handled";
+  latest.threads[0].requests[0].state = "done";
+  const record = { checkpoint: back.checkpoint, inventory: latest };
+  const evidence = {
+    exported: f.save("current", record),
+    reviewed: f.save("reviewed", record),
+  };
+  const three = await prepareDiscordOwnership(
+    copy(f.queue.path),
+    previous,
+    f.dir,
+    f.source,
     back.checkpoint,
     "legacy",
+    evidence,
   );
+  check(
+    three?.legacyProgressCompared && three.completedOnLegacy === 1 &&
+      three.pendingRequests === 0,
+  );
+  const verified = new DatabaseSync(f.dir + "/" + three.file, {
+    readOnly: true,
+  });
+  try {
+    check(
+      verified.prepare(
+        "SELECT generation FROM inherited_completions WHERE ref='request-1'",
+      ).get()?.generation === 2,
+    );
+    check(
+      verified.prepare(
+        "SELECT generation FROM inherited_completions WHERE ref='reply-2'",
+      ).get()?.generation === 1,
+    );
+  } finally {
+    verified.close();
+  }
   check(three && three.confirmed === 1 && three.transferred === 2);
   const calls = remote.calls.length;
   check((await pass(three.file, 3, false)).summary.confirmed === 1);
@@ -361,4 +398,155 @@ Deno.test("キューと受信が同一ファイルでも元を更新せず担当
       ?.steward === 2,
   );
   check(snapshotDigest(both.path) === both.digest);
+});
+Deno.test("旧側で進んだ依頼と連続返信だけを取り込み、件数が同じ別のスレッドや順序の逆転を拒否", async () => {
+  using f = files();
+  const start = await f.prepare();
+  check(start);
+  const d = copy(f.dir + "/" + start.file);
+  const verify = (a: unknown, b: unknown = a, key = start.checkpoint) =>
+    prepareDiscordOwnership(
+      f.queue,
+      d,
+      f.dir,
+      f.source,
+      start.checkpoint,
+      "legacy",
+      {
+        exported: f.save("progress", { checkpoint: key, inventory: a }),
+        reviewed: f.save("inspection", {
+          checkpoint: start.checkpoint,
+          inventory: b,
+        }),
+      },
+    );
+  const next = structuredClone(fixture.legacy);
+  next.threads[0].requests[0].state = "done";
+  next.threads[0].replies[1].state = "handled";
+  next.threads[0].replies[2].state = "handled";
+  check(!await verify(next, fixture.legacy));
+  check(!await verify(next, next, "sha256:" + "0".repeat(64)));
+  for (
+    const fault of [
+      "rewind",
+      "gap",
+      "order",
+      "issue",
+      "thread",
+      "report",
+      "request",
+      "extra",
+      "account",
+      "owner",
+    ]
+  ) {
+    const invalid = structuredClone(next);
+    const row = invalid.threads[0];
+    switch (fault) {
+      case "rewind":
+        row.requests[1].state = "pending";
+        break;
+      case "gap":
+        row.replies[1].state = "pending";
+        break;
+      case "order":
+        row.replies.reverse();
+        break;
+      case "issue":
+        row.issue++;
+        break;
+      case "thread":
+        row.thread = "thread-3";
+        break;
+      case "report":
+        row.reports[0] = "report-3";
+        break;
+      case "request":
+        row.requests[0].id = "request-7";
+        break;
+      case "extra":
+        row.replies.push({ id: "reply-9", state: "pending" });
+        break;
+      case "account":
+        invalid.account = "bot-2";
+        break;
+      case "owner":
+        row.owner = "steward";
+        break;
+    }
+    check(!await verify(invalid));
+  }
+  check(
+    !Array.from(Deno.readDirSync(f.dir)).some((e) =>
+      e.name.startsWith("ownership-")
+    ),
+  );
+  const reordered = structuredClone(next);
+  reordered.threads[0].reports.reverse();
+  reordered.threads[0].requests.reverse();
+  reordered.threads.reverse();
+  const result = await verify(next, reordered);
+  check(
+    result?.completedOnLegacy === 3 && !result.pendingReplies &&
+      !result.pendingRequests && !result.releaseAllowed,
+  );
+  check(snapshotDigest(d.path) === d.digest);
+  const db = new DatabaseSync(f.dir + "/" + result.file);
+  try {
+    const store = new DiscordInbox(db).delivery.threads;
+    check(!store.complete(target.issue, "steward", 1, "reply-2"));
+    check(!store.complete(target.issue, "steward", 1, "reply-3"));
+    check(!store.complete(target.issue, "steward", 1, "request-1"));
+  } finally {
+    db.close();
+  }
+});
+Deno.test("進捗証拠の重複・更新や複数完了の途中失敗で元の台帳を維持し、候補を残さない", async () => {
+  using f = files();
+  const start = await f.prepare();
+  check(start);
+  const path = f.dir + "/" + start.file;
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(
+      "CREATE TRIGGER stop_batch BEFORE INSERT ON inherited_completions WHEN NEW.ref='reply-3' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    );
+  } finally {
+    db.close();
+  }
+  const input = copy(path);
+  const data = structuredClone(fixture.legacy);
+  data.threads[0].replies[1].state = "handled";
+  data.threads[0].replies[2].state = "handled";
+  const body = { checkpoint: start.checkpoint, inventory: data };
+  const exported = f.save("latest", body), reviewed = f.save("review", body);
+  const run = (other: Copy) =>
+    prepareDiscordOwnership(
+      f.queue,
+      input,
+      f.dir,
+      f.source,
+      start.checkpoint,
+      "legacy",
+      { exported, reviewed: other },
+    );
+  check(!await run(exported));
+  check(!await run(reviewed));
+  check(!await run({ ...reviewed, digest: "sha256:" + "0".repeat(64) }));
+  check(
+    !Array.from(Deno.readDirSync(f.dir)).some((e) =>
+      e.name.startsWith("ownership-")
+    ),
+  );
+  check(snapshotDigest(path) === input.digest);
+  const before = await inspectDiscord(
+    f.queue,
+    input,
+    f.source,
+    start.checkpoint,
+  );
+  check(
+    before?.checkpointVerified && before.pendingReplies === 2 &&
+      !before.steward,
+  );
 });
