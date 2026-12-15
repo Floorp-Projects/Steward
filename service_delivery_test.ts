@@ -1,3 +1,4 @@
+import { githubBranchClient } from "./github_branch_client.ts";
 import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
@@ -62,6 +63,8 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
   let approved: Publication | null = null;
   let pull: object | undefined, writes = 0;
   let branchWrites = 0, visible = false, wrong = true;
+  const origin = "https://branches.invalid";
+  let writer = origin, lookups = 0;
   let sent: import("./github_branch.ts").BranchIntent | undefined;
   const reviews = new Map<number, InvestigationApproval>();
   const services = (): Services => ({
@@ -70,22 +73,27 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
       botId: bot.id,
       drafts: {
         reviewed: () => approved,
-        branches: {
-          guarantee: "atomic-fast-forward",
-          approval: () =>
-            approved && ({
-              digest: approved.approvedDigest,
-              baseSha: "b".repeat(40),
-              sha: wrong ? "c".repeat(40) : sha,
-              botId: bot.id,
-            }),
-          publishIfUnchanged(intent) {
+        branches: githubBranchClient(writer, () =>
+          approved && ({
+            digest: approved.approvedDigest,
+            baseSha: "b".repeat(40),
+            sha: wrong ? "c".repeat(40) : sha,
+            botId: bot.id,
+          }), async (req) => {
+          if (req.method === "POST") {
             branchWrites++;
-            sent = intent;
+            sent = (await req.json()).intent;
             throw Error("Lost branch response");
-          },
-          lookup: () => Promise.resolve(visible ? sent! : null),
-        },
+          }
+          lookups++;
+          if (!visible || !sent) return new Response(null, { status: 404 });
+          return Response.json({
+            nonce: req.headers.get("X-Steward-Nonce"),
+            intent: sent,
+            state: "published",
+            tip: sent.sha,
+          });
+        }),
       },
       request: async (r) => {
         eq(r.headers.has("authorization"), false);
@@ -346,6 +354,7 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     eq(branchWrites, 0);
     await Promise.all([pass(), pass()]);
     eq(branchWrites, 1);
+    eq(sent?.authority, origin);
     eq(sent?.expected, null);
     eq(sent?.head, "steward/" + issue);
     eq(sent?.sha, sha);
@@ -359,6 +368,13 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
     eq(db.q.outbox.pending("github")[0].tries, 0);
     eq(writes, 0);
     visible = true;
+    const previousLookups = lookups;
+    writer = "https://alternate.invalid";
+    await pass();
+    eq(lookups, previousLookups);
+    eq(writes, 0);
+    await counts(true, 1);
+    writer = origin;
     const saved = approved;
     approved = null;
     await pass();
