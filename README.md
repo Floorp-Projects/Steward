@@ -537,6 +537,8 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./.test --allow-write
   未送信が確定している場合に限り、試行 3 回後に `retry(id)` が使える。 管理 API
   の `delivery`
   はサービス別の未完了総数、うち照合待ちと未送信での上限到達数を返す。
+  管理画面からは案件・サービス・予約を確認し、理由を記録して再試行を予約できる。
+  [配信の照合と再試行の判断](deploy/README.md#配信の照合と再試行の判断)を参照。
   初回起動時に旧 operations
   テーブルには世代列を追加し、試行済みで受領のない旧予約は照合から始める。
 - actions.ts の schedule には信頼する計画を渡す。模擬実行順は runId と attempt
