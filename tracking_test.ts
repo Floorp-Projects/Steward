@@ -10,7 +10,7 @@ import {
 import { type Operation } from "./outbox.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
-import { trackingAdapter } from "./tracking.ts";
+import { trackingAdapter, trackingScope } from "./tracking.ts";
 import { CloudTracking, hash } from "./tracking_cloud.ts";
 import {
   type Intent,
@@ -874,6 +874,53 @@ Deno.test("同期検索後のJira本文に別リンクがあれば再起動後�
   } finally {
     q.close();
     ledger.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("再起動後も Jira 作成時の ID と違う履歴を参照・追記しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), db = new DatabaseSync(path), mock = new Services();
+  let ledger = new TrackingLedger(path);
+  try {
+    check(q.receive(opened(issue)));
+    await dispatch(q, ledger, mock);
+    await dispatch(q, ledger, mock);
+    const scope = await trackingScope(site);
+    const ref = (view: "history" | "current" = "current") =>
+      ledger.verifiedReference(q.outbox, "jira", issue, scope, view);
+    const step = ref();
+    check(step?.intent.prior);
+    const original = db.prepare(
+      "SELECT operation FROM tracking_steps WHERE service='jira' ORDER BY serial LIMIT 1",
+    ).get()!;
+    const pin = db.prepare(
+      "INSERT OR REPLACE INTO creation_hints VALUES('tracking_steps',?,?)",
+    );
+    ledger.close();
+    pin.run(String(original.operation), "99999");
+    ledger = new TrackingLedger(path);
+    check(!ref() && !ref("history"));
+    check(
+      ledger.verifiedReference(q.outbox, "confluence", issue, scope, "current"),
+    );
+    const count = mock.writes.length;
+    reserve(q, "claimed", ["jira"]);
+    await dispatch(q, ledger, mock);
+    check(mock.writes.length === count);
+    pin.run(String(original.operation), step.result.id);
+    pin.run(step.intent.key, step.result.id);
+    check(!ref());
+    db.prepare("DELETE FROM creation_hints WHERE operation=?").run(
+      step.intent.key,
+    );
+    check(ref());
+    await dispatch(q, ledger, mock);
+    check(mock.writes.length === count + 1);
+  } finally {
+    ledger.close();
+    db.close();
+    q.close();
     Deno.removeSync(path);
   }
 });

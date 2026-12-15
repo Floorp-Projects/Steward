@@ -80,6 +80,16 @@ Deno.test("機能ページの再掲は全掲載分の承認と原典を再確認
     eq(wiki.reads, reads);
     eq(pending()[0].tries, 0);
     wiki.approvals.set(first.id, approval);
+    db.exec(
+      "INSERT OR REPLACE INTO creation_hints SELECT 'knowledge_steps',operation,'99999' FROM knowledge_steps",
+    );
+    await run();
+    eq(wiki.reads, reads);
+    eq(wiki.writes.length, 1);
+    eq(pending()[0].tries, 0);
+    db.exec(
+      "INSERT OR REPLACE INTO creation_hints SELECT 'knowledge_steps',operation,json_extract(result,'$.id') FROM knowledge_steps",
+    );
     const missing = new KnowledgeLedger(":memory:");
     try {
       wiki.hidden = true;

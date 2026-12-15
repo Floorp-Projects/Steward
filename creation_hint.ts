@@ -14,6 +14,32 @@ export class CreationHints {
       ledger TEXT NOT NULL,operation TEXT NOT NULL,remote TEXT NOT NULL,
       PRIMARY KEY(ledger,operation))`);
   }
+  // Check only the affected stream. A hint on an append is invalid even
+  // when its value happens to match the original creation.
+  matches(
+    stream: { service: string; issue: number } | { featureHash: string },
+    expected?: string,
+  ) {
+    const tracking = "service" in stream;
+    if (tracking !== (this.table === "tracking_steps")) {
+      throw Error("Wrong creation ledger");
+    }
+    const where = tracking ? "s.service=? AND s.issue=?" : "s.feature=?";
+    const args = tracking
+      ? [stream.service, stream.issue]
+      : [stream.featureHash];
+    // Keep the indexed stream on the outside of the join, including
+    // when the shared hints table contains many unrelated cases.
+    const rows = this.db.prepare(`SELECT h.remote,s.serial,s.result,
+      json_type(s.intent,'$.prior') AS previous,json_extract(s.result,'$.id') AS confirmed,
+      (SELECT MIN(s.serial) FROM ${this.table} s WHERE ${where}) AS first
+      FROM ${this.table} s CROSS JOIN creation_hints h
+      WHERE ${where} AND h.ledger=? AND h.operation=s.operation LIMIT 2`)
+      .all(...args, ...args, this.table);
+    const [row] = rows;
+    return !row || (rows.length === 1 && row.serial === row.first &&
+      validHint(row) && (expected === undefined || expected === row.remote));
+  }
   get(key: string, reported?: string) {
     if (reported !== undefined) {
       if (!/^[1-9][0-9]{0,29}$/.test(reported)) {
@@ -37,6 +63,12 @@ export class CreationHints {
     return id;
   }
 }
+function validHint(row: Record<string, unknown>) {
+  return row.previous === null && typeof row.remote === "string" &&
+    /^[1-9][0-9]{0,29}$/.test(row.remote) &&
+    (row.result === null || row.confirmed === row.remote);
+}
+
 // Detached snapshots may predate the hint table or have lost the response
 // entirely. A present hint must belong to an original creation and agree
 // with the receipt if that receipt was saved.
@@ -57,9 +89,7 @@ export function validCreationHints(db: DatabaseSync, table: LedgerTable) {
     if (
       typeof row.operation !== "string" || row.operation !== row.owner ||
       seen.has(row.operation) ||
-      row.previous !== null || typeof row.remote !== "string" ||
-      !/^[1-9][0-9]{0,29}$/.test(row.remote) ||
-      (row.result !== null && row.confirmed !== row.remote)
+      !validHint(row)
     ) return false;
     seen.add(row.operation);
   }

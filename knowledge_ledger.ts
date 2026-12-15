@@ -56,7 +56,15 @@ export class KnowledgeLedger {
     this.db.close();
   }
   private step(row: Record<string, unknown> | undefined): Step | undefined {
-    return row && knowledgeStep(row);
+    if (!row) return;
+    const step = knowledgeStep(row);
+    if (
+      !this.creations.matches(
+        step.intent,
+        step.result?.id ?? step.intent.prior?.id,
+      )
+    ) throw Error("Knowledge creation identity mismatch");
+    return step;
   }
   get(key: string) {
     return this.step(
@@ -86,6 +94,7 @@ export class KnowledgeLedger {
     return prior?.result;
   }
   *entries(featureHash: string) {
+    this.head(featureHash);
     for (
       const row of this.db.prepare(
         "SELECT * FROM knowledge_steps WHERE feature=? ORDER BY serial",
@@ -103,6 +112,7 @@ export class KnowledgeLedger {
   // across workers. A pending append or a changed prefix prevents a second PUT.
   begin(intent: KnowledgeIntent, authorize?: () => void) {
     return reserveDispatch(this.db, () => {
+      this.head(intent.featureHash);
       authorize?.();
       return this.insert(intent);
     });
@@ -132,6 +142,17 @@ export class KnowledgeLedger {
     ).changes;
   }
   confirm(intent: KnowledgeIntent, result: RemoteVersion) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const confirmed = this.creations.matches(intent, result.id) &&
+        this.saveReceipt(intent, result);
+      this.db.exec("COMMIT");
+      return confirmed;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+  private saveReceipt(intent: KnowledgeIntent, result: RemoteVersion) {
     if (
       (intent.prior && intent.prior.id !== result.id) ||
       result.version !== (intent.prior?.version ?? 0) + 1 ||
