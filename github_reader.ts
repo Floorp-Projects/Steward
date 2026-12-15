@@ -64,6 +64,32 @@ export function issueState(issue: number, data: unknown): IssueState {
   };
 }
 
+// A timeline lookup may overlap reassignment, a second state change or
+// an edit sharing the same timestamp. Compare only case-relevant fields.
+export function unchangedTransition(
+  issue: number,
+  before: unknown,
+  after: unknown,
+) {
+  if (!record(before) || !record(after)) return false;
+  const a = issueState(issue, before), b = issueState(issue, after);
+  if (
+    a.state !== b.state || a.updatedAt !== b.updatedAt || a.assigned ||
+    b.assigned ||
+    before.closed_at !== after.closed_at || before.title !== after.title ||
+    before.body !== after.body
+  ) return false;
+  for (const field of ["user", "closed_by"]) {
+    const left = before[field], right = after[field];
+    if (left === right) continue;
+    if (
+      !record(left) || !record(right) || left.id !== right.id ||
+      left.type !== right.type
+    ) return false;
+  }
+  return true;
+}
+
 async function load(
   url: string,
   signal: AbortSignal,

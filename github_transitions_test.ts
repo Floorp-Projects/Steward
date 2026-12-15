@@ -1214,3 +1214,88 @@ scenario(
     eq(s.pending()[0].tries, 1);
   },
 );
+
+scenario(
+  "履歴照会の途中で担当が付いた Close を確定せず、再評価時も再開を予約しない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    const base = confirmation(s, 31);
+    eq(
+      await confirmOwnTransition(s.q, 1, {
+        ...base,
+        request: async (req) =>
+          Response.json({
+            ...await (await base.request(req)).json(),
+            assignees: s.assigned ? [{}] : [],
+          }),
+        latest: (n, signal) => {
+          s.assigned = true;
+          return base.latest(n, signal);
+        },
+      }),
+      false,
+    );
+    s.assigned = false;
+    s.restart();
+    eq(await certify(s, 31), true);
+    const { source } = sourceFor(s);
+    eq(
+      await reassessClosed(s.q, 1, 17, {
+        ...source,
+        latest: (n, signal) => {
+          s.assigned = true;
+          return source.latest(n, signal);
+        },
+      }),
+      "held",
+    );
+    eq(s.pending().length, 0);
+    s.assigned = false;
+    s.restart();
+    eq(await reassessClosed(s.q, 1, 17, source), "queued");
+    eq(s.pending().length, 1);
+  },
+);
+
+scenario(
+  "開閉の履歴照会中に同秒で変わった本文や投稿者、二度目の取得不能は確定しない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    const base = confirmation(s, 31);
+    for (
+      const patch of [
+        { body: "" },
+        { title: "edited" },
+        { user: { type: "User", id: 47 } },
+        { closed_by: { type: "User", id: 88 } },
+        null,
+      ]
+    ) {
+      let reads = 0;
+      eq(
+        await confirmOwnTransition(s.q, 1, {
+          ...base,
+          request: async (req) => {
+            const row = {
+              ...await (await base.request(req)).json(),
+              body: null,
+              title: "first",
+              user: { type: "User", id: 23 },
+            };
+            if (++reads === 1) return Response.json(row);
+            if (!patch) throw Error("offline");
+            return Response.json({ ...row, ...patch });
+          },
+        }),
+        false,
+      );
+      eq(reads, 2);
+    }
+    eq(await certify(s, 31), true);
+    eq(s.writes.length, 1);
+  },
+);

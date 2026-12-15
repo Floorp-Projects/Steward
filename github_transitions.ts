@@ -3,7 +3,7 @@ import { deliveryTransport } from "./delivery_transport.ts";
 import type { DispatchCheck } from "./delivery.ts";
 import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
 import { timestamp } from "./github_intake.ts";
-import { issueState } from "./github_reader.ts";
+import { issueState, unchangedTransition } from "./github_reader.ts";
 import { type AsyncAdapter, NotSent, type Operation } from "./outbox.ts";
 import {
   type Locale,
@@ -98,6 +98,7 @@ export async function confirmOwnTransition(q: Queue, issue: number, input: {
     ) return false;
     const followup = pending.followup;
     if (followup && snapshot.updatedAt < followup.seen) return false;
+    let reply: string | undefined;
     if (snapshot.updatedAt !== pending.updatedAt) {
       // Never infer ownership from a comment. The signed state event and
       // independent timeline must still agree with the original receipt.
@@ -110,7 +111,7 @@ export async function confirmOwnTransition(q: Queue, issue: number, input: {
         raw.user?.type !== "User" || raw.user.id !== followup.reporter ||
         !current()
       ) return false;
-      await readReply(request, followup);
+      reply = await readReply(request, followup);
     }
     if (!current() || !timestamp(pending.eventAt)) return false;
     const event = await bounded((signal) => input.latest(issue, signal), stop);
@@ -119,6 +120,18 @@ export async function confirmOwnTransition(q: Queue, issue: number, input: {
       event.botId !== pending.botId ||
       event.action !== pending.action || event.event !== pending.event ||
       event.updatedAt !== pending.eventAt
+    ) return false;
+    if (
+      reply !== undefined && followup &&
+      await readReply(request, followup) !== reply
+    ) return false;
+    if (
+      !current() ||
+      !unchangedTransition(
+        issue,
+        raw,
+        await githubJson(request, "/issues/" + issue),
+      ) || !current()
     ) return false;
     return q.github.stateWrites.accept(pending, revision);
   } catch {

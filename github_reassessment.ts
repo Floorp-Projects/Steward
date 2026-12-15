@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readReply } from "./github_answers.ts";
 import { deliveryTransport } from "./delivery_transport.ts";
 import { bounded, githubJson, type GitHubTransport } from "./github_http.ts";
-import { issueState } from "./github_reader.ts";
+import { issueState, unchangedTransition } from "./github_reader.ts";
 import {
   type ClosedTarget,
   type Queue,
@@ -201,10 +201,17 @@ export async function reassessClosed(
       (signal) => source.latest(issue, signal),
       stop,
     );
-    if (
-      proof &&
-      (!current() ||
-        !sameProof(proof, await followupProof(q, target, proof.comment, send)))
+    if (!latest || stop?.aborted || !current()) return "held";
+    if (proof) {
+      if (
+        !sameProof(proof, await followupProof(q, target, proof.comment, send))
+      ) return "held";
+    } else if (
+      !unchangedTransition(
+        issue,
+        raw,
+        await githubJson(send, "/issues/" + issue),
+      )
     ) return "held";
     const confirmed = source.reviewed(record);
     if (
