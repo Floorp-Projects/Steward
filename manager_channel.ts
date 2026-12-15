@@ -1,3 +1,4 @@
+import { contention } from "./sqlite_contention.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Exchange, managementHandler } from "./managed_sandbox.ts";
 import {
@@ -41,11 +42,6 @@ function attach(db: DatabaseSync, binding: Binding) {
   // Bound SQLite contention independently of the host call. A busy channel
   // never permits the caller to infer that an earlier request was absent.
   db.exec("PRAGMA busy_timeout=10");
-}
-
-function contention(error: unknown) {
-  const code = (error as { errcode?: number } | null)?.errcode;
-  return code === 5 || code === 6;
 }
 
 // Synchronous Exchange must run in the supervisor process only, never on the

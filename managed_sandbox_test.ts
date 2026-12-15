@@ -1466,6 +1466,50 @@ Deno.test("管理応答の一時的な読取競合では同じ要求だけを再
   }
 });
 
+Deno.test("管理応答保存の実SQLite競合を解消後、作成をやり直さず応答だけを保存", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const channel = new DatabaseSync(path), peer = new DatabaseSync(path);
+  const { db, binding, runtime, calls } = setup();
+  try {
+    initializeChannel(channel, binding);
+    const poll = channelReceiver(
+      channel,
+      new WorkspaceManager(db, {
+        ...runtime,
+        create(generation, settings) {
+          peer.exec("BEGIN IMMEDIATE");
+          return runtime.create(generation, settings);
+        },
+      }, binding),
+    );
+    new ManagedSandbox(binding, (frame) => {
+      channel.prepare(
+        "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+      ).run("one", Date.now() + 2000, frame);
+      return;
+    }).start("1/1", defaults);
+    throws(poll);
+    eq(calls.creates, 1);
+    eq(peer.prepare("SELECT phase FROM channel_frame").get()?.phase, "claimed");
+    peer.exec("ROLLBACK");
+    eq(poll(), true);
+    eq(
+      channel.prepare(
+        "SELECT phase FROM channel_frame WHERE response IS NOT NULL",
+      ).get()?.phase,
+      "answered",
+    );
+    eq(poll(), false);
+    eq(calls.creates, 1);
+  } finally {
+    peer.close();
+    channel.close();
+    db.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("管理応答の保存競合では処理を再実行せず、元の要求だけに応答する", () => {
   for (const change of ["none", "deadline", "request", "cancelled", "id"]) {
     const { db, binding, runtime, calls } = setup();
