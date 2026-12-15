@@ -1,7 +1,11 @@
 import { beforeDeadline } from "./service_deadline.ts";
 import type { Queue, Stage } from "./queue.ts";
 import { type OpeningReader, verifyOpening } from "./github_content.ts";
-import { reservationDigest, type TrackingLedger } from "./tracking_ledger.ts";
+import {
+  reservationDigest,
+  type TrackingLedger,
+  validTrackingReceipt,
+} from "./tracking_ledger.ts";
 import type { Operation } from "./outbox.ts";
 
 type Task = Readonly<{ scope: string; task: string; key: string }>;
@@ -131,6 +135,7 @@ function progressFor(q: Queue, ledger: TrackingLedger, intent: JiraIntent) {
     step.intent.service !== "jira" ||
     step.intent.issue !== issue || step.intent.serial !== operation ||
     step.result.id !== intent.task || step.result.key !== intent.key ||
+    !validTrackingReceipt(step.intent, step.result) ||
     step.result.receipt !== intent.receipt
   ) return null;
   const op = q.jira.progress(intent);
@@ -160,7 +165,9 @@ export async function reconcileWorkflow(
     if (stopped()) return;
     if (intent.authority !== p.authority) continue;
     try {
-      if (intent.scope !== scope || !progressFor(q, ledger, intent)) continue;
+      if (intent.scope !== scope) continue;
+      const op = progressFor(q, ledger, intent);
+      if (!op) continue;
       const r = await bounded(
         signal,
         (s) => p.lookup(intent.dispatch, s),
@@ -169,7 +176,7 @@ export async function reconcileWorkflow(
       if (
         !stopped() && r && matches(intent, r.intent) &&
         validOutcome(intent, r) && progressFor(q, ledger, intent)
-      ) q.jira.confirm(intent, r);
+      ) q.jira.confirm(intent, r, op);
     } catch { /* No authoritative receipt. Remain read-only. */ }
   }
   if (stopped() || q.mode() !== "running") return;

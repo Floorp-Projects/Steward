@@ -14,8 +14,8 @@ export class JiraWorkflowStore {
   }
   unresolved(scope: string) {
     return this.db.prepare(
-      `SELECT issue, receipt IS NULL AS uncertain FROM jira_workflow_writes w
-      WHERE scope=? AND (receipt IS NULL OR json_extract(receipt,'$.kind')='fenced-absent')
+      `SELECT issue, NOT json_valid(receipt) OR receipt IS NULL AS uncertain FROM jira_workflow_writes w
+      WHERE scope=? AND CASE WHEN json_valid(receipt) THEN json_extract(receipt,'$.kind')='fenced-absent' ELSE 1 END
       AND NOT EXISTS (SELECT 1 FROM jira_workflow_writes newer
         WHERE newer.issue=w.issue AND newer.operation>w.operation)
     `,
@@ -30,9 +30,20 @@ export class JiraWorkflowStore {
   }
   pending(scope: string): JiraIntent[] {
     return this.db.prepare(
-      "SELECT intent FROM jira_workflow_writes WHERE scope=? AND receipt IS NULL ORDER BY operation",
+      "SELECT operation,issue,intent FROM jira_workflow_writes WHERE scope=? AND receipt IS NULL AND event IS NULL ORDER BY operation",
     )
-      .all(scope).map((r) => Object.freeze(JSON.parse(String(r.intent))));
+      .all(scope).flatMap((r) => {
+        try {
+          const intent: JiraIntent = JSON.parse(String(r.intent));
+          if (
+            intent.operation === r.operation && intent.issue === r.issue &&
+            intent.scope === scope
+          ) return [Object.freeze(intent)];
+        } catch {
+          /* Keep unparseable reservations unresolved without blocking unrelated lookups. */
+        }
+        return [];
+      });
   }
   // Consider only the newest non-link event. Never replay historical stages.
   candidates() {
@@ -50,7 +61,10 @@ export class JiraWorkflowStore {
     const row = this.db.prepare(
       `SELECT id,issue,target,event,payload,tries,generation FROM operations
        WHERE issue=? AND id=? AND target='jira' AND event!='tracking-link'
-       AND withdrawn=0 AND receipt=? AND json_extract(payload,'$.job.stage')=?
+       AND withdrawn=0 AND receipt=? AND error IS NULL
+       AND typeof(tries)='integer' AND tries BETWEEN 1 AND 9007199254740991
+       AND typeof(generation)='integer' AND generation BETWEEN 0 AND 9007199254740991
+       AND json_extract(payload,'$.job.stage')=?
        AND EXISTS(SELECT 1 FROM history WHERE id=? AND issue=operations.issue)`,
     ).get(
       intent.issue,
@@ -67,7 +81,7 @@ export class JiraWorkflowStore {
       SELECT o.id,o.issue,?,? FROM operations o JOIN jobs j ON j.issue=o.issue
       WHERE o.id=? AND o.issue=? AND o.target='jira' AND o.event!='tracking-link'
       AND o.withdrawn=0 AND o.receipt=? AND j.stage=? AND j.hold IS NOT 'security'
-      AND o.event=? AND o.payload=?
+      AND o.event=? AND o.payload=? AND o.tries=? AND o.generation=? AND o.error IS NULL
       AND json_extract(o.payload,'$.job.stage')=j.stage
       AND (SELECT MAX(id) FROM history WHERE issue=o.issue)=?
       AND (SELECT mode FROM settings)='running'
@@ -84,13 +98,22 @@ export class JiraWorkflowStore {
         intent.stage,
         progress.event,
         progress.payload,
+        progress.tries,
+        progress.generation,
         intent.revision,
         mode,
       ).changes;
   }
-  confirm(intent: JiraIntent, receipt: JiraReceipt) {
+  confirm(
+    intent: JiraIntent,
+    receipt: JiraReceipt,
+    progress: Readonly<Operation>,
+  ) {
     return !!this.db.prepare(`UPDATE jira_workflow_writes SET receipt=?,event=?
-     WHERE operation=? AND intent=? AND receipt IS NULL`)
+     WHERE operation=? AND intent=? AND issue=? AND scope=? AND receipt IS NULL AND event IS NULL
+     AND EXISTS(SELECT 1 FROM operations o WHERE o.id=jira_workflow_writes.operation
+       AND o.issue=jira_workflow_writes.issue AND o.target='jira' AND o.event=? AND o.payload=?
+       AND o.tries=? AND o.generation=? AND o.error IS NULL AND o.withdrawn=0 AND o.receipt=?)`)
       .run(
         JSON.stringify({
           kind: receipt.kind,
@@ -100,6 +123,13 @@ export class JiraWorkflowStore {
         receipt.event,
         intent.operation,
         JSON.stringify(intent),
+        intent.issue,
+        intent.scope,
+        progress.event,
+        progress.payload,
+        progress.tries,
+        progress.generation,
+        intent.receipt,
       ).changes;
   }
 }

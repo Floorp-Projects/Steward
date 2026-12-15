@@ -670,3 +670,130 @@ Deno.test("Jira 遷移の照合は進捗台帳の取り違えと照会中の進�
     Deno.removeSync(file);
   }
 });
+
+Deno.test("Jira 遷移は進捗の送信回・世代と掲載元を照合し、読取中の変化から再審査する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, state, writes, workflow, run, approval } = await setup(
+    path,
+  );
+  const db = new DatabaseSync(path);
+  try {
+    state.approval = null;
+    await run();
+    state.approval = approval;
+    const op = approval.operation;
+    const edit = (fields: string) =>
+      db.prepare("UPDATE operations SET " + fields + " WHERE id=?").run(op);
+    const restore = () => edit("tries=1,generation=0,error=NULL");
+    for (
+      const fields of [
+        "tries=0",
+        "generation=-1",
+        "error='not sent'",
+        "tries=1.5",
+      ]
+    ) {
+      edit(fields);
+      await run();
+      check(!writes.length && !state.reads);
+      restore();
+    }
+    db.prepare("UPDATE tracking_steps SET serial=serial+500 WHERE serial=?")
+      .run(op);
+    await run();
+    check(!writes.length && !state.reads);
+    db.prepare("UPDATE tracking_steps SET serial=? WHERE serial=?").run(
+      op,
+      op + 500,
+    );
+    for (const fields of ["tries=2", "generation=1"]) {
+      await run(q, ledger, {
+        ...workflow,
+        read: async (...args) => {
+          const result = await workflow.read(...args);
+          edit(fields);
+          return result;
+        },
+      });
+      check(!writes.length);
+      restore();
+    }
+    await run();
+    check(writes.length === 1);
+    state.result = {
+      kind: "transitioned",
+      intent: writes[0],
+      event: "ok",
+      version: "v2",
+    };
+    await run(q, ledger, {
+      ...workflow,
+      lookup: async () => {
+        edit("error='not sent'");
+        return state.result;
+      },
+    });
+    check(q.jira.waiting() === 1);
+    restore();
+    await run();
+    check(!q.jira.waiting() && writes.length === 1);
+  } finally {
+    db.close();
+    ledger.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("読めない別案件の Jira 予約があっても正常な照合を進め、照会中に変わった宛先へ結果を保存しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, state, writes, workflow, run, approval } = await setup(
+    path,
+  );
+  const db = new DatabaseSync(path);
+  try {
+    await run();
+    state.result = {
+      kind: "transitioned",
+      intent: writes[0],
+      event: "event",
+      version: "v2",
+    };
+    db.prepare(
+      "INSERT INTO jira_workflow_writes(operation,issue,scope,intent) VALUES(10003,99,?,'{')",
+    ).run(approval.scope);
+    let reads = 0;
+    await run(q, ledger, {
+      ...workflow,
+      lookup: async () => {
+        reads++;
+        db.prepare("UPDATE jira_workflow_writes SET issue=98 WHERE operation=?")
+          .run(approval.operation);
+        return state.result;
+      },
+    });
+    check(reads === 1 && q.jira.waiting() === 2);
+    await run(q, ledger, {
+      ...workflow,
+      lookup: async () => {
+        reads++;
+        return state.result;
+      },
+    });
+    check(reads === 1 && q.jira.waiting() === 2);
+    db.prepare("UPDATE jira_workflow_writes SET issue=88 WHERE operation=?")
+      .run(approval.operation);
+    await run();
+    check(q.jira.waiting() === 1 && writes.length === 1);
+    db.prepare("UPDATE jira_workflow_writes SET receipt='{' WHERE issue=88")
+      .run();
+    const rows = q.jira.unresolved(approval.scope);
+    check(rows.some((r) => r.issue === 88 && r.uncertain === 1));
+  } finally {
+    db.close();
+    ledger.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});

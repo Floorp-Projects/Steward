@@ -127,11 +127,19 @@ export class TrackingLedger {
     };
   }
   get(key: string) {
-    return this.parse(
-      this.db.prepare(
-        "SELECT intent,result FROM tracking_steps WHERE operation=?",
-      ).get(key),
-    );
+    const row = this.db.prepare(
+      "SELECT service,issue,serial,intent,result FROM tracking_steps WHERE operation=?",
+    ).get(key);
+    if (!row) return;
+    const step = this.parse(row)!;
+    const i = step.intent;
+    if (
+      i.key !== key || i.issue !== row.issue || i.serial !== row.serial ||
+      i.service !== row.service
+    ) {
+      throw Error("Tracking reservation identity mismatch");
+    }
+    return step;
   }
   // A creation, link or progress receipt (including a pre-upgrade one)
   // never attests to the content of an investigation.
