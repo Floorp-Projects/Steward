@@ -1,3 +1,5 @@
+import { syntheticArchives } from "./testing/discord_archive.ts";
+import { reviewDiscordArchives } from "./discord_archive.ts";
 import {
   measureInventory,
   type MeasurementSource,
@@ -1277,3 +1279,134 @@ Deno.test("内容記録と進捗に重複があると正しい後続項目があ
     ),
   );
 });
+
+for (const empty of [false, true]) {
+  Deno.test(
+    "Discord 保存コピーから初回の全項目を再計測し、引継ぎと切り戻しを確認 empty=" +
+      empty,
+    async () => {
+      using f = files();
+      const data = structuredClone(fixture.legacy);
+      if (empty) {
+        for (const row of data.threads) {
+          row.reports = [];
+          row.requests = [];
+          row.replies = [];
+        }
+      }
+      const inventories = empty
+        ? {
+          source: f.save("s0", data),
+          legacy: f.save("l0", data),
+          candidate: f.save("c0", data),
+        }
+        : f;
+      const fileset = syntheticArchives(f.dir, inventories, empty);
+      const initial = await prepareDiscordMigration(
+        f.queue,
+        inventories.source,
+        inventories.legacy,
+        inventories.candidate,
+        f.dir,
+        fileset.records,
+      );
+      check(initial);
+      const input = {
+        queue: f.queue,
+        delivery: copy(f.dir + "/" + initial.file),
+        inventories,
+        ...fileset,
+        checkpoint: initial.checkpoint,
+        timeoutMs: 5000,
+        signal: new AbortController().signal,
+      };
+      const review = await reviewDiscordArchives(input);
+      check(
+        review?.transferContentVerified && !review.releaseAllowed &&
+          "reports" in review && review.reports === (empty ? 0 : 2),
+      );
+      check(!JSON.stringify(review).includes("reply-"));
+      const transfer = (from: "legacy" | "steward") => {
+        const progress = {
+          inventory: data,
+          checkpoint: input.checkpoint,
+          ...(from === "steward" ? { owner: from } : {}),
+        };
+        return reviewDiscordArchives(input, {
+          directory: f.dir,
+          from,
+          progress: {
+            exported: f.save("progress", progress),
+            reviewed: f.save("approved-progress", progress),
+          },
+        });
+      };
+      const first = await transfer("legacy");
+      check(
+        first && "file" in first && first.owner === "steward" &&
+          !first.releaseAllowed,
+      );
+      input.delivery = copy(f.dir + "/" + first.file);
+      input.checkpoint = first.checkpoint;
+      if (!empty) {
+        check(
+          !await reviewDiscordArchives({
+            ...input,
+            maxBytes: input.maxBytes - 1,
+          }),
+        );
+        check(
+          !await reviewDiscordArchives({
+            ...input,
+            signal: AbortSignal.abort(),
+          }),
+        );
+        check(
+          !await reviewDiscordArchives({
+            ...input,
+            archives: { ...input.archives, legacy: input.archives.source },
+          }),
+        );
+        const original = input.archives.legacy;
+        for (
+          const change of [
+            "UPDATE archive_meta SET role='candidate'",
+            "UPDATE archive_meta SET inventory='different'",
+            "DELETE FROM archive_items WHERE ref='report-2'",
+            "INSERT INTO archive_items VALUES(900001,'report-7',0)",
+            "UPDATE archive_items SET issue=900002 WHERE ref='request-1'",
+            "UPDATE archive_chunks SET position=3 WHERE ref='report-1' AND position=2",
+            "INSERT INTO archive_chunks VALUES('other',0,x'01')",
+            "UPDATE archive_chunks SET body=zeroblob(length(body)) WHERE ref='reply-2'",
+          ]
+        ) {
+          const path = Deno.makeTempFileSync({ dir: f.dir });
+          Deno.copyFileSync(original.path, path);
+          const db = new DatabaseSync(path);
+          try {
+            db.exec(change);
+          } finally {
+            db.close();
+          }
+          input.archives.legacy = copy(path);
+          check(!await transfer("steward"));
+        }
+        input.archives.legacy = original;
+        check(
+          [...Deno.readDirSync(f.dir)].filter((x) =>
+            x.name.startsWith("ownership-")
+          ).length === 1,
+        );
+      }
+      const back = await transfer("steward");
+      check(
+        back && "file" in back && back.owner === "legacy" &&
+          back.transferContentVerified && !back.releaseAllowed &&
+          back.pendingReplies === (empty ? 0 : 2),
+      );
+      for (const item of Object.values(fileset.archives)) {
+        check(snapshotDigest(item.path) === item.digest);
+      }
+    },
+  );
+}

@@ -85,6 +85,7 @@ export async function prepareDiscordOwnership(
 }
 
 type MeasurementReview = {
+  archives?: Measurements;
   inventories: Measurements;
   records: Measurements;
   sources: Record<keyof Measurements, MeasurementSource>;
@@ -106,6 +107,7 @@ export async function prepareMeasuredOwnership(
     if (!evidence || review.signal.aborted) return null;
     const { sources } = review;
     const pinned = {
+      archives: review.archives && pinCopies(review.archives),
       inventories: pinCopies(review.inventories),
       records: pinCopies(review.records),
       sources: {
@@ -161,6 +163,7 @@ async function prepare(
         review.inventories.legacy,
         review.inventories.candidate,
         ...Object.values(review.records),
+        ...Object.values(review.archives ?? {}),
       );
     }
     const unchanged = () =>
