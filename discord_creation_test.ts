@@ -667,3 +667,104 @@ Deno.test("新規スレッドの未確認予約は元の実行先だけに照会
     q.close();
   }
 });
+
+for (const state of ["created", "fenced"] as const) {
+  for (const change of ["stop", "attempt", "alias"] as const) {
+    Deno.test(
+      "作成照合後の書込待ち中に変化した予約を保持 " + state + "/" + change,
+      async () => {
+        const q = new Queue(), db = new DatabaseSync(":memory:");
+        try {
+          await start(q);
+          const registry = new DiscordDeliveryStore(db).creations;
+          let calls = 0, changed = false;
+          const authority: ThreadAuthority = {
+            guarantee: "exclusive-conditional-create",
+            timeoutMs: 1500,
+            approved: () => ({
+              ...target,
+              version: updatedAt,
+              intakeRevision: 1,
+            }),
+            createOnce: () => {
+              calls++;
+              throw Error("lost");
+            },
+            inspect: (p) => {
+              if (!calls) return Promise.resolve({ ...p, state: "available" });
+              const changeRow = () => {
+                changed = true;
+                if (change === "stop") q.requestMode("emergency");
+                else {db.prepare(
+                    "UPDATE discord_creations SET " + change + "=?",
+                  ).run(crypto.randomUUID());}
+              };
+              if (change === "stop") {
+                const exec = db.exec.bind(db);
+                db.exec = (sql) => {
+                  if (sql === "BEGIN IMMEDIATE" && !changed) changeRow();
+                  return exec(sql);
+                };
+              } else changeRow();
+              return Promise.resolve(
+                state === "created"
+                  ? { ...p, state, threadId: target.threadId }
+                  : { ...p, state },
+              );
+            },
+          };
+          const run = () => registry.provision(q, issue, authority, signal);
+          eq(await run(), "uncertain");
+          const result = await run();
+          eq(changed, true);
+          eq(result === "ready" || result === "fenced", false);
+          eq(registry.pending(), true);
+          eq(
+            db.prepare("SELECT COUNT(*) AS n FROM discord_routes").get()?.n,
+            0,
+          );
+          eq(calls, 1);
+        } finally {
+          db.close();
+          q.close();
+        }
+      },
+    );
+  }
+}
+
+Deno.test("作成予約の書込待ち中に緊急停止されたら未送信の予約を残さない", async () => {
+  const q = new Queue(), db = new DatabaseSync(":memory:");
+  try {
+    await start(q);
+    const registry = new DiscordDeliveryStore(db).creations;
+    const exec = db.exec.bind(db);
+    let stopped = false, writes = 0;
+    db.exec = (sql) => {
+      if (sql === "BEGIN IMMEDIATE") {
+        q.requestMode("emergency");
+        stopped = true;
+      }
+      return exec(sql);
+    };
+    eq(
+      await registry.provision(q, issue, {
+        guarantee: "exclusive-conditional-create",
+        timeoutMs: 1500,
+        approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
+        inspect: (p) => Promise.resolve({ ...p, state: "available" }),
+        createOnce: () => {
+          writes++;
+          return Promise.resolve();
+        },
+      }, signal),
+      "held",
+    );
+    eq(stopped, true);
+    eq(writes, 0);
+    eq(registry.pending(), false);
+  } finally {
+    db.close();
+    q.close();
+  }
+});

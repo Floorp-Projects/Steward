@@ -112,10 +112,10 @@ export class ThreadRegistry {
       "SELECT 1 FROM discord_creations WHERE thread IS NULL LIMIT 1",
     ).get();
   }
-  private tx(fn: () => boolean) {
+  private tx(current: () => boolean, fn: () => boolean) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (!fn()) return false;
+      if (!current() || !fn()) return false;
       this.db.exec("COMMIT");
       return true;
     } finally {
@@ -153,13 +153,12 @@ export class ThreadRegistry {
         p.accountId,
       );
   }
-  private bind(p: Creation, id: string) {
-    return this.tx(() => {
+  private bind(p: Creation, id: string, current: () => boolean) {
+    return this.tx(current, () => {
       if (
-        !this.clear(p) ||
         !this.db.prepare(
-          "UPDATE discord_creations SET thread=? WHERE issue=? AND intent=? AND thread IS NULL",
-        ).run(id, p.issue, JSON.stringify(p)).changes
+          "UPDATE discord_creations SET thread=? WHERE issue=? AND alias=? AND attempt=? AND intent=? AND thread IS NULL",
+        ).run(id, p.issue, p.thread, p.attempt, JSON.stringify(p)).changes
       ) return false;
       if (
         !this.db.prepare(
@@ -259,7 +258,8 @@ export class ThreadRegistry {
           q.revision(issue) === revision &&
           q.github.approvedVersion(issue) === latest.version &&
           q.outbox.pristineDiscordOpening(issue, latest.intakeRevision) &&
-          q.get(issue)?.stage !== "closed" && this.clear(intent);
+          q.get(issue)?.stage !== "closed" && this.clear(intent) &&
+          !signal.aborted && performance.now() < expires;
       };
       const inspect = async () => {
         if (!current()) return null;
@@ -278,13 +278,11 @@ export class ThreadRegistry {
       if (!reserved) {
         if (
           proof?.state !== "available" || !current() ||
-          !this.tx(() =>
-            this.clear(intent) &&
+          !this.tx(current, () =>
             !!this.db.prepare(
               "INSERT OR IGNORE INTO discord_creations(issue,alias,attempt,intent) VALUES(?,?,?,?)",
             ).run(issue, intent.thread, intent.attempt, JSON.stringify(intent))
-              .changes
-          )
+              .changes)
         ) return "held";
         reserved = true;
         if (!current()) return "uncertain";
@@ -297,15 +295,17 @@ export class ThreadRegistry {
       }
       if (!current()) return "uncertain";
       if (proof?.state === "fenced") {
-        return this.db.prepare(
-            "DELETE FROM discord_creations WHERE issue=? AND intent=? AND thread IS NULL",
-          ).run(issue, JSON.stringify(intent)).changes
+        return this.tx(current, () =>
+            !!this.db.prepare(
+              "DELETE FROM discord_creations WHERE issue=? AND alias=? AND attempt=? AND intent=? AND thread IS NULL",
+            ).run(issue, intent.thread, intent.attempt, JSON.stringify(intent))
+              .changes)
           ? "fenced"
           : "held";
       }
       return proof?.state === "created" &&
           validThreadId(intent, proof.threadId) &&
-          this.bind(intent, proof.threadId)
+          this.bind(intent, proof.threadId, current)
         ? "ready"
         : "uncertain";
     } catch {
