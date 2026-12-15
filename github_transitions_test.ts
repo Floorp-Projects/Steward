@@ -1425,3 +1425,132 @@ scenario(
     eq(s.pending().length, 1);
   },
 );
+
+for (const human of [true, false]) {
+  scenario(
+    "独立再評価の巡回は記録の変更・一覧取得失敗を区別し、再起動でも一度だけ反映 human=" +
+      human,
+    async (s) => {
+      await s.approve();
+      await s.pass();
+      const actor = human ? { type: "User", id: 9 } : bot;
+      await echo(s, actor.id);
+      if (human) {
+        eq(
+          s.q.github.confirm(1, s.q.github.get(1)!.revision, "normal", {
+            issue: 1,
+            state: "closed",
+            assigned: false,
+            updatedAt: s.at,
+            author: "User",
+          }),
+          "closed",
+        );
+      } else eq(await certify(s, 31), true);
+      const { source } = sourceFor(s, actor);
+      const target = s.q.closedTarget(1)!;
+      const review = {
+        ...target,
+        actor: actor.id,
+        event: 31,
+        reason: "recurrence",
+      };
+      const seen = new Set<string>();
+      async function pass(mode: "changed" | "offline" | "end" | "ok") {
+        s.restart();
+        const calls: string[] = [];
+        const stop = new AbortController();
+        let result = "", valid = true;
+        const timer = setTimeout(() => stop.abort(), 3000);
+        try {
+          await watchQueue(
+            [
+              "reassessments",
+              s.file,
+              "100",
+              "https://review.invalid",
+              "registry",
+              "1000",
+              "7",
+            ],
+            stop.signal,
+            (state) => {
+              result = state;
+              stop.abort();
+            },
+            (req, i) => source.request(new Request(req, i)),
+            (req) => {
+              const nonce = req.headers.get("X-Steward-Nonce");
+              valid &&= !!nonce && !seen.has(nonce) && req.method === "GET" &&
+                !req.body &&
+                req.url.startsWith("https://review.invalid/v1/reassessments/");
+              if (nonce) seen.add(nonce);
+              const key = req.url.split("/").slice(-2).join("/");
+              calls.push(key);
+              const reply = (data: object) =>
+                Promise.resolve(
+                  Response.json({
+                    authority: "registry",
+                    repo: REPO,
+                    nonce,
+                    botId: 7,
+                    ...data,
+                  }),
+                );
+              if (key === "after/0") {
+                return reply({ after: 0, entry: { record: 17, issue: 1 } });
+              }
+              if (key === "after/17") {
+                return mode === "offline"
+                  ? Promise.reject(Error("offline"))
+                  : reply({ after: 17, entry: null });
+              }
+              if (key === "latest/1") {
+                return reply({
+                  issue: 1,
+                  event: 31,
+                  actor: actor.id,
+                  action: "closed",
+                  updatedAt: s.at,
+                });
+              }
+              if (key === "records/17") {
+                return reply({
+                  record: 17,
+                  review: mode === "changed" && calls.length === 4
+                    ? { ...review, reason: "regression" }
+                    : review,
+                });
+              }
+              return Promise.reject(Error("unexpected path"));
+            },
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+        eq(valid, true);
+        return { calls: calls.join(), result };
+      }
+      const sequence = "after/0,records/17,latest/1,records/17";
+      const held = await pass("changed");
+      eq(held.calls, sequence);
+      eq(held.result, "waiting");
+      eq(s.q.closedTarget(1)?.revision, target.revision);
+      eq((await pass("offline")).result, "unavailable");
+      eq(s.q.progress.read("reassessments")?.position, 17);
+      eq((await pass("end")).result, "idle");
+      eq(s.q.progress.read("reassessments")?.position, 0);
+      const accepted = await pass("ok");
+      eq(accepted.calls, sequence);
+      eq(accepted.result, "processed");
+      await pass("end");
+      eq((await pass("ok")).calls, "after/0");
+      eq(
+        s.q.history().filter((h) => h.event === "reopen-proposed").length,
+        human ? 1 : 0,
+      );
+      eq(s.pending().length, human ? 0 : 1);
+      eq(s.writes.length, 1);
+    },
+  );
+}

@@ -1,3 +1,4 @@
+import { reassessmentAuthority } from "./reassessment_authority.ts";
 import { transitionAuthority } from "./github_observation.ts";
 import { answerAuthority } from "./answer_authority.ts";
 import { validateAging } from "./aging_alerts.ts";
@@ -24,7 +25,8 @@ function schedule(
   const intervalMs = positive(ms);
   if (!path || intervalMs > 0x7fffffff) throw Error("Invalid queue schedule");
   if (
-    (service === "answers" || service === "transitions") && args.length === 7
+    (service === "answers" || service === "transitions" ||
+      service === "reassessments") && args.length === 7
   ) {
     const options = {
       origin: args[3],
@@ -34,6 +36,11 @@ function schedule(
       github: request,
       request: review,
     };
+    if (service === "reassessments") {
+      return {
+        reassessments: { intervalMs, config: reassessmentAuthority(options) },
+      };
+    }
     return service === "answers"
       ? { answers: { intervalMs, config: answerAuthority(options) } }
       : { transitions: { intervalMs, config: transitionAuthority(options) } };
