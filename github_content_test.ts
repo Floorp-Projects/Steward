@@ -45,7 +45,7 @@ const request = () =>
 function eq(a: unknown, b: unknown) {
   if (a !== b) throw Error("expected " + b + " got " + a);
 }
-async function classify(q: Queue) {
+async function classify(q: Queue, source: typeof fetch = request) {
   q.github.observe({
     issue,
     updatedAt,
@@ -56,7 +56,7 @@ async function classify(q: Queue) {
   });
   const result = await reviewOpenings(q, {
     authority,
-    request,
+    request: source,
     limit: 10,
     timeoutMs: 500,
     classify: () => Promise.resolve(approved),
@@ -253,6 +253,209 @@ const notice = {
   action: "opened",
   delivery: "new",
 } as const;
+
+Deno.test("自動判定元が同じ記録を返しても、初回と確定前の原文差異や片側の欠落を承認しない", async () => {
+  for (
+    const second of [
+      manual("changed"),
+      request,
+      manual(undefined, { user: null }),
+    ]
+  ) {
+    const q = new Queue();
+    try {
+      q.github.observe(notice);
+      let reads = 0;
+      const result = await reviewOpenings(q, {
+        authority,
+        limit: 1,
+        timeoutMs: 1000,
+        request: () => ++reads === 1 ? manual()() : second(),
+        classify: (subject) => {
+          eq("manualDigest" in subject, false);
+          eq("reportDigest" in subject, false);
+          return Promise.resolve(approved);
+        },
+      }, signal);
+      eq(result.held, 1);
+      eq(q.claimCandidate(), null);
+      eq(q.outbox.pending().length, 0);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("原文が変わった後の機密判定を優先し、通常用の照合値を公開しない", async () => {
+  const q = new Queue();
+  try {
+    q.github.observe(notice);
+    let reads = 0, checks = 0;
+    const result = await reviewOpenings(q, {
+      authority,
+      limit: 1,
+      timeoutMs: 1000,
+      request: () => manual(++reads === 1 ? "first" : "changed")(),
+      classify: () =>
+        Promise.resolve(
+          ++checks === 1
+            ? approved
+            : { ...changed, verdict: "security" as const, record: 13 },
+        ),
+    }, signal);
+    eq(result.isolated, 1);
+    eq(q.get(issue)?.hold, "security");
+    eq(q.openingProof(issue), undefined);
+    eq(q.github.privateHandoffs()[0]?.record, 13);
+    eq(q.outbox.pending().length, 0);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("自動承認後の再起動をまたぐ一覧で作業中の同秒編集を検出し、担当環境の停止まで枠を保持", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const host = new MockGVisor();
+  let q = new Queue(file);
+  try {
+    await classify(q, manual());
+    q.close();
+    if (
+      new TextDecoder().decode(Deno.readFileSync(file)).includes("local-only-")
+    ) throw Error("Report persisted");
+    q = new Queue(file);
+    const worker = new Worker(q, host);
+    const started = await startVerified(q, worker, {
+      ...options,
+      request: manual(),
+      readOpening: () => Promise.resolve(approved),
+    });
+    eq(started.state, "started");
+    if (started.state !== "started") throw Error("Missing job");
+    const page = (body?: string) =>
+      importBacklogPage(q, 1, {
+        signal,
+        request: async () =>
+          Response.json([await (await manual(body)()).json()]),
+      });
+    eq((await page()).held, 0);
+    eq((await page("changed")).held, 1);
+    eq(q.stopPlan(started.job)?.next.stage, "blocked");
+    eq(q.github.restricted(issue), true);
+    eq((await page("changed")).held, 0);
+    host.confirm = false;
+    eq(worker.recover(), false);
+    eq(q.occupied(), true);
+    host.confirm = true;
+    eq(worker.recover(), true);
+    eq(q.get(issue)?.hold, "github-check");
+    await approve(q, manual("changed"));
+    eq((await page("changed")).held, 0);
+    eq(q.openingProof(issue)?.source, "manual");
+  } finally {
+    q.close();
+    Deno.removeSync(file);
+  }
+});
+
+Deno.test("自動承認した原文が着手前に変化したら判定元の古い合格で開始しない", async () => {
+  for (const source of [manual("changed"), request]) {
+    const q = new Queue(), host = new MockGVisor();
+    try {
+      await classify(q, manual());
+      const result = await startVerified(q, new Worker(q, host), {
+        ...options,
+        request: source,
+        readOpening: () => Promise.resolve(approved),
+      });
+      eq(result.state, "held");
+      eq(host.active, undefined);
+      eq(q.github.get(issue)?.revision, 2);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("自動分類後の送信は独立判定と原文の両方を準備前後に照合し、片方の欠落や同秒編集を保留", async () => {
+  for (const mode of ["changed", "incomplete", "allowed", "authority-change"]) {
+    const q = new Queue(), ledger = new TrackingLedger(":memory:");
+    try {
+      await classify(q, manual());
+      const cloud = new TrackingFixture(),
+        tracking = { ...cloud.options(q), ledger, spaceKey: "DEMO" };
+      const automatic = () =>
+        Promise.resolve(
+          mode === "authority-change" && cloud.reads ? changed : approved,
+        );
+      for (
+        const readOpening of [automatic, { manual: manual() }, {
+          automatic,
+          manual: () => Promise.reject(Error("offline")),
+        }]
+      ) {
+        await deliverServices(q, { tracking, readOpening }, signal);
+        eq(cloud.reads, 0);
+        eq(cloud.writes.length, 0);
+        eq(q.outbox.pending().every((o) => o.tries === 0), true);
+      }
+      await deliverServices(q, {
+        tracking,
+        readOpening: {
+          automatic,
+          manual: () => {
+            if (cloud.reads && mode === "changed") return manual("changed")();
+            if (cloud.reads && mode === "incomplete") return request();
+            return manual()();
+          },
+        },
+      }, signal);
+      eq(cloud.writes.length, mode === "allowed" ? 2 : 0);
+      if (mode !== "allowed") {
+        eq(q.github.get(issue)?.revision, 2);
+        eq(q.outbox.pending().every((o) => o.tries === 0), true);
+      }
+    } finally {
+      ledger.close();
+      q.close();
+    }
+  }
+});
+
+Deno.test("原文照合値を持たない旧版の自動承認は移行後も独立照合を要求し、一覧から事後補完しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(file);
+  try {
+    await classify(q);
+    q.close();
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("ALTER TABLE github_opening_reviews DROP COLUMN reportDigest");
+    } finally {
+      db.close();
+    }
+    q = new Queue(file);
+    const page = await importBacklogPage(q, 1, {
+      signal,
+      request: async () =>
+        Response.json([await (await manual("other")()).json()]),
+    });
+    eq(page.held, 0);
+    eq(q.openingProof(issue)?.source, "automatic");
+    eq(
+      (await startVerified(q, new Worker(q, new MockGVisor()), {
+        ...options,
+        request: manual(),
+      })).state,
+      "held",
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(file);
+  }
+});
 
 Deno.test("一覧の同秒編集と照合不能を検出し、手動承認した原文だけを照合する", async () => {
   for (

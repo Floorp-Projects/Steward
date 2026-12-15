@@ -94,6 +94,7 @@ export class GitHubIntake {
         id INTEGER PRIMARY KEY, issue INTEGER NOT NULL UNIQUE,
         revision INTEGER NOT NULL, updatedAt TEXT NOT NULL, assigned INTEGER NOT NULL,
         authority TEXT NOT NULL, record INTEGER NOT NULL, contentDigest TEXT NOT NULL,
+        reportDigest TEXT,
         verdict TEXT NOT NULL CHECK(verdict IN ('normal','security')),
         UNIQUE(authority,record));
       CREATE INDEX IF NOT EXISTS github_opening_handoffs
@@ -117,6 +118,15 @@ export class GitHubIntake {
     tx(() => {
       // Create the proof table and suspend old metadata-only approvals together.
       // A second process waits for the migration, and reopening cannot replay it.
+      if (
+        !db.prepare("PRAGMA table_info(github_opening_reviews)").all().some(
+          (c) => c.name === "reportDigest",
+        )
+      ) {
+        db.exec(
+          "ALTER TABLE github_opening_reviews ADD COLUMN reportDigest TEXT",
+        );
+      }
       if (
         !db.prepare(
           "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='github_manual_reviews'",
@@ -216,7 +226,7 @@ export class GitHubIntake {
     // without authorizing any change to the original report.
     const row = this.db.prepare(`
       SELECT g.revision,g.updatedAt,g.state,g.assigned,m.contentDigest AS manual,
-        r.id,r.authority,r.record,r.contentDigest
+        r.id,r.authority,r.record,r.contentDigest,r.reportDigest
       FROM github_intake g
       LEFT JOIN github_manual_reviews m ON m.issue=g.issue AND m.revision=(
         SELECT max(revision) FROM github_manual_reviews WHERE issue=g.issue AND revision<=g.revision)
@@ -242,6 +252,9 @@ export class GitHubIntake {
     return {
       ...common,
       source: "automatic" as const,
+      reportDigest: row.reportDigest === null
+        ? undefined
+        : String(row.reportDigest),
       id: "automatic/" + row.id + "/" + row.revision,
       authority: String(row.authority),
       record: Number(row.record),
@@ -341,10 +354,12 @@ export class GitHubIntake {
             const baseline = this.approvedVersion(issue);
             if (baseline && updatedAt < baseline) continue;
             const proof = assigned ? undefined : this.openingProof(issue);
+            const expected = proof?.source === "manual"
+              ? proof.contentDigest
+              : proof?.reportDigest;
             if (
               assigned ||
-              (proof?.source === "manual" &&
-                proof.contentDigest !== item.manualDigest)
+              (expected !== undefined && expected !== item.manualDigest)
             ) {
               this.deferSnapshot(job, item);
               held++;
@@ -688,9 +703,12 @@ export class GitHubIntake {
           !Number.isSafeInteger(opening.record) || opening.record <= 0 ||
           typeof opening.contentDigest !== "string" ||
           !/^sha256:[a-f0-9]{64}$/.test(opening.contentDigest) ||
+          (opening.reportDigest !== undefined &&
+            (confidential || typeof opening.reportDigest !== "string" ||
+              !/^sha256:[a-f0-9]{64}$/.test(opening.reportDigest))) ||
           !this.db.prepare(`INSERT OR IGNORE INTO github_opening_reviews
-            (issue,revision,updatedAt,assigned,authority,record,contentDigest,verdict)
-            SELECT ?,?,?,?,?,?,?,? FROM inbox WHERE issue=? AND assigned=? AND backlog=0
+            (issue,revision,updatedAt,assigned,authority,record,contentDigest,verdict,reportDigest)
+            SELECT ?,?,?,?,?,?,?,?,? FROM inbox WHERE issue=? AND assigned=? AND backlog=0
               AND (SELECT mode FROM settings WHERE id=1)='running'
               AND (SELECT revision FROM mode_revision WHERE id=1)=?`)
             .run(
@@ -702,6 +720,7 @@ export class GitHubIntake {
               opening.record,
               opening.contentDigest,
               decision,
+              opening.reportDigest ?? null,
               issue,
               Number(snapshot.assigned),
               opening.modeRevision,

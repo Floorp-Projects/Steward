@@ -246,6 +246,31 @@ export async function readReviewedIssue(
   return { state, contentDigest: manualDigest(state, data) };
 }
 
+// Keep the independent classifier's record distinct from our own observation.
+// Undefined means metadata-only input. Null means an incomplete report.
+export async function readOpeningReport(
+  issue: number,
+  signal: AbortSignal,
+  request: typeof fetch,
+) {
+  const data = await readPublicGitHub(`issues/${issue}`, signal, request);
+  const state = issueState(issue, data);
+  const digest = record(data) && !Object.hasOwn(data, "body") &&
+      !Object.hasOwn(data, "title")
+    ? undefined
+    : observedDigest(state, data);
+  return { state, digest };
+}
+
+function observedDigest(state: IssueState, data: unknown) {
+  try {
+    return manualDigest(state, data);
+  } catch (error) {
+    if (!(error instanceof IncompleteReport)) throw error;
+    return null;
+  }
+}
+
 function manualDigest(state: IssueState, data: unknown) {
   const { issue } = state;
   if (
@@ -306,13 +331,7 @@ export async function readOpenIssues(
     if (Object.hasOwn(item, "pull_request")) continue;
     const state = issueState(item.number, item);
     if (state.state !== "open") continue;
-    let digest: string | null = null;
-    try {
-      digest = manualDigest(state, item);
-    } catch (error) {
-      if (!(error instanceof IncompleteReport)) throw error;
-    }
-    items.push({ ...state, manualDigest: digest });
+    items.push({ ...state, manualDigest: observedDigest(state, item) });
   }
   // Count PRs in pagination. Never follow URLs supplied in response headers.
   return { items, nextPage: data.length === pageSize ? page + 1 : null };

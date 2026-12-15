@@ -7,7 +7,7 @@ import {
 } from "./github_reader.ts";
 import type { Queue } from "./queue.ts";
 import {
-  matchesManual,
+  matchesReport,
   type OpeningReader,
   verifyOpening,
 } from "./github_content.ts";
@@ -68,9 +68,10 @@ export async function startVerified(
   }
   try {
     const proof = q.openingProof(candidate.issue);
-    const reviewed = proof?.source === "manual"
-      ? await readReviewedIssue(candidate.issue, signal, request)
-      : undefined;
+    const reviewed =
+      proof?.source === "manual" || proof?.reportDigest !== undefined
+        ? await readReviewedIssue(candidate.issue, signal, request)
+        : undefined;
     const current = reviewed?.state ??
       await readIssue(candidate.issue, signal, request);
     if (signal.aborted) return { state: "aborted" } as const;
@@ -80,8 +81,7 @@ export async function startVerified(
     if (
       current.assigned || current.state !== "open" ||
       current.updatedAt !== candidate.updatedAt ||
-      (proof?.source === "manual" &&
-        (!reviewed || !matchesManual(proof, reviewed)))
+      (reviewed && proof && !matchesReport(proof, reviewed))
     ) {
       // Older imports with no verified baseline must be reviewed once.
       return q.deferClaim(candidate, current)
@@ -90,7 +90,7 @@ export async function startVerified(
     }
     if (
       proof?.source === "automatic" &&
-      !await verifyOpening(q, proof, readOpening, signal)
+      !await verifyOpening(q, proof, readOpening, signal, reviewed)
     ) {
       if (signal.aborted) return { state: "aborted" } as const;
       if (q.github.get(candidate.issue)) return { state: "held" } as const;

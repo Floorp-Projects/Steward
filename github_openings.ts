@@ -1,7 +1,7 @@
 import type { Opening } from "./github_intake.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import type { ClassificationRef } from "./github_opening_store.ts";
-import { type IssueState, readIssue } from "./github_reader.ts";
+import { type IssueState, readOpeningReport } from "./github_reader.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 export type OpeningSubject = Opening & {
@@ -166,7 +166,11 @@ async function inspect(
       q.github.get(opening.issue)?.revision === opening.revision;
   };
   if (!active()) return null;
-  const first = await readIssue(opening.issue, signal, options.request);
+  const { state: first, digest: firstDigest } = await readOpeningReport(
+    opening.issue,
+    signal,
+    options.request,
+  );
   if (!active() || !sameTarget(opening, first)) return null;
   const subject = Object.freeze(
     { ...opening, repo: REPO, state: "open", author: first.author } as const,
@@ -193,17 +197,29 @@ async function inspect(
   if (initial.verdict === "security") {
     return { snapshot: first, proof: initial };
   }
-  const latest = await readIssue(opening.issue, signal, options.request);
+  const { state: latest, digest: latestDigest } = await readOpeningReport(
+    opening.issue,
+    signal,
+    options.request,
+  );
   if (
     !active() || !sameTarget(opening, latest) || first.author !== latest.author
   ) return null;
   const final = await classify();
   if (!active() || !final) return null;
   if (
-    final.verdict === "normal" && (final.record !== initial.record ||
+    final.verdict === "normal" &&
+    (firstDigest === null || firstDigest !== latestDigest ||
+      final.record !== initial.record ||
       final.contentDigest !== initial.contentDigest)
   ) return null;
-  return { snapshot: latest, proof: final };
+  return {
+    snapshot: latest,
+    proof: final,
+    reportDigest: final.verdict === "normal"
+      ? latestDigest ?? undefined
+      : undefined,
+  };
 }
 
 async function review(
@@ -281,6 +297,7 @@ async function review(
         authority: proof.authority,
         record: proof.record,
         contentDigest: proof.contentDigest,
+        reportDigest: result.reportDigest,
         modeRevision: mode,
         reservation,
       },

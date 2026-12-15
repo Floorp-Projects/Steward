@@ -1,4 +1,4 @@
-import { readReviewedIssue } from "./github_reader.ts";
+import { readOpeningReport, type readReviewedIssue } from "./github_reader.ts";
 import type { OpeningDecision } from "./github_openings.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { type Queue, REPO } from "./queue.ts";
@@ -19,19 +19,21 @@ export type OpeningReader = AutomaticReader | {
   automatic?: AutomaticReader;
 };
 export function canVerify(proof: Proof, read: OpeningReader | undefined) {
-  return proof.source === "manual"
-    ? typeof read === "object" && typeof read?.manual === "function"
-    : typeof read === "function" || typeof read?.automatic === "function";
+  const report = typeof read === "object" && typeof read?.manual === "function";
+  if (proof.source === "manual") return report;
+  return (proof.reportDigest === undefined || report) &&
+    (typeof read === "function" || typeof read?.automatic === "function");
 }
-export function matchesManual(
-  proof: Extract<Proof, { source: "manual" }>,
+export function matchesReport(
+  proof: Proof,
   current: Awaited<ReturnType<typeof readReviewedIssue>>,
 ) {
   return proof.issue === current.state.issue &&
     proof.updatedAt === current.state.updatedAt &&
     proof.state === current.state.state &&
     proof.assigned === current.state.assigned &&
-    proof.contentDigest === current.contentDigest;
+    (proof.source === "manual" ? proof.contentDigest : proof.reportDigest) ===
+      current.contentDigest;
 }
 
 export async function verifyOpening(
@@ -39,6 +41,7 @@ export async function verifyOpening(
   proof: Proof,
   read: OpeningReader | undefined,
   signal: AbortSignal,
+  preflight?: Awaited<ReturnType<typeof readReviewedIssue>>,
 ) {
   const {
     issue,
@@ -53,20 +56,32 @@ export async function verifyOpening(
   const controller = new AbortController();
   const combined = AbortSignal.any([controller.signal, signal]);
   try {
-    if (proof.source === "manual") {
-      if (typeof read === "function") return false;
-      const current = await readReviewedIssue(issue, combined, read.manual);
+    if (proof.source === "manual" || proof.reportDigest !== undefined) {
+      let current = preflight;
+      if (!current) {
+        if (typeof read === "function" || typeof read.manual !== "function") {
+          return false;
+        }
+        const { state, digest } = await readOpeningReport(
+          issue,
+          combined,
+          read.manual,
+        );
+        current = { state, contentDigest: digest ?? "" };
+      }
       if (
         combined.aborted || q.openingProof(issue)?.id !== proof.id ||
         current.state.updatedAt < updatedAt
       ) return false;
-      if (matchesManual(proof, current)) return true;
-      q.github.observe({
-        ...current.state,
-        action: "edited",
-        delivery: "preflight/" + crypto.randomUUID(),
-      }, revision);
-      return false;
+      if (!current.contentDigest || !matchesReport(proof, current)) {
+        q.github.observe({
+          ...current.state,
+          action: "edited",
+          delivery: "preflight/" + crypto.randomUUID(),
+        }, revision);
+        return false;
+      }
+      if (proof.source === "manual") return true;
     }
     const { authority, record } = proof;
     const automatic = typeof read === "function" ? read : read.automatic;

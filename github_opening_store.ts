@@ -11,6 +11,7 @@ type Evidence = {
   verdict: "normal" | "security";
 };
 export type OpeningProof = Omit<Evidence, "verdict"> & {
+  reportDigest?: string;
   modeRevision: number;
   reservation: string;
 };
