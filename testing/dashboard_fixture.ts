@@ -1,3 +1,4 @@
+import { dashboardAuthority } from "./dashboard_authority.ts";
 import { config as rankingFixture } from "./ranking.ts";
 import { rankingPage } from "../priority_monitor.ts";
 import { NotSent } from "../outbox.ts";
@@ -565,6 +566,9 @@ if (Deno.args[0] === "--delivery-pages") {
       : undefined
   );
 }
+const withdraw = Deno.args[0] === "--authority"
+  ? await dashboardAuthority(queue)
+  : undefined;
 let hoursRevoked = false;
 const handle = dashboardServer({
   handoffs,
@@ -628,6 +632,11 @@ Deno.serve({
   const u = new URL(req.url);
   if (u.origin !== local) return new Response(null, { status: 400 });
   const headers = new Headers(req.headers);
+  if (
+    withdraw && req.method === "GET" && u.pathname === "/api" &&
+    headers.get("X-Fixture-Review") === "withdraw"
+  ) await withdraw();
+  headers.delete("X-Fixture-Review");
   // Test-only measurements let the same browser session observe recovery.
   if (
     req.method === "POST" && u.pathname === "/api" &&

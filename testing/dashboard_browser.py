@@ -915,6 +915,52 @@ def exercise_backlog(browser, root, command, screenshots=None):
             process.wait(timeout=5)
 
 
+def exercise_private_review(browser, root, command):
+    process = subprocess.Popen(command + ["--authority"], cwd=root, stdout=subprocess.PIPE, text=True)
+    context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
+    try:
+        base = process.stdout.readline().strip()
+        assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
+        withdraw = False
+        def dispatch(route):
+            req = route.request
+            if not req.url.startswith(base + "/"):
+                return route.abort()
+            if withdraw and req.url == base + "/api" and req.method == "GET":
+                return route.continue_(headers={**req.headers, "X-Fixture-Review": "withdraw"})
+            return route.continue_()
+        context.route("**/*", dispatch)
+        page = context.new_page()
+        page.goto(base)
+        page.get_by_role("button", name="Google でログイン").click()
+        job = page.locator('.jobs a[href$="/issues/778833"]')
+        expect(job).to_be_visible()
+        history = page.locator(".row").filter(has=page.get_by_text("#778833", exact=True))
+        expect(history.first).to_be_visible()
+        expect(page.locator("body")).not_to_contain_text("fixture-private-")
+        withdraw = True
+        with page.expect_response(lambda r: r.url == base + "/api" and r.request.method == "GET") as response:
+            page.get_by_role("button", name="更新", exact=True).click()
+        assert response.value.ok
+        payload = response.value.text()
+        assert not re.search(r"(?<![0-9])778833(?![0-9])", payload)
+        for value in ("fixture-private-", "dashboard-approval-fixture"):
+            assert value not in payload
+        expect(job).to_have_count(0)
+        expect(history).to_have_count(0)
+        expect(page.locator("body")).not_to_contain_text("#778833")
+        expect(page.locator('.jobs a[href$="/issues/11"]')).to_be_visible()
+        page.reload()
+        expect(page.locator('.jobs a[href$="/issues/11"]')).to_be_visible()
+        expect(job).to_have_count(0)
+        print(browser.version, "Withdrawn approval removed from API, queue and history OK")
+    finally:
+        context.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
@@ -940,6 +986,7 @@ def main():
             exercise_delivery_pages(browser, root, command, args.screenshots)
             exercise_retirement(browser, root, command, args.screenshots)
             exercise_backlog(browser, root, command, args.screenshots)
+            exercise_private_review(browser, root, command)
             browser.close()
     finally:
         if process.poll() is None:
