@@ -4,7 +4,12 @@ import {
 } from "./dashboard_handoffs.ts";
 import { auditReason } from "./ui/audit.ts";
 import { type Job, type Queue, REPO } from "./queue.ts";
-import type { Service, TrackingLedger } from "./tracking_ledger.ts";
+import {
+  reservationDigest,
+  type Service,
+  type TrackingLedger,
+  validTrackingReceipt,
+} from "./tracking_ledger.ts";
 import type { Operation } from "./outbox.ts";
 import type { investigationStatus } from "./tracking_investigation.ts";
 import { queueMetrics } from "./metrics.ts";
@@ -114,7 +119,7 @@ function measure(
 export type DashboardTracking = {
   origin: string;
   scope: string;
-  ledger: Pick<TrackingLedger, "confirmed">;
+  ledger: Pick<TrackingLedger, "confirmed" | "investigation">;
   canView: (actor: string, service: Service, issue: number) => boolean;
   priority?: (
     op: Readonly<Operation>,
@@ -164,6 +169,7 @@ function publications(q: Queue) {
 }
 
 function trackingLinks(
+  q: Queue,
   config: DashboardTracking,
   actor: string,
   issue: number,
@@ -175,25 +181,36 @@ function trackingLinks(
       const step = config.ledger.confirmed(service, issue);
       if (!step?.result) continue;
       const { intent, result } = step;
-      const { id, key, receipt, version } = result;
+      const { id, key, receipt } = result;
       if (
         intent.scope !== config.scope || intent.issue !== issue ||
         intent.service !== service || !positive(intent.serial) ||
         intent.key !==
           "Floorp/" + service + "/" + issue + "/" + intent.serial ||
-        !/^[1-9][0-9]{0,29}$/.test(id) || !positive(version) ||
+        !validTrackingReceipt(intent, result) ||
         !/^[0-9a-f]{64}$/.test(result.bodyHash)
       ) continue;
-      if (service === "jira") {
-        if (!/^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/.test(key)) continue;
-        const prefix = "jira/" + id + "/comment/";
+      const op = q.outbox.receivedTracking(
+        issue,
+        intent.serial,
+        service,
+        receipt,
+      );
+      if (
+        !op ||
+        reservationDigest(intent, op.event, op.payload) !== intent.reservation
+      ) continue;
+      if (intent.investigation) {
+        const record = config.ledger.investigation(intent.key);
         if (
-          receipt !== "jira/" + id + "/issue/" + id &&
-          !(receipt.startsWith(prefix) &&
-            /^[1-9][0-9]{0,29}$/.test(receipt.slice(prefix.length)))
+          !record || record.scope !== config.scope ||
+          record.result.receipt !== receipt || record.record.event !== op.event
         ) continue;
+      }
+      if (config.canView(actor, service, issue) !== true) continue;
+      if (service === "jira") {
         links.push({ kind: service, href: config.origin + "/browse/" + key });
-      } else if (key === id && receipt === "confluence/" + id + "/" + version) {
+      } else {
         links.push({
           kind: service,
           href: config.origin + "/wiki/pages/viewpage.action?pageId=" + id,
@@ -314,7 +331,7 @@ function readSnapshot(
       : undefined,
     links: [
       ...(published?.get(job.issue) ?? []),
-      ...(tracking ? trackingLinks(tracking, user.id, job.issue) : []),
+      ...(tracking ? trackingLinks(q, tracking, user.id, job.issue) : []),
     ],
   }));
   const visible = new Set(jobs.map((j) => j.issue));

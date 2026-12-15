@@ -319,15 +319,26 @@ export class Outbox {
     id: number,
     receipt: string,
   ): Operation | undefined {
+    const op = this.receivedTracking(issue, id, "confluence", receipt);
+    return op && ["baseline", "proposal", "result"].includes(op.event)
+      ? op
+      : undefined;
+  }
+  receivedTracking(
+    issue: number,
+    id: number,
+    service: "jira" | "confluence",
+    receipt: string,
+  ): Operation | undefined {
     const row = this.db.prepare(
       `SELECT o.id,o.issue,o.target,o.event,o.payload,o.tries,o.generation
       FROM operations o JOIN jobs j USING(issue)
-      WHERE o.id=? AND o.issue=? AND o.target='confluence' AND o.receipt=?
-      AND o.event IN ('baseline','proposal','result') AND o.withdrawn=0
+      WHERE o.id=? AND o.issue=? AND o.target=? AND o.receipt=?
+      AND o.event!='knowledge' AND o.withdrawn=0 AND o.tries>0 AND o.error IS NULL
       AND j.hold IS NOT 'security'
       AND NOT EXISTS (SELECT 1 FROM github_intake g WHERE g.issue=o.issue AND g.pending=1)`,
     )
-      .get(id, issue, receipt);
+      .get(id, issue, service, receipt);
     if (row) return { ...row, uncertain: false } as unknown as Operation;
   }
   // Do not create a new thread against a delivery registry that has lost

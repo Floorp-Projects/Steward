@@ -49,6 +49,31 @@ export function investigationReceipt(intent: Intent, result: RemoteVersion) {
   ].join("/");
 }
 
+export function validTrackingReceipt(i: Intent, r: RemoteVersion) {
+  const p = i.prior;
+  if (
+    typeof r.id !== "string" || !/^[1-9]\d{0,29}$/.test(r.id) ||
+    typeof r.receipt !== "string" ||
+    !Number.isSafeInteger(r.version) || r.version < 1 ||
+    (p && (r.id !== p.id || r.key !== p.key || r.version < p.version))
+  ) return false;
+  if (i.service === "jira") {
+    return !i.investigation && typeof r.key === "string" &&
+      /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/.test(r.key) &&
+      r.bodyHash === (p?.bodyHash ?? i.expectedBodyHash) &&
+      (p
+        ? new RegExp("^jira/" + r.id + "/comment/[1-9]\\d{0,29}$").test(
+          r.receipt,
+        )
+        : r.receipt === "jira/" + r.id + "/issue/" + r.id);
+  }
+  return r.key === r.id && r.version === (p?.version ?? 0) + 1 &&
+    r.bodyHash === i.expectedBodyHash &&
+    (i.investigation
+      ? !!p && r.receipt === investigationReceipt(i, r)
+      : r.receipt === "confluence/" + r.id + "/" + r.version);
+}
+
 type Step = { intent: Intent; result?: RemoteVersion };
 
 export function reservationDigest(

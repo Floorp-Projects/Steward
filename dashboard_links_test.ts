@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { previewInvestigation, trackingScope } from "./tracking.ts";
 import { previewPriority, type PriorityApproval } from "./tracking_priority.ts";
 import { Queue, REPO } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
@@ -384,5 +386,89 @@ Deno.test("管理画面のJira順位の承認待ちは閲覧可能な件数だ�
   } finally {
     ledger.close();
     q.close();
+  }
+});
+
+Deno.test("管理画面は別キューの進捗受領を使わず、掲載確認済み調査へのリンクを維持する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path),
+    other = new Queue(),
+    ledger = new TrackingLedger(path),
+    db = new DatabaseSync(path);
+  try {
+    const config = {
+      ledger,
+      origin: site.origin,
+      scope: await trackingScope(site),
+      canView: () => true,
+    };
+    const links = (queue = q) =>
+      snapshot(queue, viewer, undefined, undefined, config).jobs[0].links;
+    const cloud = new TrackingFixture();
+    const approvals = new Map<
+      number,
+      { reviewer: string; approvedDigest: string }
+    >();
+    const adapter = trackingAdapter(ledger, {
+      ...cloud.options(q),
+      reviewedInvestigation: (id) => approvals.get(id) ?? null,
+    });
+    const drain = () =>
+      q.outbox.drainRoutes((op) =>
+        op.target === "jira" || op.target === "confluence" ? adapter : undefined
+      );
+    q.receive(opened(issue));
+    other.receive(opened(issue));
+    await drain();
+    await drain();
+    check(links().length === 2);
+    check(!links(other).length);
+    const job = q.claim()!;
+    check(
+      recordBaseline(q, job, {
+        os: "Windows",
+        version: "12",
+        steps: ["step"],
+        actual: "hidden",
+        expected: "shown",
+        impact: "tabs",
+        reproduced: true,
+        before: "failed",
+        criteria: ["visible"],
+      }),
+    );
+    const note = q.outbox.pending("confluence").find((o) =>
+      o.event === "baseline"
+    )!;
+    const reviewer = "excluded-reviewer";
+    approvals.set(note.id, {
+      reviewer,
+      approvedDigest: previewInvestigation(note, site, reviewer).digest,
+    });
+    await drain();
+    const page = () => links().find((link) => link.kind === "confluence");
+    check(
+      ledger.confirmed("confluence", issue)?.intent.investigation?.event ===
+        "baseline",
+    );
+    check(
+      page()?.href === site.origin + "/wiki/pages/viewpage.action?pageId=25",
+    );
+    check(!JSON.stringify(links()).includes(reviewer));
+    const update = db.prepare("UPDATE operations SET payload=? WHERE id=?");
+    update.run(note.payload + " ", note.id);
+    check(!page());
+    update.run(note.payload, note.id);
+    check(page());
+    db.prepare("UPDATE operations SET withdrawn=1 WHERE id=?").run(note.id);
+    check(!page());
+    check(links().some((l) => l.kind === "jira"));
+  } finally {
+    db.close();
+    ledger.close();
+    other.close();
+    q.close();
+    Deno.removeSync(path);
   }
 });

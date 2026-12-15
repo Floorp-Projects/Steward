@@ -8,34 +8,13 @@ import {
 import { type Copy, inspectPair } from "./snapshot.ts";
 import {
   type Intent,
-  investigationReceipt,
   type RemoteVersion,
   reservationDigest,
   sameVersion,
+  validTrackingReceipt,
 } from "./tracking_ledger.ts";
 
 const hash = (s: string) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
-function validReceipt(i: Intent, r: RemoteVersion) {
-  const p = i.prior;
-  if (
-    !/^[1-9]\d*$/.test(r.id) || typeof r.id !== "string" ||
-    !Number.isSafeInteger(r.version) || r.version < 1 ||
-    (p && (r.id !== p.id || r.key !== p.key || r.version < p.version))
-  ) return false;
-  if (i.service === "jira") {
-    return !i.investigation && typeof r.key === "string" && !!r.key &&
-      r.bodyHash === (p?.bodyHash ?? i.expectedBodyHash) &&
-      (p
-        ? new RegExp("^jira/" + r.id + "/comment/[1-9]\\d*$").test(r.receipt)
-        : r.receipt === "jira/" + r.id + "/issue/" + r.id);
-  }
-  return r.key === r.id && r.version === (p?.version ?? 0) + 1 &&
-    r.bodyHash === i.expectedBodyHash &&
-    (i.investigation
-      ? !!p && r.receipt === investigationReceipt(i, r)
-      : r.receipt === "confluence/" + r.id + "/" + r.version);
-}
-
 // Transition receipts are not progress receipts. Match each transition to
 // its own historical revision and acknowledged progress, not today's stage.
 function workflow(q: DatabaseSync, t: DatabaseSync, scope: string) {
@@ -133,7 +112,7 @@ function compare(q: DatabaseSync, t: DatabaseSync) {
     const r: RemoteVersion = JSON.parse(String(row.result));
     const identity = i.service + "/" + r.id;
     if (
-      !validReceipt(i, r) || receipts.has(r.receipt) ||
+      !validTrackingReceipt(i, r) || receipts.has(r.receipt) ||
       (identities.has(identity) && identities.get(identity) !== i.issue)
     ) return null;
     identities.set(identity, i.issue);
