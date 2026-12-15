@@ -97,6 +97,23 @@ ID、本文、添付本体、受領履歴は生成せず、実際の投稿や担
 元のチェックポイントと比較すれば、後から記録を削除した場合も不一致になる。
 切り戻し後も初回の 6 ファイルは差し替えず、進捗用の控えは別に保管する。
 
+### 合成データから照合記録を作る
+
+`discord_measure_inventory.ts` の `measureInventory(copy, role, source, signal)`
+を控え、旧側、候補側ごとに呼ぶ。 `copy` は v2
+台帳のパスと取得時の照合値。取得元は `MeasurementSource` として 全件の合計上限
+`maxBytes`、一回の計測期限 `timeoutMs` と `open(ref, signal)`
+を渡す。取得元は自身の保存記録から `role, inventory, issue, id`
+を識別し、保存したバイト数 `size` と `ReadableStream<Uint8Array>` の `stream`
+を合わせて返す。 別名をファイルパスや URL に展開しない。
+
+分割されたデータを順に SHA-256
+に取り込み、申告バイト数と終了位置の一致を確認する。 空のデータはサイズ 0
+で終了するストリームを使う。読み出しの中断、識別情報の不一致、
+容量超過、期限切れ、台帳の変更時は全体を null とし、途中までの記録を採用しない。
+成功時は上記の記録をメモリ上で返す。照合値と別名を含むので通常のログには出さない。
+実際の Discord からの取得や添付の保存・転送を行う機能は含まない。
+
 ### 初回の照合記録を移管後に読み取り専用で再確認する
 
 ```sh
@@ -109,6 +126,18 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_
 この試験で確認できるのは記録どうしの一致まで。測定方法や取得元の独立性、
 全台帳に共通する欠落、取得後の内容変更は判定できない。
 実際の添付や会話の取得・審査、投稿の許可、担当変更は行わない。
+
+### 移管後の候補側の内容を再計測する
+
+上記コマンドとは別に、`discord_measurement_review.ts` の
+`reviewCandidateContent(queue, delivery, checkpoint, inputs, records, source, signal)`
+に候補側の読み取り元を渡せる。照合の前後で停止コピー、チェックポイント、初回の 6
+ファイルを確認し、初回の全参照を候補側から改めて読み取る。
+全件のサイズと照合値が一致した場合に `candidateContentVerified` を返す。
+初回にない新着、三者共通の欠落、取得後の変化、取得元の独立性や実際の内容の
+妥当性は判定しない。`releaseAllowed` は引き続き false。
+`testing/migration_process.ts` では合成データの切替、切り戻し、再移管後に
+同じ長さの添付の変更を検出し、元の内容で再確認する。
 
 ## 2. 模擬 DB に登録し、未処理分から再開する
 
