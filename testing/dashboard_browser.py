@@ -489,6 +489,25 @@ def exercise_hours(page, base, screenshots):
             panel.screenshot(path=screenshots / f"Steward-Hours-{width}.png")
     assert writes == [1]
     page.unroute(base + "/api", lose_receipt)
+    # Directory changes between filling out the form and committing it.
+    start.fill("2026-02-05")
+    for field in panel.locator("form input[inputmode=numeric]").all():
+        field.fill("17")
+    panel.get_by_role("checkbox").check()
+    def revoke(route):
+        return route.continue_(headers={**route.request.headers, "X-Fixture-Hours": "revoke"})
+    page.route(base + "/api", revoke)
+    with page.expect_response(lambda r: r.url == base + "/api" and r.request.method == "POST") as result:
+        submit.click()
+    assert result.value.status == 403
+    expect(page.get_by_text(re.compile("操作が拒否されました"))).to_be_visible()
+    expect(panel).to_have_count(0)
+    expect(page.get_by_role("button", name=re.compile("緊急停止$"))).to_be_enabled()
+    page.reload()
+    expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
+    expect(panel).to_have_count(0)
+    page.unroute(base + "/api", revoke)
+    print("Chromium", "Weekly totals, coverage, lost receipt and permission change OK")
 
 
 def exercise_retirement(browser, root, command, screenshots=None):

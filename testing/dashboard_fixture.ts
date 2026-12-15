@@ -506,6 +506,7 @@ if (retirement) {
 const handoffs = Deno.args[0] === "--backlog"
   ? await dashboardBacklog(queue, worker, { ...payload.issue, number: 13 })
   : undefined;
+let hoursRevoked = false;
 const handle = dashboardServer({
   handoffs,
   sample: () => {
@@ -533,7 +534,9 @@ const handle = dashboardServer({
       new Map([[
         "fixture",
         retirement
-          ? ["view", "emergency", "resume", "decision", "hours"]
+          ? hoursRevoked
+            ? ["view", "emergency", "resume", "decision"]
+            : ["view", "emergency", "resume", "decision", "hours"]
           : ["view", "pause", "resume", "decision"],
       ]]),
     keys: () => [fake.key],
@@ -565,6 +568,11 @@ Deno.serve({
   if (u.origin !== local) return new Response(null, { status: 400 });
   const headers = new Headers(req.headers);
   // Test-only measurements let the same browser session observe recovery.
+  if (
+    req.method === "POST" && u.pathname === "/api" &&
+    headers.get("X-Fixture-Hours") === "revoke"
+  ) hoursRevoked = true;
+  headers.delete("X-Fixture-Hours");
   const sample = headers.get("X-Fixture-Archive");
   if (
     req.method === "GET" && u.pathname === "/api" &&
