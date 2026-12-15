@@ -1,0 +1,80 @@
+import { reviewDiscordArchives } from "./discord_archive.ts";
+import { readInventoryFile } from "./discord_inventory_file.ts";
+import { exactFields } from "./unique_json.ts";
+import type { Copy } from "./snapshot.ts";
+import type { Measurements } from "./discord_measurements.ts";
+
+function file(x: unknown): x is Copy {
+  return exactFields(x, ["path", "digest"]) && typeof x.path === "string" &&
+    !!x.path.trim() && typeof x.digest === "string" &&
+    /^sha256:[a-f0-9]{64}$/.test(x.digest);
+}
+function files(x: unknown): x is Measurements {
+  return exactFields(x, ["source", "legacy", "candidate"]) && file(x.source) &&
+    file(x.legacy) && file(x.candidate);
+}
+
+// Do not infer a transfer from an input file. It requires an explicit mode
+// and a separate output directory. All inputs are static, trusted copies.
+async function run(args: string[]) {
+  const [mode, path, digest, directory] = args;
+  const review = mode === "review";
+  if (
+    review ? args.length !== 3 : args.length !== 4 || !directory.trim() ||
+      (mode !== "legacy" && mode !== "steward")
+  ) return null;
+  const source = { path, digest };
+  if (!file(source)) return null;
+  const plan = readInventoryFile(source);
+  const fields = [
+    "version",
+    "queue",
+    "delivery",
+    "checkpoint",
+    "inventories",
+    "records",
+    "archives",
+    "maxBytes",
+    "timeoutMs",
+  ];
+  if (!review) fields.push("progress");
+  if (
+    !exactFields(plan, fields) || plan.version !== 1 || !file(plan.queue) ||
+    !file(plan.delivery) ||
+    typeof plan.checkpoint !== "string" ||
+    !/^sha256:[a-f0-9]{64}$/.test(plan.checkpoint) ||
+    !files(plan.inventories) || !files(plan.records) || !files(plan.archives) ||
+    typeof plan.maxBytes !== "number" || typeof plan.timeoutMs !== "number"
+  ) return null;
+  const input = {
+    queue: plan.queue,
+    delivery: plan.delivery,
+    checkpoint: plan.checkpoint,
+    inventories: plan.inventories,
+    records: plan.records,
+    archives: plan.archives,
+    maxBytes: plan.maxBytes,
+    timeoutMs: plan.timeoutMs,
+    signal: new AbortController().signal,
+  };
+  if (review) return await reviewDiscordArchives(input);
+  const p = plan.progress;
+  if (
+    !exactFields(p, ["exported", "reviewed"]) || !file(p.exported) ||
+    !file(p.reviewed) ||
+    (mode !== "legacy" && mode !== "steward")
+  ) return null;
+  return await reviewDiscordArchives(input, {
+    directory,
+    from: mode,
+    progress: { exported: p.exported, reviewed: p.reviewed },
+  });
+}
+if (import.meta.main) {
+  const result = await run(Deno.args).catch(() => null);
+  if (result) console.log(JSON.stringify(result));
+  else {
+    console.error("Discord archive unverified. Keep delivery stopped.");
+    Deno.exitCode = 1;
+  }
+}

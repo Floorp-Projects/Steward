@@ -1,3 +1,4 @@
+import { exerciseArchivedTransfer } from "./testing/discord_archive_process.ts";
 import { exerciseQueueMonitor } from "./testing/queue_monitor_process.ts";
 import { exerciseFormalLock } from "./testing/formal_lock.ts";
 import {
@@ -611,8 +612,9 @@ async function exercise() {
     "Separate SQLite writer OK: expired QA schedule, CI rerun, result and merge checks, contract revoked before claim",
   );
   await exerciseMigrationProcess();
+  await exerciseArchivedTransfer();
   console.log(
-    "Discord migration OK: read-only inputs, first import, ownership round trip, restart, common omission refused",
+    "Discord migration OK: read-only inputs, first import, ownership round trip, restart, archived bytes rechecked, common omission refused",
   );
   await exerciseArchiveInspection();
   await exerciseQueueMonitor();

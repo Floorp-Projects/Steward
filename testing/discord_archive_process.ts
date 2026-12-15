@@ -1,0 +1,147 @@
+import { Queue } from "../queue.ts";
+import { snapshotDigest } from "../snapshot.ts";
+import { syntheticArchives } from "./discord_archive.ts";
+import { prepareDiscordMigration } from "../discord_migration.ts";
+import fixture from "../legacy.synthetic.json" with { type: "json" };
+
+function check(value: unknown): asserts value {
+  if (!value) throw Error("Unexpected archived transfer outcome");
+}
+export async function exerciseArchivedTransfer() {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  try {
+    const output = dir + "/candidates";
+    Deno.mkdirSync(output);
+    const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
+    const save = (name: string, value: unknown) => {
+      const path = dir + "/" + name;
+      Deno.writeTextFileSync(path, JSON.stringify(value));
+      return copy(path);
+    };
+    new Queue(dir + "/queue").close();
+    const queue = copy(dir + "/queue");
+    const inventories = {
+      source: save("independent", fixture.legacy),
+      legacy: save("old", fixture.legacy),
+      candidate: save("new", fixture.candidate),
+    };
+    const data = syntheticArchives(dir, inventories);
+    const initial = await prepareDiscordMigration(
+      queue,
+      inventories.source,
+      inventories.legacy,
+      inventories.candidate,
+      dir,
+      data.records,
+    );
+    check(initial);
+    const plan = {
+      version: 1,
+      queue,
+      delivery: copy(dir + "/" + initial.file),
+      checkpoint: initial.checkpoint,
+      inventories,
+      ...data,
+      timeoutMs: 5000,
+    };
+    const run = async (mode: string, input: object, fail = false) => {
+      const spec = save("plan.json", input);
+      const review = mode === "review";
+      const result = await new Deno.Command("deno", {
+        args: [
+          "run",
+          "--cached-only",
+          "--no-prompt",
+          "--deny-net",
+          "--allow-read=" + dir,
+          ...review ? [] : ["--allow-write=" + output],
+          "discord_archive_cli.ts",
+          mode,
+          spec.path,
+          spec.digest,
+          ...review ? [] : [output],
+        ],
+        stdin: "null",
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+      }).output();
+      const out = new TextDecoder().decode(result.stdout);
+      const err = new TextDecoder().decode(result.stderr);
+      for (
+        const marker of [
+          dir,
+          "report-",
+          "request-",
+          "reply-",
+          "synthetic:",
+          "bot-1",
+          plan.archives.legacy.digest,
+        ]
+      ) check(!(out + err).includes(marker));
+      check(snapshotDigest(spec.path) === spec.digest);
+      if (fail) {
+        check(
+          result.code === 1 && !out && err.includes("Keep delivery stopped"),
+        );
+        return null;
+      }
+      check(result.success);
+      const value = JSON.parse(out);
+      check(value.transferContentVerified && value.releaseAllowed === false);
+      if (review) {
+        check(
+          value.reports === 2 && value.replies === 3 && value.requests === 2 &&
+            !value.file,
+        );
+      }
+      return value;
+    };
+    await run("review", plan);
+    await run("review", { ...plan, extra: true }, true);
+    await run("review", { ...plan, maxBytes: plan.maxBytes - 1 }, true);
+    let count = 0;
+    for (const from of ["legacy", "steward", "legacy"]) {
+      const progress = {
+        checkpoint: plan.checkpoint,
+        inventory: fixture.legacy,
+        ...(from === "steward" ? { owner: from } : {}),
+      };
+      const evidence = {
+        exported: save("progress", progress),
+        reviewed: save("reviewed", progress),
+      };
+      await run(from, plan, true);
+      await run(from, {
+        ...plan,
+        progress: evidence,
+        archives: { ...data.archives, candidate: data.archives.source },
+      }, true);
+      check([...Deno.readDirSync(output)].length === count);
+      const result = await run(from, { ...plan, progress: evidence });
+      check(
+        result.owner === (from === "legacy" ? "steward" : "legacy") &&
+          result.pendingReplies === 2 && result.pendingRequests === 1 &&
+          result.confirmed === 0 &&
+          /^ownership-[a-f0-9-]+\.sqlite$/.test(result.file),
+      );
+      check([...Deno.readDirSync(output)].length === ++count);
+      check(snapshotDigest(plan.delivery.path) === plan.delivery.digest);
+      plan.delivery = copy(output + "/" + result.file);
+      check(plan.delivery.digest === result.digest);
+      plan.checkpoint = result.checkpoint;
+      await run("review", plan);
+    }
+    for (
+      const c of [
+        queue,
+        ...Object.values(inventories),
+        ...Object.values(data.records),
+        ...Object.values(data.archives),
+      ]
+    ) check(snapshotDigest(c.path) === c.digest);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+}
+if (import.meta.main) await exerciseArchivedTransfer();
