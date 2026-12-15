@@ -1,3 +1,4 @@
+import { branchLost, branchRecovery } from "./testing/branch_recovery.ts";
 import { exerciseArchivedTransfer } from "./testing/discord_archive_process.ts";
 import { exerciseQueueMonitor } from "./testing/queue_monitor_process.ts";
 import {
@@ -104,6 +105,9 @@ async function child(step: string, id: string) {
       local + "-receiver",
       step === "receiver-compete",
     );
+  }
+  if (step === "branch-lost") {
+    return await branchRecovery(local + "-branch", remote + "-branch", true);
   }
   if (step === "creation") {
     return await exerciseCreation(
@@ -680,6 +684,11 @@ async function exercise() {
     await run("automatic-receipt", autoLost);
     await automaticRecovery(local + "-automatic", false);
     await exerciseReceiver(local + "-receiver", run);
+    await run("branch-lost", branchLost);
+    await branchRecovery(local + "-branch", remote + "-branch", false);
+    console.log(
+      "Branch recovery OK: one remote commit, child exit, independent lookup, no replay",
+    );
     await run("creation", creationLost);
     const inspectCreation = () => {
       const path = local + "-creation",
@@ -875,6 +884,8 @@ async function exercise() {
     removeExercise(local + "-intake");
     removeExercise(local + "-receiver.receiver.sqlite");
     removeExercise(local + "-receiver");
+    removeExercise(local + "-branch");
+    removeExercise(remote + "-branch");
     removeExercise(local + "-creation");
     removeExercise(remote + "-creation");
     removeExercise(local + "-query");
