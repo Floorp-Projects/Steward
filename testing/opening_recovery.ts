@@ -1,3 +1,4 @@
+import { watchQueue } from "../queue_monitor.ts";
 import { Queue } from "../queue.ts";
 import { openingAuthority } from "../opening_authority.ts";
 import { reviewOpenings } from "../github_openings.ts";
@@ -40,44 +41,66 @@ export async function openingRecovery(path: string, child: boolean) {
       );
     }
     const { contentDigest } = await readReviewedIssue(issue, signal, manual);
-    const { openings } = openingAuthority({
-      ...config,
-      request: async (req) => {
-        if (req.method === "POST") {
-          posts++;
-          eq(child, true);
-          const [reservation, step] = new URL(req.url).pathname.split("/")
-            .slice(-2);
-          eq(Number(step), posts);
-          const record = {
-            reservation,
-            step: posts,
-            authority: config.authority,
-            state: "decided",
-            decision: {
-              ...await req.json(),
-              record: posts,
-              contentDigest,
-              verdict: posts === 1 ? "normal" : "security",
-            },
-          };
-          if (posts === 2) {
-            Deno.writeTextFileSync(
-              file,
-              JSON.stringify({ url: req.url, record }),
-              { createNew: true },
-            );
-            Deno.exit(89);
-          }
-          return Response.json(record);
+    const request = async (req: Request) => {
+      if (req.method === "POST") {
+        posts++;
+        eq(child, true);
+        const [reservation, step] = new URL(req.url).pathname.split("/")
+          .slice(-2);
+        eq(Number(step), posts);
+        const record = {
+          reservation,
+          step: posts,
+          authority: config.authority,
+          state: "decided",
+          decision: {
+            ...await req.json(),
+            record: posts,
+            contentDigest,
+            verdict: posts === 1 ? "normal" : "security",
+          },
+        };
+        if (posts === 2) {
+          Deno.writeTextFileSync(
+            file,
+            JSON.stringify({ url: req.url, record }),
+            { createNew: true },
+          );
+          Deno.exit(89);
         }
-        gets++;
-        const { url, record } = JSON.parse(Deno.readTextFileSync(file));
-        eq(req.method, "GET");
-        eq(req.url, url);
         return Response.json(record);
-      },
-    });
+      }
+      gets++;
+      const { url, record } = JSON.parse(Deno.readTextFileSync(file));
+      eq(req.method, "GET");
+      eq(req.url, url);
+      return Response.json(record);
+    };
+    if (child) {
+      const stop = new AbortController();
+      const watchdog = setTimeout(() => stop.abort(), 5000);
+      try {
+        await watchQueue(
+          [
+            "openings",
+            path,
+            "60000",
+            config.origin,
+            config.authority,
+            String(config.timeoutMs),
+            String(config.limit),
+          ],
+          stop.signal,
+          () => stop.abort(),
+          manual,
+          request,
+        );
+        throw Error("Expected interruption after approval");
+      } finally {
+        clearTimeout(watchdog);
+      }
+    }
+    const { openings } = openingAuthority({ ...config, request });
     eq((await reviewOpenings(q, openings, signal)).isolated, 1);
     eq((await reviewOpenings(q, openings, signal)).isolated, 0);
     eq(posts, 0);

@@ -1,4 +1,6 @@
 import { validateAging } from "./aging_alerts.ts";
+import { openingAuthority } from "./opening_authority.ts";
+import type { AuthorityRequest } from "./authority_json.ts";
 import { openExistingIntake } from "./existing_queue.ts";
 import { monitorServices } from "./service_monitor.ts";
 import type { SweepResult } from "./service_observations.ts";
@@ -11,14 +13,34 @@ function positive(value: string) {
   return Number(value);
 }
 
-function schedule(args: string[], request: typeof fetch): Schedule {
-  const [service, path, ms, seconds, count] = args;
+function schedule(
+  args: string[],
+  request: typeof fetch,
+  review: AuthorityRequest,
+): Schedule {
+  const [service, path, ms] = args;
   const intervalMs = positive(ms);
   if (!path || intervalMs > 0x7fffffff) throw Error("Invalid queue schedule");
   if (service === "aging" && args.length === 5) {
-    const thresholdSeconds = positive(seconds), limit = positive(count);
+    const thresholdSeconds = positive(args[3]), limit = positive(args[4]);
     validateAging(thresholdSeconds, limit);
     return { aging: { intervalMs, config: { thresholdSeconds, limit } } };
+  }
+  if (
+    (service === "openings" && args.length === 7) ||
+    (service === "verifiedActive" && args.length === 6)
+  ) {
+    const client = openingAuthority({
+      origin: args[3],
+      authority: args[4],
+      manual: request,
+      request: review,
+      timeoutMs: positive(args[5]),
+      limit: service === "openings" ? positive(args[6]) : 1,
+    });
+    return service === "openings"
+      ? { openings: { intervalMs, config: client.openings } }
+      : { activeIssue: { intervalMs, config: client.activeIssue } };
   }
   if (args.length === 3 && typeof request === "function") {
     if (service === "backlog") {
@@ -31,14 +53,16 @@ function schedule(args: string[], request: typeof fetch): Schedule {
   throw Error("Invalid queue monitor");
 }
 
-// One process per sweep. Never start a worker or an external writer here.
+// Only the explicit openings schedule can request a new classification.
+// No schedule here starts a worker or publishes case updates.
 export async function watchQueue(
   args: string[],
   signal: AbortSignal,
   report: (state: SweepResult) => void,
   request: typeof fetch = fetch,
+  review: AuthorityRequest = request,
 ) {
-  const config = schedule(args, request);
+  const config = schedule(args, request, review);
   if (signal.aborted) return;
   const q = openExistingIntake(args[1]);
   try {

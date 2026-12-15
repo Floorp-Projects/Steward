@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { watchQueue } from "./queue_monitor.ts";
 import { reviewActiveIssue } from "./github_scheduling.ts";
 import { reviewIntake } from "./review_intake.ts";
 import { monitorServices } from "./service_monitor.ts";
@@ -489,5 +490,115 @@ Deno.test("非公開引継ぎの記録失敗時は通常承認と公開を止め
       q.close();
       Deno.removeSync(path);
     }
+  }
+});
+
+Deno.test("単独巡回は新着だけを二段階で判定し、稼働中の照合は読取だけで撤回を検出する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path);
+  let revoked = false;
+  const calls: string[] = [];
+  const run = async (mode: string) => {
+    const stop = new AbortController();
+    let result = "";
+    await watchQueue(
+      [
+        mode,
+        path,
+        "1000",
+        origin,
+        authority,
+        "1500",
+        ...(mode === "openings" ? ["5"] : []),
+      ],
+      stop.signal,
+      (state) => {
+        result = state;
+        stop.abort();
+      },
+      manual,
+      async (req: Request) => {
+        calls.push(req.method + " " + req.url);
+        if (req.method === "GET") {
+          return Response.json(
+            revoked ? { ...decision, verdict: "security" } : decision,
+          );
+        }
+        const data = await req.json();
+        check(!Object.hasOwn(data, "body") && !Object.hasOwn(data, "title"));
+        return Response.json(answer(req));
+      },
+    );
+    return result;
+  };
+  try {
+    receive(q);
+    check(q.requestMode("paused"));
+    check(await run("openings") === "waiting" && calls.length === 0);
+    check(q.requestMode("running"));
+    check(await run("openings") === "processed");
+    check(
+      calls.join().startsWith("POST " + origin) &&
+        calls.filter((c) => c.startsWith("POST")).length === 2,
+    );
+    const job = new Worker(q, new MockGVisor()).start()!;
+    check(job.issue === issue && q.requestMode("paused"));
+    check(await run("verifiedActive") === "processed" && !q.stopPlan(job));
+    revoked = true;
+    check(
+      await run("verifiedActive") === "unconfirmed" &&
+        q.stopPlan(job)?.next.stage === "blocked",
+    );
+    check(
+      calls.slice(2).join() ===
+        [1, 2].map(() => "GET " + origin + "/v1/openings/current/" + issue)
+          .join(),
+    );
+    check(q.occupied());
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("単独の判定巡回を再起動しても応答消失した依頼を再送しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path);
+  const calls: string[] = [];
+  let receipt: ReturnType<typeof answer> | undefined;
+  try {
+    receive(q);
+    for (let i = 0; i < 3; i++) {
+      const stop = new AbortController();
+      await watchQueue(
+        ["openings", path, "1000", origin, authority, "1500", "5"],
+        stop.signal,
+        () => stop.abort(),
+        manual,
+        (req: Request) => {
+          calls.push(req.method + " " + req.url);
+          if (req.method === "POST") {
+            receipt = answer(req, { ...decision, verdict: "security" });
+            return Promise.reject(Error("private"));
+          }
+          return Promise.resolve(
+            i === 1
+              ? new Response(null, { status: 404 })
+              : Response.json(receipt),
+          );
+        },
+      );
+      check(!q.outbox.pending().length);
+      if (i < 2) check(!q.get(issue));
+    }
+    check(
+      calls.length === 3 &&
+        calls.slice(1).every((c) => c === calls[0].replace("POST", "GET")),
+    );
+    check(q.get(issue)?.hold === "security");
+  } finally {
+    q.close();
+    Deno.removeSync(path);
   }
 });
