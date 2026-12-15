@@ -17,9 +17,10 @@ import { runRoleFlow } from "../role_flow.ts";
 import { driverFixture, fake as roleTransport } from "./role_fixture.ts";
 // Browser tests only. Localhost simulates the HTTPS entry point and replaces
 // the provider redirect with a signed, in-memory identity. Never deploy this.
-import { dashboardServer } from "../dashboard_server.ts";
+import { openDashboard } from "../dashboard_server.ts";
+import { initializeReceiver, openReceiver } from "../receiver_store.ts";
 import { issuer } from "./workspace.ts";
-import { Queue, REPO } from "../queue.ts";
+import { REPO } from "../queue.ts";
 import { MockGVisor, Worker } from "../worker.ts";
 import { opened, sample } from "../demo.ts";
 import { TrackingLedger } from "../tracking_ledger.ts";
@@ -29,13 +30,18 @@ import { previewInvestigation, trackingAdapter } from "../tracking.ts";
 let local = "";
 const origin = "https://dashboard.invalid";
 const fake = await issuer("local");
-const queue = new Queue();
+const [registered, scenario] = Deno.args;
+if (!registered || Deno.args.length > 2) {
+  throw Error("Expected a new dashboard fixture path");
+}
+initializeReceiver(registered, 17);
+const queue = openReceiver(registered, 17);
 const host = new MockGVisor();
 const worker = new Worker(queue, host);
-const retirement = Deno.args[0] === "--retirement";
+const retirement = scenario === "--retirement";
 const trackingLedger = new TrackingLedger(":memory:");
 let jiraVisible = "recent";
-const workflowTest = Deno.args[0] === "--workflow";
+const workflowTest = scenario === "--workflow";
 if (workflowTest) await review(queue);
 queue.receive(opened(7));
 await stageTransition(queue, trackingLedger, 7);
@@ -637,11 +643,11 @@ if (retirement) {
     console.log("released");
   });
 }
-const handoffs = Deno.args[0] === "--backlog"
+const handoffs = scenario === "--backlog"
   ? await dashboardBacklog(queue, worker, { ...payload.issue, number: 13 })
   : undefined;
 queue.observations.watch("ranking", 3600000).start()("idle");
-if (Deno.args[0] === "--delivery-pages") {
+if (scenario === "--delivery-pages") {
   queue.receive(opened(99));
   const rank = rankingPage(queue, {
     ...rankingFixture,
@@ -671,11 +677,11 @@ if (Deno.args[0] === "--delivery-pages") {
       : undefined
   );
 }
-const withdraw = Deno.args[0] === "--authority"
+const withdraw = scenario === "--authority"
   ? await dashboardAuthority(queue)
   : undefined;
 let hoursRevoked = false;
-const handle = dashboardServer({
+const { handler: handle } = openDashboard(registered, 17, {
   handoffs,
   sample: () => {
     throw Error("synthetic measurement unavailable");
@@ -683,7 +689,6 @@ const handle = dashboardServer({
   knowledge,
   contractScope,
   origin,
-  queue,
   failureReview: {
     authority: "fixture",
     read: (issue) => issue === 8 ? change : null,
@@ -708,7 +713,7 @@ const handle = dashboardServer({
           ? hoursRevoked
             ? ["view", "emergency", "resume", "decision"]
             : ["view", "emergency", "resume", "decision", "hours"]
-          : Deno.args[0] === "--delivery-pages"
+          : scenario === "--delivery-pages"
           ? ["view", "pause", "resume", "decision", "priority"]
           : ["view", "pause", "resume", "decision"],
       ]]),

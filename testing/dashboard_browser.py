@@ -4,6 +4,7 @@ from pathlib import Path
 import argparse
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1223,9 +1224,17 @@ def main():
     root = args.root.resolve()
     assert (root / "ui/dist/index.html").is_file()
     fixture = Path(__file__).with_name("dashboard_fixture.ts").resolve()
-    command = ["deno", "run", "--cached-only", "--no-prompt", "--allow-net=127.0.0.1",
-               "--allow-read=ui/dist", str(fixture)]
-    process = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, text=True)
+    with TemporaryDirectory(dir=root) as folder:
+        def command(name):
+            path = str(Path(folder) / (name + ".sqlite"))
+            return ["deno", "run", "--cached-only", "--no-prompt", "--allow-net=127.0.0.1",
+                    "--allow-read=ui/dist," + path, "--allow-write=" + path, str(fixture), path]
+
+        run_browser(root, command, args)
+
+
+def run_browser(root, command, args):
+    process = subprocess.Popen(command("main"), cwd=root, stdout=subprocess.PIPE, text=True)
     try:
         base = process.stdout.readline().strip()
         assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
@@ -1236,11 +1245,11 @@ def main():
             for width in (320, 390, 1366):
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
-            exercise_workflow(browser, root, command, args.screenshots)
-            exercise_delivery_pages(browser, root, command, args.screenshots)
-            exercise_retirement(browser, root, command, args.screenshots)
-            exercise_backlog(browser, root, command, args.screenshots)
-            exercise_private_review(browser, root, command)
+            exercise_workflow(browser, root, command("workflow"), args.screenshots)
+            exercise_delivery_pages(browser, root, command("delivery_pages"), args.screenshots)
+            exercise_retirement(browser, root, command("retirement"), args.screenshots)
+            exercise_backlog(browser, root, command("backlog"), args.screenshots)
+            exercise_private_review(browser, root, command("private_review"))
             browser.close()
     finally:
         if process.poll() is None:
