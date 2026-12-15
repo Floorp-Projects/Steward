@@ -12,7 +12,7 @@ export function aging(q: Queue, thresholdSeconds: number, now = new Date()) {
     .sort((a, b) => b.ageSeconds - a.ageSeconds || a.issue - b.issue);
 }
 
-type Factors = {
+export type Factors = {
   severity: string;
   impact: string;
   frequency: string;
