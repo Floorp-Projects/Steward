@@ -13,10 +13,16 @@ export type Transfer = {
   counts: Map<number, number>;
 };
 
-function readProgress(copy: Copy, expected: string) {
+function readProgress(
+  copy: Copy,
+  expected: string,
+  from: "legacy" | "steward",
+) {
   const value = readInventoryFile(copy);
   if (
-    !value || typeof value !== "object" || Object.keys(value).length !== 2 ||
+    !value || typeof value !== "object" ||
+    Object.keys(value).length !== (from === "steward" ? 3 : 2) ||
+    (from === "steward" && (!("owner" in value) || value.owner !== from)) ||
     !("checkpoint" in value) || value.checkpoint !== expected ||
     !("inventory" in value)
   ) throw Error("Unbound progress");
@@ -60,11 +66,10 @@ export function planTransfer(
   expected: string,
   evidence?: ProgressEvidence,
 ): Transfer {
-  if (evidence && from !== "legacy") throw Error("Wrong progress owner");
   const latest = evidence
     ? matchMigration(
-      readProgress(evidence.exported, expected),
-      readProgress(evidence.reviewed, expected),
+      readProgress(evidence.exported, expected, from),
+      readProgress(evidence.reviewed, expected, from),
     )
     : undefined;
   if (latest && (!latest.ok || latest.threads.size !== issues.size)) {
@@ -85,6 +90,9 @@ export function planTransfer(
       throw Error("Different account or issue");
     }
     const refs = changes(current, next);
+    // Steward completions must already be durable in this exact copy.
+    // Only the legacy owner can report work completed outside this ledger.
+    if (from === "steward" && refs.length) throw Error("Unrecorded progress");
     counts.set(issue, refs.length);
     for (const ref of refs) {
       completions.push({ ref, issue, generation: current.generation });

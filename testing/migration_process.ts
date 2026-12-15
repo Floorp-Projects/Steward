@@ -188,7 +188,7 @@ export async function exerciseMigrationProcess() {
       );
       const nextDir = dir + "/from-" + index;
       const progress: string[] = [];
-      if (index === 2) {
+      if (index > 0) {
         for (
           const [name, data] of [["export", fixture.legacy], [
             "review",
@@ -197,12 +197,18 @@ export async function exerciseMigrationProcess() {
         ) {
           const inventory = structuredClone(data);
           const row = inventory.threads.find((t) => t.replies.length)!;
-          row.replies[1].state = "handled";
-          row.requests.find((r) => r.state === "pending")!.state = "done";
-          const path = dir + "/progress-" + name;
+          if (index === 2) {
+            row.replies[1].state = "handled";
+            row.requests.find((r) => r.state === "pending")!.state = "done";
+          }
+          const path = dir + "/progress-" + index + "-" + name;
           Deno.writeTextFileSync(
             path,
-            JSON.stringify({ checkpoint: current.checkpoint, inventory }),
+            JSON.stringify({
+              checkpoint: current.checkpoint,
+              inventory,
+              ...(from === "steward" ? { owner: from } : {}),
+            }),
           );
           progress.push(path, snapshotDigest(path));
         }
@@ -238,6 +244,7 @@ export async function exerciseMigrationProcess() {
         /^ownership-[a-f0-9-]+\.sqlite$/.test(report.file) &&
           report.transferred === 2 && report.releaseAllowed === false &&
           report.legacyProgressCompared === (index === 2) &&
+          report.rollbackProgressCompared === (index === 1) &&
           report.completedOnLegacy === (index === 2 ? 2 : 0),
       );
       current = {

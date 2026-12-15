@@ -73,6 +73,16 @@ export async function prepareDiscordOwnership(
   let partial: string | undefined;
   try {
     if (from !== "legacy" && from !== "steward") return null;
+    // Preserve the caller's file identities across asynchronous inspection.
+    queue = { ...queue };
+    delivery = { ...delivery };
+    source = { ...source };
+    if (evidence !== undefined) {
+      evidence = {
+        exported: { ...evidence.exported },
+        reviewed: { ...evidence.reviewed },
+      };
+    }
     const inputs = evidence
       ? [source, evidence.exported, evidence.reviewed]
       : [];
@@ -151,7 +161,8 @@ export async function prepareDiscordOwnership(
       combined,
       owner,
       transferred: issues.size,
-      legacyProgressCompared: !!evidence,
+      legacyProgressCompared: from === "legacy" && !!evidence,
+      rollbackProgressCompared: from === "steward" && !!evidence,
       completedOnLegacy: plan.completions.length,
       checkpoint: point.expectedCandidate,
       confirmed: after.confirmed,

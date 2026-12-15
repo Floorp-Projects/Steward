@@ -977,3 +977,146 @@ Deno.test("移管後に候補から再読込した内容を初回の控えに結
   mutate = true;
   check(!await review());
 });
+
+Deno.test("切り戻しの最新全件照合で新着・巻戻し・処理飛ばし・誤った照合地点を拒否する", async () => {
+  using f = files();
+  const initial = await f.prepare();
+  check(initial);
+  const first = await prepareDiscordOwnership(
+    f.queue,
+    copy(f.dir + "/" + initial.file),
+    f.dir,
+    f.source,
+    initial.checkpoint,
+    "legacy",
+  );
+  check(first);
+  const d = copy(f.dir + "/" + first.file);
+  const db = new DatabaseSync(d.path);
+  try {
+    check(
+      new DiscordInbox(db).delivery.threads.complete(
+        target.issue,
+        "steward",
+        1,
+        "reply-2",
+      ),
+    );
+  } finally {
+    db.close();
+  }
+  d.digest = snapshotDigest(d.path);
+  const state = await inspectDiscord(f.queue, d, f.source);
+  check(state?.checkpoint);
+  const checkpoint = state.checkpoint;
+  const current = structuredClone(fixture.legacy);
+  current.threads[0].replies[1].state = "handled";
+  const observed = { checkpoint, owner: "steward", inventory: current };
+  const run = (latest: unknown, review: unknown = latest) =>
+    prepareDiscordOwnership(
+      f.queue,
+      d,
+      f.dir,
+      f.source,
+      checkpoint,
+      "steward",
+      {
+        exported: f.save("latest", latest),
+        reviewed: f.save("review", review),
+      },
+    );
+  const count = () =>
+    Array.from(Deno.readDirSync(f.dir)).filter((row) =>
+      row.name.startsWith("ownership-")
+    ).length;
+  const before = count();
+  for (
+    const fault of [
+      "report",
+      "request",
+      "reply",
+      "newThread",
+      "rewind",
+      "ahead",
+      "order",
+      "collision",
+      "owner",
+      "checkpoint",
+      "missing",
+    ]
+  ) {
+    const input = structuredClone(observed);
+    const row = input.inventory.threads[0];
+    switch (fault) {
+      case "report":
+        row.reports.push("report-8");
+        break;
+      case "request":
+        row.requests.push({ id: "request-8", state: "pending" });
+        break;
+      case "reply":
+        row.replies.push({ id: "reply-8", state: "pending" });
+        break;
+      case "newThread":
+        input.inventory.threads.push({
+          ...input.inventory.threads[1],
+          issue: 900003,
+          thread: "thread-3",
+        });
+        break;
+      case "rewind":
+        row.replies[1].state = "pending";
+        break;
+      case "ahead":
+        row.replies[2].state = "handled";
+        break;
+      case "order":
+        row.replies.reverse();
+        break;
+      case "collision":
+        input.inventory.threads[1].reports.push("report-1");
+        break;
+      case "owner":
+        input.owner = "legacy";
+        break;
+      case "checkpoint":
+        input.checkpoint = first.checkpoint;
+        break;
+      case "missing":
+        input.inventory.threads.pop();
+        break;
+    }
+    check(!await run(input));
+    check(!await run(observed, input));
+  }
+  check(!await run({ checkpoint, inventory: current }));
+  const changed = structuredClone(observed);
+  changed.inventory.threads[1].reports.push("report-9");
+  const swapped = {
+    exported: f.save("swap-export", changed),
+    reviewed: f.save("swap-review", changed),
+  };
+  const pending = prepareDiscordOwnership(
+    f.queue,
+    d,
+    f.dir,
+    f.source,
+    checkpoint,
+    "steward",
+    swapped,
+  );
+  swapped.exported = f.save("replacement-export", observed);
+  swapped.reviewed = f.save("replacement-review", observed);
+  check(!await pending);
+  check(count() === before);
+  const other = structuredClone(observed);
+  other.inventory.threads.reverse();
+  other.inventory.threads[1].reports.reverse();
+  const back = await run(observed, other);
+  check(
+    back && back.rollbackProgressCompared && back.owner === "legacy" &&
+      back.pendingReplies === 1 && !back.completedOnLegacy &&
+      !back.legacyProgressCompared && !back.releaseAllowed,
+  );
+  check(snapshotDigest(d.path) === d.digest);
+});
