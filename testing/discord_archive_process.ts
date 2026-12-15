@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { opened } from "../demo.ts";
 import { Queue } from "../queue.ts";
 import { snapshotDigest } from "../snapshot.ts";
 import { syntheticArchives } from "./discord_archive.ts";
@@ -8,6 +10,10 @@ function check(value: unknown): asserts value {
   if (!value) throw Error("Unexpected archived transfer outcome");
 }
 export async function exerciseArchivedTransfer() {
+  await transfer(false);
+  await transfer(true);
+}
+async function transfer(withPending: boolean) {
   Deno.mkdirSync(".test", { recursive: true });
   const dir = Deno.makeTempDirSync({ dir: ".test" });
   try {
@@ -19,7 +25,24 @@ export async function exerciseArchivedTransfer() {
       Deno.writeTextFileSync(path, JSON.stringify(value));
       return copy(path);
     };
-    new Queue(dir + "/queue").close();
+    const q = new Queue(dir + "/queue");
+    try {
+      if (withPending) {
+        for (const t of fixture.legacy.threads) q.receive(opened(t.issue));
+      }
+    } finally {
+      q.close();
+    }
+    const db = new DatabaseSync(dir + "/queue", { readOnly: true });
+    let reservations;
+    try {
+      reservations = db.prepare(
+        "SELECT id,generation,tries,'not-sent' AS status FROM operations WHERE target='discord' ORDER BY id",
+      ).all();
+      check(withPending ? reservations.length >= 2 : reservations.length === 0);
+    } finally {
+      db.close();
+    }
     const queue = copy(dir + "/queue");
     const inventories = {
       source: save("independent", fixture.legacy),
@@ -68,7 +91,9 @@ export async function exerciseArchivedTransfer() {
         );
         return null;
       }
-      check(result.success);
+      if (withPending && mode === "confirm" && !("unsent" in input)) {
+        check(result.code === 2 && !err);
+      } else check(result.success);
       const value = JSON.parse(out);
       check(value.releaseAllowed === false);
       if (mode === "measure") {
@@ -202,10 +227,71 @@ export async function exerciseArchivedTransfer() {
       if (resumed) await confirm(fixture.legacy, true);
       const verified = await confirm(inventory, false);
       check(
-        verified.stoppedProgressVerified && verified.owner === result.owner &&
+        verified.unsentReviewRequired === withPending &&
+          !verified.unsentRecordsCompared &&
+          verified.pendingUnsent === reservations.length &&
+          verified.stoppedProgressVerified && verified.owner === result.owner &&
           verified.pendingReplies === pendingReplies &&
           verified.pendingRequests === pendingRequests,
       );
+      const pending = { from, checkpoint: plan.checkpoint, reservations };
+      const exported = save("unsent-export", pending);
+      const input = {
+        ...plan,
+        from,
+        progress: {
+          exported: copy(dir + "/last-export"),
+          reviewed: copy(dir + "/last-review"),
+        },
+      };
+      const compared = await run("confirm", {
+        ...input,
+        unsent: {
+          exported,
+          reviewed: save("unsent-review", {
+            ...pending,
+            reservations: [...reservations].reverse(),
+          }),
+        },
+      });
+      check(
+        compared.unsentRecordsCompared && !compared.unsentReviewRequired &&
+          compared.pendingUnsent === reservations.length,
+      );
+      if (count === 4) {
+        await run("confirm", {
+          ...input,
+          unsent: { exported, reviewed: exported },
+        }, true);
+        if (withPending) {
+          const repeated = {
+            ...pending,
+            reservations: [
+              reservations[0],
+              reservations[0],
+              ...reservations.slice(2),
+            ],
+          };
+          await run("confirm", {
+            ...input,
+            unsent: {
+              exported: save("duplicate-export", repeated),
+              reviewed: save("duplicate-review", repeated),
+            },
+          }, true);
+        }
+        const wrong = {
+          ...pending,
+          reservations: [
+            { ...reservations[0], status: "sent" },
+            ...reservations.slice(1),
+          ],
+        };
+        await run("confirm", {
+          ...input,
+          unsent: { exported, reviewed: save("unsent-review", wrong) },
+        }, true);
+      }
       const late = structuredClone(inventory);
       late.threads[1].replies.push({ id: "reply-4", state: "pending" });
       await confirm(late, true);
