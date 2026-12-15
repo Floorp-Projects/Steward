@@ -146,7 +146,13 @@ export async function reconcileOpening(
   }
   if (result.state !== "decided") return false;
   const proof = decision(subject, prior.authority, result.decision);
-  return !!proof && proof !== "unknown" &&
+  // Match a direct undecided reply. The request is accounted for, but
+  // the caller must hold this pass instead of starting another request.
+  if (proof === "unknown") {
+    if (active) store.settle(ref, null);
+    return false;
+  }
+  return !!proof &&
     (active || proof.verdict === "security") && store.settle(ref, proof);
 }
 

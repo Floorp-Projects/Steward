@@ -882,3 +882,41 @@ Deno.test("巡回再起動後は編集前の消失応答だけを照合し、新
     }
   }
 });
+
+Deno.test("照合で明示された判定不能は同じ巡回で再依頼せず、完全な記録だけ手動確認に戻す", async () => {
+  for (const edited of [false, true]) {
+    const q = new Queue(), options = policy();
+    try {
+      q.github.observe(notice(1));
+      options.classify = () => Promise.reject(Error("lost"));
+      check((await run(q, options)).held === 1);
+      if (edited) {
+        q.github.observe({ ...notice(1), action: "edited", delivery: "edit" });
+      }
+      let requests = 0;
+      options.classify = (s) => {
+        requests++;
+        return Promise.resolve(decide(s));
+      };
+      for (const complete of [false, true]) {
+        options.lookup = (s, _, ref) =>
+          Promise.resolve({
+            ...ref,
+            authority,
+            state: "decided",
+            decision: { ...decide(s, "unknown"), record: complete ? 1001 : 0 },
+          });
+        check(
+          (await run(q, options)).held === 1 && requests === 0 && !q.get(1) &&
+            !q.outbox.pending().length,
+        );
+        check(
+          q.github.confirm(1, edited ? 2 : 1, "normal", metadata(1)) ===
+            (complete ? "queued" : "stale"),
+        );
+      }
+    } finally {
+      q.close();
+    }
+  }
+});
