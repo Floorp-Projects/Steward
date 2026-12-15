@@ -3273,12 +3273,33 @@ Deno.test("正式 QA の単独巡回が承認・GitHub・原本を照合し、�
     const root = "https://api.github.com/repos/" + REPO;
     const pins = [[22, 2], [31, 3], [49, 1]];
     let invalid = false, delay = false, split = false;
+    const commit = "c".repeat(40), mergedAt = "2026-01-01T12:00:00Z";
+    let merged = false, allowed = false, correctParents = false;
     const github: typeof fetch = async (input, init) => {
       const req = new Request(input, init);
       if (req.method !== "GET" || req.body || !req.url.startsWith(root + "/")) {
         invalid = true;
       }
       const reply = (value: unknown) => Promise.resolve(Response.json(value));
+      if (req.url === root + "/git/commits/" + commit) {
+        return await reply({
+          sha: commit,
+          parents: [{ sha: correctParents ? base : "d".repeat(40) }, { sha }],
+        });
+      }
+      if (req.url === root + "/pulls/" + target.pr) {
+        return await reply({
+          number: target.pr,
+          state: "closed",
+          draft: false,
+          merged: true,
+          merged_by: { type: "User", id: 6 },
+          merged_at: mergedAt,
+          merge_commit_sha: commit,
+          base: { ref: "stable", repo: { full_name: REPO } },
+          head: { ref: "steward/" + issue, sha, repo: { full_name: REPO } },
+        });
+      }
       if (req.url === root + "/contents/" + regression + "?ref=" + sha) {
         return await reply({
           type: "file",
@@ -3339,9 +3360,10 @@ Deno.test("正式 QA の単独巡回が承認・GitHub・原本を照合し、�
     const request = (req: Request) => {
       const url = new URL(req.url), nonce = req.headers.get("X-Steward-Nonce");
       const [kind, first, second] = url.pathname.split("/").slice(4);
-      const authority = ["change", "definition", "runs", "pull"].includes(kind)
-        ? "plan"
-        : kind;
+      const authority =
+        ["change", "definition", "runs", "pull", "merge"].includes(kind)
+          ? "plan"
+          : kind;
       if (
         req.method !== "GET" || req.body || !nonce || nonces.has(nonce) ||
         url.origin !== providers[authority]?.origin ||
@@ -3371,8 +3393,25 @@ Deno.test("正式 QA の単独巡回が承認・GitHub・原本を照合し、�
         });
       }
       if (kind === "definition") return reply(d);
+      if (kind === "merge") {
+        return reply({
+          userId: 6,
+          mergedAt,
+          commit,
+          pr: target.pr,
+          sha,
+          branch: "stable",
+          allowed,
+          reference: "verified-human",
+        });
+      }
       if (kind === "pull") {
-        return reply({ pr: target.pr, sha, complete: true, status: "clear" });
+        return reply({
+          pr: target.pr,
+          sha,
+          complete: true,
+          status: merged ? "merged" : "clear",
+        });
       }
       if (kind === "actors") {
         return reply({
@@ -3478,6 +3517,46 @@ Deno.test("正式 QA の単独巡回が承認・GitHub・原本を照合し、�
     await approve();
     await run();
     eq(q.get(issue)?.stage, "review");
+    const prior = providers.results.origin;
+    providers.results.origin = "https://replacement.invalid";
+    Deno.writeTextFileSync(file, JSON.stringify(config));
+    await run();
+    eq(q.get(issue)?.stage, "qa");
+    providers.results.origin = prior;
+    Deno.writeTextFileSync(file, JSON.stringify(config));
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    merged = true;
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    eq(q.dashboardJobs()[0].qaWait, "mergeSetup");
+    const merge = {
+      targetBranch: "stable",
+      provider: providers.plan,
+      locales: {},
+    };
+    Deno.writeTextFileSync(file, JSON.stringify({ ...config, merge }));
+    await run();
+    eq(q.dashboardJobs()[0].qaWait, "mergeLocale");
+    merge.locales = { [issue]: "ja" };
+    Deno.writeTextFileSync(file, JSON.stringify({ ...config, merge }));
+    allowed = true;
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    correctParents = true;
+    allowed = false;
+    await run();
+    eq(q.get(issue)?.stage, "review");
+    allowed = true;
+    await run();
+    eq(q.get(issue)?.stage, "closed");
+    await run();
+    const closures = q.history().filter((row) => row.event === "closed");
+    eq(closures.length, 1);
+    const evidence = JSON.parse(String(closures[0].detail));
+    eq(evidence.kind, "merged");
+    eq(evidence.confirmation.commit, commit);
+    eq(evidence.confirmation.authority, "verified-human");
     eq(invalid, false);
   } finally {
     q.close();
