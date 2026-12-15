@@ -627,6 +627,8 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
       "lost-page",
       "lost-origin",
       "conflicting-run",
+      "failed-result",
+      "failed-merge",
     ]
   ) {
     const path = Deno.makeTempFileSync({ dir: ".test" });
@@ -654,7 +656,11 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
       }
       eq(await sync(), "scheduled");
       await decide();
-      if (point !== "merge" && point !== "lost-origin") {
+      const failure = () =>
+        peer.observeWorkflowAttempts(key, new Map([[22, 2]]), 1, new Set([22]));
+      if (
+        point !== "merge" && point !== "failed-merge" && point !== "lost-origin"
+      ) {
         const index = source.index;
         let calls = 0;
         source.index = (...args) => {
@@ -664,7 +670,8 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
                 { ...key, workflowId: 102 },
                 new Map([[22, 2]]),
               );
-            } else observe(3);
+            } else if (point === "failed-result") failure();
+            else observe(3);
           }
           return index(...args);
         };
@@ -701,7 +708,8 @@ Deno.test("QA 原本の再確認中やマージ確定直前に別経路で観測
             false,
           );
           eq(q.finish(issue, sha), false);
-        } else observe(3);
+        } else if (point === "failed-merge") failure();
+        else observe(3);
         eq(q.finish(issue, sha, "en", confirmation), false);
         eq(q.get(issue)?.stage, "review");
         if (point === "lost-origin") {

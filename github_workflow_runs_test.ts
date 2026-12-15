@@ -574,3 +574,62 @@ for (
     },
   );
 }
+
+for (const side of ["actions", "approved", "cancelled", "pending"]) {
+  Deno.test(
+    "QA 同一試行の確定した不合格を古い合格で上書きしない " + side,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let q = new Queue(path);
+      try {
+        const read = (phase: "pass" | "split" | "failed" | "retry") => {
+          const attempt = phase === "retry" ? 3 : 2;
+          const split = phase === "split";
+          const run = { ...row, run_attempt: attempt };
+          if (phase === "failed" || split && side === "actions") {
+            run.conclusion = "failure";
+          }
+          if (split && side === "cancelled") run.conclusion = "cancelled";
+          return githubWorkflowRuns(
+            q,
+            () =>
+              Promise.resolve(
+                Response.json({
+                  total_count: 1,
+                  workflow_runs: [
+                    split && side === "pending"
+                      ? { ...run, status: "in_progress", conclusion: null }
+                      : run,
+                  ],
+                }),
+              ),
+            [binding],
+            () =>
+              Promise.resolve({
+                complete: true,
+                executions: [{
+                  ...current,
+                  attempt,
+                  status: phase === "failed" || split && side === "approved"
+                    ? "failed"
+                    : "passed",
+                }],
+              }),
+          )(binding, new AbortController().signal);
+        };
+        check((await read("pass")).complete);
+        check(!(await read("split")).complete);
+        q.close();
+        q = new Queue(path);
+        check((await read("pass")).complete === (side === "pending"));
+        check((await read("failed")).complete);
+        check(!(await read("pass")).complete);
+        check((await read("retry")).complete);
+      } finally {
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

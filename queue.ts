@@ -241,6 +241,11 @@ export class Queue {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS workflow_run_origin ON workflow_attempts(repository,run);
     CREATE INDEX IF NOT EXISTS workflow_pin ON workflow_attempts(pr,sha,run);
+    CREATE TABLE IF NOT EXISTS workflow_nonpassing(
+      repository INTEGER, workflow INTEGER, pr INTEGER, sha TEXT, run INTEGER,
+      attempt INTEGER NOT NULL CHECK(attempt>0),
+      PRIMARY KEY(repository,workflow,pr,sha,run)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS workflow_run_counts(
       repository INTEGER, workflow INTEGER, pr INTEGER, sha TEXT,
       total INTEGER NOT NULL CHECK(total>0),
@@ -2456,6 +2461,10 @@ export class Queue {
     const newer = this.db.prepare(`SELECT 1 FROM workflow_attempts pin
       WHERE pin.pr=? AND pin.sha=? AND pin.run=? AND
         (pin.attempt>? OR ${ambiguousRun} OR EXISTS(
+          SELECT 1 FROM workflow_nonpassing f WHERE f.repository=pin.repository
+          AND f.workflow=pin.workflow AND f.pr=pin.pr AND f.sha=pin.sha
+          AND f.run=pin.run AND f.attempt=pin.attempt
+        ) OR EXISTS(
           SELECT 1 FROM workflow_attempts other WHERE other.repository=pin.repository
           AND other.workflow=pin.workflow AND other.pr=pin.pr AND other.sha=pin.sha
           AND other.run>pin.run
@@ -2534,6 +2543,7 @@ export class Queue {
     },
     attempts: ReadonlyMap<number, number>,
     reportedCount = attempts.size,
+    nonpassing: ReadonlySet<number> = new Set(),
   ) {
     if (
       !attempts.size || !Number.isSafeInteger(reportedCount) ||
@@ -2553,7 +2563,15 @@ export class Queue {
         ON CONFLICT(repository,workflow,pr,sha,run) DO UPDATE SET attempt=excluded.attempt
         WHERE excluded.attempt>workflow_attempts.attempt`,
       );
-      for (const [id, attempt] of attempts) save.run(...key, id, attempt);
+      const retire = this.db.prepare(
+        `INSERT INTO workflow_nonpassing VALUES(?,?,?,?,?,?)
+        ON CONFLICT(repository,workflow,pr,sha,run) DO UPDATE SET attempt=excluded.attempt
+        WHERE excluded.attempt>workflow_nonpassing.attempt`,
+      );
+      for (const [id, attempt] of attempts) {
+        save.run(...key, id, attempt);
+        if (nonpassing.has(id)) retire.run(...key, id, attempt);
+      }
       if (
         attempts.size !== reportedCount || this.db.prepare(
           `SELECT 1 FROM workflow_run_counts WHERE repository=? AND workflow=?
@@ -2564,7 +2582,13 @@ export class Queue {
         WHERE repository=? AND workflow=? AND pr=? AND sha=?`).all(...key);
       // Older conflicts must not prevent a new, independently identified run.
       const latest = rows.reduce((id, row) => Math.max(id, Number(row.run)), 0);
+      // Preserve agreement on failure for corrective work. A later success
+      // must belong to a new attempt or run, even after a restart.
       return rows.length === attempts.size &&
+        (nonpassing.has(latest) ||
+          !this.db.prepare(`SELECT 1 FROM workflow_nonpassing
+         WHERE repository=? AND workflow=? AND pr=? AND sha=? AND run=? AND attempt=?`)
+            .get(...key, latest, attempts.get(latest)!)) &&
         !this.db.prepare(`SELECT 1 FROM workflow_attempts pin
       WHERE pin.repository=? AND pin.workflow=? AND pin.pr=? AND pin.sha=? AND pin.run=? AND ${ambiguousRun}`)
           .get(...key, latest) &&

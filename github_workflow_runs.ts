@@ -26,6 +26,7 @@ function observed(
   run: unknown,
   p: WorkflowBinding,
   attempts: Map<number, number>,
+  nonpassing: Set<number>,
 ) {
   if (
     !record(run) || typeof run.id !== "number" || !positive(run.id) ||
@@ -49,6 +50,12 @@ function observed(
     pr.base.repo.id !== p.repositoryId
   ) return false;
   const prior = attempts.get(run.id);
+  if (prior === undefined || run.run_attempt > prior) nonpassing.delete(run.id);
+  if (
+    run.run_attempt >= (prior ?? 0) && run.status === "completed" &&
+    typeof run.conclusion === "string" && run.conclusion.length > 0 &&
+    run.conclusion !== "success"
+  ) nonpassing.add(run.id);
   attempts.set(run.id, Math.max(prior ?? 0, run.run_attempt));
   return prior === undefined;
 }
@@ -114,9 +121,18 @@ export function githubWorkflowRuns(
         if (!prev || run.attempt > prev.attempt) latest.set(run.runId, run);
       }
       if (!latest.size || latest.size > 1000) return null;
+      const nonpassing = new Set<number>();
+      for (const run of history.executions) {
+        if (
+          run?.status === "failed" && sameSelector(run, p) &&
+          latest.get(run.runId)?.attempt === run.attempt
+        ) nonpassing.add(run.runId);
+      }
       const current = q.observeWorkflowAttempts(
         p,
         new Map(Array.from(latest, ([id, r]) => [id, r.attempt])),
+        undefined,
+        nonpassing,
       );
       return valid && current && latest.size <= 100 * limit
         ? { history, latest }
@@ -125,18 +141,20 @@ export function githubWorkflowRuns(
     function observePage(page: unknown[], count?: number) {
       signal.throwIfAborted();
       const seen = new Map<number, number>();
+      const nonpassing = new Set<number>();
       let valid = true;
       for (const run of page) {
-        if (!observed(run, p, seen)) valid = false;
+        if (!observed(run, p, seen, nonpassing)) valid = false;
       }
       // Do not attribute a mixed page's total to this PR.
       q.observeWorkflowAttempts(
         p,
         seen,
         valid && count !== undefined ? count : seen.size,
+        nonpassing,
       );
       if (!valid) throw Error("Unbound execution");
-      return seen;
+      return { attempts: seen, nonpassing };
     }
     const actions = async () => {
       const rows = await actionPages(
@@ -149,8 +167,7 @@ export function githubWorkflowRuns(
         signal,
         observePage,
       );
-      const attempts = observePage(rows, rows.length);
-      return { rows, attempts };
+      return { rows, ...observePage(rows, rows.length) };
     };
     try {
       const [a, b] = await Promise.allSettled([registry(), actions()]);
@@ -159,13 +176,13 @@ export function githubWorkflowRuns(
         b.status !== "fulfilled"
       ) return incomplete();
       const { history, latest } = a.value;
-      const { rows, attempts } = b.value;
+      const { rows, attempts, nonpassing } = b.value;
       // The other source or another process may have advanced while waiting.
       if (
         attempts.size !== latest.size || !rows.every((run) =>
           agrees(run, latest)
         ) ||
-        !q.observeWorkflowAttempts(p, attempts)
+        !q.observeWorkflowAttempts(p, attempts, undefined, nonpassing)
       ) return incomplete();
       return history;
     } catch {
