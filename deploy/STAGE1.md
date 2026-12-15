@@ -3,7 +3,7 @@
 The installed unit pins release 8c0c6856f42710ec1bd75a883c9ef610d6f0db40
 (ZIP SHA-256 6a8f114ce5f5c0e60c337723e06d60ea948e19f70e92883ee6ef8c7a8b00f78f).
 Deno 2.9.4 and receiver/ are under /opt/floorp-steward/releases/8c0c6856f427.
-The installed /etc/systemd/system/steward-receiver.service is disabled and inactive.
+At first staging, steward-receiver.service was disabled and inactive.
 No webhook routing, real credentials or production ledger were provisioned.
 
 ## Checks on the VPS
@@ -21,7 +21,7 @@ No webhook routing, real credentials or production ledger were provisioned.
   database or listener. Four Coolify-related containers running after checks.
 - Not tested with real GitHub traffic, production storage, network routing or host reboot.
 
-## Activation boundary
+## Activation procedure
 
 Follow RECEIVER.md for receiver identity, initialisation and restore. This unit uses
 /var/lib/steward-receiver as the working directory for steward.sqlite and absolute
@@ -36,3 +36,30 @@ External routing requires a separate cutover. Never expose the whole listener.
 Rollback before cutover leaves the unit disabled and stopped. After intake begins,
 stop upstream delivery first, preserve the database and reconcile receipts per
 RECEIVER.md before switching versions. Never replace the ledger with an empty one.
+
+## HTTPS staging — 2026-12-15
+
+The receiver is now enabled and running on an installation-bound empty ledger.
+The preview has separate network and state. The GitHub App remains disconnected
+until its webhook shares a new signing value with the receiver. The initial
+random server-only value must never be exported. Do not use the preview value.
+
+Traefik uses steward.traefik.yaml.tpl as a dedicated dynamic file, without a
+second TLS proxy. Substitute the verified Docker gateway, interface and proxy
+IP in the route and steward-ingress templates. Match the internal UFW rule
+to that exact interface, source, gateway and port. Recheck the mapping whenever
+Coolify recreates its network or proxy. No public listener on port 18788.
+The systemd socket is wanted by the receiver. Restarting the receiver preserved
+local readiness (204) and HTTPS rejection of unsigned JSON (401). The public
+DNS resolver and VPS resolved correctly. Windows required an explicit address
+during the first check. Host reboot and external signed delivery remain untested.
+
+For first activation only, replace __INSTALLATION_ID__ in provision-receiver.sh.tpl
+with the confirmed numeric installation ID before installing root-only as
+/etc/floorp-steward/provision. Run interactively on the server, never pass the
+secret as an argument. After the provisioned marker exists the helper refuses
+another run. Verify a signed GitHub ping before relying on event delivery.
+
+Rollback before live intake: deactivate GitHub delivery first, remove the
+Steward route only, stop and disable the receiver and its socket, then remove
+the matching internal firewall rule. Retain the ledger and private configuration.
