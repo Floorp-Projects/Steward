@@ -6,6 +6,9 @@ import { eq, issue, signedDelivery } from "./signed_case.ts";
 export async function intakeChild(path: string, committed: boolean) {
   const deliver = await signedDelivery();
   const q = new Queue(path);
+  const watch = q.observations.receiver();
+  watch.pulse();
+  if (!committed) watch.response(503);
   const record = q.intakeWriter.record.bind(q.intakeWriter);
   q.intakeWriter.record = async (write) => {
     const applied = await record(() => {
@@ -30,6 +33,11 @@ export async function exerciseIntake(
   await run("intake-interrupted", 80);
   const before = new Queue(path);
   try {
+    const stale = before.observations.report(Date.now() + 60001)?.find((r) =>
+      r.key === "githubReceiver"
+    );
+    eq(stale?.phase, "overdue");
+    eq(stale && "result" in stale && stale.result, "intakeErrors");
     eq(before.github.get(issue), undefined);
     eq(before.github.list(1).length, 0);
     eq(before.claim(), null);
@@ -39,6 +47,11 @@ export async function exerciseIntake(
   await run("intake-committed", 81);
   const after = new Queue(path);
   try {
+    const restarted = after.observations.report()?.find((r) =>
+      r.key === "githubReceiver"
+    );
+    eq(restarted?.phase, "scheduled");
+    eq(restarted && "result" in restarted && restarted.result, "intakeErrors");
     eq(after.github.get(issue)?.revision, 1);
     eq((await deliver(after)).status, 204);
     eq(after.github.list(2).length, 1);

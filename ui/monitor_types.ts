@@ -7,6 +7,7 @@ export const monitorKeys = [
   "archive",
   "aging",
   "github",
+  "githubReceiver",
   "transitions",
   "reassessments",
   "discord",
@@ -17,6 +18,7 @@ export const monitorKeys = [
   "confluence",
 ] as const;
 export const monitorResults = [
+  "intakeErrors",
   "dispatching",
   "lookupOnly",
   "capacityOk",
@@ -42,5 +44,7 @@ export type MonitorRow =
       intervalMs: number;
       lastAt: number | null;
       result: MonitorResult | null;
+      rejected?: number | null;
+      failed?: number | null;
     }
   );

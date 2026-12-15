@@ -22,6 +22,7 @@ def exercise(browser, base, width, screenshots=None):
     capacity = None
     post_state = "dispatching"
     jira_state = "recent"
+    receiver_state = "current"
 
     def dispatch(route):
         nonlocal missing_month, missing_decisions, missing_classify
@@ -42,6 +43,7 @@ def exercise(browser, base, width, screenshots=None):
         if capacity and req.url == base + "/api" and req.method == "GET":
             return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity,
                                             "X-Fixture-Post": post_state,
+                                            "X-Fixture-Receiver": receiver_state,
                                             "X-Fixture-Jira": jira_state})
         return route.continue_()
 
@@ -85,7 +87,7 @@ def exercise(browser, base, width, screenshots=None):
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
-        expect(toggle).to_contain_text("要確認 6 件")
+        expect(toggle).to_contain_text("要確認 7 件")
         expect(toggle).to_contain_text("Discord 投稿 · 送信中の記録あり")
         expect(toggle.get_by_text("QA 保管先 · 残量わずか")).to_be_visible()
         expect(toggle).to_contain_text("終了未確認 1 件")
@@ -95,7 +97,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(16)
+        expect(monitors.get_by_role("listitem")).to_have_count(17)
         for service, phase, result in (
             ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
             ("終了案件の再評価", "次回待ち", "確認待ちあり"),
@@ -138,10 +140,30 @@ def exercise(browser, base, width, screenshots=None):
         assert posts.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             posts.screenshot(path=screenshots / f"Steward-Post-{width}.png")
+        receiver = monitors.get_by_role("listitem").filter(has_text="GitHub 受信")
+        expect(receiver).to_contain_text("24 時間以内に受付失敗")
+        expect(receiver).to_contain_text("受付履歴")
+        expect(receiver).to_contain_text("直近の 4xx")
+        expect(receiver).to_contain_text("直近の 5xx")
+        expect(receiver.locator("time")).to_have_count(4)
+        expect(toggle).to_contain_text("GitHub 受信 · 受付失敗")
+        receiver_state = "stale"
+        capacity = "capacityLow"
+        refresh.click()
+        expect(toggle).to_contain_text("GitHub 受信 · 次回予定超過")
+        expect(toggle).to_contain_text("要確認 7 件")
+        expect(receiver).to_contain_text("受信プロセス")
+        expect(receiver).to_contain_text("受付台帳を照合")
+        assert receiver.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            receiver.screenshot(path=screenshots / f"Steward-Receiver-{width}.png")
+        receiver_state = "current"
         capacity = "capacityFull"
         post_state = "lookupOnly"
         refresh.click()
         expect(toggle).to_contain_text("Discord 投稿 · 投稿の照合待ち")
+        expect(toggle).to_contain_text("GitHub 受信 · 受付失敗")
+        expect(receiver).not_to_contain_text("受信プロセス")
         expect(posts).to_contain_text("再送せず、元のスレッド")
         expect(posts).not_to_contain_text("担当を切り替える前に")
         expect(toggle).to_contain_text("QA 保管先 · 保存余力なし")
@@ -152,7 +174,7 @@ def exercise(browser, base, width, screenshots=None):
             storage.screenshot(path=screenshots / f"Steward-Archive-Full-{width}.png")
         post_state = "idle"
         refresh.click()
-        expect(toggle).to_contain_text("要確認 5 件")
+        expect(toggle).to_contain_text("要確認 6 件")
         expect(toggle).to_contain_text("QA 保管先 · 保存余力なし")
         expect(posts).to_contain_text("未確定の予約なし")
         capacity = "capacityOk"
@@ -160,12 +182,12 @@ def exercise(browser, base, width, screenshots=None):
         expect(storage).to_contain_text("残量に余裕あり")
         expect(storage).not_to_contain_text("保留分を再取得")
         expect(toggle).not_to_contain_text("QA 保管先")
-        expect(toggle).to_contain_text("要確認 4 件")
+        expect(toggle).to_contain_text("要確認 5 件")
         jira = monitors.get_by_role("listitem").filter(has_text="Jira 配信")
         expect(jira).to_contain_text("前回の結果")
         jira_state = "late"
         refresh.click()
-        expect(toggle).to_contain_text("要確認 5 件")
+        expect(toggle).to_contain_text("要確認 6 件")
         expect(toggle).to_contain_text("うち長時間 1 件")
         expect(jira).to_contain_text("長時間の終了未確認")
         expect(jira).to_contain_text("再実行の前に")
@@ -176,7 +198,7 @@ def exercise(browser, base, width, screenshots=None):
         refresh.click()
         expect(jira).to_contain_text("次回待ち")
         expect(jira).to_contain_text("処理あり")
-        expect(toggle).to_contain_text("要確認 4 件")
+        expect(toggle).to_contain_text("要確認 5 件")
         expect(toggle).not_to_contain_text("うち長時間")
         expect(jira).not_to_contain_text("再実行の前に")
         jira_state = "recent"

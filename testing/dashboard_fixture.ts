@@ -287,6 +287,14 @@ if (
   }, "410")
 ) throw Error("Unexpected grant");
 const now = Date.now();
+let receiverAt = now - 300000;
+const receiverWatch = queue.observations.receiver(() => receiverAt);
+receiverWatch.pulse();
+receiverWatch.response(413);
+receiverAt += 10000;
+receiverWatch.response(503);
+receiverAt = now;
+receiverWatch.pulse();
 const openingEcho = queue.observations.begin(
   "transitions",
   3600000,
@@ -486,6 +494,12 @@ Deno.serve({
     );
   }
   const delay = headers.get("X-Fixture-Jira");
+  if (req.method === "GET" && u.pathname === "/api") {
+    receiverAt = Date.now() -
+      (headers.get("X-Fixture-Receiver") === "stale" ? 90000 : 0);
+    receiverWatch.pulse();
+  }
+  headers.delete("X-Fixture-Receiver");
   if (
     req.method === "GET" && u.pathname === "/api" &&
     (delay === "late" || delay === "recent" || delay === "finished")

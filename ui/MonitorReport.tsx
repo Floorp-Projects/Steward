@@ -11,6 +11,7 @@ const labels: Record<MonitorKey, string> = {
   archive: "QA 原本の保管容量",
   aging: "滞留の確認",
   github: "GitHub 配信",
+  githubReceiver: "GitHub 受信",
   discord: "Discord 配信",
   discordInbox: "Discord 受信台帳",
   discordPosts: "Discord 投稿台帳",
@@ -19,6 +20,7 @@ const labels: Record<MonitorKey, string> = {
   confluence: "Confluence 配信",
 };
 const results: Record<MonitorResult, string> = {
+  intakeErrors: "24 時間以内に受付失敗",
   dispatching: "送信中の記録あり",
   lookupOnly: "投稿の照合待ち",
   capacityOk: "残量に余裕あり",
@@ -51,11 +53,15 @@ function phaseProblem(row: MonitorRow) {
 }
 function resultProblem(row: MonitorRow) {
   return "result" in row &&
-    (row.result === "unavailable" || row.result === "unconfirmed" ||
+    (row.result === "intakeErrors" || row.result === "unavailable" ||
+      row.result === "unconfirmed" ||
       row.result === "dispatching" || row.result === "lookupOnly" ||
       row.result === "capacityLow" || row.result === "capacityFull");
 }
 function resultLabel(key: MonitorKey, result: MonitorResult | null) {
+  if (key === "githubReceiver" && result === "idle") {
+    return "24 時間以内の失敗記録なし";
+  }
   if (key === "discordPosts" && result === "idle") return "未確定の予約なし";
   if (!result) return "未確定";
   if (key === "archive" && result === "unavailable") return "測定不能";
@@ -82,6 +88,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
     r.key === "discordThreads" && "result" in r && r.result === "unconfirmed"
   );
   const archive = rows.find((r) => r.key === "archive" && resultProblem(r));
+  const receiver = rows.find((r) =>
+    r.key === "githubReceiver" && (phaseProblem(r) || resultProblem(r))
+  );
   const posts = rows.find((r) => r.key === "discordPosts" && resultProblem(r));
   const missing = rows.filter((r) => r.phase === "unobserved").length;
   const prolonged = rows.filter((r) => r.phase === "prolonged").length;
@@ -95,6 +104,12 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           要確認 {warnings} 件
         </span>{" "}
         <span className="monitor-counts">
+          {receiver && (
+            <span className="attention">
+              GitHub 受信 ·{" "}
+              {phaseProblem(receiver) ? phases[receiver.phase] : "受付失敗"}
+            </span>
+          )}
           {archive && "result" in archive && (
             <span className="attention">
               QA 保管先 · {resultLabel(archive.key, archive.result)}
@@ -138,7 +153,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
               <>
                 <div>
                   <span>
-                    {r.phase === "prolonged" || r.phase === "unfinished"
+                    {r.key === "githubReceiver"
+                      ? "受付履歴"
+                      : r.phase === "prolonged" || r.phase === "unfinished"
                       ? "前回の結果"
                       : "最終結果"}
                   </span>
@@ -146,6 +163,33 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                     {resultLabel(r.key, r.result)}
                   </span>
                 </div>
+                {r.key === "githubReceiver" && (
+                  <>
+                    {r.failed != null && (
+                      <div>
+                        <span>直近の 5xx</span>
+                        {stamp(r.failed)}
+                      </div>
+                    )}
+                    {r.rejected != null && (
+                      <div>
+                        <span>直近の 4xx</span>
+                        {stamp(r.rejected)}
+                      </div>
+                    )}
+                    {phaseProblem(r) && (
+                      <p className="attention">
+                        受信プロセスと監視記録の更新を確認してください。
+                      </p>
+                    )}
+                    {resultProblem(r) && (
+                      <p className="attention">
+                        GitHub
+                        の配信記録と受付台帳を照合し、未受理分を確認してください。
+                      </p>
+                    )}
+                  </>
+                )}
                 {r.phase === "prolonged" && (
                   <p className="attention">
                     5 分と巡回間隔の 3
@@ -185,7 +229,11 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 )}
                 {r.lastAt !== null && (
                   <div>
-                    <span>結果の記録</span>
+                    <span>
+                      {r.key === "githubReceiver"
+                        ? "最終稼働記録"
+                        : "結果の記録"}
+                    </span>
                     {stamp(r.lastAt)}
                   </div>
                 )}
@@ -205,7 +253,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                   )
                   : r.lastAt !== null && (
                     <div>
-                      <span>次回予定</span>
+                      <span>
+                        {r.key === "githubReceiver" ? "更新の期限" : "次回予定"}
+                      </span>
                       {stamp(r.lastAt + r.intervalMs)}
                     </div>
                   )}

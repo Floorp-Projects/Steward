@@ -1,5 +1,5 @@
 import { receiver } from "./github.ts";
-import { intakeListener } from "./intake_listener.ts";
+import { monitoredListener } from "./intake_listener.ts";
 import { Queue, REPO } from "./queue.ts";
 import { reviewIntake } from "./review_intake.ts";
 
@@ -30,7 +30,7 @@ export async function smoke() {
   );
   const q = new Queue();
   try {
-    const intake = intakeListener(receiver(q, key, 7), 1);
+    const intake = monitoredListener(receiver(q, key, 7), q.observations, 1);
     const started = Promise.withResolvers<void>(),
       interrupted = Promise.withResolvers<number>();
     const delivered = Promise.withResolvers<boolean>();
@@ -56,6 +56,9 @@ export async function smoke() {
       }
       return await response;
     });
+    intake.start();
+    const report = () =>
+      q.observations.report()?.find((row) => row.key === "githubReceiver");
     try {
       const url = "http://127.0.0.1:" + server.addr.port;
       const request = async (
@@ -124,6 +127,10 @@ export async function smoke() {
         ]);
         await request("/healthz", 204);
         await request("/readyz", 503);
+        const row = report();
+        if (!row || !("result" in row) || row.result !== "idle") {
+          throw Error("Probe counted as delivery");
+        }
         await request("/hooks/github", 503, post);
       } finally {
         client.abort();
@@ -140,6 +147,11 @@ export async function smoke() {
         throw Error("Success reported as abort");
       }
       await request("/hooks/github", 204, post);
+      const row = report();
+      if (
+        !row || !("result" in row) || !row.failed || !row.rejected ||
+        row.result !== "intakeErrors"
+      ) throw Error("Lost rejection history");
       if (
         q.github.list().length !== 1 || q.claim() || q.outbox.pending().length
       ) throw Error("Unexpected intake state");
@@ -210,12 +222,14 @@ export async function smoke() {
         resume.resolve();
         await pending.catch(() => {});
       }
-      return "Loopback OK: interrupted upload, capacity recovery, completed response, accepted once, confirmed, queued, in-flight shutdown";
     } finally {
       await server.shutdown();
       await server.finished;
       await intake.drain();
+      intake.stop();
     }
+    if (report()?.phase !== "stopped") throw Error("Missing receiver stop");
+    return "Loopback OK: interrupted upload, capacity recovery, completed response, accepted once, confirmed, queued, in-flight shutdown, receiver observations";
   } finally {
     q.close();
   }

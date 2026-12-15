@@ -1,3 +1,8 @@
+import {
+  initializeIntakeObservations,
+  intakeReport,
+  observeIntake,
+} from "./intake_observations.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type MonitorKey,
@@ -6,10 +11,12 @@ import {
   monitorResults,
   type MonitorRow,
 } from "./ui/monitor_types.ts";
-export type SweepResult = Exclude<Result, "suspended">;
+export type SweepResult = Exclude<Result, "suspended" | "intakeErrors">;
 type Cycle = Readonly<{ key: MonitorKey; id: string }>;
 function validResult(key: MonitorKey, result: Result) {
-  if (!monitorResults.includes(result)) return false;
+  if (!monitorResults.includes(result) || result === "intakeErrors") {
+    return false;
+  }
   if (result === "unavailable") return true;
   if (key === "discordPosts") {
     return result === "idle" || result === "dispatching" ||
@@ -48,10 +55,17 @@ export function tryObservation<T>(db: DatabaseSync, fn: () => T) {
 export class ServiceObservations {
   constructor(private db: DatabaseSync, initialize = true) {
     if (!initialize) return;
+    initializeIntakeObservations(db);
     db.exec(`CREATE TABLE IF NOT EXISTS service_observations(
       service TEXT PRIMARY KEY,cycle TEXT NOT NULL,interval_ms INTEGER NOT NULL,
       started INTEGER NOT NULL,finished INTEGER,stopped INTEGER,
       last_result TEXT,last_at INTEGER)`);
+  }
+  receiver(clock = Date.now) {
+    return observeIntake(
+      (fn) => tryObservation(this.db, () => fn(this.db)),
+      clock,
+    );
   }
   watch(key: MonitorKey, intervalMs: number) {
     let last: Cycle | undefined;
@@ -75,7 +89,7 @@ export class ServiceObservations {
   }
   begin(key: MonitorKey, intervalMs: number, now = Date.now()): Cycle {
     if (
-      !monitorKeys.includes(key) || !instant(now) ||
+      key === "githubReceiver" || !monitorKeys.includes(key) || !instant(now) ||
       !Number.isInteger(intervalMs) ||
       intervalMs < 1 || intervalMs > 2147483647
     ) throw Error("Invalid service observation");
@@ -112,6 +126,7 @@ export class ServiceObservations {
         FROM service_observations`,
       ).all();
       return monitorKeys.map((key) => {
+        if (key === "githubReceiver") return intakeReport(this.db, now);
         const r = rows.find((row) => row.service === key);
         if (!r) return { key, phase: "unobserved" as const };
         const {
