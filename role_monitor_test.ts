@@ -1,3 +1,4 @@
+import { contractProvider } from "./contract_provider.ts";
 import { ContractQuota, type Entitlement } from "./contract_quota.ts";
 import { Queue, REPO } from "./queue.ts";
 import type { RoleDriver } from "./role_flow.ts";
@@ -628,6 +629,59 @@ Deno.test("共有台帳の同期読取中に短縮期限を過ぎた場合は直
     eq(q.contracts.report(options.contract)?.expired, true);
     eq(gate.available(), false);
   } finally {
+    q.close();
+  }
+});
+Deno.test("独立した契約照会が準備中に枯渇を検出したら保存・停止し、復活後も次の監視まで起動しない", async () => {
+  const { q, host, supervisor, options, stop, opened } = setup();
+  let n = 0;
+  const start = Date.now() - 100;
+  options.contract = contractProvider({
+    ...options.contract,
+    origin: "https://quota.example.invalid",
+    timeoutMs: 400,
+    request: (req) => {
+      n++;
+      return Promise.resolve(
+        Response.json({
+          ...entitlement(req.headers.get("X-Steward-Nonce")!, 5000),
+          asOf: start + n,
+          remaining: n === 2 ? 0 : 1,
+        }),
+      );
+    },
+  });
+  let lifetime: AbortSignal | undefined;
+  options.prepare = (_, signal) => {
+    lifetime = signal;
+    return new Promise(() => {});
+  };
+  options.observe = () =>
+    Promise.resolve({
+      quotaAvailable: true,
+      ...n >= 2
+        ? { restored: { issue: 1, attempt: 1, changeId: "window-2" } }
+        : {},
+    });
+  const timer = setTimeout(() => stop.abort(), 3000);
+  try {
+    await monitorRoles(supervisor, options, () => {
+      if (n === 1) eq(q.get(1)?.stage, "working");
+      if (n === 2) {
+        eq(q.get(1)?.hold, "quota");
+        eq(q.get(1)?.checkpoint, "1/1");
+        eq(lifetime?.aborted, true);
+        eq(host.active, undefined);
+      }
+      if (n >= 3) stop.abort();
+      return Promise.resolve();
+    });
+    eq(n, 3);
+    eq(q.get(1)?.stage, "queued");
+    eq(q.get(1)?.attempt, 1);
+    eq(opened(), 0);
+  } finally {
+    clearTimeout(timer);
     q.close();
   }
 });

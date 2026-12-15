@@ -1,0 +1,131 @@
+import { contractProvider } from "./contract_provider.ts";
+import { ContractQuota } from "./contract_quota.ts";
+import { Queue } from "./queue.ts";
+function check(v: unknown): asserts v {
+  if (!v) throw Error("Unexpected contract response");
+}
+const settings = {
+  contract: "synthetic-id",
+  unit: "synthetic-unit",
+  maxAgeMs: 30000,
+  timeoutMs: 1500,
+  origin: "https://quota.example.invalid",
+};
+const signal = new AbortController().signal;
+function entry(req: Request) {
+  const asOf = Date.now();
+  return {
+    contract: settings.contract,
+    unit: settings.unit,
+    nonce: req.headers.get("X-Steward-Nonce"),
+    asOf,
+    expires: asOf + 60000,
+    active: true,
+    paidFallback: false,
+    remaining: 1,
+  };
+}
+Deno.test("契約照会は読み取り専用で毎回別の照合値を送り、応答の再利用と未承認の追加課金を拒否", async () => {
+  const seen: string[] = [];
+  const q = new Queue();
+  let mode = "ok";
+  const provider = contractProvider({
+    ...settings,
+    request: (req) => {
+      check(
+        req.method === "GET" &&
+          req.url === settings.origin + "/v1/entitlement" && !req.body &&
+          req.redirect === "error" && req.cache === "no-store" &&
+          req.credentials === "omit",
+      );
+      check(
+        [...req.headers.keys()].sort().join() ===
+          "accept,accept-encoding,x-steward-nonce",
+      );
+      const e = entry(req);
+      check(e.nonce && !seen.includes(e.nonce));
+      seen.push(e.nonce);
+      return Promise.resolve(
+        Response.json({
+          ...e,
+          nonce: mode === "replay" ? seen[0] : e.nonce,
+          paidFallback: mode === "paid",
+        }),
+      );
+    },
+  });
+  try {
+    const gate = new ContractQuota(provider, q.contracts);
+    check(await gate.refresh(signal) && gate.available());
+    mode = "replay";
+    check(!await gate.refresh(signal) && !gate.available());
+    mode = "paid";
+    check(!await gate.refresh(signal) && !gate.available());
+    check(
+      q.contracts.report(settings)?.outcome === "paid" && seen.length === 3,
+    );
+  } finally {
+    q.close();
+  }
+});
+Deno.test("契約不一致、応答項目の過不足、不正な残量、転送、本文上限を確認して利用を拒否", async () => {
+  const cases: ((req: Request) => Response)[] = [
+    ...[
+      { contract: "different" },
+      { unit: "other" },
+      { active: 1 },
+      { paidFallback: undefined },
+      { nonce: "other" },
+      { remaining: "1" },
+      { remaining: null },
+      { asOf: null },
+      { expires: 1.5 },
+      { extra: 1 },
+    ].map((p) => (req: Request) => Response.json({ ...entry(req), ...p })),
+    () =>
+      new Response(null, {
+        status: 307,
+        headers: { location: "https://elsewhere.invalid" },
+      }),
+    (req) =>
+      new Response(" ".repeat(8192) + JSON.stringify(entry(req)), {
+        headers: { "content-type": "application/json" },
+      }),
+  ];
+  for (const invalid of cases) {
+    const p = contractProvider({
+      ...settings,
+      request: (req) => Promise.resolve(invalid(req)),
+    });
+    check(await p.read(crypto.randomUUID(), signal) === null);
+  }
+});
+Deno.test("契約元が応答しなくても期限で保留し、遅着分を破棄して次の照会で再確認", async () => {
+  for (const headers of [false, true]) {
+    const delayed = Promise.withResolvers<Response>();
+    let cancelled = false, first = true;
+    const body = new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { headers: { "content-type": "application/json" } },
+    );
+    const gate = new ContractQuota(
+      contractProvider({
+        ...settings,
+        timeoutMs: 120,
+        request: (req) => {
+          if (!first) return Promise.resolve(Response.json(entry(req)));
+          first = false;
+          return headers ? Promise.resolve(body) : delayed.promise;
+        },
+      }),
+    );
+    check(!await gate.refresh(signal) && !gate.available());
+    if (!headers) delayed.resolve(body);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check(cancelled && await gate.refresh(signal));
+  }
+});

@@ -2,10 +2,7 @@ import type { OpeningDecision, OpeningOptions } from "./github_openings.ts";
 import type { ClassificationRef } from "./github_opening_store.ts";
 import { timestamp } from "./github_time.ts";
 import { REPO } from "./queue.ts";
-import { beforeDeadline } from "./service_deadline.ts";
-import { readBoundedBody } from "./webhook_body.ts";
-
-const media = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
+import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 function exact(v: unknown, keys: string[]): v is Record<string, unknown> {
@@ -52,78 +49,19 @@ export function openingAuthority(options: {
   origin: string;
   authority: string;
   manual: typeof fetch;
-  request?: (req: Request) => Promise<Response>;
+  request?: AuthorityRequest;
   limit: number;
   timeoutMs: number;
 }) {
   const { origin, authority, manual, request = fetch, limit, timeoutMs } =
     options;
-  const url = new URL(origin);
   if (
-    url.protocol !== "https:" || url.origin !== origin ||
     typeof authority !== "string" || !/^[\w.:-]{1,100}$/.test(authority) ||
-    !positive(limit) || limit > 100 || !positive(timeoutMs) ||
-    timeoutMs > 2147483647 ||
-    typeof request !== "function" || typeof manual !== "function"
+    !positive(limit) || limit > 100 || typeof manual !== "function"
   ) throw Error("Invalid opening authority");
-  const base = origin + "/v1/openings/";
-  async function exchange(
-    path: string,
-    stop: AbortSignal,
-    data?: object,
-  ): Promise<unknown> {
-    try {
-      return await beforeDeadline(
-        performance.now() + timeoutMs,
-        async (signal) => {
-          const target = base + path;
-          const headers = new Headers({
-            accept: "application/json",
-            "accept-encoding": "identity",
-          });
-          if (data) headers.set("content-type", "application/json");
-          const response = await request(
-            new Request(target, {
-              method: data ? "POST" : "GET",
-              body: data ? JSON.stringify(data) : undefined,
-              headers,
-              redirect: "error",
-              cache: "no-store",
-              credentials: "omit",
-              signal,
-            }),
-          );
-          try {
-            if (
-              signal.aborted || response.status !== 200 ||
-              response.redirected ||
-              (response.url && response.url !== target) ||
-              !response.body || response.headers.has("content-range") ||
-              !media.test(response.headers.get("content-type") ?? "")
-            ) return null;
-            const body = new Request(target, {
-              method: "POST",
-              signal,
-              headers: response.headers,
-              body: response.body,
-            });
-            const bytes = await readBoundedBody(body, 8192, timeoutMs, media);
-            if (typeof bytes === "number") return null;
-            return JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-            );
-          } finally {
-            if (!response.bodyUsed) {
-              void response.body?.cancel().catch(() => {});
-            }
-          }
-        },
-        stop,
-      );
-    } catch {
-      return null;
-    }
-  }
+  const send = authorityJson(origin, timeoutMs, request);
+  const exchange = (path: string, signal: AbortSignal, data?: object) =>
+    send("/v1/openings/" + path, signal, data ? { data } : undefined);
   const receipt = (issue: number, ref: ClassificationRef, raw: unknown) => {
     const fields = ["authority", "reservation", "step", "state"];
     if (
