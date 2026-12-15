@@ -1,3 +1,4 @@
+import { PriorityReviews } from "./priority_monitor.ts";
 import { DeliveryReviews } from "./delivery_review.ts";
 import { DashboardHours } from "./dashboard_hours.ts";
 import {
@@ -167,6 +168,7 @@ export class Queue {
   private db: DatabaseSync;
   readonly outbox: Outbox;
   readonly deliveryReviews: DeliveryReviews;
+  readonly priorities: PriorityReviews;
   readonly progress: ServiceProgress;
   readonly observations: ServiceObservations;
   readonly formalWaits: FormalWaits;
@@ -307,7 +309,18 @@ export class Queue {
     });
     this.outbox = new Outbox(this.db);
     this.deliveryReviews = new DeliveryReviews(this, this.db);
-    this.progress = this.tx(() => new ServiceProgress(this.db));
+    const scheduling = this.tx(() => ({
+      progress: new ServiceProgress(this.db),
+      priorities: new PriorityReviews(
+        this.db,
+        this,
+        (fn) => this.tx(fn),
+        (issue, priority, reason) =>
+          this.changePriority(issue, priority, reason, "agent"),
+      ),
+    }));
+    this.progress = scheduling.progress;
+    this.priorities = scheduling.priorities;
     this.observations = new ServiceObservations(this.db);
     this.formalWaits = new FormalWaits(this.db);
     this.db.exec(`CREATE INDEX IF NOT EXISTS knowledge_reservation
@@ -365,10 +378,11 @@ export class Queue {
     }
   }
   private recordHistory(issue: number, event: string, detail: string) {
-    return Number(
-      this.db.prepare("INSERT INTO history(issue,event,detail) VALUES(?,?,?)")
-        .run(issue, event, detail).lastInsertRowid,
-    );
+    const saved = this.db.prepare(
+      "INSERT INTO history(issue,event,detail) VALUES(?,?,?)",
+    ).run(issue, event, detail);
+    if (saved.changes !== 1) throw Error("Missing job history");
+    return Number(saved.lastInsertRowid);
   }
   private log(issue: number, event: string, detail = "") {
     const record = this.recordHistory(issue, event, detail);
@@ -1446,14 +1460,22 @@ export class Queue {
             j.hold || this.mode() !== "running"))
       ) return false;
       if (!this.firstMessage(messageId)) return reject("duplicate");
-      const field = source === "human" ? "manual" : "priority";
-      this.db.prepare("UPDATE jobs SET " + field + "=? WHERE issue=?").run(
-        priority,
-        issue,
-      );
-      this.log(issue, "priority", JSON.stringify({ priority, reason, source }));
+      this.changePriority(issue, priority, reason, source);
       return true;
     });
+  }
+  private changePriority(
+    issue: number,
+    priority: number,
+    reason: string,
+    source: "human" | "agent",
+  ) {
+    const field = source === "human" ? "manual" : "priority";
+    const changed = this.db.prepare(
+      "UPDATE jobs SET " + field + "=? WHERE issue=?",
+    ).run(priority, issue);
+    if (changed.changes !== 1) throw Error("Priority update incomplete");
+    this.log(issue, "priority", JSON.stringify({ priority, reason, source }));
   }
   // An edit freezes publication and completion. Trusted invalidations must still
   // update the suspended state that GitHubIntake will restore on confirmation.

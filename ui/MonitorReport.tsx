@@ -11,6 +11,7 @@ const labels: Record<MonitorKey, string> = {
   formal: "正式 QA",
   archive: "QA 原本の保管容量",
   aging: "滞留の確認",
+  ranking: "自動順位の判定",
   github: "GitHub 配信",
   githubReceiver: "GitHub 受信",
   discord: "Discord 配信",

@@ -794,6 +794,7 @@ Deno.test("案件・新着通知・回答はそれぞれの台帳の終点を使
     seed(2);
     const groups = [
       ["aging", 0],
+      ["ranking", 0],
       ["formal", 0],
       ["discordThreads", 0],
       ["openings", 1000],
@@ -833,6 +834,7 @@ Deno.test("巡回の折返しと緊急停止を挟むと同じページ番号で
     for (
       const service of [
         "aging",
+        "ranking",
         "backlog",
         "formal",
         "openings",

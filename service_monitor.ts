@@ -1,3 +1,4 @@
+import { type RankingOptions, rankingPage } from "./priority_monitor.ts";
 import { type CapacityWatch, capacityWatch } from "./artifact_capacity.ts";
 import { confirmOwnTransition } from "./github_transitions.ts";
 import {
@@ -18,6 +19,7 @@ import type { Queue } from "./queue.ts";
 import type { Target } from "./outbox.ts";
 
 type ServicesByName = {
+  ranking: RankingOptions;
   archive: CapacityWatch;
   aging: { thresholdSeconds: number; limit: number };
   backlog: { request: typeof fetch };
@@ -108,6 +110,10 @@ export async function monitorServices(
   if (schedule.archive) {
     const { intervalMs, config } = schedule.archive;
     add("archive", intervalMs, capacityWatch(config, signal));
+  }
+  if (schedule.ranking) {
+    const { intervalMs, config } = schedule.ranking;
+    sweep("ranking", intervalMs, rankingPage(q, config, signal));
   }
   if (aging) {
     const { thresholdSeconds, limit } = aging.config;

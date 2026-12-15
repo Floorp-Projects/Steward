@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 const initial = {
   backlog: 1,
   aging: 0,
+  ranking: 0,
   answers: 0,
   transitions: 0,
   reassessments: 0,
@@ -29,6 +30,7 @@ type Position = Readonly<
 // page number or an external review record has no equivalent local bound.
 function upper(service: Sweep) {
   switch (service) {
+    case "ranking":
     case "aging":
     case "formal":
     case "discordThreads":
@@ -104,6 +106,12 @@ export function inspectProgress(db: DatabaseSync) {
     ).get()
   ) return null;
   const expected = new Set(Object.keys(initial));
+  // Queues predating reviewed scoring have neither its ledger nor cursor.
+  if (
+    !db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='priority_reviews'",
+    ).get()
+  ) expected.delete("ranking");
   let inProgress = 0;
   for (
     const row of db.prepare(

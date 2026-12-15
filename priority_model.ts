@@ -74,6 +74,13 @@ export function priorityModel(rules: PriorityRules) {
     ).digest("hex");
   return Object.freeze({
     digest,
+    definition: JSON.stringify({
+      points: Object.fromEntries(
+        tables.map(({ axis, values }) => [axis, Object.fromEntries(values)]),
+      ),
+      aging: bands,
+      minimum,
+    }),
     evaluate(input: Readonly<Factors & { ageSeconds: number }>) {
       requireValid(natural(input.ageSeconds));
       let score = 0;

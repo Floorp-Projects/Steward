@@ -173,9 +173,10 @@ export class Outbox {
             .some((row) => reviewKey(String(row.payload)) === key)
         ) continue;
       }
-      this.db.prepare(
+      const saved = this.db.prepare(
         "INSERT INTO operations(issue,target,event,payload) VALUES(?,?,?,?)",
       ).run(issue, t, event, payload);
+      if (saved.changes !== 1) throw Error("Missing delivery reservation");
     }
   }
   reserveTrackingLink(
