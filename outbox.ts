@@ -104,6 +104,22 @@ export function repeatedReviews(
   );
 }
 export { reviewKey };
+// A decision made while another SQLite connection was active applies only
+// to the exact operation observed. Withdrawal still allows receipt lookup.
+const sameReservation =
+  "id=? AND tries=? AND generation=? AND issue=? AND target=? AND event=? AND payload=?";
+function reservationFields(op: Readonly<Operation>) {
+  return [
+    op.id,
+    op.tries,
+    op.generation,
+    op.issue,
+    op.target,
+    op.event,
+    op.payload,
+  ];
+}
+
 export class Outbox {
   constructor(private db: DatabaseSync) {
     // Serialize the column check and migration across simultaneous restarts.
@@ -413,8 +429,8 @@ export class Outbox {
     try {
       const saved = !!this.db.prepare(
         `UPDATE operations SET receipt=?,error=NULL
-       WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
-      ).run(receipt, op.id, op.tries, op.generation).changes;
+       WHERE ${sameReservation} AND receipt IS NULL`,
+      ).run(receipt, ...reservationFields(op)).changes;
       if (saved && key) {
         for (const id of repeatedReviews(this.db, op.issue, op.id, key)) {
           this.db.prepare("UPDATE operations SET withdrawn=1 WHERE id=?").run(
@@ -433,29 +449,29 @@ export class Outbox {
   private rejected(op: Operation) {
     this.db.prepare(
       `UPDATE operations SET error='not sent'
-       WHERE id=? AND receipt IS NULL AND tries=? AND generation=?`,
-    ).run(op.id, op.tries, op.generation);
+       WHERE ${sameReservation} AND receipt IS NULL`,
+    ).run(...reservationFields(op));
   }
   private prepare(op: Operation) {
     if (op.uncertain) {
       // Another connection may have reconciled this row while an earlier call was pending.
       const current = this.db.prepare(
-        `SELECT 1 FROM operations WHERE id=? AND tries=? AND generation=?
+        `SELECT 1 FROM operations WHERE ${sameReservation}
          AND receipt IS NULL AND error IS NOT 'not sent'
          AND (SELECT mode FROM settings)!='emergency'`,
-      ).get(op.id, op.tries, op.generation);
+      ).get(...reservationFields(op));
       return current ? op : null;
     }
     // Persist uncertainty before crossing the boundary. Only one connection can claim this try.
     const claimed = this.db.prepare(
       `UPDATE operations SET tries=tries+1,error='delivery uncertain'
-       WHERE id=? AND tries=? AND generation=? AND tries<3 AND receipt IS NULL AND withdrawn=0
+       WHERE ${sameReservation} AND tries<3 AND receipt IS NULL AND withdrawn=0
        AND NOT EXISTS(SELECT 1 FROM github_intake WHERE github_intake.issue=operations.issue AND pending=1)
        AND (target!='github' OR NOT EXISTS(
          SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=operations.issue))
        AND (tries=0 OR error='not sent')
        AND (SELECT mode FROM settings)!='emergency'`,
-    ).run(op.id, op.tries, op.generation).changes;
+    ).run(...reservationFields(op)).changes;
     return claimed ? { ...op, tries: op.tries + 1, uncertain: true } : null;
   }
   // Recheck immediately before an adapter initiates a write after async reads.
@@ -522,9 +538,9 @@ export class Outbox {
             this.db.prepare(
               `UPDATE operations SET tries=tries-1,generation=generation+1,
               error=CASE WHEN tries=1 THEN NULL ELSE 'not sent' END
-              WHERE id=? AND tries=? AND generation=? AND receipt IS NULL
+              WHERE ${sameReservation} AND receipt IS NULL
               AND error='delivery uncertain'`,
-            ).run(op.id, op.tries, op.generation);
+            ).run(...reservationFields(op));
           } else if (!lookup && error instanceof NotSent) this.rejected(op);
         },
       } as const;

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import {
   type Adapter,
+  BeforeDispatch,
   MockServices,
   NotSent,
   type Operation,
@@ -272,3 +273,55 @@ Deno.test("送信開始前に取り下げた予約は古い一覧から実行で
     q.close();
   }
 });
+
+for (
+  const result of ["sent", "absent", "lookup", "not-sent", "before", "queued"]
+) {
+  Deno.test(
+    "別接続で変更された配送予約に以前の結果を付けない " + result,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const q = new Queue(path), db = new DatabaseSync(path);
+      try {
+        q.outbox.reserve(19, "notice", ["discord"], "original");
+        const change = () =>
+          db.prepare("UPDATE operations SET payload='different' WHERE issue=19")
+            .run();
+        let calls = 0;
+        const adapter: Adapter = {
+          apply() {
+            calls++;
+            if (result === "lookup" || result === "absent") throw Error("lost");
+            change();
+            if (result === "not-sent") throw new NotSent("refused");
+            if (result === "before") throw new BeforeDispatch("cancelled");
+            return "old";
+          },
+          lookup() {
+            change();
+            return result === "absent"
+              ? { kind: "absent" }
+              : { kind: "confirmed", receipt: "old" };
+          },
+        };
+        if (result === "queued") {
+          await q.outbox.drainRoutes(() => {
+            change();
+            return adapter;
+          });
+        } else q.outbox.drain(adapter);
+        if (result === "lookup" || result === "absent") q.outbox.drain(adapter);
+        const [left] = q.outbox.pending();
+        eq(calls, result === "queued" ? 0 : 1);
+        eq(left?.payload, "different");
+        eq(left?.uncertain, result !== "queued");
+        eq(left?.tries, result === "queued" ? 0 : 1);
+      } finally {
+        db.close();
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
