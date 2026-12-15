@@ -65,7 +65,7 @@ export function actionPages(
   field: "workflow_runs" | "artifacts",
   limit: number,
   signal: AbortSignal,
-  observe?: (rows: Record<string, unknown>[], total: number) => void,
+  observe?: (rows: unknown[], total?: number) => void,
 ) {
   pageLimit(limit);
   return bounded(async (stop) => {
@@ -84,27 +84,35 @@ export function actionPages(
         check(value && typeof value === "object" && !Array.isArray(value));
         const data = value as Record<string, unknown>;
         const count = data.total_count, items = data[field];
-        check(
-          typeof count === "number" && Number.isSafeInteger(count) &&
-            count > 0 && Array.isArray(items),
-        );
-        if (!pass && page === 1) {
-          total = count;
-          last = Math.ceil(total / 100);
-        }
-        const reportedLast = Math.ceil(count / 100);
-        check(
-          page <= reportedLast && items.length ===
-              (page === reportedLast ? count - (page - 1) * 100 : 100),
-        );
-        links(link, path, repo, page, reportedLast);
-        for (const item of items) {
+        check(Array.isArray(items));
+        try {
           check(
-            item && typeof item === "object" && !Array.isArray(item) &&
-              Number.isSafeInteger(item.id) && item.id > 0 &&
-              !seen.has(item.id),
+            typeof count === "number" && Number.isSafeInteger(count) &&
+              count > 0,
           );
-          seen.add(item.id);
+          if (!pass && page === 1) {
+            total = count;
+            last = Math.ceil(total / 100);
+          }
+          const reportedLast = Math.ceil(count / 100);
+          check(
+            page <= reportedLast && items.length ===
+                (page === reportedLast ? count - (page - 1) * 100 : 100),
+          );
+          links(link, path, repo, page, reportedLast);
+          for (const item of items) {
+            check(
+              item && typeof item === "object" && !Array.isArray(item) &&
+                Number.isSafeInteger(item.id) && item.id > 0 &&
+                !seen.has(item.id),
+            );
+            seen.add(item.id);
+          }
+        } catch (error) {
+          // A malformed page cannot attest a total or a result. Individual
+          // identified attempts can still retire a previously observed pass.
+          if (items.length <= 100) observe?.(items);
+          throw error;
         }
         if (last > 1) observe?.(items, count);
         check(count === total && count <= 100 * limit);

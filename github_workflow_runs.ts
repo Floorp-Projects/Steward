@@ -29,7 +29,6 @@ function observed(
 ) {
   if (
     !record(run) || typeof run.id !== "number" || !positive(run.id) ||
-    attempts.has(run.id) ||
     typeof run.run_attempt !== "number" || !positive(run.run_attempt)
   ) return false;
   if (
@@ -49,8 +48,9 @@ function observed(
     !record(pr.base) || !record(pr.base.repo) ||
     pr.base.repo.id !== p.repositoryId
   ) return false;
-  attempts.set(run.id, run.run_attempt);
-  return true;
+  const prior = attempts.get(run.id);
+  attempts.set(run.id, Math.max(prior ?? 0, run.run_attempt));
+  return prior === undefined;
 }
 function agrees(run: unknown, history: Map<number, Execution>) {
   if (!record(run) || typeof run.id !== "number") return false;
@@ -122,7 +122,7 @@ export function githubWorkflowRuns(
         ? { history, latest }
         : null;
     };
-    function observePage(page: unknown[], count: number) {
+    function observePage(page: unknown[], count?: number) {
       signal.throwIfAborted();
       const seen = new Map<number, number>();
       let valid = true;
@@ -130,7 +130,11 @@ export function githubWorkflowRuns(
         if (!observed(run, p, seen)) valid = false;
       }
       // Do not attribute a mixed page's total to this PR.
-      q.observeWorkflowAttempts(p, seen, valid ? count : seen.size);
+      q.observeWorkflowAttempts(
+        p,
+        seen,
+        valid && count !== undefined ? count : seen.size,
+      );
       if (!valid) throw Error("Unbound execution");
       return seen;
     }

@@ -497,3 +497,80 @@ Deno.test("承認元の停止・不完全な応答でも観測した新試行を
     }
   }
 });
+
+for (
+  const fault of [
+    "short",
+    "missing-count",
+    "bad-link",
+    "duplicate-first",
+    "duplicate-last",
+    "invalid-row",
+    "foreign",
+  ]
+) {
+  Deno.test(
+    "QA 不完全なページでも対象を特定できた新試行は再起動後の旧成功を止める " +
+      fault,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      let q = new Queue(path);
+      try {
+        const newer = { ...row, run_attempt: 3 };
+        const read = (attempt: number, broken = false) => {
+          const rows: unknown[] = [{ ...row, run_attempt: attempt }];
+          const headers = new Headers();
+          let count: number | undefined = 1;
+          if (broken) {
+            if (fault === "short") count = 2;
+            if (fault === "missing-count") count = undefined;
+            if (fault === "bad-link") {
+              headers.set("Link", '<https://example.invalid/>; rel="next"');
+            }
+            if (fault === "duplicate-first") {
+              rows.push(row);
+              count = 2;
+            }
+            if (fault === "duplicate-last") {
+              rows.unshift(row);
+              count = 2;
+            }
+            if (fault === "invalid-row") {
+              rows.unshift(null);
+              count = 2;
+            }
+            if (fault === "foreign") {
+              rows[0] = { ...newer, workflow_id: 99 };
+              count = 2;
+            }
+          }
+          return githubWorkflowRuns(
+            q,
+            () =>
+              Promise.resolve(
+                Response.json({ total_count: count, workflow_runs: rows }, {
+                  headers,
+                }),
+              ),
+            [binding],
+            () =>
+              Promise.resolve({
+                complete: true,
+                executions: [{ ...current, attempt: broken ? 2 : attempt }],
+              }),
+          )(binding, new AbortController().signal);
+        };
+        check((await read(2)).complete);
+        check(!(await read(3, true)).complete);
+        q.close();
+        q = new Queue(path);
+        check((await read(2)).complete === (fault === "foreign"));
+        check((await read(3)).complete);
+      } finally {
+        q.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
