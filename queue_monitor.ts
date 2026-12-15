@@ -1,0 +1,70 @@
+import { validateAging } from "./aging_alerts.ts";
+import { openExistingIntake } from "./existing_queue.ts";
+import { monitorServices } from "./service_monitor.ts";
+import type { SweepResult } from "./service_observations.ts";
+
+type Schedule = Parameters<typeof monitorServices>[1];
+function positive(value: string) {
+  if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw Error("Invalid monitor option");
+  }
+  return Number(value);
+}
+
+function schedule(args: string[], request: typeof fetch): Schedule {
+  const [service, path, ms, seconds, count] = args;
+  const intervalMs = positive(ms);
+  if (!path || intervalMs > 0x7fffffff) throw Error("Invalid queue schedule");
+  if (service === "aging" && args.length === 5) {
+    const thresholdSeconds = positive(seconds), limit = positive(count);
+    validateAging(thresholdSeconds, limit);
+    return { aging: { intervalMs, config: { thresholdSeconds, limit } } };
+  }
+  if (args.length === 3 && typeof request === "function") {
+    if (service === "backlog") {
+      return { backlog: { intervalMs, config: { request } } };
+    }
+    if (service === "activeIssue") {
+      return { activeIssue: { intervalMs, config: { request } } };
+    }
+  }
+  throw Error("Invalid queue monitor");
+}
+
+// One process per sweep. Never start a worker or an external writer here.
+export async function watchQueue(
+  args: string[],
+  signal: AbortSignal,
+  report: (state: SweepResult) => void,
+  request: typeof fetch = fetch,
+) {
+  const config = schedule(args, request);
+  if (signal.aborted) return;
+  const q = openExistingIntake(args[1]);
+  try {
+    await monitorServices(q, config, signal, ({ state }) => report(state));
+  } finally {
+    q.close();
+  }
+}
+export async function queueMonitorMain(args: string[]) {
+  const stop = new AbortController();
+  const cancel = () => stop.abort();
+  const signals: Deno.Signal[] = Deno.build.os === "windows"
+    ? ["SIGINT"]
+    : ["SIGINT", "SIGTERM"];
+  for (const signal of signals) Deno.addSignalListener(signal, cancel);
+  try {
+    let previous: SweepResult | undefined;
+    await watchQueue(args, stop.signal, (state) => {
+      if (state !== previous) console.log(JSON.stringify({ state }));
+      previous = state;
+    });
+  } catch {
+    console.error("Queue monitor unavailable.");
+    Deno.exitCode = 1;
+  } finally {
+    for (const signal of signals) Deno.removeSignalListener(signal, cancel);
+  }
+}
+if (import.meta.main) await queueMonitorMain(Deno.args);
