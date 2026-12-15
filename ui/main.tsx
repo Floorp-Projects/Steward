@@ -208,11 +208,24 @@ function SessionSummary(
   return (
     <>
       {job.roles.map(name).join(" · ") ||
-        (wait || recovery || stop || followup || early || pending ? null : "—")}
+        (wait || recovery || stop || followup || early || pending ||
+            job.closing || job.reopening
+          ? null
+          : "—")}
       {pending && (
         <span className="followup-notice attention">
           GitHub の開閉状態を確認してください。
         </span>
+      )}
+      {(job.closing || job.reopening) && (
+        <details className="transition-guide">
+          <summary>開閉の受領確認</summary>
+          <p>
+            承認と送信記録を確認してください。送信済みか不明な場合は再送せず、元の実行先の受領記録を
+            GitHub の変更履歴と Bot
+            の案内コメントの両方に照らし合わせてください。
+          </p>
+        </details>
       )}
       {early && early.awaitingClosure > 0 && (
         <span className="followup-notice">

@@ -302,7 +302,21 @@ def exercise(browser, base, width, screenshots=None):
         closing = page.locator(".jobs tr").filter(has=page.get_by_text("#10", exact=True))
         expect(closing).to_contain_text("クローズ受領待ち")
         expect(closing.locator(".followup-notice")).to_have_text("GitHub の開閉状態を確認してください。")
+        transition = closing.locator(".transition-guide")
+        expect(transition.locator("p")).to_be_hidden()
+        before_check = len(commands)
+        transition.locator("summary").focus()
+        page.keyboard.press("Enter")
+        expect(transition.locator("p")).to_be_visible()
+        expect(transition).to_contain_text("再送せず")
+        expect(transition).to_contain_text("変更履歴と Bot の案内コメント")
         assert closing.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        assert transition.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            transition.screenshot(path=screenshots / f"Steward-Transition-{width}.png")
+        transition.locator("summary").click()
+        expect(transition.locator("p")).to_be_hidden()
+        assert len(commands) == before_check
         for number, message in (("#13", "追記 2 件の終了通知待ち"),
                                 ("#14", "追記 1 件と終了記録が一致しません。GitHub の履歴を確認してください。")):
             early = page.locator(".jobs tr").filter(has=page.get_by_text(number, exact=True))
