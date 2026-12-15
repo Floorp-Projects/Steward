@@ -1,3 +1,4 @@
+import { ContractQuota } from "../contract_quota.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "../queue.ts";
 import { opened, sample } from "../demo.ts";
@@ -13,14 +14,20 @@ if (import.meta.main) {
   const db = new DatabaseSync(copy(Deno.args[0]));
   try {
     db.exec("BEGIN IMMEDIATE");
+    const revoke = Deno.args[1] === "revoke";
+    if (revoke) {
+      db.exec(
+        "UPDATE contract_observations SET available=0;UPDATE contract_reports SET outcome='exhausted'",
+      );
+    }
     await Deno.stdout.write(Uint8Array.of(1));
     await new Promise((resolve) => setTimeout(resolve, 450));
-    db.exec("ROLLBACK");
+    db.exec(revoke ? "COMMIT" : "ROLLBACK");
   } finally {
     db.close();
   }
 }
-async function delayed(write: () => void, id: string) {
+async function delayed(write: () => void, id: string, revoke = false) {
   const child = new Deno.Command("deno", {
     args: [
       "run",
@@ -31,6 +38,7 @@ async function delayed(write: () => void, id: string) {
       "--allow-write=./.test",
       "testing/formal_lock.ts",
       id,
+      ...(revoke ? ["revoke"] : []),
     ],
     clearEnv: true,
     env: { DENO_NO_UPDATE_CHECK: "1" },
@@ -143,6 +151,42 @@ export async function exerciseFormalLock() {
       }),
       true,
     );
+    // Revocation commits in another process while the candidate waits
+    // for the writer. No grant or attempt may survive that boundary.
+    q.receive(opened(103));
+    const signal = new AbortController().signal;
+    const contractGate = new ContractQuota({
+      contract: "synthetic",
+      unit: "fixture",
+      maxAgeMs: 10000,
+      read: (nonce) =>
+        Promise.resolve({
+          nonce,
+          contract: "synthetic",
+          unit: "fixture",
+          active: true,
+          paidFallback: false,
+          remaining: 1,
+          asOf: Date.now(),
+          expires: Date.now() + 10000,
+        }),
+    }, q.contracts);
+    eq(await contractGate.refresh(signal), true);
+    const candidate = q.claimCandidate()!;
+    eq(candidate.issue, 103);
+    await delayed(
+      () => {
+        eq(contractGate.validFor(q.contracts), true);
+        eq(q.claim(candidate, undefined, { signal, contractGate }), null);
+      },
+      id,
+      true,
+    );
+    eq(q.get(103)?.attempt, 0);
+    eq(q.occupied(), false);
+    eq(contractGate.available(), false);
+    eq(await contractGate.refresh(signal), true);
+    eq(q.claim(candidate, undefined, { signal, contractGate })?.issue, 103);
   } finally {
     q.close();
     Deno.removeSync(path);

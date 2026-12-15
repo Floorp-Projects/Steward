@@ -606,7 +606,7 @@ async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   await exerciseFormalLock();
   console.log(
-    "QA schedule, CI rerun, formal result and merge confirmation expired while waiting for a separate SQLite writer OK",
+    "Separate SQLite writer OK: expired QA schedule, CI rerun, result and merge checks, contract revoked before claim",
   );
   await exerciseMigrationProcess();
   console.log(
