@@ -370,17 +370,22 @@ async function deliverPass(
               discord.replies
                 ? verifyReply(q, op, t, discord.replies, signal)
                 : Promise.resolve(false),
-            verifyReview: (op, retain) =>
-              formal
-                ? confirmReviewNotice(
-                  q,
-                  op.issue,
-                  op.payload,
-                  formal,
-                  signal,
-                  retain,
-                )
-                : Promise.resolve(false),
+            verifyReview: async (op, retain) => {
+              if (!formal) return false;
+              const current = q.formalWaits.watch(op.issue);
+              const valid = await confirmReviewNotice(
+                q,
+                op.issue,
+                op.payload,
+                formal,
+                signal,
+                retain,
+              );
+              // A superseding sweep cancels the reservation before dispatch.
+              // Do not count a failed delivery against the newer review.
+              if (!current()) throw new BeforeDispatch("Review sweep changed");
+              return valid;
+            },
           })
           : undefined,
         question:
