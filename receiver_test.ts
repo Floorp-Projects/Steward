@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { receiver } from "./github.ts";
 import { opened } from "./demo.ts";
 import { Queue, REPO } from "./queue.ts";
@@ -200,6 +201,45 @@ Deno.test("署名付き状態変更・担当変更を保存し、対象外と不
     eq(JSON.stringify(q.github.list()).includes("fixture-content"), false);
   } finally {
     q.close();
+  }
+});
+
+Deno.test("別接続の書込待ちで受信処理を止めず、解放後に同じ配信を一度だけ記録", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new DatabaseSync(path);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { handler, send } = await fixture(q);
+    peer.exec("BEGIN IMMEDIATE");
+    let released = false;
+    timer = setTimeout(() => {
+      peer.exec("ROLLBACK");
+      released = true;
+    }, 100);
+    const started = performance.now();
+    const first = send("duplicate", "opened");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    eq((await handler(new Request("http://localhost/healthz"))).status, 204);
+    const second = send("duplicate", "opened");
+    const responses = await Promise.all([first, second]);
+    eq(responses.map((r) => r.status).sort().join(","), "202,204");
+    eq(released, true);
+    eq(performance.now() - started < 2000, true);
+    eq(q.github.get(123)?.revision, 1);
+    peer.exec("BEGIN EXCLUSIVE");
+    const probe = performance.now();
+    eq((await handler(new Request("http://localhost/readyz"))).status, 503);
+    eq((await handler(new Request("http://localhost/healthz"))).status, 204);
+    eq(performance.now() - probe < 1000, true);
+    peer.exec("ROLLBACK");
+    eq((await handler(new Request("http://localhost/readyz"))).status, 204);
+  } finally {
+    clearTimeout(timer);
+    if (peer.isTransaction) peer.exec("ROLLBACK");
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
   }
 });
 

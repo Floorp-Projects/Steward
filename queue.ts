@@ -18,7 +18,8 @@ import {
   readDecision,
   saveDecision,
 } from "./discord_command_receipts.ts";
-import { ServiceObservations } from "./service_observations.ts";
+import { ServiceObservations, tryObservation } from "./service_observations.ts";
+import { IntakeWriter } from "./intake_writer.ts";
 import { ServiceProgress } from "./service_progress.ts";
 import type { Denial } from "./ui/audit.ts";
 import { ContractObservations } from "./contract_quota.ts";
@@ -163,6 +164,7 @@ export class Queue {
   readonly failureReviews: FailureReviews;
   readonly jira: JiraWorkflowStore;
   readonly github: GitHubIntake;
+  readonly intakeWriter: IntakeWriter;
   readonly roles: RoleLedger;
   readonly contracts: ContractObservations;
   readonly agingAlerts: AgingAlerts;
@@ -172,6 +174,7 @@ export class Queue {
       throw Error("Invalid failure limit");
     }
     this.db = new DatabaseSync(path);
+    this.intakeWriter = new IntakeWriter(this.db);
     this.db.exec(`
     PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS jobs(
@@ -328,8 +331,14 @@ export class Queue {
     this.db.close();
   }
   private inCommand = false;
+  intakeReady() {
+    return tryObservation(this.db, () => {
+      this.github.list(1);
+      return true;
+    }) === true;
+  }
   private tx<T>(fn: () => T): T {
-    if (this.inCommand) return fn();
+    if (this.inCommand || this.intakeWriter.writing) return fn();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const value = fn();

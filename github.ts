@@ -73,8 +73,7 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     if (path === "/healthz" && req.method === "GET") return reply(204);
     if (path === "/readyz" && req.method === "GET") {
       try {
-        q.github.list(1);
-        return reply(204);
+        return reply(q.intakeReady() ? 204 : 503);
       } catch {
         return reply(503);
       }
@@ -130,7 +129,10 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
       const issue = Number(/^steward\/([1-9][0-9]*)$/.exec(pr.head.ref)?.[1]);
       if (!positive(issue)) return reply(204);
       try {
-        return reply(q.observePullRequest(issue, pr.number, id) ? 202 : 204);
+        const changed = await q.intakeWriter.record(() =>
+          q.observePullRequest(issue, pr.number, id)
+        );
+        return reply(changed ? 202 : 204);
       } catch {
         return reply(503);
       }
@@ -172,11 +174,13 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
             "https://api.github.com/repos/" + REPO + "/issues/" + i.number
         ) return reply(400);
         if (c.user.type === "Bot" && e.action !== "created") {
-          const withdrawn = q.github.answers.withdrawQuestion(
-            i.number,
-            c.id,
-            c.user.id,
-            id,
+          const withdrawn = await q.intakeWriter.record(() =>
+            q.github.answers.withdrawQuestion(
+              i.number,
+              c.id,
+              c.user.id,
+              id,
+            )
           );
           return reply(withdrawn ? 202 : 204);
         }
@@ -200,31 +204,35 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
           action: e.action,
           eligible,
         };
-        const followup = q.github.followups.observe(
-          notice,
-          i.state === "closed",
-          i.closed_at ?? undefined,
-        );
-        if (followup !== undefined) return reply(followup ? 202 : 204);
-        if (i.state === "closed" && e.action === "created") return reply(204);
-        const stored = q.github.answers.observe({
-          ...notice,
-          eligible: eligible && i.state === "open",
+        const stored = await q.intakeWriter.record(() => {
+          const followup = q.github.followups.observe(
+            notice,
+            i.state === "closed",
+            i.closed_at ?? undefined,
+          );
+          if (followup !== undefined) return followup;
+          if (i.state === "closed" && e.action === "created") return false;
+          return q.github.answers.observe({
+            ...notice,
+            eligible: eligible && i.state === "open",
+          });
         });
         return reply(stored ? 202 : 204);
       }
-      const changed = q.github.observe({
-        issue: i.number,
-        senderBot: e.sender?.type === "Bot" && positive(e.sender.id)
-          ? e.sender.id
-          : undefined,
-        delivery: id,
-        action: e.action,
-        updatedAt: i.updated_at,
-        closedAt: i.state === "closed" ? i.closed_at ?? undefined : undefined,
-        state: i.state,
-        assigned,
-      });
+      const changed = await q.intakeWriter.record(() =>
+        q.github.observe({
+          issue: i.number,
+          senderBot: e.sender?.type === "Bot" && positive(e.sender.id)
+            ? e.sender.id
+            : undefined,
+          delivery: id,
+          action: e.action,
+          updatedAt: i.updated_at,
+          closedAt: i.state === "closed" ? i.closed_at ?? undefined : undefined,
+          state: i.state,
+          assigned,
+        })
+      );
       return reply(changed ? 202 : 204);
     } catch {
       // Do not acknowledge a delivery whose transaction did not commit.
