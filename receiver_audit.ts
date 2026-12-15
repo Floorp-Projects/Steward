@@ -49,15 +49,8 @@ export function auditDeliveries(
     conflict: [] as number[],
   };
   for (const [index, row] of batch.expected.entries()) {
-    if (
-      !exactFields(row, ["delivery", "issue", "digest"]) ||
-      typeof row.delivery !== "string" ||
-      !/^[a-zA-Z0-9_-]{1,128}$/.test(row.delivery) || seen.has(row.delivery) ||
-      typeof row.issue !== "number" || !Number.isSafeInteger(row.issue) ||
-      row.issue < 1 ||
-      (row.digest !== null &&
-        (typeof row.digest !== "string" || !/^[0-9a-f]{64}$/.test(row.digest)))
-    ) throw Error("Invalid audit row");
+    validateRow(row);
+    if (seen.has(row.delivery)) throw Error("Duplicate delivery");
     seen.add(row.delivery);
     const saved = lookup.get(row.delivery);
     if (!saved) report.missing.push(index + 1);
@@ -71,4 +64,91 @@ export function auditDeliveries(
     } else report.matched++;
   }
   return report;
+}
+function validateRow(
+  row: unknown,
+): asserts row is { delivery: string; issue: number; digest: string | null } {
+  if (
+    !exactFields(row, ["delivery", "issue", "digest"]) ||
+    typeof row.delivery !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(row.delivery) ||
+    typeof row.issue !== "number" || !Number.isSafeInteger(row.issue) ||
+    row.issue < 1 ||
+    (row.digest !== null &&
+      (typeof row.digest !== "string" || !/^[0-9a-f]{64}$/.test(row.digest)))
+  ) throw Error("Invalid audit row");
+}
+
+export function* readInventory() {
+  if (Deno.stdin.isTerminal()) throw Error("Expected inventory pipe");
+  const buffer = new Uint8Array(16384);
+  for (;;) {
+    const n = Deno.stdin.readSync(buffer);
+    if (n === null) return;
+    if (!n) throw Error("Incomplete inventory");
+    yield buffer.subarray(0, n);
+  }
+}
+
+// Independent sender inventory in binary delivery-ID order. Keep one
+// bounded line in memory, even when a pipe splits a UTF-8 sequence.
+function* lines(chunks: Iterable<Uint8Array>): Generator<unknown> {
+  const line = new Uint8Array(1024);
+  let used = 0;
+  for (const chunk of chunks) {
+    for (const byte of chunk) {
+      if (byte === 10) {
+        yield parseUniqueJson(line.subarray(0, used));
+        used = 0;
+      } else {
+        if (used === line.length) throw Error("Long inventory line");
+        line[used++] = byte;
+      }
+    }
+  }
+  if (used) yield parseUniqueJson(line.subarray(0, used));
+}
+
+// Only an isolated receiver can expect every delivery to have a receipt.
+// Missing digests, extra rows on either side and partial exports all block.
+export function requireInventory(
+  db: DatabaseSync,
+  id: number,
+  chunks: Iterable<Uint8Array>,
+) {
+  try {
+    const input = lines(chunks);
+    const header: unknown = input.next().value;
+    if (
+      !exactFields(header, ["repo", "installation", "count"]) ||
+      header.repo !== REPO || header.installation !== id ||
+      typeof header.count !== "number" || !Number.isSafeInteger(header.count) ||
+      header.count < 1 ||
+      header.count !==
+        db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n ||
+      header.count !==
+        db.prepare("SELECT count(*) AS n FROM webhook_receipts").get()?.n
+    ) throw Error();
+    let previous = "";
+    let matched = 0;
+    for (
+      const saved of db.prepare(`SELECT d.id,d.issue,r.digest FROM deliveries d
+      LEFT JOIN webhook_receipts r ON r.delivery=d.id ORDER BY d.id COLLATE BINARY`)
+        .iterate()
+    ) {
+      const row: unknown = input.next().value;
+      validateRow(row);
+      if (
+        row.delivery <= previous || row.delivery !== saved.id ||
+        row.issue !== saved.issue ||
+        row.digest === null || row.digest !== saved.digest
+      ) throw Error();
+      previous = row.delivery;
+      matched++;
+    }
+    if (matched !== header.count || !input.next().done) throw Error();
+  } catch {
+    // JSON syntax errors may quote the input. Never propagate them to stderr.
+    throw Error("Receiver inventory check failed");
+  }
 }

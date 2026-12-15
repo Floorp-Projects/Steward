@@ -218,3 +218,77 @@ Deno.test("独立配信一覧との照合は未着、確認不足、別案件、
     check(audit(encode([row])).idOnly[0] === 1);
     check(snapshotDigest(path) === legacy);
   }));
+Deno.test("受信専用の復元は独立した全件一覧と双方一致した場合のみ再開する", () =>
+  fixture((path) => {
+    initializeReceiver(path, 7);
+    const db = new DatabaseSync(path);
+    const digest = "a".repeat(64);
+    const count = 1100;
+    const rows = Array.from(
+      { length: count },
+      (_, n) => ({
+        delivery: "id-" + String(n).padStart(4, "0"),
+        issue: n + 1,
+        digest,
+      }),
+    );
+    try {
+      db.exec("BEGIN");
+      const add = db.prepare("INSERT INTO deliveries VALUES(?,?)");
+      const record = db.prepare("INSERT INTO webhook_receipts VALUES(?,?)");
+      for (const row of rows) {
+        add.run(row.delivery, row.issue);
+        record.run(row.delivery, digest);
+      }
+      db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+    const current = receiverCheckpoint(path, 7);
+    const header = { repo: REPO, installation: 7, count };
+    const encode = (data: unknown[], h = header) =>
+      [h, ...data].map((r) => JSON.stringify(r)).join("\r\n");
+    function* chunks(text: string, size = 4096) {
+      const bytes = new TextEncoder().encode(text);
+      for (let i = 0; i < bytes.length; i += size) {
+        yield bytes.subarray(i, i + size);
+      }
+    }
+    const open = (input: string) =>
+      openReceiver(path, 7, current, chunks(input)).close();
+    const rest = rows.slice(1);
+    for (
+      const invalid of [
+        "",
+        encode([], { ...header, count: 0 }),
+        encode(rest, { ...header, count: rest.length }),
+        encode(rows.slice(0, -1)),
+        encode([...rows, rows[0]]),
+        encode(rows, { ...header, installation: 8 }),
+        encode([rest[0], ...rest]),
+        encode([...rows].reverse()),
+        encode([{ ...rows[0], digest: null }, ...rest]),
+        encode([{ ...rows[0], digest: "b".repeat(64) }, ...rest]),
+        encode([{ ...rows[0], issue: 2 }, ...rest]),
+        encode([{ ...rows[0], delivery: "id-0000a" }, ...rest]),
+        encode(rows) + "\n\n",
+        " ".repeat(1025) + encode(rows),
+        encode(rows).replace('"count":', '"count":1,"count":'),
+      ]
+    ) refused(() => open(invalid));
+    refused(() =>
+      openReceiver(path, 7, undefined, chunks(encode(rows))).close()
+    );
+    check(snapshotDigest(path) === current);
+    openReceiver(path, 7, current, chunks(encode(rows) + "\n", 1)).close();
+    check(receiverStatus(path, 7).deliveries === count);
+    const extras = new DatabaseSync(path);
+    try {
+      extras.prepare("INSERT INTO webhook_receipts VALUES(NULL,?)").run(digest);
+    } finally {
+      extras.close();
+    }
+    const damaged = receiverCheckpoint(path, 7);
+    refused(() => openReceiver(path, 7, damaged, chunks(encode(rows))).close());
+    check(snapshotDigest(path) === damaged);
+  }));

@@ -97,13 +97,19 @@ async function launch(
   exercise: (() => Promise<void>) | null,
   installation = "7",
   restore?: string,
+  inventory?: string,
 ) {
-  const args = config
-    .tasks[restore === undefined ? "receive" : "receiver-restore"].split(" ");
+  const task = inventory !== undefined
+    ? "receiver-restore-inventory"
+    : restore === undefined
+    ? "receive"
+    : "receiver-restore";
+  const args = config.tasks[task].split(" ");
   const extra = restore ? [restore] : [];
   if (restore !== undefined) {
-    check(args.pop() === "--restore");
-    extra.unshift("--restore");
+    const flag = inventory === undefined ? "--restore" : "--restore-inventory";
+    check(args.pop() === flag);
+    extra.unshift(flag);
   }
   check(args.shift() === "deno" && args.pop() === "github.ts");
   const index = args.indexOf("--allow-net=127.0.0.1:8788");
@@ -127,7 +133,7 @@ async function launch(
       STEWARD_INSTALLATION_ID: installation,
       STEWARD_WEBHOOK_SECRET: secret,
     },
-    stdin: "null",
+    stdin: inventory === undefined ? "null" : "piped",
     stdout: "piped",
     stderr: exercise ? "inherit" : "null",
   }).spawn();
@@ -145,6 +151,11 @@ async function launch(
   }
   const timer = setTimeout(stop, 15000);
   try {
+    if (inventory !== undefined) {
+      const writer = child.stdin.getWriter();
+      await writer.write(new TextEncoder().encode(inventory));
+      await writer.close();
+    }
     let text = "";
     while (!text.includes("\n")) {
       const r = await reader.read();
@@ -221,6 +232,7 @@ async function smoke() {
     ["sign"],
   );
   let expectedDigest = "";
+  const receipts: { delivery: string; issue: number; digest: string }[] = [];
   const post = async (action: string, second: number, status: number) => {
     const body = new TextEncoder().encode(
       JSON.stringify({
@@ -235,7 +247,7 @@ async function smoke() {
         },
       }),
     );
-    if (status === 202 && second === 2) {
+    if (status === 202) {
       const prefix = new TextEncoder().encode("issues\0");
       expectedDigest = new Uint8Array(
         await crypto.subtle.digest(
@@ -243,6 +255,11 @@ async function smoke() {
           new Uint8Array([...prefix, ...body]),
         ),
       ).toHex();
+      receipts.push({
+        delivery: "synthetic-" + second,
+        issue,
+        digest: expectedDigest,
+      });
     }
     const signature = new Uint8Array(
       await crypto.subtle.sign("HMAC", key, body),
@@ -304,6 +321,21 @@ async function smoke() {
     for (const bad of ["", "bad", stale]) {
       await launch(dir, secret, null, "7", bad);
     }
+    const inventory = (items: typeof receipts) =>
+      [{ repo: REPO, installation: 7, count: items.length }, ...items].map(
+        (x) => JSON.stringify(x),
+      ).join("\n");
+    const valid = inventory(receipts);
+    for (
+      const invalid of [
+        "",
+        inventory(receipts.slice(0, 1)),
+        inventory([receipts[0], { ...receipts[1], digest: "0".repeat(64) }]),
+      ]
+    ) {
+      await launch(dir, secret, null, "7", current, invalid);
+    }
+    check(await prepare(dir, "checkpoint", true) === current);
     await launch(
       dir,
       secret,
@@ -314,6 +346,20 @@ async function smoke() {
       },
       "7",
       current,
+      valid,
+    );
+    inspect(path, 2);
+    const refreshed = await prepare(dir, "checkpoint", true);
+    check(refreshed);
+    await launch(
+      dir,
+      secret,
+      async () => {
+        await send("/readyz", 204);
+        await post("edited", 2, 204);
+      },
+      "7",
+      refreshed,
     );
     inspect(path, 2);
     await prepare(dir, "status", true, 2);
@@ -321,7 +367,7 @@ async function smoke() {
       await audit(dir, expectedDigest, code);
     }
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, verified restore, delivery conflict, receipt audit, deduplication, writer timeout, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);

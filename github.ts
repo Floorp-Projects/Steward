@@ -1,3 +1,4 @@
+import { readInventory } from "./receiver_audit.ts";
 import { createHash } from "node:crypto";
 import { DeliveryConflict } from "./intake_writer.ts";
 import { installationId, openReceiver } from "./receiver_store.ts";
@@ -268,12 +269,18 @@ if (import.meta.main) {
   const args = [...Deno.args];
   const ephemeral = args.at(-1) === "--ephemeral-port";
   if (ephemeral) args.pop();
+  const inventory = args[0] === "--restore-inventory";
   if (
     args.length &&
-    (args.length !== 2 || args[0] !== "--restore" ||
+    (args.length !== 2 || (!inventory && args[0] !== "--restore") ||
       !/^sha256:[a-f0-9]{64}$/.test(args[1]))
   ) throw Error("Invalid receiver startup arguments");
-  const q = openReceiver("steward.sqlite", installation, args[1]);
+  const q = openReceiver(
+    "steward.sqlite",
+    installation,
+    args[1],
+    inventory ? readInventory() : undefined,
+  );
   try {
     const listener = monitoredListener(
       receiver(q, key, installation),

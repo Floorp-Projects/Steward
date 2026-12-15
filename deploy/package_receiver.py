@@ -42,7 +42,7 @@ def package(destination):
     with ZipFile(BytesIO(raw)) as source:
         payload = {name: source.read(name) for name in names}
     config = json.loads(payload["deno.json"])
-    tasks = {key: config["tasks"][key] for key in ("receive", "receiver-init", "receiver-status", "receiver-audit", "receiver-checkpoint", "receiver-restore", "receiver-smoke")}
+    tasks = {key: config["tasks"][key] for key in ("receive", "receiver-init", "receiver-status", "receiver-audit", "receiver-checkpoint", "receiver-restore", "receiver-restore-inventory", "receiver-smoke")}
     payload["deno.json"] = (json.dumps({"tasks": tasks}, indent=2) + "\n").encode()
     payload["REVISION"] = (commit + "\n").encode()
     payload["SHA256SUMS"] = "".join(

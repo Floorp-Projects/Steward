@@ -1,4 +1,8 @@
-import { auditDeliveries, readAuditBatch } from "./receiver_audit.ts";
+import {
+  auditDeliveries,
+  readAuditBatch,
+  requireInventory,
+} from "./receiver_audit.ts";
 import { snapshotDigest } from "./snapshot_digest.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue, REPO } from "./queue.ts";
@@ -61,7 +65,11 @@ export function receiverCheckpoint(
   path: string,
   id: number,
   expected?: string,
+  inventory?: Iterable<Uint8Array>,
 ) {
+  if (inventory !== undefined && expected === undefined) {
+    throw Error("Missing receiver checkpoint");
+  }
   const digest = snapshotDigest(path);
   if (expected !== undefined && digest !== expected) {
     throw Error("Receiver copy mismatch");
@@ -70,14 +78,22 @@ export function receiverCheckpoint(
   try {
     requireBinding(db, id);
     requireIntegrity(db);
+    if (inventory !== undefined) requireInventory(db, id, inventory);
   } finally {
     db.close();
   }
   if (snapshotDigest(path) !== digest) throw Error("Receiver copy changed");
   return digest;
 }
-export function openReceiver(path: string, id: number, expected?: string) {
-  if (expected !== undefined) receiverCheckpoint(path, id, expected);
+export function openReceiver(
+  path: string,
+  id: number,
+  expected?: string,
+  inventory?: Iterable<Uint8Array>,
+) {
+  if (expected !== undefined || inventory !== undefined) {
+    receiverCheckpoint(path, id, expected, inventory);
+  }
   const db = existing(path);
   try {
     requireBinding(db, id);
