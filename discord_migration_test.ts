@@ -1,5 +1,6 @@
 import { syntheticArchives } from "./testing/discord_archive.ts";
 import {
+  confirmStoppedTransfer,
   recordDiscordArchive,
   reviewDiscordArchives,
 } from "./discord_archive.ts";
@@ -1351,6 +1352,39 @@ for (const empty of [false, true]) {
       );
       input.delivery = copy(f.dir + "/" + first.file);
       input.checkpoint = first.checkpoint;
+      const latest = { checkpoint: input.checkpoint, inventory: data };
+      const evidence = {
+        exported: f.save("post-export", latest),
+        reviewed: f.save("post-review", latest),
+      };
+      const result = await confirmStoppedTransfer(input, "legacy", evidence);
+      check(
+        result?.stoppedProgressVerified &&
+          result.pendingReplies === (empty ? 0 : 2) && !result.releaseAllowed,
+      );
+      const stop = new AbortController();
+      const cancelled = confirmStoppedTransfer(
+        { ...input, signal: stop.signal },
+        "legacy",
+        evidence,
+      );
+      stop.abort();
+      check(!await cancelled);
+      const changed = structuredClone(latest);
+      changed.inventory.threads[1].requests.push({
+        id: "request-8",
+        state: "pending",
+      });
+      const swapped = confirmStoppedTransfer(input, "legacy", evidence);
+      const updated = f.save("post-review", changed);
+      check(!await swapped);
+      check(
+        !await confirmStoppedTransfer(input, "legacy", {
+          ...evidence,
+          reviewed: updated,
+        }),
+      );
+      check(snapshotDigest(input.delivery.path) === input.delivery.digest);
       if (!empty) {
         check(
           !await reviewDiscordArchives({

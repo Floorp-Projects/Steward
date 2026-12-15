@@ -62,6 +62,21 @@ function apply(
   }
 }
 
+export function readyForOwnership(
+  state: Awaited<ReturnType<typeof inspectDiscord>>,
+): state is NonNullable<typeof state> {
+  if (
+    !state?.checkpointVerified || !state.registrationsVerified ||
+    !state.inbox ||
+    state.inbox.applying || state.inbox.unresolved ||
+    state.inbox.legacyReplies || state.inbox.staged ||
+    state.missingClaims || state.unconfirmed || state.unapplied ||
+    state.creations.pending ||
+    state.inheritedBaseline
+  ) return false;
+  return true;
+}
+
 // Never modify the original pair or invoke transport. A successful local
 // rehearsal does not imply the old or new publisher has actually stopped.
 export async function prepareDiscordOwnership(
@@ -171,15 +186,7 @@ async function prepare(
       inputs.every((c) => snapshotDigest(c.path) === c.digest);
     if (!distinctCopies(inputs)) return null;
     const state = await inspectDiscord(queue, delivery, source, expected);
-    if (
-      !state?.checkpointVerified || !state.registrationsVerified ||
-      !state.inbox ||
-      state.inbox.applying || state.inbox.unresolved ||
-      state.inbox.legacyReplies || state.inbox.staged ||
-      state.missingClaims || state.unconfirmed || state.unapplied ||
-      state.creations.pending ||
-      state.inheritedBaseline
-    ) return null;
+    if (!readyForOwnership(state)) return null;
     const original = inventory(readInventoryFile(source), "legacy");
     if (!original.ok || original.threads.size !== state.verifiedLegacyThreads) {
       return null;

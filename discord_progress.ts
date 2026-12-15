@@ -105,3 +105,29 @@ export function planTransfer(
     counts,
   };
 }
+// Capture the outgoing owner's stopped state again after the candidate
+// exists. Even monotone progress now makes that candidate stale.
+export function matchesStoppedProgress(
+  db: DatabaseSync,
+  issues: ReadonlySet<number>,
+  from: "legacy" | "steward",
+  checkpoint: string,
+  evidence: ProgressEvidence,
+) {
+  const latest = matchMigration(
+    readProgress(evidence.exported, checkpoint, from),
+    readProgress(evidence.reviewed, checkpoint, from),
+  );
+  if (!latest.ok || latest.threads.size !== issues.size || !issues.size) {
+    return false;
+  }
+  const target = from === "legacy" ? "steward" : "legacy";
+  for (const issue of issues) {
+    const current = readHandoff(db, issue), next = latest.threads.get(issue);
+    if (
+      !current || !next || current.owner !== target || current.generation < 1 ||
+      latest.account !== current.account || changes(current, next).length
+    ) return false;
+  }
+  return true;
+}

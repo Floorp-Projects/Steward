@@ -29,7 +29,7 @@ export async function exerciseArchivedTransfer() {
     const data = syntheticArchives(dir, inventories);
     const run = async (mode: string, input: object, fail = false) => {
       const spec = save("plan.json", input);
-      const review = mode === "review";
+      const review = mode === "review" || mode === "confirm";
       const result = await new Deno.Command("deno", {
         args: [
           "run",
@@ -162,6 +162,56 @@ export async function exerciseArchivedTransfer() {
       check(plan.delivery.digest === result.digest);
       plan.checkpoint = result.checkpoint;
       await run("review", plan);
+      // The old export was valid before the candidate, never after it.
+      await run("confirm", { ...plan, from, progress: evidence }, true);
+      const stopped = { ...progress, checkpoint: plan.checkpoint };
+      const confirm = async (
+        inventory: typeof fixture.legacy,
+        fail: boolean,
+      ) => {
+        const fresh = { ...stopped, inventory };
+        const progress = {
+          exported: save("last-export", fresh),
+          reviewed: save("last-review", fresh),
+        };
+        return await run("confirm", { ...plan, from, progress }, fail);
+      };
+      const verified = await confirm(fixture.legacy, false);
+      check(
+        verified.stoppedProgressVerified && verified.owner === result.owner &&
+          verified.pendingReplies === 2 && verified.pendingRequests === 1,
+      );
+      const late = structuredClone(fixture.legacy);
+      late.threads[1].replies.push({ id: "reply-4", state: "pending" });
+      await confirm(late, true);
+      if (count === 4) {
+        const attachment = structuredClone(fixture.legacy);
+        attachment.threads[1].reports.push("report-3");
+        await confirm(attachment, true);
+        const request = structuredClone(fixture.legacy);
+        request.threads[0].requests[0].state = "done";
+        await confirm(request, true);
+        const order = structuredClone(fixture.legacy);
+        order.threads[0].replies.reverse();
+        await confirm(order, true);
+        const last = save("last-export", stopped);
+        await run("confirm", {
+          ...plan,
+          from,
+          progress: { exported: last, reviewed: last },
+        }, true);
+        const reviewed = save("last-review", stopped);
+        await run("confirm", {
+          ...plan,
+          from,
+          progress: { exported: last, reviewed },
+          maxBytes: plan.maxBytes - 1,
+        }, true);
+      }
+      check(
+        [...Deno.readDirSync(output)].length === count &&
+          snapshotDigest(plan.delivery.path) === plan.delivery.digest,
+      );
     }
     for (
       const c of [

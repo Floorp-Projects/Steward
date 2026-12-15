@@ -1,4 +1,5 @@
 import {
+  confirmStoppedTransfer,
   recordDiscordArchive,
   reviewDiscordArchives,
 } from "./discord_archive.ts";
@@ -22,9 +23,12 @@ function files(x: unknown): x is Measurements {
 async function run(args: string[]) {
   const [mode, path, digest, directory] = args;
   const review = mode === "review";
+  const confirm = mode === "confirm";
   if (
-    review ? args.length !== 3 : args.length !== 4 || !directory.trim() ||
-      (mode !== "legacy" && mode !== "steward" && mode !== "measure")
+    review || confirm
+      ? args.length !== 3
+      : args.length !== 4 || !directory.trim() ||
+        (mode !== "legacy" && mode !== "steward" && mode !== "measure")
   ) return null;
   const source = { path, digest };
   if (!file(source)) return null;
@@ -64,6 +68,7 @@ async function run(args: string[]) {
     "maxBytes",
     "timeoutMs",
   ];
+  if (confirm) fields.push("from");
   if (!review) fields.push("progress");
   if (
     !exactFields(plan, fields) || plan.version !== 1 || !file(plan.queue) ||
@@ -86,14 +91,21 @@ async function run(args: string[]) {
   };
   if (review) return await reviewDiscordArchives(input);
   const p = plan.progress;
+  const from = confirm ? plan.from : mode;
   if (
     !exactFields(p, ["exported", "reviewed"]) || !file(p.exported) ||
     !file(p.reviewed) ||
-    (mode !== "legacy" && mode !== "steward")
+    (from !== "legacy" && from !== "steward")
   ) return null;
+  if (confirm) {
+    return await confirmStoppedTransfer(input, from, {
+      exported: p.exported,
+      reviewed: p.reviewed,
+    });
+  }
   return await reviewDiscordArchives(input, {
     directory,
-    from: mode,
+    from,
     progress: { exported: p.exported, reviewed: p.reviewed },
   });
 }

@@ -6,10 +6,22 @@ import {
 import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
 import { type Measurements, pinCopies } from "./discord_measurements.ts";
 import { inventory } from "./legacy_migration.ts";
-import { type Copy, snapshotDigest, verified } from "./snapshot.ts";
+import {
+  type Copy,
+  inspectPair,
+  snapshotDigest,
+  verified,
+} from "./snapshot.ts";
 import { reviewTransferContent } from "./discord_measurement_review.ts";
-import { prepareMeasuredOwnership } from "./discord_ownership.ts";
-import type { ProgressEvidence } from "./discord_progress.ts";
+import {
+  prepareMeasuredOwnership,
+  readyForOwnership,
+} from "./discord_ownership.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
+import {
+  matchesStoppedProgress,
+  type ProgressEvidence,
+} from "./discord_progress.ts";
 
 type Role = keyof Measurements;
 export type ArchiveReview = {
@@ -288,5 +300,85 @@ export async function reviewDiscordArchives(
     return null;
   } finally {
     for (const db of opened) db.close();
+  }
+}
+// Read-only, post-candidate review. Fresh progress must refer to this exact
+// candidate; the initial archive review alone cannot detect late arrivals.
+export async function confirmStoppedTransfer(
+  input: ArchiveReview,
+  from: "legacy" | "steward",
+  progress: ProgressEvidence,
+) {
+  try {
+    if (from !== "legacy" && from !== "steward") return null;
+    const plan = {
+      ...input,
+      queue: { ...input.queue },
+      delivery: { ...input.delivery },
+      inventories: pinCopies(input.inventories),
+      records: pinCopies(input.records),
+      archives: pinCopies(input.archives),
+    };
+    const evidence = {
+      exported: { ...progress.exported },
+      reviewed: { ...progress.reviewed },
+    };
+    const files = [
+      ...Object.values(plan.inventories),
+      ...Object.values(plan.records),
+      ...Object.values(plan.archives),
+      ...Object.values(evidence),
+    ];
+    const { queue, delivery, checkpoint, signal } = plan;
+    const unchanged = () =>
+      !signal.aborted && distinctCopies([...files, queue]) &&
+      distinctCopies([...files, delivery]) &&
+      [...files, queue, delivery].every((c) =>
+        snapshotDigest(c.path) === c.digest
+      );
+    if (!unchanged()) return null;
+    const original = inventory(
+      readInventoryFile(plan.inventories.source),
+      "legacy",
+    );
+    if (!original.ok) return null;
+    const state = await inspectDiscord(
+      queue,
+      delivery,
+      plan.inventories.source,
+      checkpoint,
+    );
+    if (
+      !readyForOwnership(state) ||
+      state.verifiedLegacyThreads !== original.threads.size
+    ) return null;
+    const matches = await inspectPair(
+      queue,
+      delivery,
+      (_, db) =>
+        matchesStoppedProgress(
+          db,
+          new Set(original.threads.keys()),
+          from,
+          checkpoint,
+          evidence,
+        ),
+    );
+    if (!matches || signal.aborted) return null;
+    const content = await reviewDiscordArchives(plan);
+    if (
+      !content || !("initialMeasurementsVerified" in content) ||
+      !content.transferContentVerified || !unchanged()
+    ) return null;
+    return {
+      ...content,
+      stoppedProgressVerified: true,
+      owner: from === "legacy" ? "steward" : "legacy",
+      pendingReplies: state.pendingReplies,
+      pendingRequests: state.pendingRequests,
+      releaseAllowed: false,
+    };
+  } catch {
+    return null;
   }
 }

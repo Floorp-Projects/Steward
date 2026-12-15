@@ -200,6 +200,7 @@ JSON。ファイルを指定する項目は `path` と `digest` だけのオブ�
 | `measure`           | `version, role, inventory, archive, maxBytes, timeoutMs`。1 側分の台帳と保存コピーを指定する |
 | `review`            | `version, queue, delivery, checkpoint, inventories, records, archives, maxBytes, timeoutMs`  |
 | `legacy`、`steward` | `review` の全項目に加え、`progress` に進捗の `exported`、`reviewed` の両ファイルを指定する   |
+| `confirm`           | `review` の全項目と、移管元を示す `from`、候補作成後の `progress` の両ファイル               |
 
 `version` は整数 1。`role` は `source`、`legacy`、`candidate` のいずれか。
 `inventories`、`records`、`archives` はそれぞれこの 3
@@ -212,6 +213,7 @@ JSON。ファイルを指定する項目は `path` と `digest` だけのオブ�
 deno run --cached-only --no-prompt --deny-net --allow-read=./inspection --allow-write=./inspection/out discord_archive_cli.ts measure ./inspection/one.json "sha256:<入力指定の照合値>" ./inspection/out
 deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_archive_cli.ts review ./inspection/review.json "sha256:<入力指定の照合値>"
 deno run --cached-only --no-prompt --deny-net --allow-read=./inspection --allow-write=./inspection/out discord_archive_cli.ts legacy ./inspection/transfer.json "sha256:<入力指定の照合値>" ./inspection/out
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_archive_cli.ts confirm ./inspection/confirm.json "sha256:<入力指定の照合値>"
 ```
 
 1. `measure`
@@ -223,7 +225,19 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection --allow-
    からの切り戻し。指定するのは移管元。
    両方の進捗の一致と全件の再計測を確認後、新しい配信 DB 候補だけを作る。
    次の確認には新しいファイルと照合値、チェックポイントを使う。
-4. 失敗時は終了コード 1。成功時も `releaseAllowed` は false。 実際の Bot
+4. `confirm` で候補作成後の状態を確認する。出力先や書き込み権限は不要。
+   `delivery` と `checkpoint`
+   は新しい候補の値に更新する。キューと配信が同じファイルなら `queue`
+   も更新する。 `from` は移管元の `legacy` または
+   `steward`。候補側の担当はその逆で、全件が世代 1 以上であることを確認する。
+   投稿を止めたまま、移管元の全件の進捗を改めて独立に取得し、候補のチェックポイントを指定した
+   `exported` と `reviewed` を `progress`
+   に渡す。移管前のファイルの照合値だけを差し替えて使わない。
+   初回の台帳と計測記録はそのまま使い、保存コピーも再計測する。
+   `stoppedProgressVerified` は進捗の両方と候補が一致した場合だけ true。
+   添付・依頼・返信の追加、処理済みへの変更を含め差分があれば保留し、停止地点と候補を再確認する。
+   照合は入力した時点に限られ、取得元の独立性、実際の投稿停止、全入力に共通する漏れや取得後の新着は保証しない。
+5. 失敗時は終了コード 1。成功時も `releaseAllowed` は false。 実際の Bot
    の担当変更・再送・新規投稿は行わない。
 
 ## 2. 模擬 DB に登録し、未処理分から再開する
