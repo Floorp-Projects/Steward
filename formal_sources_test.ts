@@ -2512,3 +2512,101 @@ Deno.test("独立した PR 状態の有効期間を成果物照合中に超え�
     f.q.close();
   }
 });
+Deno.test("Discord のレビュー通知予約待ちで PR 確認が失効したら送信せず、次回の再確認で一度だけ送る", async () => {
+  const f = setup(), { q, source, stop } = f;
+  const db = new DatabaseSync(":memory:"),
+    store = new DiscordDeliveryStore(db),
+    remote = new DiscordFixture();
+  const services = {
+    formal: source,
+    discord: {
+      store,
+      reviewed: () => destination,
+      request: (req: Request) => remote.request(req),
+    },
+  };
+  try {
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    await f.sync();
+    await f.decide();
+    acknowledge(q);
+    eq(await f.assess(), "review");
+    let expiry = 0;
+    const pull = source.pullState!;
+    source.pullState = async (...args) => {
+      const observation = await pull(...args);
+      expiry = Date.now() + 200;
+      return observation ? { ...observation, validUntil: expiry } : null;
+    };
+    const begin = store.begin.bind(store);
+    let attempts = 0;
+    store.begin = (...args) => {
+      attempts++;
+      while (
+        Date.now() <= expiry
+      ) { /* synchronous wait for the delivery ledger */ }
+      return begin(...args);
+    };
+    await deliverServices(q, services, stop.signal);
+    eq(attempts, 1);
+    eq(remote.posts.length, 0);
+    eq(
+      db.prepare(
+        "SELECT COUNT(*) AS n FROM discord_posts WHERE receipt IS NULL",
+      ).get()?.n,
+      0,
+    );
+    eq(
+      q.outbox.pending().find((o) =>
+        o.target === "discord" && o.event === "result"
+      )?.tries,
+      0,
+    );
+    store.begin = begin;
+    source.pullState = pull;
+    await deliverServices(q, services, stop.signal);
+    eq(remote.posts.length, 1);
+    await deliverServices(q, services, stop.signal);
+    eq(remote.posts.length, 1);
+  } finally {
+    q.close();
+    db.close();
+  }
+});
+Deno.test("通知の予約挿入後に判定期限を過ぎたら送信元・宛先も一緒にロールバックする", () => {
+  const db = new DatabaseSync(":memory:"), store = new DiscordDeliveryStore(db);
+  try {
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    eq(store.threads.switchOwner(issue, "legacy", 0), true);
+    const intent = {
+      key: "Floorp/discord/" + issue + "/301",
+      serial: 301,
+      target: destination,
+      fingerprint: "f".repeat(64),
+    };
+    let inserted = false;
+    const deadline = {
+      get expiresAt() {
+        inserted = !!db.prepare("SELECT 1 FROM discord_posts WHERE operation=?")
+          .get(intent.key);
+        return inserted ? 0 : Infinity;
+      },
+    };
+    eq(store.begin(intent, undefined, undefined, deadline), false);
+    eq(inserted, true);
+    for (
+      const table of ["discord_posts", "discord_post_sources", "discord_routes"]
+    ) {
+      eq(db.prepare("SELECT COUNT(*) AS n FROM " + table).get()?.n, 0);
+    }
+    eq(
+      store.begin(intent, undefined, undefined, {
+        expiresAt: performance.now() + 1000,
+      }),
+      true,
+    );
+  } finally {
+    db.close();
+  }
+});

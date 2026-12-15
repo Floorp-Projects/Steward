@@ -1,3 +1,4 @@
+import { captureWindow, type FormalWindow } from "./formal_window.ts";
 import {
   bindPullWindow,
   type FormalInputs,
@@ -353,6 +354,7 @@ export async function confirmReviewNotice(
   payload: string,
   inputs: FormalInputs,
   signal: AbortSignal,
+  retain?: (window: FormalWindow) => void,
 ) {
   if (signal.aborted) return false;
   if (withdrawChangedOrigins(q, issue, q.modeRevision())) return false;
@@ -399,16 +401,19 @@ export async function confirmReviewNotice(
     }
     return false;
   }
-  const state = await formalReviewState(
-    q,
-    issue,
-    formalSources(q, issue, inputs, signal, target),
-  );
+  const sources = formalSources(q, issue, inputs, signal, target);
+  const state = await formalReviewState(q, issue, sources);
   if (
     signal.aborted || state === "stale" ||
     q.modeRevision() !== target.modeRevision || revision !== q.revision(issue)
   ) return false;
-  if (state === "same") return !!reviewNoticeTarget(q, issue, payload);
+  if (
+    state === "same" && reviewNoticeTarget(q, issue, payload) &&
+    !formalExpired(sources)
+  ) {
+    retain?.(captureWindow(sources));
+    return true;
+  }
   q.invalidateFormalReview(
     issue,
     run,

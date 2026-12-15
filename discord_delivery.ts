@@ -1,3 +1,4 @@
+import { formalExpired, type FormalWindow } from "./formal_window.ts";
 import { discordId as id } from "./discord_id.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { currentRendering, guidance } from "./discord_guidance.ts";
@@ -19,7 +20,10 @@ type Options = {
     op: Readonly<Operation>,
     target: DiscordTarget,
   ) => Promise<boolean>;
-  verifyReview?: (op: Readonly<Operation>) => Promise<boolean>;
+  verifyReview?: (
+    op: Readonly<Operation>,
+    retain: (window: FormalWindow) => void,
+  ) => Promise<boolean>;
   request: (request: Request) => Promise<Response>;
   reviewed: (operationId: number) => DiscordTarget | null;
   canPublish: (op: Readonly<Operation>) => boolean;
@@ -345,6 +349,7 @@ export function discordDelivery(
       }
       let message: Message, path: string;
       let progress: number | undefined;
+      let reviewWindow: FormalWindow | undefined;
       try {
         const intent = await prepare(key, op, reviewed);
         // Internal transitions do not generate public posts. Keep their local
@@ -373,7 +378,13 @@ export function discordDelivery(
           check(current() && await verifyReply?.({ ...op }, { ...t }) === true);
         }
         if (op.event === "result") {
-          check(current() && await verifyReview?.({ ...op }) === true);
+          check(
+            current() &&
+              await verifyReview?.(
+                  { ...op },
+                  (window) => reviewWindow = window,
+                ) === true,
+          );
         }
         check(
           channel?.id === t.threadId && channel.parent_id === t.channelId &&
@@ -398,8 +409,11 @@ export function discordDelivery(
       // The ownership check and claim share the same SQLite write lock.
       // No await or callback intervenes between committing the claim and dispatch.
       const replyPayload = op.event === "reply" ? op.payload : undefined;
-      if (!store.begin(message, progress, replyPayload)) {
+      if (!store.begin(message, progress, replyPayload, reviewWindow)) {
         if (store.get(key)) throw Error("Discord reconciliation required");
+        if (reviewWindow && formalExpired(reviewWindow)) {
+          throw new BeforeDispatch("Review evidence expired");
+        }
         if (
           replyPayload !== undefined &&
           !store.currentReply(op.issue, replyPayload)

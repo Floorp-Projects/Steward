@@ -1,3 +1,4 @@
+import { formalExpired, type FormalWindow } from "./formal_window.ts";
 import { ReplyAudit, replyMatches } from "./discord_reply_evidence.ts";
 import type { Outbox } from "./outbox.ts";
 import { ThreadRegistry } from "./discord_creation.ts";
@@ -203,6 +204,7 @@ export class DiscordDeliveryStore {
     { key, serial, target: t, fingerprint }: Intent,
     expectedProgress?: number,
     replyPayload?: string,
+    reviewWindow?: FormalWindow,
   ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -213,6 +215,7 @@ export class DiscordDeliveryStore {
         (expectedProgress !== undefined &&
           this.inheritedProgress(t.issue) !== expectedProgress)
       ) return false;
+      if (reviewWindow && formalExpired(reviewWindow)) return false;
       const claimed = this.db.prepare(
         `INSERT OR IGNORE INTO discord_posts
            SELECT ?,issue,?,?,1,NULL FROM discord_routes
@@ -236,6 +239,7 @@ export class DiscordDeliveryStore {
         t.generation,
         currentRendering,
       );
+      if (reviewWindow && formalExpired(reviewWindow)) return false;
       this.db.exec("COMMIT");
       return true;
     } finally {

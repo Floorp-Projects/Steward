@@ -327,9 +327,16 @@ async function deliverPass(
               discord.replies
                 ? verifyReply(q, op, t, discord.replies, signal)
                 : Promise.resolve(false),
-            verifyReview: (op) =>
+            verifyReview: (op, retain) =>
               formal
-                ? confirmReviewNotice(q, op.issue, op.payload, formal, signal)
+                ? confirmReviewNotice(
+                  q,
+                  op.issue,
+                  op.payload,
+                  formal,
+                  signal,
+                  retain,
+                )
                 : Promise.resolve(false),
           })
           : undefined,
