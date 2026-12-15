@@ -11,13 +11,17 @@ function check(ok: unknown): asserts ok {
 }
 async function prepare(
   dir: string,
-  mode: "new" | "adopt" | "status",
+  mode: "new" | "adopt" | "status" | "checkpoint",
   success: boolean,
   deliveries?: number,
 ) {
   const args = config
-    .tasks[mode === "status" ? "receiver-status" : "receiver-init"].split(" ");
-  if (mode === "status") check(args.pop() === "status");
+    .tasks[
+      mode === "status" || mode === "checkpoint"
+        ? `receiver-${mode}` as const
+        : "receiver-init"
+    ].split(" ");
+  if (mode === "status" || mode === "checkpoint") check(args.pop() === mode);
   check(args.shift() === "deno" && args.pop() === "receiver_store.ts");
   const result = await new Deno.Command("deno", {
     cwd: dir,
@@ -27,6 +31,11 @@ async function prepare(
     env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: "7" },
   }).output();
   check(result.success === success);
+  if (success && mode === "checkpoint") {
+    const digest = new TextDecoder().decode(result.stdout).trim();
+    check(/^sha256:[a-f0-9]{64}$/.test(digest));
+    return digest;
+  }
   if (success && mode === "status") {
     const actual = new TextDecoder().decode(result.stdout).trim();
     check(
@@ -45,14 +54,26 @@ async function launch(
   secret: string,
   exercise: (() => Promise<void>) | null,
   installation = "7",
+  restore?: string,
 ) {
-  const args = config.tasks.receive.split(" ");
+  const args = config
+    .tasks[restore === undefined ? "receive" : "receiver-restore"].split(" ");
+  const extra = restore ? [restore] : [];
+  if (restore !== undefined) {
+    check(args.pop() === "--restore");
+    extra.unshift("--restore");
+  }
   check(args.shift() === "deno" && args.pop() === "github.ts");
   const index = args.indexOf("--allow-net=127.0.0.1:8788");
   check(index >= 0);
   args[index] = "--allow-net=127.0.0.1:0";
   const child = new Deno.Command("deno", {
-    args: [...args, import.meta.resolve("./github.ts"), "--ephemeral-port"],
+    args: [
+      ...args,
+      import.meta.resolve("./github.ts"),
+      ...extra,
+      "--ephemeral-port",
+    ],
     cwd: dir,
     clearEnv: true,
     env: {
@@ -183,6 +204,8 @@ async function smoke() {
     check([...Deno.readDirSync(dir)].length === 0);
     await prepare(dir, "new", true);
     await prepare(dir, "status", true, 0);
+    const stale = await prepare(dir, "checkpoint", true);
+    check(stale);
     await launch(dir, secret, null, "8");
     await launch(dir, secret, async () => {
       await send("/healthz", 204);
@@ -216,9 +239,25 @@ async function smoke() {
       await post("edited", 2, 204);
     });
     inspect(path, 2);
+    const current = await prepare(dir, "checkpoint", true);
+    check(current && stale !== current);
+    for (const bad of ["", "bad", stale]) {
+      await launch(dir, secret, null, "7", bad);
+    }
+    await launch(
+      dir,
+      secret,
+      async () => {
+        await send("/readyz", 204);
+        await post("edited", 2, 204);
+      },
+      "7",
+      current,
+    );
+    inspect(path, 2);
     await prepare(dir, "status", true, 2);
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, deduplication, writer timeout, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore, deduplication, writer timeout, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);

@@ -17,7 +17,9 @@ GitHub App から受けた新規 Issue と変更通知を検証し、SQLite で�
 の読み取りと運用担当者の確認を組み合わせます。
 起動した受信口から外部への書き込みや作業環境の起動は行いません。
 初回作成と旧版からの引き継ぎは[受信台帳の設定](deploy/RECEIVER.md)で明示的に行います。
-通常起動では既存台帳と GitHub App のインストール ID を照合します。
+コピーからの復元には、停止した正本の照合値と `deno task receiver-restore`
+を使用します。 通常起動では既存台帳と GitHub App のインストール ID
+を照合します。
 
 [Devin CLI の公式手順](https://docs.devin.ai/cli/reference/commands#devin-acp)
 に従い、隔離した環境内で CLI を認証します。 acp.ts の devin は `devin acp`

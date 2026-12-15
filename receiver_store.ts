@@ -1,3 +1,4 @@
+import { snapshotDigest } from "./snapshot_digest.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue, REPO } from "./queue.ts";
 import { requireIntakeSchema } from "./existing_queue.ts";
@@ -49,7 +50,33 @@ export function receiverStatus(path: string, id: number) {
     db.close();
   }
 }
-export function openReceiver(path: string, id: number) {
+function requireIntegrity(db: DatabaseSync) {
+  if (
+    db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok" ||
+    db.prepare("PRAGMA foreign_key_check").get()
+  ) throw Error("Invalid intake database");
+}
+export function receiverCheckpoint(
+  path: string,
+  id: number,
+  expected?: string,
+) {
+  const digest = snapshotDigest(path);
+  if (expected !== undefined && digest !== expected) {
+    throw Error("Receiver copy mismatch");
+  }
+  const db = existing(path, true);
+  try {
+    requireBinding(db, id);
+    requireIntegrity(db);
+  } finally {
+    db.close();
+  }
+  if (snapshotDigest(path) !== digest) throw Error("Receiver copy changed");
+  return digest;
+}
+export function openReceiver(path: string, id: number, expected?: string) {
+  if (expected !== undefined) receiverCheckpoint(path, id, expected);
   const db = existing(path);
   try {
     requireBinding(db, id);
@@ -72,10 +99,7 @@ export function initializeReceiver(path: string, id: number, adopt = false) {
   const db = existing(path);
   try {
     db.exec("BEGIN EXCLUSIVE");
-    if (
-      db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok" ||
-      db.prepare("PRAGMA foreign_key_check").get()
-    ) throw Error("Invalid intake database");
+    requireIntegrity(db);
     db.exec(
       "CREATE TABLE receiver_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),repo TEXT NOT NULL,installation INTEGER NOT NULL CHECK(installation>0))",
     );
@@ -88,7 +112,14 @@ export function initializeReceiver(path: string, id: number, adopt = false) {
 }
 if (import.meta.main) {
   try {
-    if (Deno.args.length === 1 && Deno.args[0] === "status") {
+    if (Deno.args.length === 1 && Deno.args[0] === "checkpoint") {
+      console.log(
+        receiverCheckpoint(
+          "steward.sqlite",
+          installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
+        ),
+      );
+    } else if (Deno.args.length === 1 && Deno.args[0] === "status") {
       console.log(
         JSON.stringify(
           receiverStatus(

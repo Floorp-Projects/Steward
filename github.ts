@@ -253,7 +253,15 @@ if (import.meta.main) {
     ["verify"],
   );
   const installation = installationId(Deno.env.get("STEWARD_INSTALLATION_ID"));
-  const q = openReceiver("steward.sqlite", installation);
+  const args = [...Deno.args];
+  const ephemeral = args.at(-1) === "--ephemeral-port";
+  if (ephemeral) args.pop();
+  if (
+    args.length &&
+    (args.length !== 2 || args[0] !== "--restore" ||
+      !/^sha256:[a-f0-9]{64}$/.test(args[1]))
+  ) throw Error("Invalid receiver startup arguments");
+  const q = openReceiver("steward.sqlite", installation, args[1]);
   try {
     const listener = monitoredListener(
       receiver(q, key, installation),
@@ -262,9 +270,7 @@ if (import.meta.main) {
     const server = Deno.serve(
       {
         hostname: "127.0.0.1",
-        port: Deno.args.length === 1 && Deno.args[0] === "--ephemeral-port"
-          ? 0
-          : 8788,
+        port: ephemeral ? 0 : 8788,
         onListen: ({ port }) =>
           console.log("Steward receiver listening on 127.0.0.1:" + port),
         onError: () => new Response(null, { status: 503 }),

@@ -4,6 +4,7 @@ import {
   initializeReceiver,
   installationId,
   openReceiver,
+  receiverCheckpoint,
   receiverStatus,
 } from "./receiver_store.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -108,3 +109,45 @@ for (const table of ["deliveries", "github_intake", "operations", "jobs"]) {
       }),
   );
 }
+Deno.test("復元時は同一設定・同件数でも別配信の台帳を拒否し、正しいコピーだけ再開", () =>
+  fixture((path) => {
+    initializeReceiver(path, 7);
+    const other = path + ".other";
+    Deno.copyFileSync(path, other);
+    for (const file of [path, other]) {
+      const q = openReceiver(file, 7);
+      try {
+        check(
+          q.github.observe({
+            issue: 900001,
+            delivery: file === path ? "first" : "other",
+            action: "opened",
+            state: "open",
+            assigned: false,
+            updatedAt: "2026-12-01T00:00:00Z",
+          }),
+        );
+      } finally {
+        q.close();
+      }
+    }
+    check(
+      JSON.stringify(receiverStatus(path, 7)) ===
+        JSON.stringify(receiverStatus(other, 7)),
+    );
+    const expected = receiverCheckpoint(path, 7),
+      before = snapshotDigest(other);
+    refused(() => openReceiver(other, 7, expected).close());
+    check(snapshotDigest(other) === before);
+    refused(() => receiverCheckpoint(path, 8));
+    refused(() => openReceiver(path, 7, "").close());
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      Deno.writeTextFileSync(path + suffix, "");
+      refused(() => openReceiver(path, 7, expected).close());
+      Deno.removeSync(path + suffix);
+    }
+    check(snapshotDigest(path) === expected);
+    Deno.copyFileSync(path, other);
+    openReceiver(other, 7, expected).close();
+    check(receiverStatus(other, 7).deliveries === 1);
+  }));
