@@ -1,4 +1,15 @@
-import { caseText } from "./case_record.ts";
+import {
+  baseline,
+  fitsEntry,
+  flag,
+  footer,
+  heading,
+  headings,
+  line,
+  proposal,
+  sha,
+  text,
+} from "./case_markup.ts";
 import { createHash } from "node:crypto";
 import type { Plan, Report } from "./actions.ts";
 import type { Operation } from "./outbox.ts";
@@ -7,7 +18,6 @@ import {
   type CloudSite,
   ensure,
   scopeData,
-  storageText,
   trackingTitle,
 } from "./tracking_cloud.ts";
 import type { Intent } from "./tracking_ledger.ts";
@@ -22,11 +32,6 @@ export type InvestigationPolicy = {
 };
 type RecordKind = NonNullable<Intent["investigation"]>["event"];
 type Coverage = NonNullable<Intent["investigation"]>["coverage"];
-const headings = {
-  baseline: "再現と受入条件",
-  proposal: "変更と判断",
-  result: "QA 実行記録",
-};
 export function isInvestigation(op: Readonly<Operation>) {
   return op.target === "confluence" && Object.hasOwn(headings, op.event);
 }
@@ -34,54 +39,10 @@ export function isInvestigation(op: Readonly<Operation>) {
 function positive(n: unknown): asserts n is number {
   ensure(typeof n === "number" && Number.isSafeInteger(n) && n > 0);
 }
-function sha(value: unknown) {
-  ensure(typeof value === "string" && /^[0-9a-f]{40}$/.test(value));
-  return value;
-}
 function digest(value: unknown) {
   ensure(typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value));
   return value;
 }
-function text(value: unknown, limit = 10000) {
-  ensure(caseText(value, limit));
-  return storageText(value);
-}
-function flag(value: unknown) {
-  ensure(typeof value === "boolean");
-  return value ? "はい" : "いいえ";
-}
-function line(label: string, content: string) {
-  return "<p><strong>" + label + "</strong>　" + content + "</p>";
-}
-function list(label: string, items: unknown) {
-  ensure(Array.isArray(items) && items.length);
-  return "<p><strong>" + label + "</strong></p><ol>" +
-    items.map((v) => "<li>" + text(v) + "</li>").join("") + "</ol>";
-}
-function baseline(r: Record<string, unknown>) {
-  return line("環境", text(r.os) + " · " + text(r.version)) +
-    list("再現手順", r.steps) + line("期待", text(r.expected)) +
-    line("実際", text(r.actual)) +
-    line("影響", text(r.impact)) + line("再現を確認", flag(r.reproduced)) +
-    line("修正前", text(r.before)) + list("受入条件", r.criteria);
-}
-function proposal(r: Record<string, unknown>) {
-  ensure(
-    Array.isArray(r.approaches) &&
-      r.approaches.some((v) => v?.accepted === true),
-  );
-  return line("変更 SHA", sha(r.sha)) + line("原因", text(r.cause)) +
-    r.approaches.map((v, i) => {
-      ensure(typeof v.accepted === "boolean");
-      return line(
-        "案 " + (i + 1) + (v.accepted ? " · 採用" : " · 不採用"),
-        text(v.plan),
-      ) +
-        line("判断者", text(v.decidedBy, 160)) + line("理由", text(v.reason));
-    }).join("") + line("修正", text(r.fix)) + line("修正後", text(r.after)) +
-    line("リスク", text(r.risks)) + line("回帰確認", text(r.regression));
-}
-
 type Evidence = Pick<Report, "artifacts" | "checks"> & {
   plan: Plan;
   provenance?: {
@@ -266,7 +227,7 @@ export function previewInvestigation(
   const key = "Floorp/confluence/" + op.issue + "/" + op.id;
   const title = trackingTitle(op.issue);
   let coverage: Coverage = "record";
-  let entry = "<h3>" + headings[event] + " · 作業試行 " + job.attempt + "</h3>";
+  let entry = heading(event, job.attempt);
   if (event === "result") {
     ensure(
       job.stage === data.stage && job.sha === data.sha &&
@@ -287,8 +248,8 @@ export function previewInvestigation(
       ? baseline(data.record)
       : proposal(data.record);
   }
-  entry += line("掲載確認", text(reviewer, 160) + " · " + key);
-  ensure(new TextEncoder().encode(entry).length < 2 ** 20);
+  entry += footer(reviewer, key);
+  ensure(fitsEntry(entry));
   const digest = "sha256:" + createHash("sha256").update(JSON.stringify([
     scopeData(site),
     title,

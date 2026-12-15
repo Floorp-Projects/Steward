@@ -1,17 +1,10 @@
+import { caseText, fitsRecord } from "./case_markup.ts";
 import type { Job, Queue } from "./queue.ts";
 import type { Worker } from "./worker.ts";
 
 // Trusted, publishable summaries only. A decision label is not an authorization.
 function fields(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-// Case records are immutable within an attempt. Apply the same per-field
-// rules before reserving a publication and when rendering a saved record.
-export function caseText(value: unknown, limit = 10000): value is string {
-  return typeof value === "string" && value.length <= limit &&
-    value.trim() !== "" &&
-    !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(value);
 }
 
 function lines(value: unknown) {
@@ -72,13 +65,15 @@ function proposal(input: unknown) {
 
 export function recordBaseline(q: Queue, job: Job, input: unknown) {
   const record = baseline(input);
-  return !!record && q.recordCase(job, "baseline", record);
+  return !!record && fitsRecord(job, "baseline", record) &&
+    q.recordCase(job, "baseline", record);
 }
 
 export function recordProposal(q: Queue, job: Job, input: unknown) {
   const record = proposal(input);
   return !!record &&
     baseline(q.caseRecord(job, "baseline"))?.reproduced === true &&
+    fitsRecord(job, "proposal", record) &&
     q.recordCase(job, "proposal", record);
 }
 

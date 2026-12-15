@@ -213,3 +213,25 @@ Deno.test("掲載できない調査要約は書き直せるように履歴・予
     q.close();
   }
 });
+
+Deno.test("個々の欄が短くてもエスケープ後の調査記録が容量を超えれば確定しない", () => {
+  const { q, job } = setup();
+  try {
+    const large = "&".repeat(10000);
+    eq(
+      recordBaseline(q, job, { ...baseline, steps: Array(21).fill(large) }),
+      false,
+    );
+    eq(recordBaseline(q, job, baseline), true);
+    eq(
+      recordProposal(q, job, {
+        ...proposal,
+        approaches: Array(11).fill({ ...chosen, reason: large, plan: large }),
+      }),
+      false,
+    );
+    eq(recordProposal(q, job, proposal), true);
+  } finally {
+    q.close();
+  }
+});
