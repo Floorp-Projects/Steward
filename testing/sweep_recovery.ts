@@ -202,6 +202,47 @@ export async function exerciseSweep(path: string, crash: boolean) {
   }
 }
 
+// An operator restarting after a committed proposal must only see a
+// reviewable version for the second issue. No network permission is granted.
+export async function verifyReviewTargets(path: string) {
+  const reviews = JSON.parse(Deno.readTextFileSync(path + "-reviews"));
+  for (const issue of [1, 2]) {
+    const { success, stdout, stderr } = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "--cached-only",
+        "--no-prompt",
+        "--deny-net",
+        "--allow-read=" + path,
+        "--allow-write=" + path,
+        "review_closed.ts",
+        path,
+        "target",
+        String(issue),
+      ],
+      clearEnv: true,
+      env: { DENO_NO_UPDATE_CHECK: "1" },
+      stdin: "null",
+      signal: AbortSignal.timeout(7000),
+    }).output();
+    const decode = (bytes: Uint8Array) =>
+      new TextDecoder().decode(bytes).trim();
+    if (issue === 1) {
+      if (
+        success || stdout.length ||
+        decode(stderr) !== JSON.stringify({ ok: false, error: "unconfirmed" })
+      ) throw Error("Proposed issue exposed a fresh review target");
+    } else {
+      const { repo, record, actor, event, reason, ...target } = reviews[1];
+      if (
+        !success || stderr.length || record !== 2 || !actor || !event ||
+        !reason ||
+        decode(stdout) !== JSON.stringify({ ok: true, repo, target })
+      ) throw Error("Pending review target changed");
+    }
+  }
+}
+
 export const proposalLost = 77;
 // Interrupt just after the proposal and Discord intent commit. The next
 // process must revisit the first record without repeating it, then reach #2.

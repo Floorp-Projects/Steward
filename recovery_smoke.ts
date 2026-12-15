@@ -30,6 +30,7 @@ import {
   proposalLost,
   revisitLost,
   tailLost,
+  verifyReviewTargets,
 } from "./testing/sweep_recovery.ts";
 import { snapshotDigest } from "./snapshot.ts";
 import { mergeRepair } from "./testing/outcome.ts";
@@ -686,6 +687,7 @@ async function exercise() {
     await run("early", earlyLost);
     await exerciseEarly(local + "-early", false);
     await run("proposal", proposalLost);
+    await verifyReviewTargets(local + "-proposal");
     await exerciseReassessment(local + "-proposal", false);
     await run("sweep", pageLost);
     await exerciseSweep(local + "-sweep", false);
@@ -878,7 +880,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: private sweep resumed at interrupted lookup, private receipt without re-submission, interrupted entitlement lookup without grant restoration, private opening decision recovered by lookup only, missed active Issue closure with durable QA cancellation, automatic intake edit after remote Jira commit without replay, signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: private sweep resumed at interrupted lookup, private receipt without re-submission, interrupted entitlement lookup without grant restoration, private opening decision recovered by lookup only, missed active Issue closure with durable QA cancellation, automatic intake edit after remote Jira commit without replay, signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, private review targets, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
