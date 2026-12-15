@@ -1,7 +1,7 @@
 import { preserveHold, quotaHold } from "./stop_policy.ts";
 import { resultOriginDigest } from "./artifact_origins.ts";
 import { managedPublication } from "./github_branch_evidence.ts";
-import { startEvidence } from "./workspace_evidence.ts";
+import { currentManagedClaim, startEvidence } from "./workspace_evidence.ts";
 import {
   lastProposal,
   readyFollowups,
@@ -1665,6 +1665,9 @@ export class Queue {
   }
   // A generation number is only unique within one workspace manager.
   // Never infer the owner of an already occupied unbound (legacy) slot.
+  currentManagedClaim(lineage: string, generation: string) {
+    return currentManagedClaim(this.db, lineage, generation);
+  }
   managerMatches(lineage: string | undefined, initial = false) {
     const row = this.db.prepare(
       "SELECT lineage FROM workspace_manager_binding WHERE id=1",

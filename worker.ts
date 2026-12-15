@@ -407,13 +407,20 @@ export class Worker {
     return this.recover(generation);
   }
   private matchesInventory(generation: string) {
-    if (!this.q.managerMatches(this.host.lineage)) return false;
+    const lineage = this.host.lineage;
+    if (
+      lineage === undefined
+        ? !this.q.managerMatches(undefined)
+        : !this.q.currentManagedClaim(lineage, generation)
+    ) return false;
     const inventory = this.host.cleanupInventory
       ? observe(() => this.host.cleanupInventory!(generation))
       : this.inventory();
     if (inventory.state === "active") this.recordStart(inventory.generation);
-    return inventory.state === "idle" ||
-      (inventory.state === "active" && inventory.generation === generation);
+    return (inventory.state === "idle" ||
+      (inventory.state === "active" && inventory.generation === generation)) &&
+      (lineage === undefined ||
+        this.q.currentManagedClaim(lineage, generation));
   }
   recover(expected?: string) {
     const j = this.q.workingJob();

@@ -1651,3 +1651,32 @@ for (
     },
   );
 }
+Deno.test("キュー側の管理対象記録を失った作業には旧担当の失効も環境の削除も要求しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new DatabaseSync(path);
+  const { db, binding, runtime, client, calls } = setup();
+  try {
+    q.receive(opened(1));
+    const job = new Worker(q, client()).start()!;
+    runtime.revokeLostOwner = (generation) => {
+      calls.revocations++;
+      return { state: "lost", generation, accessRevoked: true };
+    };
+    peer.prepare("DELETE FROM managed_claims WHERE generation=?").run(key(job));
+    const restarted = new Worker(q, client());
+    eq(q.managerMatches(binding.lineage), true);
+    eq(restarted.reconcileOrphan(key(job)), false);
+    eq(calls.revocations, 0);
+    eq(q.stopPlan(job), null);
+    eq(q.requestMode("emergency"), true);
+    eq(restarted.recover(key(job)), false);
+    eq(calls.retires, 0);
+    eq(q.occupied(), true);
+  } finally {
+    peer.close();
+    q.close();
+    db.close();
+    Deno.removeSync(path);
+  }
+});
