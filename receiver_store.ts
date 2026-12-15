@@ -8,12 +8,13 @@ export function installationId(raw: string | undefined) {
   ) throw Error("Invalid installation ID");
   return Number(raw);
 }
-function existing(path: string) {
+function existing(path: string, readOnly = false) {
   const file = Deno.lstatSync(path);
   if (!file.isFile || !file.size) throw Error("Missing receiver database");
   // Use one connection for validation, hot journal recovery and service startup.
-  const db = new DatabaseSync(path);
+  const db = new DatabaseSync(path, { readOnly });
   try {
+    if (readOnly) db.exec("PRAGMA query_only=ON; BEGIN");
     requireIntakeSchema(db);
     db.prepare("SELECT issue,target,event FROM operations LIMIT 0").all();
     return db;
@@ -22,14 +23,36 @@ function existing(path: string) {
     throw error;
   }
 }
+function requireBinding(db: DatabaseSync, id: number) {
+  const rows = db.prepare("SELECT repo,installation FROM receiver_identity")
+    .all();
+  if (
+    rows.length !== 1 || rows[0].repo !== REPO || rows[0].installation !== id
+  ) throw Error("Receiver identity mismatch");
+}
+export function receiverStatus(path: string, id: number) {
+  const db = existing(path, true);
+  try {
+    requireBinding(db, id);
+    const row = db.prepare(`SELECT
+   (SELECT count(*) FROM deliveries) AS deliveries,
+   (SELECT count(*) FROM github_intake WHERE tracked=1 AND pending=1) AS pending,
+   (SELECT count(*) FROM jobs) AS jobs,
+   (SELECT count(*) FROM operations) AS operations`).get()!;
+    return {
+      deliveries: Number(row.deliveries),
+      pending: Number(row.pending),
+      jobs: Number(row.jobs),
+      operations: Number(row.operations),
+    };
+  } finally {
+    db.close();
+  }
+}
 export function openReceiver(path: string, id: number) {
   const db = existing(path);
   try {
-    const rows = db.prepare("SELECT repo,installation FROM receiver_identity")
-      .all();
-    if (
-      rows.length !== 1 || rows[0].repo !== REPO || rows[0].installation !== id
-    ) throw Error("Receiver identity mismatch");
+    requireBinding(db, id);
     return new Queue(db);
   } catch (error) {
     db.close();
@@ -65,18 +88,29 @@ export function initializeReceiver(path: string, id: number, adopt = false) {
 }
 if (import.meta.main) {
   try {
-    if (Deno.args.length !== 1 || !["new", "adopt"].includes(Deno.args[0])) {
-      throw Error("Invalid mode");
+    if (Deno.args.length === 1 && Deno.args[0] === "status") {
+      console.log(
+        JSON.stringify(
+          receiverStatus(
+            "steward.sqlite",
+            installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
+          ),
+        ),
+      );
+    } else {
+      if (Deno.args.length !== 1 || !["new", "adopt"].includes(Deno.args[0])) {
+        throw Error("Invalid mode");
+      }
+      initializeReceiver(
+        "steward.sqlite",
+        installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
+        Deno.args[0] === "adopt",
+      );
+      console.log("Receiver database prepared");
     }
-    initializeReceiver(
-      "steward.sqlite",
-      installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
-      Deno.args[0] === "adopt",
-    );
-    console.log("Receiver database prepared");
   } catch {
     console.error(
-      "Receiver setup refused. Check installation, mode and database before retrying.",
+      "Receiver database check failed. Check installation, mode and database before retrying.",
     );
     Deno.exitCode = 1;
   }

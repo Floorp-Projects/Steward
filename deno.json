@@ -6,6 +6,7 @@
     "dashboard": "deno run --allow-net=127.0.0.1:8787 --allow-read=ui/dist server.ts",
     "intake-smoke": "deno run --unstable-no-legacy-abort --cached-only --no-prompt --allow-net=127.0.0.1 intake_smoke.ts",
     "receiver-smoke": "deno run --cached-only --no-prompt --allow-net=127.0.0.1 --allow-read=./.test --allow-write=./.test --allow-run=deno --allow-env=SystemRoot receiver_smoke.ts",
+    "receiver-status": "deno run --no-prompt --cached-only --deny-net --allow-env=STEWARD_INSTALLATION_ID --allow-read=./steward.sqlite receiver_store.ts status",
     "receiver-init": "deno run --no-prompt --cached-only --deny-net --allow-env=STEWARD_INSTALLATION_ID --allow-read=./steward.sqlite --allow-write=./steward.sqlite receiver_store.ts",
     "receive": "deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite --allow-write=./steward.sqlite github.ts"
   },

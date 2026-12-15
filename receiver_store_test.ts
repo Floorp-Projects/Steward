@@ -4,6 +4,7 @@ import {
   initializeReceiver,
   installationId,
   openReceiver,
+  receiverStatus,
 } from "./receiver_store.ts";
 import { snapshotDigest } from "./snapshot.ts";
 
@@ -54,6 +55,9 @@ Deno.test("受信初期設定は欠落時の明示作成に限り、既存ファ
     refused(() => initializeReceiver(path, 8));
     refused(() => initializeReceiver(path, 8, true));
     refused(() => openReceiver(path, 8).close());
+    check(snapshotDigest(path) === before);
+    refused(() => receiverStatus(path, 8));
+    check(receiverStatus(path, 7).deliveries === 0);
     check(snapshotDigest(path) === before);
     openReceiver(path, 7).close();
   }));
