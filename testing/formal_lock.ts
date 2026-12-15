@@ -1,3 +1,8 @@
+import { setupJira } from "./jira_fixture.ts";
+import { reconcileWorkflow } from "../jira_workflow.ts";
+import { DiscordDeliveryStore } from "../discord_delivery_store.ts";
+import { target } from "./services.ts";
+import { issue, start, updatedAt } from "./signed_case.ts";
 import { ContractQuota } from "../contract_quota.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "../queue.ts";
@@ -27,7 +32,11 @@ if (import.meta.main) {
     db.close();
   }
 }
-async function delayed(write: () => void, id: string, revoke = false) {
+async function delayed(
+  write: () => void | Promise<void>,
+  id: string,
+  revoke = false,
+) {
   const child = new Deno.Command("deno", {
     args: [
       "run",
@@ -49,7 +58,7 @@ async function delayed(write: () => void, id: string, revoke = false) {
   try {
     eq((await reader.read()).value?.[0], 1);
     const start = performance.now();
-    write();
+    await write();
     eq(performance.now() - start >= 100, true);
   } finally {
     reader.releaseLock();
@@ -188,6 +197,76 @@ export async function exerciseFormalLock() {
     eq(await contractGate.refresh(signal), true);
     eq(q.claim(candidate, undefined, { signal, contractGate })?.issue, 103);
   } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+}
+export async function exerciseDeliveryLock() {
+  const id = crypto.randomUUID(), path = copy(id);
+  const { q, ledger, state, approval, workflow, writes, run } = await setupJira(
+    path,
+  );
+  const signal = new AbortController().signal;
+  try {
+    state.approval = null;
+    await run();
+    state.approval = approval;
+    const transition = (readTimeoutMs: number) =>
+      reconcileWorkflow(
+        q,
+        ledger,
+        approval.scope,
+        { ...workflow, readTimeoutMs },
+        () => true,
+        undefined,
+        signal,
+      );
+    await delayed(() => transition(160), id);
+    eq(state.reads, 1);
+    eq(writes.length, 0);
+    eq(q.jira.waiting(), 0);
+    await transition(3000);
+    eq(writes.length, 1);
+    eq(q.jira.waiting(), 1);
+  } finally {
+    q.close();
+    ledger.close();
+    Deno.removeSync(path);
+  }
+  await exerciseThreadLock();
+}
+async function exerciseThreadLock() {
+  const id = crypto.randomUUID(), path = copy(id);
+  const q = new Queue(path), db = new DatabaseSync(path);
+  const signal = new AbortController().signal;
+  try {
+    await start(q);
+    db.exec("PRAGMA busy_timeout=3000");
+    const registry = new DiscordDeliveryStore(db).creations;
+    let posts = 0;
+    const create = (timeoutMs: number) =>
+      registry.provision(q, issue, {
+        guarantee: "exclusive-conditional-create",
+        timeoutMs,
+        approved: () => ({ ...target, version: updatedAt, intakeRevision: 1 }),
+        inspect: (p) =>
+          Promise.resolve(
+            posts
+              ? { ...p, state: "created", threadId: target.threadId }
+              : { ...p, state: "available" },
+          ),
+        createOnce: () => {
+          posts++;
+          return Promise.resolve();
+        },
+      }, signal);
+    await delayed(async () => eq(await create(160), "held"), id);
+    eq(posts, 0);
+    eq(registry.pending(), false);
+    eq(await create(3000), "ready");
+    eq(posts, 1);
+  } finally {
+    db.close();
     q.close();
     Deno.removeSync(path);
   }
