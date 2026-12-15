@@ -60,6 +60,7 @@ type PullState =
     eventId: number;
   });
 export type CaseFileRef = Readonly<Subject & { path: string }>;
+type Timed<T> = T & { validUntil?: number };
 export interface SchedulingInputs {
   // The deployed GitHub reader resolves numeric IDs from operator bindings.
   // Labels and policy revisions alone do not establish the execution source.
@@ -82,14 +83,17 @@ export interface SchedulingInputs {
   change(
     issue: number,
     signal: AbortSignal,
-  ): ReturnType<FormalSources["change"]>;
-  definition(issue: number, signal: AbortSignal): Promise<Definition | null>;
+  ): Promise<Timed<Change>>;
+  definition(
+    issue: number,
+    signal: AbortSignal,
+  ): Promise<Timed<Definition> | null>;
   // The authority supplies the complete lineage for this selector, including
   // pending and unsuccessful attempts. An incomplete page cannot establish latest.
   runs(
     selector: Readonly<Selector>,
     signal: AbortSignal,
-  ): Promise<{ complete: boolean; executions: Execution[] }>;
+  ): Promise<Timed<{ complete: boolean; executions: Execution[] }>>;
 }
 export interface FormalInputs extends SchedulingInputs {
   // Omit only for sources already using one canonical actor namespace.
@@ -105,14 +109,14 @@ export interface FormalInputs extends SchedulingInputs {
   results(
     run: Readonly<ExecutionRef>,
     signal: AbortSignal,
-  ): Promise<(ExecutionRef & { artifacts: Artifact[] }) | null>;
+  ): Promise<Timed<ExecutionRef & { artifacts: Artifact[] }> | null>;
   // The result payload may not select an arbitrary file for download.
   // Resolve IDs, membership and expected digests through an independent index.
   index(
     run: Readonly<ExecutionRef>,
     signal: AbortSignal,
   ): Promise<
-    (ExecutionRef & { entries: (Metadata & { cases: Case[] })[] }) | null
+    Timed<ExecutionRef & { entries: (Metadata & { cases: Case[] })[] }> | null
   >;
   original(
     run: Readonly<ExecutionRef>,
@@ -332,14 +336,33 @@ async function verifyCases(
   }
 }
 
+// Carry observation lifetimes outside the stable case and decision digests.
+// A later renewal cannot extend an earlier observation in this collection.
+function evidenceWindow() {
+  const window: { validUntil?: number; expiresAt?: number } = {};
+  function retain(value: { validUntil?: number } | null) {
+    const until = value?.validUntil;
+    if (until === undefined) return;
+    ensure(positive(until));
+    window.validUntil = Math.min(window.validUntil ?? Infinity, until);
+    window.expiresAt = Math.min(
+      window.expiresAt ?? Infinity,
+      performance.now() + (until - Date.now()),
+    );
+    ensure(!formalExpired(window));
+  }
+  return { window, retain };
+}
 async function latest(
   source: SchedulingInputs,
   selector: Selector,
   signal: AbortSignal,
+  retain: ReturnType<typeof evidenceWindow>["retain"],
 ) {
   const history = structuredClone(
     await readBounded(source, signal, (s) => source.runs(selector, s)),
   );
+  retain(history);
   ensure(history.complete === true && Array.isArray(history.executions));
   let winner: Execution | undefined;
   const seen = new Set<string>();
@@ -412,7 +435,9 @@ async function readPlan(
   signal: AbortSignal,
   target?: FormalTarget,
 ) {
+  const { window, retain } = evidenceWindow();
   function bound() {
+    ensure(!formalExpired(window));
     const job = eligible(q, issue);
     ensure(job);
     if (!target) return;
@@ -433,6 +458,9 @@ async function readPlan(
       structuredClone(v)
     ),
   ]);
+  retain(change);
+  retain(definition);
+  delete change.validUntil;
   // A second PR can legitimately point at the same SHA. Its approvals
   // cannot be borrowed for the Steward-owned PR recorded in the outbox.
   if (target) {
@@ -447,9 +475,11 @@ async function readPlan(
   await verifyCases(source, d, signal);
   bound();
   const [qa, required] = await Promise.all([
-    latest(source, input.qa, signal).catch(() => null),
+    latest(source, input.qa, signal, retain).catch(() => null),
     Promise.all(
-      input.checks.map((s) => latest(source, s, signal).catch(() => null)),
+      input.checks.map((s) =>
+        latest(source, s, signal, retain).catch(() => null)
+      ),
     ),
   ]);
   const hash = await crypto.subtle.digest(
@@ -483,7 +513,20 @@ async function readPlan(
     checks,
     complete: checks.length === input.checks.length,
     selector: input.qa,
-    pullWindow: target,
+    window,
+    pullWindow: target
+      ? {
+        ...target,
+        validUntil: Math.min(
+          target.validUntil ?? Infinity,
+          window.validUntil ?? Infinity,
+        ),
+        expiresAt: Math.min(
+          target.expiresAt ?? Infinity,
+          window.expiresAt ?? Infinity,
+        ),
+      }
+      : undefined,
     qa,
     d,
   };
@@ -500,7 +543,7 @@ export async function syncFormalPlan(
 ) {
   const revision = q.revision(issue), mode = q.modeRevision();
   try {
-    const { plan, complete, checks, qa, pullWindow } = await readPlan(
+    const { plan, complete, checks, qa, pullWindow, window } = await readPlan(
       q,
       issue,
       source,
@@ -509,7 +552,8 @@ export async function syncFormalPlan(
     );
     if (pullWindow) retainWindow?.(pullWindow);
     if (
-      signal.aborted || (pullWindow && formalExpired(pullWindow)) ||
+      signal.aborted || formalExpired(window) ||
+      (pullWindow && formalExpired(pullWindow)) ||
       q.modeRevision() !== mode ||
       q.revision(issue) !== revision
     ) return "ignored";
@@ -517,8 +561,8 @@ export async function syncFormalPlan(
       revision,
       modeRevision: mode,
       signal,
-      expiresAt: pullWindow?.expiresAt,
-      validUntil: pullWindow?.validUntil,
+      expiresAt: pullWindow?.expiresAt ?? window.expiresAt,
+      validUntil: pullWindow?.validUntil ?? window.validUntil,
     };
     const expected = q.get(issue)?.expected;
     const prior = expected
@@ -621,6 +665,7 @@ async function artifacts(
   input: Snapshot,
   source: FormalInputs,
   signal: AbortSignal,
+  retain: (value: { validUntil?: number } | null) => void,
 ) {
   const { run, plan } = input;
   const [report, index] = await Promise.all([
@@ -632,6 +677,8 @@ async function artifacts(
     ),
   ]);
   signal.throwIfAborted();
+  retain(report);
+  retain(index);
   if (!report || !index) return [];
   ensure(
     sameRun(report, run) && sameRun(index, run) &&
@@ -695,8 +742,18 @@ export function formalSources(
   target?: FormalTarget,
 ): FormalSources {
   const actors = source.actors?.bind(source);
-  let evidenceDeadline = target?.expiresAt ?? Infinity,
-    validUntil = target?.validUntil ?? Infinity;
+  const { window, retain } = evidenceWindow();
+  function include(other: { validUntil?: number; expiresAt?: number }) {
+    window.validUntil = Math.min(
+      window.validUntil ?? Infinity,
+      other.validUntil ?? Infinity,
+    );
+    window.expiresAt = Math.min(
+      window.expiresAt ?? Infinity,
+      other.expiresAt ?? Infinity,
+    );
+  }
+  if (target) include(target);
   // Renewals can change expiry between reads without changing the decision.
   // Keep the earliest limit for this sweep and compare only stable evidence.
   function decisionSnapshot<
@@ -709,22 +766,13 @@ export function formalSources(
       ensure(copy.authorityDigest === undefined);
       return copy;
     }
-    ensure(positive(until));
-    validUntil = Math.min(validUntil, until);
-    evidenceDeadline = Math.min(
-      evidenceDeadline,
-      performance.now() + (until - Date.now()),
-    );
+    retain(copy);
     delete copy.validUntil;
     return copy;
   }
   async function collect() {
     const input = requireQA(await readPlan(q, issue, source, signal, target));
-    validUntil = Math.min(validUntil, input.pullWindow?.validUntil ?? Infinity);
-    evidenceDeadline = Math.min(
-      evidenceDeadline,
-      input.pullWindow?.expiresAt ?? Infinity,
-    );
+    include(input.pullWindow ?? input.window);
     const directory = actors
       ? await actorIndex(
         issue,
@@ -737,13 +785,9 @@ export function formalSources(
         directory.resolve("implementer", handle)
       );
       change.actorDirectoryDigest = directory.digest;
-      validUntil = Math.min(validUntil, directory.expires);
-      evidenceDeadline = Math.min(
-        evidenceDeadline,
-        performance.now() + directory.expires - Date.now(),
-      );
+      retain({ validUntil: directory.expires });
     } else ensure(input.change.actorDirectoryDigest === undefined);
-    const entries = await artifacts(input, source, signal);
+    const entries = await artifacts(input, source, signal, retain);
     const qa: FormalFacts["qa"] = {
       repo: REPO,
       issue,
@@ -769,10 +813,10 @@ export function formalSources(
   return {
     signal,
     get validUntil() {
-      return validUntil;
+      return window.validUntil ?? Infinity;
     },
     get expiresAt() {
-      return evidenceDeadline;
+      return window.expiresAt ?? Infinity;
     },
     change: async (id) => structuredClone((await read(id)).change),
     latestQA: async (id) => structuredClone((await read(id)).qa),

@@ -3132,3 +3132,42 @@ for (const change of ["repository", "head", "qa", "ci", "legacy", "removed"]) {
     },
   );
 }
+
+Deno.test("QA 設定・変更・実行履歴・結果・目録の期限切れは承認不可、次の巡回でのみ復帰", async () => {
+  for (
+    const field of ["definition", "change", "runs", "results", "index"] as const
+  ) {
+    const { q, source, stop, sync, decide } = setup();
+    try {
+      acknowledge(q);
+      await sync();
+      await decide();
+      const original = source[field];
+      let expired = true;
+      Object.assign(source, {
+        [field]: async (...args: unknown[]) => {
+          const value = await Reflect.apply(original, source, args);
+          return { ...value, validUntil: Date.now() + (expired ? -1 : 60000) };
+        },
+      });
+      const run = () =>
+        reviewFormalPage(
+          q,
+          { inputs: source, limit: 1, timeoutMs: 3000 },
+          stop.signal,
+        );
+      const report = await run();
+      if (report.review !== 0 || q.reviewProof(issue)) {
+        throw Error("Expired proof accepted: " + field);
+      }
+      eq(q.get(issue)?.stage, "qa");
+      expired = false;
+      eq((await run()).review, 1);
+      expired = true;
+      eq((await run()).invalidated, 1);
+      eq(q.get(issue)?.stage, "qa");
+    } finally {
+      q.close();
+    }
+  }
+});
