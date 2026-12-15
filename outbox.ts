@@ -645,14 +645,17 @@ export class Outbox {
         )
       ) {
         try {
-          call.complete(await call.adapter![call.method](call.key, call.op));
+          const result = await call.adapter![call.method](call.key, call.op);
+          if (!this.db.isOpen) return;
+          call.complete(result);
         } catch (error) {
+          if (!this.db.isOpen) return;
           call.failed(error);
         }
       }
       if (page.length === pageSize) await nextTurn();
       if (
-        stopped?.() ||
+        !this.db.isOpen || stopped?.() ||
         this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
       ) return;
     }

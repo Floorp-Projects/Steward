@@ -271,3 +271,36 @@ Deno.test("再試行の世代が変われば、同じ試行回数でも遅れて
     eq(current.uncertain, true);
   });
 });
+
+Deno.test("ページ途中の接続終了後に成功応答が到着しても旧接続は巡回を続けない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    for (let i = 1; i <= 70; i++) {
+      q.outbox.reserve(i, "report", ["discord"], "{}");
+    }
+    const reply = Promise.withResolvers<string>();
+    let calls = 0;
+    const flight = q.outbox.drainAsync({
+      apply() {
+        calls++;
+        return reply.promise;
+      },
+      lookup: () => ({ kind: "unknown" }),
+    });
+    eq(calls, 1);
+    q.close();
+    q = new Queue(path);
+    reply.resolve("late");
+    await flight;
+    eq(calls, 1);
+    const rows = q.outbox.pending("discord");
+    eq(rows.length, 70);
+    eq(rows[0].uncertain, true);
+    eq(rows.slice(1).every((o) => o.tries === 0), true);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
