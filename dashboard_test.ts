@@ -1,3 +1,4 @@
+import { deferOpening } from "./testing/manual_intake.ts";
 import { handoffSummaries } from "./dashboard_handoffs.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
@@ -497,5 +498,44 @@ Deno.test("引継ぎ集計の照会準備数は案件数に依存せず、次回
     eq(after.get(3)?.replies, 1);
   } finally {
     db.close();
+  }
+});
+Deno.test("手動分類の待ち件数は判断担当のみに表示し、編集後も最新の確認完了まで維持する", async () => {
+  const q = new Queue();
+  try {
+    let user: Principal = admin;
+    const api = dashboardApi({
+      origin,
+      queue: q,
+      worker: "supervised",
+      identify: () => user,
+    });
+    const read = async () => {
+      const result = await api(request());
+      eq(result.status, 200);
+      const data = await result.json();
+      for (const field of ["fixture-classifier", "manual-920817", "920817"]) {
+        eq(JSON.stringify(data).includes(field), false);
+      }
+      return data.manualIntake;
+    };
+    const notice = deferOpening(q, 920817);
+    eq(await read(), undefined);
+    user = { ...admin, grants: ["view", "decision"] };
+    eq(await read(), 1);
+    q.github.observe({ ...notice, delivery: "edit", action: "edited" });
+    eq(q.github.list()[0].manualReview, true);
+    eq(q.github.confirm(notice.issue, 1, "security"), "stale");
+    eq(await read(), 1);
+    deferOpening(q, 920818);
+    eq(await read(), 2);
+    eq(q.github.confirm(notice.issue, 2, "security"), "security");
+    eq(await read(), 1);
+    eq(q.github.confirm(920818, 1, "security"), "security");
+    eq(await read(), 0);
+    user = admin;
+    eq(await read(), undefined);
+  } finally {
+    q.close();
   }
 });

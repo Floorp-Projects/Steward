@@ -190,12 +190,22 @@ export class GitHubIntake {
       }
     });
   }
+  // A later edit still needs operator review. The marker identifies the
+  // original deferral, never a decision about the current revision.
+  manualIntakeCount() {
+    const row = this.db.prepare(
+      `SELECT count(*) AS total FROM github_opening_manual m
+      JOIN github_intake g ON g.issue=m.issue AND g.revision>=m.revision
+      WHERE g.pending=1 AND g.tracked=1`,
+    ).get();
+    return Number(row!.total);
+  }
   list(limit = 100, after = 0) {
     validatePage(limit, after);
     return this.db.prepare(
       `SELECT g.issue,g.revision,g.action,g.updatedAt,m.issue IS NOT NULL AS deferred
        FROM github_intake g LEFT JOIN github_opening_manual m
-       ON m.issue=g.issue AND m.revision=g.revision
+       ON m.issue=g.issue AND m.revision<=g.revision
        WHERE g.pending=1 AND g.tracked=1 AND g.issue>? ORDER BY g.issue LIMIT ?`,
     ).all(after, limit).map((
       { deferred, ...row },

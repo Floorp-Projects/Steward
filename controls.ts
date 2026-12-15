@@ -289,6 +289,7 @@ function readSnapshot(
     ...(decision && delivery.some((d) => d.uncertain || d.exhausted)
       ? q.deliveryReviews.page(limit, page?.deliveryBefore)
       : { deliveryExceptions: undefined, deliveryNext: null }),
+    manualIntake: decision ? q.github.manualIntakeCount() : undefined,
     monitors: q.observations.report(),
     knowledge: page?.knowledge?.(),
     ...q.github.branches.dashboardCounts(),
