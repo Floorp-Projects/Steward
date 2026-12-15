@@ -28,6 +28,7 @@ export class PrivateHandoffs {
  CREATE TABLE IF NOT EXISTS private_dispatches(
  reference TEXT PRIMARY KEY, id INTEGER UNIQUE NOT NULL, issue INTEGER UNIQUE NOT NULL,
  authority TEXT NOT NULL, origin TEXT NOT NULL, started TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+ CREATE INDEX IF NOT EXISTS private_destination ON private_dispatches(authority,origin,id);
  CREATE INDEX IF NOT EXISTS awaiting_private_acceptance ON private_referrals(id) WHERE confirmed IS NULL;
  CREATE TRIGGER IF NOT EXISTS private_insert AFTER INSERT ON jobs WHEN NEW.hold='security'
  BEGIN INSERT INTO private_referrals(issue) VALUES(NEW.issue) ON CONFLICT(issue) DO NOTHING; END;
@@ -66,11 +67,39 @@ export class PrivateHandoffs {
       ? "lookup"
       : null;
   }
-  pending(limit = 100, after = 0) {
+  private validatePage(limit: number, after: number) {
     if (
       !Number.isInteger(limit) || limit < 1 || limit > 100 ||
       !Number.isSafeInteger(after) || after < 0
     ) throw Error("Invalid page");
+  }
+  awaiting(
+    authority: string,
+    origin: string,
+    limit: number,
+    after: number,
+    end?: number,
+  ) {
+    this.validatePage(limit, after);
+    const through = end ??
+      Number(
+        this.db.prepare(
+          "SELECT coalesce(max(id),0) AS last FROM private_dispatches WHERE authority=? AND origin=?",
+        ).get(authority, origin)!.last,
+      );
+    if (!Number.isSafeInteger(through) || through < after) {
+      throw Error("Invalid private cursor");
+    }
+    const page = this.db.prepare(
+      `SELECT d.id,d.issue,d.reference FROM private_dispatches d
+      JOIN private_referrals r USING(id,issue,reference)
+      WHERE d.authority=? AND d.origin=? AND d.id>? AND d.id<=? AND r.confirmed IS NULL
+      ORDER BY d.id LIMIT ?`,
+    ).all(authority, origin, after, through, limit) as unknown as Referral[];
+    return { page, through };
+  }
+  pending(limit = 100, after = 0) {
+    this.validatePage(limit, after);
     return this.db.prepare(
       "SELECT id,issue,reference FROM private_referrals WHERE confirmed IS NULL AND id>? ORDER BY id LIMIT ?",
     ).all(after, limit) as unknown as Referral[];

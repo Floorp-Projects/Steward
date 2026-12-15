@@ -22,6 +22,7 @@ Deno.test("非公開窓口で受理後に応答が消失しても、再起動後
   try {
     const ref = prepare(q);
     const methods: string[] = [];
+    let validated = false;
     const request = async (req: Request) => {
       methods.push(req.method);
       check(
@@ -36,6 +37,7 @@ Deno.test("非公開窓口で受理後に応答が消失しても、再起動後
             body.issue === ref.issue && body.reference === ref.reference &&
             body.authority === settings.authority && body.id === ref.id,
         );
+        validated = true;
         throw Error("lost");
       }
       return Response.json({
@@ -48,6 +50,7 @@ Deno.test("非公開窓口で受理後に応答が消失しても、再起動後
     };
     const api = privateAuthority({ ...settings, request });
     check(await api.submit(q, ref, signal) === "unconfirmed");
+    check(validated);
     q.close();
     q = new Queue(path);
     for (
@@ -191,5 +194,68 @@ Deno.test("二つのプロセス相当の送信競合は一度だけ書き込み
     q.close();
     other.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("非公開の受領巡回は送信済みの宛先ごとに分け、先頭の障害と停止後も未確認分だけ照合する", async () => {
+  const q = new Queue();
+  try {
+    for (let i = 1; i <= 6; i++) {
+      check(q.receive(opened(i), true, undefined, "security"));
+    }
+    const refs = q.github.referrals.pending();
+    const calls: number[] = [];
+    let fail = true, stop = false;
+    const request = (r: Request) => {
+      if (r.method !== "GET") {
+        return Promise.resolve(new Response(null, { status: 202 }));
+      }
+      const ref = refs.find((x) => r.url.endsWith("/" + x.reference))!;
+      calls.push(ref.issue);
+      if (fail && ref.issue === 1) throw Error("lost");
+      if (stop) q.setMode("emergency");
+      return Promise.resolve(
+        Response.json({
+          ...ref,
+          authority: settings.authority,
+          outcome: "accepted",
+          record: ref.issue,
+          recipient: 43,
+        }),
+      );
+    };
+    const api = privateAuthority({ ...settings, request });
+    const other = privateAuthority({
+      ...settings,
+      origin: "https://other.example.invalid",
+      request,
+    });
+    for (const ref of refs.slice(0, 5)) {
+      await (ref.issue === 2 ? other : api).submit(q, ref, signal);
+    }
+    const page = await api.review(q, signal, 2);
+    check(
+      page.accepted === 1 && page.unconfirmed === 1 &&
+        page.next?.after === refs[2].id && page.next.through === refs[4].id &&
+        calls.join() === "1,3",
+    );
+    await api.submit(q, refs[5], signal);
+    stop = true;
+    const paused = await api.review(q, signal, 2, page.next);
+    check(
+      paused.stopped && paused.next?.after === page.next.after &&
+        paused.next.through === page.next.through && calls.join() === "1,3,4",
+    );
+    stop = false;
+    q.setMode("running");
+    const resumed = await api.review(q, signal, 3, paused.next);
+    check(!resumed.stopped && resumed.next === null && resumed.accepted === 2);
+    fail = false;
+    check((await api.review(q, signal, 10)).accepted === 2);
+    check(
+      calls.join() === "1,3,4,4,5,1,6" &&
+        q.github.referrals.pending().map((x) => x.issue).join() === "2",
+    );
+  } finally {
+    q.close();
   }
 });
