@@ -1,3 +1,4 @@
+import { reviewClosed } from "./review_closed.ts";
 import { createHash } from "node:crypto";
 import { watchQueue } from "./queue_monitor.ts";
 import { monitorServices } from "./service_monitor.ts";
@@ -1649,5 +1650,71 @@ disk(
       ) throw Error("missing record");
     }
     eq(q.get(1)?.hold, "security");
+  },
+);
+
+disk(
+  "終了審査の比較資料は本人や本文を返さず、編集中の資料を破棄し、承認を作らない",
+  async (q, path) => {
+    const { post, issue, comment } = await closedFixture(q);
+    eq(await post("followup"), 202);
+    let reads = 0;
+    const request = (req: Request) => {
+      reads++;
+      eq(req.method, "GET");
+      return Promise.resolve(
+        Response.json(
+          req.url === issueUrl
+            ? { ...issue, closed_by: { id: 41, type: "User" } }
+            : comment,
+        ),
+      );
+    };
+    const run = (...args: string[]) => reviewClosed([path, ...args], request);
+    for (
+      const args of [["list", "-1"], ["target", "01"], ["compare", "1"], [
+        "compare",
+        "1",
+        "51",
+        "extra",
+      ], ["accept", "1"]]
+    ) eq((await run(...args)).ok, false);
+    const list = await run("list");
+    eq(
+      JSON.stringify(list),
+      JSON.stringify({
+        ok: true,
+        repo: REPO,
+        candidates: [{ issue: 1, comment: 51, version: 1 }],
+        next: null,
+      }),
+    );
+    eq((await run("target", "1")).ok, true);
+    eq((await run("compare", "1", "52")).ok, false);
+    eq((await run("compare", "2", "51")).ok, false);
+    eq(reads, 0);
+    const result = await run("compare", "1", "51");
+    if (!result.ok || !result.followup) throw Error("Missing proof");
+    eq(result.followup.comment, 51);
+    eq(result.followup.digest.startsWith("sha256:"), true);
+    eq(Object.keys(result).sort().join(), "followup,ok,repo,target");
+    eq(/synthetic|reporter|actor|login/.test(JSON.stringify(result)), false);
+    eq(reads, 2);
+    const changed = await reviewClosed(
+      [path, "compare", "1", "51"],
+      async (req) => {
+        const response = await request(req);
+        eq(await post("edit", { action: "edited" }), 202);
+        return response;
+      },
+    );
+    eq(changed.ok, false);
+    eq(reads, 3);
+    eq(q.get(1)?.hold, "human-closed");
+    eq(q.history().some((h) => h.event === "reopen-proposed"), false);
+    eq(q.requestMode("paused"), true);
+    eq((await run("list")).ok, false);
+    eq((await run("compare", "1", "51")).ok, false);
+    eq(reads, 3);
   },
 );
