@@ -18,6 +18,7 @@ case "$1" in
     } catch(e) {console.error(host,e.message.slice(0,150));Deno.exitCode=1;}
   }') ;;
   check) if [[ -t 0 && -t 1 ]]; then io=--pty; fi; task=("$cli" --version) ;;
+  acp-check) task=("$cli" acp --process-model in-process --agent-type summarizer) ;;
   status) task=("$cli" auth status --process-model in-process) ;;
   *) exit 2 ;;
 esac
