@@ -1,3 +1,6 @@
+import { deferOpening } from "./testing/manual_intake.ts";
+import { initializeReceiver, openReceiver } from "./receiver_store.ts";
+import { snapshotDigest } from "./snapshot_digest.ts";
 import { Queue, REPO } from "./queue.ts";
 import { DatabaseSync } from "node:sqlite";
 import { reviewIntake, runReview } from "./review_intake.ts";
@@ -330,5 +333,46 @@ Deno.test("事前に終了を記録していない案件も確認から承認ま
     check(exact.ok && "result" in exact && exact.result === "closed");
   } finally {
     q.close();
+  }
+});
+Deno.test("手動確認だけの一覧は受付台帳を更新せず、対象外を数えずページを進める", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const path = dir + "/test.sqlite";
+  initializeReceiver(path, 7);
+  const q = openReceiver(path, 7);
+  try {
+    for (let n = 1; n <= 101; n++) {
+      q.github.observe({ ...opened, issue: n, delivery: "other-" + n });
+      const row = deferOpening(q, 1000 + n);
+      if (n === 101) {
+        q.github.observe({ ...row, action: "edited", delivery: "updated" });
+      }
+    }
+    const result = await reviewIntake(q, ["list-manual"], offline);
+    check(
+      result.ok && "pending" in result && result.pending?.length === 100 &&
+        result.next === 1100,
+    );
+  } finally {
+    q.close();
+  }
+  try {
+    const hash = snapshotDigest(path);
+    const last = await runReview(["list-manual", "1100"], path, () => 7);
+    check(
+      last.ok && "pending" in last && last.pending?.length === 1 &&
+        last.next === null && last.pending[0].issue === 1101 &&
+        last.pending[0].revision === 2 && last.pending[0].manualReview === true,
+    );
+    check(!JSON.stringify(last).includes("fixture-classifier"));
+    for (const id of [undefined, () => 8]) {
+      check(!(await runReview(["list-manual"], path, id)).ok);
+    }
+    check(!(await runReview(["list-manual", "-2"], path, () => 7)).ok);
+    check(snapshotDigest(path) === hash);
+  } finally {
+    Deno.removeSync(path);
+    Deno.removeSync(dir);
   }
 });

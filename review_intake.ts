@@ -1,13 +1,16 @@
+import { DatabaseSync } from "node:sqlite";
 import {
   IssueReadError,
   type IssueState,
   readReviewedIssue,
 } from "./github_reader.ts";
-import { pendingActions, timestamp } from "./github_intake.ts";
+import { pendingActions, pendingIntake, timestamp } from "./github_intake.ts";
 import type { Queue } from "./queue.ts";
 import {
+  checkInstallation,
   configuredInstallation,
   openExistingIntake,
+  requireIntakeSchema,
 } from "./existing_queue.ts";
 
 type ReviewQueue = {
@@ -51,9 +54,13 @@ function reference(
 
 function parse(args: readonly string[]) {
   const [command, arg, version] = args;
-  if (command === "list" && args.length <= 2) {
+  if ((command === "list" || command === "list-manual") && args.length <= 2) {
     if (args.length === 2 && arg !== "0" && !positive(arg)) return null;
-    return { command, after: Number(arg ?? 0) } as const;
+    return {
+      command: "list",
+      manualOnly: command === "list-manual",
+      after: Number(arg ?? 0),
+    } as const;
   }
   if (
     command === "quarantine" && args.length === 3 && positive(arg) &&
@@ -103,29 +110,7 @@ export async function reviewIntake(
   if (!op) return invalid;
   try {
     if (op.command === "list") {
-      const pending = q.github.list(pageSize, op.after).slice(0, pageSize).map(
-        ({ issue, revision, action, updatedAt, manualReview }) => {
-          if (
-            !positive(String(issue)) || !positive(String(revision)) ||
-            !pendingActions.includes(action) ||
-            (updatedAt !== null && !timestamp(updatedAt))
-          ) {
-            throw Error("Invalid pending record");
-          }
-          return {
-            issue,
-            revision,
-            action,
-            updatedAt,
-            ...(manualReview ? { manualReview: true } : {}),
-          };
-        },
-      );
-      return {
-        ok: true,
-        pending,
-        next: pending.length === pageSize ? pending.at(-1)!.issue : null,
-      } as const;
+      return listPage(q.github.list(pageSize, op.after, op.manualOnly));
     }
     const { issue } = op;
     if (op.command === "check-closure") {
@@ -206,13 +191,57 @@ export async function reviewIntake(
   }
 }
 
+function listPage(rows: ReturnType<typeof pendingIntake>) {
+  const pending = rows.slice(0, pageSize).map(
+    ({ issue, revision, action, updatedAt, manualReview }) => {
+      if (
+        !positive(String(issue)) || !positive(String(revision)) ||
+        !pendingActions.includes(action) ||
+        (updatedAt !== null && !timestamp(updatedAt))
+      ) {
+        throw Error("Invalid pending record");
+      }
+      return {
+        issue,
+        revision,
+        action,
+        updatedAt,
+        ...(manualReview ? { manualReview: true } : {}),
+      };
+    },
+  );
+  return {
+    ok: true,
+    pending,
+    next: pending.length === pageSize ? pending.at(-1)!.issue : null,
+  } as const;
+}
+
+function readManualPage(path: string, after: number, installation?: number) {
+  const info = Deno.lstatSync(path);
+  if (!info.isFile || !info.size) throw Error("Missing queue");
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec("PRAGMA query_only=ON; BEGIN");
+    requireIntakeSchema(db);
+    checkInstallation(db, installation);
+    return listPage(pendingIntake(db, pageSize, after, true));
+  } finally {
+    db.close();
+  }
+}
+
 export async function runReview(
   args: string[],
   path: string,
   installation?: () => number,
 ) {
-  if (!parse(args)) return invalid;
+  const parsed = parse(args);
+  if (!parsed) return invalid;
   try {
+    if (parsed.command === "list" && parsed.manualOnly) {
+      return readManualPage(path, parsed.after, installation?.());
+    }
     const q = openExistingIntake(
       path,
       installation?.(),

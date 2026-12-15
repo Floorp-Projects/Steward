@@ -200,19 +200,8 @@ export class GitHubIntake {
     ).get(after, through);
     return Number(row!.total);
   }
-  list(limit = 100, after = 0) {
-    validatePage(limit, after);
-    return this.db.prepare(
-      `SELECT g.issue,g.revision,g.action,g.updatedAt,m.issue IS NOT NULL AS deferred
-       FROM github_intake g LEFT JOIN github_opening_manual m
-       ON m.issue=g.issue AND m.revision<=g.revision
-       WHERE g.pending=1 AND g.tracked=1 AND g.issue>? ORDER BY g.issue LIMIT ?`,
-    ).all(after, limit).map((
-      { deferred, ...row },
-    ): Pending & { manualReview?: true } => ({
-      ...row as Pending,
-      ...(deferred === 1 ? { manualReview: true } : {}),
-    }));
+  list(limit = 100, after = 0, manualOnly = false) {
+    return pendingIntake(this.db, limit, after, manualOnly);
   }
   get(issue: number) {
     return this.db.prepare(
@@ -1126,4 +1115,25 @@ export class GitHubIntake {
       return result;
     });
   }
+}
+export function pendingIntake(
+  db: DatabaseSync,
+  limit: number,
+  after: number,
+  manualOnly: boolean,
+) {
+  validatePage(limit, after);
+  return db.prepare(
+    `SELECT g.issue,g.revision,g.action,g.updatedAt,m.issue IS NOT NULL AS deferred
+       FROM github_intake g ${
+      manualOnly ? "JOIN" : "LEFT JOIN"
+    } github_opening_manual m
+       ON m.issue=g.issue AND m.revision<=g.revision
+       WHERE g.pending=1 AND g.tracked=1 AND g.issue>? ORDER BY g.issue LIMIT ?`,
+  ).all(after, limit).map((
+    { deferred, ...row },
+  ): Pending & { manualReview?: true } => ({
+    ...row as Pending,
+    ...(deferred === 1 ? { manualReview: true } : {}),
+  }));
 }

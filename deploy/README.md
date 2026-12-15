@@ -516,8 +516,10 @@ GitHub と判定元への通信を使う。 判定元との実接続や実際の
 
 両方で同じ判定元と識別子を指定する。周期は巡回終了後の待ち時間、 `timeoutMs`
 は判定処理の制限時間でそれぞれ 1〜2147483647 の十進整数。 判定巡回だけに
-`limit`（1〜100）を指定する。 `verifiedActive` は通常の `activeIssue`
-と同じ監視欄を使うため、
+`limit`（1〜100）を指定する。新着と応答不明の照合を合わせた処理枠で、
+手動確認待ちはこの枠を消費しない。巡回の保留件数には今回通過した範囲の
+手動確認待ちを含むため、処理枠より多くなる場合がある。 `verifiedActive` は通常の
+`activeIssue` と同じ監視欄を使うため、
 同じキューで個別照会を重複起動しない。公開原文と判定元だけを照合し、
 作業環境の終了・削除は作業監視に任せる。
 どちらも外部への案件の投稿、作業環境の新規作成、非公開案件の転送は行わない。
@@ -659,8 +661,10 @@ api.github.com への接続を許可する。本文・本人 ID は出力しな�
   期限切れ依頼は元の版・予約・段階で照合する。旧版の機密判定は維持し、
   新版は手動確認に残す。完全な記録で判定不能（`unknown`）が確定すれば
   手動確認へ移す。初回・再確認のどちらの段階でも、同じ版には再起動後も
-  自動判定を再依頼しない。`review_intake.ts list` では対象の最新の版に
-  `manualReview: true` を表示する。編集後も確認が終わるまで印を残す。
+  自動判定を再依頼しない。`review_intake.ts list-manual` で判定不能から
+  手動確認に移した案件だけを抽出する。`review_intake.ts list`
+  でも対象の最新の版に `manualReview: true`
+  を表示する。編集後も確認が終わるまで印を残す。
   古い版の判断は引き継がず、最新の原文を手動確認する。
   管理画面では閲覧と判断の両権限がある場合に限り、未処理の件数を
   「初回分類の手動確認待ち」として表示する。案件番号・内容・予約情報は
@@ -760,10 +764,15 @@ api.github.com への接続を許可する。本文・本人 ID は出力しな�
 個人ごとの操作主体はホスト側の実行記録と突き合わせる。
 
 以下は承認済みの検証先で使うコマンド例。山括弧の部分は対象の値に置き換える。
-`list` は Issue 番号順で最大 100 件。続きは `list` の後に `next`
-の番号を指定する。 機密の疑いがあれば、外部照会の前に `quarantine` で隔離する。
+`list-manual` は読み取り専用で、更新済みの台帳が必要。自動判定から手動確認へ
+移した案件だけを Issue 番号順に最大 100 件表示する。続きは `list-manual` の後に
+`next` の番号を渡し、null で終了する。新着・編集により一覧が変わるため、
+一巡後は先頭から再確認する。ほかの確認待ちを含む一覧には `list` を使う。 `list`
+は Issue 番号順で最大 100 件。続きは `list` の後に `next` の番号を指定する。
+機密の疑いがあれば、外部照会の前に `quarantine` で隔離する。
 
 ```sh
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite review_intake.ts list-manual
 deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts list
 deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts quarantine <issue> <revision>
 ```

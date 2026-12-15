@@ -1,3 +1,4 @@
+import { snapshotDigest } from "../snapshot_digest.ts";
 import { initializeReceiver, openReceiver } from "../receiver_store.ts";
 import { reviewIntake } from "../review_intake.ts";
 import { watchQueue } from "../queue_monitor.ts";
@@ -23,6 +24,55 @@ const config = {
   timeoutMs: 1000,
   manual,
 };
+
+// Run the operator command without write or network permission on an
+// isolated copy. Compare only synthetic metadata and retain no listing.
+async function checkManualCommand(path: string, expected: number) {
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const copy = dir + "/steward.sqlite";
+  try {
+    Deno.copyFileSync(path, copy);
+    const before = snapshotDigest(copy);
+    const run = async (id: string) =>
+      await new Deno.Command("deno", {
+        cwd: dir,
+        stdin: "null",
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: id },
+        args: [
+          "run",
+          "--cached-only",
+          "--no-prompt",
+          "--deny-net",
+          "--allow-read=./steward.sqlite",
+          "--allow-env=STEWARD_INSTALLATION_ID",
+          import.meta.resolve("../review_intake.ts"),
+          "list-manual",
+        ],
+      }).output();
+    const wrong = await run("8");
+    eq(wrong.code, 1);
+    eq(wrong.stdout.length, 0);
+    const result = await run("7");
+    eq(result.code, 0);
+    const text = new TextDecoder().decode(result.stdout);
+    const report = JSON.parse(text);
+    eq(report.ok, true);
+    eq(report.pending.length, expected);
+    if (expected) {
+      eq(report.pending[0].issue, issue);
+      eq(report.pending[0].manualReview, true);
+      eq(
+        Object.keys(report.pending[0]).sort().join(),
+        "action,issue,manualReview,revision,updatedAt",
+      );
+    }
+    eq(snapshotDigest(copy), before);
+  } finally {
+    Deno.removeSync(copy);
+    Deno.removeSync(dir);
+  }
+}
 
 // The authority persists its second decision but the queue never sees the
 // response. A new process must use the original immutable lookup only.
@@ -126,6 +176,7 @@ export async function openingRecovery(
         if (
           !list.ok || !("pending" in list) || !list.pending?.[0].manualReview
         ) throw Error("Missing manual review");
+        await checkManualCommand(path, 1);
         const inspected = await reviewIntake(
           peer,
           ["inspect", String(issue)],
@@ -145,6 +196,7 @@ export async function openingRecovery(
         ) throw Error("Missing manual acceptance");
         eq(q.claimCandidate()?.issue, issue);
         eq(q.audits().at(-1)?.actor, "local/intake");
+        await checkManualCommand(path, 0);
       } finally {
         peer.close();
       }
