@@ -164,6 +164,12 @@ function workspaceStop(reason: unknown): WorkspaceStop | undefined {
       return workspaceCause(reason);
   }
 }
+export type ScheduleGuard = FormalWindow & {
+  revision: number;
+  modeRevision: number;
+};
+type CheckPin = { runId: number; attempt: number };
+type CheckChange = { name: string; prior: CheckPin; next: CheckPin };
 // One database for one repository. Only trusted adapters may call mutations.
 export class Queue {
   private db: DatabaseSync;
@@ -2465,6 +2471,7 @@ export class Queue {
     issue: number,
     sha: string,
     plan?: import("./actions.ts").Plan,
+    guard?: ScheduleGuard,
   ) {
     type Plan = import("./actions.ts").Plan;
     type Run = Pick<Plan, "runId" | "attempt">;
@@ -2533,23 +2540,35 @@ export class Queue {
       ...plan,
       checkRuns: Object.fromEntries(newest),
     });
+    if (guard && formalExpired(guard)) return "ignored";
     this.db.prepare(
       "INSERT OR REPLACE INTO qa_schedule_waits VALUES(?,?,?)",
     ).run(issue, sha, record);
     return "incomplete";
+  }
+  private scheduleCurrent(issue: number, guard?: ScheduleGuard) {
+    return !guard ||
+      (!formalExpired(guard) && this.mode() !== "emergency" &&
+        this.modeRevision() === guard.modeRevision &&
+        this.revision(issue) === guard.revision &&
+        !this.github.restricted(issue));
   }
   expect(
     issue: number,
     sha: string,
     run: string,
     plan?: import("./actions.ts").Plan,
+    guard?: ScheduleGuard,
   ) {
     if (!run.trim()) return false;
     return this.tx(() => {
+      if (!this.scheduleCurrent(issue, guard)) return false;
       const state = this.reviewState(issue);
       if (!state || state.job.sha !== sha) return false;
       if (this.suspendChoice(issue)) return false;
-      const status = this.checkSchedule(issue, sha, plan);
+      if (guard && formalExpired(guard)) return false;
+      const status = this.checkSchedule(issue, sha, plan, guard);
+      if (status === "ready" && guard && formalExpired(guard)) return false;
       if (status === "ignored") return false;
       if (status === "incomplete") {
         this.reviseQA(
@@ -2649,37 +2668,57 @@ export class Queue {
     run: string,
     sha: string,
     name: string,
-    prior: { runId: number; attempt: number },
-    next: { runId: number; attempt: number },
+    prior: CheckPin,
+    next: CheckPin,
   ) {
+    return this.advanceChecks(issue, run, sha, [{ name, prior, next }]);
+  }
+  advanceChecks(
+    issue: number,
+    run: string,
+    sha: string,
+    changes: readonly CheckChange[],
+    guard?: ScheduleGuard,
+  ) {
+    if (
+      !changes.length ||
+      new Set(changes.map((c) => c.name)).size !== changes.length
+    ) return false;
     return this.tx(() => {
+      if (!this.scheduleCurrent(issue, guard)) return false;
       const state = this.reviewState(issue);
       if (!state || state.expected !== run || state.job.sha !== sha) {
         return false;
       }
       const plan = this.plan(issue, run);
-      const current = plan?.checkRuns?.[name];
-      if (
-        !current || !plan.required.includes(name) ||
-        current.runId !== prior.runId || current.attempt !== prior.attempt ||
-        ![next.runId, next.attempt].every((n) =>
-          Number.isSafeInteger(n) && n > 0
-        ) ||
-        next.runId < current.runId ||
-        (next.runId === current.runId && next.attempt <= current.attempt)
-      ) return false;
-      const check = { runId: next.runId, attempt: next.attempt };
-      plan.checkRuns[name] = check;
-      this.db.prepare("UPDATE plans SET plan=? WHERE issue=? AND run=?")
-        .run(JSON.stringify(plan), issue, run);
-      this.reviseQA(
+      if (!plan || plan.sha !== sha) return false;
+      const details: string[] = [];
+      for (const { name, prior, next } of changes) {
+        const current = plan.checkRuns?.[name];
+        if (
+          !current || !name.trim() || !plan.required.includes(name) ||
+          current.runId !== prior.runId || current.attempt !== prior.attempt ||
+          ![prior.runId, prior.attempt, next.runId, next.attempt].every((n) =>
+            Number.isSafeInteger(n) && n > 0
+          ) ||
+          next.runId < current.runId ||
+          (next.runId === current.runId && next.attempt <= current.attempt)
+        ) return false;
+        const check = { runId: next.runId, attempt: next.attempt };
+        plan.checkRuns[name] = check;
+        details.push(
+          JSON.stringify({ sha, run, name, prior: current, next: check }),
+        );
+      }
+      if (!this.scheduleCurrent(issue, guard)) return false;
+      this.db.prepare("UPDATE plans SET plan=? WHERE issue=? AND run=?").run(
+        JSON.stringify(plan),
         issue,
-        state.suspended,
-        sha,
         run,
-        "check-rerun",
-        JSON.stringify({ sha, run, name, prior: current, next: check }),
       );
+      for (const detail of details) {
+        this.reviseQA(issue, state.suspended, sha, run, "check-rerun", detail);
+      }
       return true;
     });
   }

@@ -1,4 +1,4 @@
-import { type Queue, REPO, type Result } from "./queue.ts";
+import { type Queue, REPO, type Result, type ScheduleGuard } from "./queue.ts";
 type OS = "windows" | "macos" | "linux";
 type Case = { os: OS; name: string };
 type Run = { runId: number; attempt: number };
@@ -67,9 +67,14 @@ export function verifiedArtifacts(p: Plan, r: Pick<Report, "artifacts">) {
 }
 
 // Plan comes from trusted scheduling and branch policy, never from the report.
-export function schedule(q: Queue, issue: number, p: Plan) {
+export function schedule(
+  q: Queue,
+  issue: number,
+  p: Plan,
+  guard?: ScheduleGuard,
+) {
   if (!positive(p.runId) || !positive(p.attempt)) return false;
-  return q.expect(issue, p.sha, token(p), p);
+  return q.expect(issue, p.sha, token(p), p, guard);
 }
 
 // Called on trusted CI scheduling events only; a result cannot move its own pin.

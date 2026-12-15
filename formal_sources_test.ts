@@ -2897,3 +2897,155 @@ Deno.test("完了確認の待機理由は再起動後も同じ版だけ。古い
     Deno.removeSync(file);
   }
 });
+
+Deno.test("QA計画の保存直前に停止が届いたら試行を固定しない", async () => {
+  const f = setup();
+  try {
+    const save = f.q.expect.bind(f.q);
+    f.q.expect = (...args) => {
+      f.stop.abort();
+      return save(...args);
+    };
+    const revision = f.q.revision(issue);
+    eq(await f.sync(), "ignored");
+    eq(f.q.revision(issue), revision);
+    eq(f.q.get(issue)?.expected, null);
+    f.q.expect = save;
+    eq(
+      await syncFormalPlan(f.q, issue, f.source, new AbortController().signal),
+      "scheduled",
+    );
+  } finally {
+    f.q.close();
+  }
+});
+for (const fault of ["mode", "revision", "abort"]) {
+  Deno.test(
+    "必須 CI の複数の再試行を同じ観測で保存し、直前の変更で両方を見送る " +
+      fault,
+    async () => {
+      const f = setup();
+      try {
+        acknowledge(f.q);
+        eq(await f.sync(), "scheduled");
+        const read = f.q.plan.bind(f.q);
+        const run = f.q.get(issue)!.expected!;
+        const before = JSON.stringify(read(issue, run));
+        f.ci.build.attempt++;
+        f.ci.test.attempt++;
+        let once = false;
+        f.q.plan = (...args) => {
+          const value = read(...args);
+          if (!once) {
+            once = true;
+            if (fault === "mode") {
+              f.q.requestMode("emergency");
+              f.q.requestMode("running");
+            }
+            if (fault === "revision") {
+              eq(f.q.observePullRequest(issue, target.pr, "change"), true);
+            }
+            if (fault === "abort") {
+              f.stop.abort();
+            }
+          }
+          return value;
+        };
+        eq(await f.sync(), "ignored");
+        eq(once, true);
+        eq(JSON.stringify(read(issue, run)), before);
+        f.q.plan = read;
+        eq(
+          await syncFormalPlan(
+            f.q,
+            issue,
+            f.source,
+            new AbortController().signal,
+          ),
+          "scheduled",
+        );
+        eq(read(issue, run).checkRuns.build.attempt, f.ci.build.attempt);
+        eq(read(issue, run).checkRuns.test.attempt, f.ci.test.attempt);
+      } finally {
+        f.q.close();
+      }
+    },
+  );
+}
+Deno.test("必須 CI の片方が既に別の試行なら、片方だけ保存せず履歴も維持する", async () => {
+  const f = setup();
+  try {
+    eq(await f.sync(), "scheduled");
+    const run = f.q.get(issue)!.expected!;
+    const before = JSON.stringify(f.q.plan(issue, run)),
+      rev = f.q.revision(issue);
+    const build = {
+      name: "build",
+      prior: f.ci.build,
+      next: { ...f.ci.build, attempt: 4 },
+    };
+    const test = {
+      name: "test",
+      prior: { ...f.ci.test, attempt: 2 },
+      next: { ...f.ci.test, attempt: 3 },
+    };
+    for (const changes of [[build, test], [build, build], [test, build]]) {
+      eq(f.q.advanceChecks(issue, run, sha, changes), false);
+      eq(JSON.stringify(f.q.plan(issue, run)), before);
+      eq(f.q.revision(issue), rev);
+    }
+  } finally {
+    f.q.close();
+  }
+});
+
+Deno.test("必須 CI の2件目の履歴保存に失敗したら計画・承認・通知を一括で戻し、再起動後に両方を更新", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const f = setup(q);
+  const db = new DatabaseSync(path);
+  try {
+    acknowledge(q);
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    eq(await f.assess(), "review");
+    const run = q.get(issue)!.expected!;
+    const saved = () =>
+      JSON.stringify([
+        q.revision(issue),
+        q.plan(issue, run),
+        q.reviewProof(issue),
+        q.outbox.pending(),
+      ]);
+    const before = saved();
+    f.ci.build.attempt++;
+    f.ci.test.attempt++;
+    db.exec(`CREATE TRIGGER stop_second BEFORE INSERT ON history
+ WHEN NEW.event='check-rerun' AND json_extract(NEW.detail,'$.name')='test'
+ BEGIN SELECT RAISE(ABORT,'fixture write failure');END`);
+    eq(await f.sync(), "unavailable");
+    eq(saved(), before);
+    q.close();
+    q = new Queue(path);
+    eq(saved(), before);
+    db.exec("DROP TRIGGER stop_second");
+    eq(await syncFormalPlan(q, issue, f.source, f.stop.signal), "scheduled");
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.reviewProof(issue), undefined);
+    eq(
+      q.outbox.pending().some((o) =>
+        o.target === "discord" && o.event === "result"
+      ),
+      false,
+    );
+    eq(q.plan(issue, run).checkRuns.build.attempt, f.ci.build.attempt);
+    eq(q.plan(issue, run).checkRuns.test.attempt, f.ci.test.attempt);
+    eq(await syncFormalPlan(q, issue, f.source, f.stop.signal), "current");
+    eq(q.history().filter((h) => h.event === "check-rerun").length, 2);
+  } finally {
+    db.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});

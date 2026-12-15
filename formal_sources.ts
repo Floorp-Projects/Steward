@@ -1,10 +1,5 @@
 import { type ActorDirectory, actorIndex } from "./formal_actors.ts";
-import {
-  type Archive,
-  type Plan,
-  rescheduleCheck,
-  schedule,
-} from "./actions.ts";
+import { type Archive, type Plan, schedule } from "./actions.ts";
 import {
   formalExpired,
   type FormalFacts,
@@ -492,6 +487,13 @@ export async function syncFormalPlan(
       q.modeRevision() !== mode ||
       q.revision(issue) !== revision
     ) return "ignored";
+    const guard = {
+      revision,
+      modeRevision: mode,
+      signal,
+      expiresAt: pullWindow?.expiresAt,
+      validUntil: pullWindow?.validUntil,
+    };
     const expected = q.get(issue)?.expected;
     const prior = expected
       ? q.plan(issue, expected) as Plan | undefined
@@ -499,7 +501,7 @@ export async function syncFormalPlan(
     if (qa && (!prior || order(qa, prior) > 0)) {
       // Record even an incomplete first or subsequent observation. The
       // queue holds it separately until all pins are available together.
-      const scheduled = schedule(q, issue, { ...plan, ...pin(qa) });
+      const scheduled = schedule(q, issue, { ...plan, ...pin(qa) }, guard);
       return !complete ? "unavailable" : scheduled ? "scheduled" : "ignored";
     }
     // An unavailable or delayed QA history cannot erase a separately
@@ -528,11 +530,20 @@ export async function syncFormalPlan(
       if (cmp === 0 && check.status !== "passed") withdrawn = true;
       return cmp > 0;
     });
-    for (const check of changes) {
-      if (!rescheduleCheck(q, issue, prior, check.name, pin(check))) {
-        return "ignored";
-      }
-    }
+    if (
+      changes.length &&
+      !q.advanceChecks(
+        issue,
+        expected,
+        prior.sha,
+        changes.map((check) => ({
+          name: check.name,
+          prior: prior.checkRuns![check.name]!,
+          next: pin(check),
+        })),
+        guard,
+      )
+    ) return "ignored";
     if (!changes.length && withdrawn) {
       q.invalidateFormalReview(
         issue,

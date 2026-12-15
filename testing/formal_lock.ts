@@ -53,6 +53,58 @@ export async function exerciseFormalLock() {
   const id = crypto.randomUUID(), path = copy(id);
   const q = new Queue(path);
   try {
+    q.receive(opened(102));
+    const planning = q.claim()!;
+    q.release(planning, "synthetic", { stage: "qa", sha: sample.sha });
+    const guard = () => ({
+      revision: q.revision(102),
+      modeRevision: q.modeRevision(),
+      validUntil: Date.now() + 100,
+    });
+    const prior = { runId: 2, attempt: 1 };
+    const plan = {
+      sha: sample.sha,
+      enabled: true,
+      runId: 1,
+      attempt: 1,
+      version: "fixture",
+      build: "fixture",
+      cases: [],
+      excluded: {},
+      required: ["build"],
+      checkRuns: { build: prior },
+    };
+    const before = q.revision(102);
+    await delayed(
+      () => eq(q.expect(102, sample.sha, "1/1", plan, guard()), false),
+      id,
+    );
+    eq(q.revision(102), before);
+    eq(q.get(102)?.expected, null);
+    eq(
+      q.expect(102, sample.sha, "1/1", plan, {
+        ...guard(),
+        validUntil: Date.now() + 5000,
+      }),
+      true,
+    );
+    const updates = [{ name: "build", prior, next: { ...prior, attempt: 2 } }];
+    const saved = q.revision(102);
+    await delayed(
+      () =>
+        eq(q.advanceChecks(102, "1/1", sample.sha, updates, guard()), false),
+      id,
+    );
+    eq(q.revision(102), saved);
+    eq(q.plan(102, "1/1").checkRuns.build.attempt, 1);
+    eq(
+      q.advanceChecks(102, "1/1", sample.sha, updates, {
+        ...guard(),
+        validUntil: Date.now() + 5000,
+      }),
+      true,
+    );
+    eq(q.plan(102, "1/1").checkRuns.build.attempt, 2);
     q.receive(opened(101));
     const job = q.claim()!;
     q.release(job, "synthetic", { stage: "qa", sha: sample.sha });
