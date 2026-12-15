@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { readHandoff } from "./legacy_store.ts";
+import { tryObservation } from "./service_observations.ts";
+import { readHandoff, registrationSchema } from "./legacy_store.ts";
 
 type Binding = { account: string; channel: string; thread: string };
 export type DashboardHandoffs = {
@@ -36,11 +37,13 @@ export function handoffSummaries(
   }
   const result = new Map<number, Counts | null>();
   if (!allowed.size) return result;
-  try {
-    const db = source.database;
-    const own = !db.isTransaction;
-    if (own) db.exec("BEGIN");
+  const db = source.database;
+  // Use a separate reader. Never display another transaction's uncommitted
+  // progress, or wait behind a delivery writer during an emergency command.
+  const observed = tryObservation(db, () => {
+    db.exec("BEGIN");
     try {
+      if (!registrationSchema(db)) return false;
       const created = db.prepare(
         "SELECT 1 FROM discord_creations WHERE issue=?",
       );
@@ -63,9 +66,11 @@ export function handoffSummaries(
         });
       }
     } finally {
-      if (own) db.exec("ROLLBACK");
+      db.exec("ROLLBACK");
     }
-  } catch {
+    return true;
+  });
+  if (!observed) {
     for (const issue of allowed.keys()) result.set(issue, null);
   }
   return result;

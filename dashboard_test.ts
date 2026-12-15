@@ -388,3 +388,57 @@ Deno.test("Discord 引継ぎは可視案件と本人のスレッド権限を毎�
     q.close();
   }
 });
+Deno.test("配信の排他処理中も管理画面は緊急停止を受理し、未確定の担当を表示しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(), writer = new DatabaseSync(path);
+  const { legacy, candidate } = fixture;
+  const first = legacy.threads[0];
+  const threads = new DiscordInbox(writer).delivery.threads;
+  eq(threads.importInventory(legacy, candidate).ok, true);
+  const reader = new DatabaseSync(path, { readOnly: true });
+  reader.exec("PRAGMA busy_timeout=5000");
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: "supervised",
+    identify: () => ({ ...admin, grants: ["view", "emergency", "decision"] }),
+    handoffs: {
+      database: reader,
+      visibleThread: () => ({
+        account: legacy.account,
+        thread: first.thread,
+        channel: first.channel,
+      }),
+    },
+  });
+  try {
+    q.receive(opened(first.issue));
+    const before = await (await api(request())).json();
+    eq(before.jobs[0].handoff.owner, "legacy");
+    writer.exec("BEGIN EXCLUSIVE");
+    eq(threads.switchOwner(first.issue, "legacy", 0), true);
+    const started = performance.now();
+    const res = await api(request("/emergency", q.modeRevision()));
+    eq(res.status, 200);
+    eq(q.mode(), "emergency");
+    eq((await res.json()).jobs[0].handoff, null);
+    eq(performance.now() - started < 2000, true);
+    eq(reader.prepare("PRAGMA busy_timeout").get()?.timeout, 5000);
+    writer.exec("ROLLBACK");
+    eq((await (await api(request())).json()).jobs[0].handoff.owner, "legacy");
+    reader.exec("BEGIN");
+    eq((await (await api(request())).json()).jobs[0].handoff, null);
+    eq(reader.isTransaction, true);
+    reader.exec("ROLLBACK");
+    writer.exec(
+      "DROP TRIGGER record_handoff; DROP TABLE handoff_registrations",
+    );
+    eq((await (await api(request())).json()).jobs[0].handoff, null);
+  } finally {
+    writer.close();
+    reader.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
