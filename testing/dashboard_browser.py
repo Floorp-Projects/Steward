@@ -23,6 +23,7 @@ def exercise(browser, base, width, screenshots=None):
     post_state = "dispatching"
     jira_state = "recent"
     receiver_state = "current"
+    gateway_state = "gatewayReleased"
 
     def dispatch(route):
         nonlocal missing_month, missing_decisions, missing_classify
@@ -42,6 +43,7 @@ def exercise(browser, base, width, screenshots=None):
             return faults.pop(0)(route)
         if capacity and req.url == base + "/api" and req.method == "GET":
             return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity,
+                                            "X-Fixture-Gateway": gateway_state,
                                             "X-Fixture-Post": post_state,
                                             "X-Fixture-Receiver": receiver_state,
                                             "X-Fixture-Jira": jira_state})
@@ -87,7 +89,7 @@ def exercise(browser, base, width, screenshots=None):
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
-        expect(toggle).to_contain_text("要確認 7 件")
+        expect(toggle).to_contain_text("要確認 8 件")
         expect(toggle).to_contain_text("Discord 投稿 · 送信中の記録あり")
         expect(toggle.get_by_text("QA 保管先 · 残量わずか")).to_be_visible()
         expect(toggle).to_contain_text("終了未確認 1 件")
@@ -97,7 +99,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(18)
+        expect(monitors.get_by_role("listitem")).to_have_count(19)
         for service, phase, result in (
             ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
             ("終了案件の再評価", "次回待ち", "確認待ちあり"),
@@ -107,6 +109,7 @@ def exercise(browser, base, width, screenshots=None):
             ("Discord 配信", "監視終了", "巡回エラー"),
             ("Discord 投稿台帳", "次回待ち", "送信中の記録あり"),
             ("Discord スレッド作成", "次回待ち", "作成結果が未確認"),
+            ("Discord 受信接続", "更新期限内", "通常指示を保留中"),
             ("Discord 受信台帳", "次回待ち", "受信結果が未確認"),
             ("Jira 配信", "終了未確認", "確認待ちあり"),
         ):
@@ -147,21 +150,45 @@ def exercise(browser, base, width, screenshots=None):
         expect(receiver).to_contain_text("直近の 5xx")
         expect(receiver.locator("time")).to_have_count(4)
         expect(toggle).to_contain_text("GitHub 受信 · 受付失敗")
+        gateway = monitors.get_by_role("listitem").filter(has_text="Discord 受信接続")
+        expect(toggle).to_contain_text("Discord 受信接続 · 通常指示を保留中")
+        expect(gateway).to_contain_text("切断中の履歴と担当世代")
+        expect(gateway).to_contain_text("更新の期限")
+        assert gateway.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            gateway.screenshot(path=screenshots / f"Steward-Gateway-{width}.png")
+        gateway_state = "gatewayDenied"
+        capacity = "capacityLow"
+        refresh.click()
+        expect(gateway).to_contain_text("接続許可を確認できず")
+        expect(toggle).to_contain_text("Discord 受信接続 · 監視終了")
+        gateway_state = "stale"
+        refresh.click()
+        expect(toggle).to_contain_text("Discord 受信接続 · 次回予定超過")
+        expect(gateway).to_contain_text("最後の記録")
+        expect(gateway).to_contain_text("以前の受付許可は現在の接続を保証しません")
+        if screenshots:
+            gateway.screenshot(path=screenshots / f"Steward-Gateway-Stale-{width}.png")
+        gateway_state = "gatewayWaiting"
         receiver_state = "stale"
         capacity = "capacityLow"
         refresh.click()
         expect(toggle).to_contain_text("GitHub 受信 · 次回予定超過")
-        expect(toggle).to_contain_text("要確認 7 件")
+        expect(toggle).to_contain_text("要確認 8 件")
+        expect(gateway).to_contain_text("再接続の待機中")
         expect(receiver).to_contain_text("受信プロセス")
         expect(receiver).to_contain_text("受付台帳を照合")
         assert receiver.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             receiver.screenshot(path=screenshots / f"Steward-Receiver-{width}.png")
         receiver_state = "current"
+        gateway_state = "gatewayReleased"
         capacity = "capacityFull"
         post_state = "lookupOnly"
         refresh.click()
         expect(toggle).to_contain_text("Discord 投稿 · 投稿の照合待ち")
+        expect(toggle).not_to_contain_text("Discord 受信接続")
+        expect(gateway).to_contain_text("通常指示の受付を許可")
         expect(toggle).to_contain_text("GitHub 受信 · 受付失敗")
         expect(receiver).not_to_contain_text("受信プロセス")
         expect(posts).to_contain_text("再送せず、元のスレッド")

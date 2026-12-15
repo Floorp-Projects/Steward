@@ -644,10 +644,25 @@ Deno.serve({
   }
   const delay = headers.get("X-Fixture-Jira");
   if (req.method === "GET" && u.pathname === "/api") {
+    const connection = headers.get("X-Fixture-Gateway");
+    const seen = Date.now() - (connection === "stale" ? 90000 : 0);
+    const gateway = queue.observations.begin("discordGateway", 60000, seen);
+    queue.observations.finish(
+      gateway,
+      connection === "gatewayWaiting" || connection === "gatewayReleased" ||
+        connection === "gatewayDenied"
+        ? connection
+        : connection === "stale"
+        ? "gatewayReleased"
+        : "gatewayHeld",
+      seen,
+    );
+    if (connection === "gatewayDenied") queue.observations.stop(gateway);
     receiverAt = Date.now() -
       (headers.get("X-Fixture-Receiver") === "stale" ? 90000 : 0);
     receiverWatch.pulse();
   }
+  headers.delete("X-Fixture-Gateway");
   headers.delete("X-Fixture-Receiver");
   if (
     req.method === "GET" && u.pathname === "/api" &&
