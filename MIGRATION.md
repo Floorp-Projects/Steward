@@ -69,6 +69,47 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection,./review
 宛先の実
 ID、本文、添付本体、受領履歴は生成せず、実際の投稿や担当変更も行わない。
 
+### 初回の添付・依頼・返信の照合記録を比較する
+
+合成データに限り、上記コマンドの出力先の後ろに、独立した控え、旧側、候補側の順で
+照合記録のパスと取得時の SHA-256 を 3 組追加できる。各記録は別ファイルにし、
+対応する v2 台帳と一緒に取得時のまま保管する。指定しない場合は従来の別名と
+処理状態の比較だけを行い、`measurementsCompared` は false になる。
+
+各記録は次のフィールドだけを持つ JSON オブジェクト。
+
+| 項目        | 内容                                                             |
+| ----------- | ---------------------------------------------------------------- |
+| `version`   | 数値 1                                                           |
+| `role`      | `source`、`legacy`、`candidate` のいずれか                       |
+| `inventory` | 対応する v2 台帳のファイル全体の SHA-256                         |
+| `entries`   | 全案件の添付・依頼・返信につき各 1 行の配列。全て 0 件なら空配列 |
+
+各行は `issue`（案件番号）、`id`（台帳の別名）、`size`（非負のバイト数）、
+`digest`（同じバイト列の SHA-256）だけを持つ。ハッシュの表記は `sha256:`
+と小文字の 16 進数 64 桁。同じ内容を別名で参照することはできる。
+照合記録の行順は問わない。返信順と状態は台帳で別に照合する。 3
+者の不一致や全記録に共通する行の欠落でも、台帳に参照があれば登録を止める。
+
+比較した場合は台帳 3 点と照合記録 3 点をまとめた照合値を配信 DB に残し、
+チェックポイントの対象に含める。`measurementRecordPresent`
+はこの記録の有無を示す。
+元のチェックポイントと比較すれば、後から記録を削除した場合も不一致になる。
+切り戻し後も初回の 6 ファイルは差し替えず、進捗用の控えは別に保管する。
+
+### 初回の照合記録を移管後に読み取り専用で再確認する
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_measurement_review.ts ./inspection/queue.sqlite "sha256:<キュー>" ./inspection/delivery.sqlite "sha256:<配信>" "sha256:<現在のチェックポイント>" ./inspection/original.json "sha256:<控え>" ./inspection/legacy.json "sha256:<旧側>" ./inspection/candidate.json "sha256:<候補側>" ./inspection/source-record.json "sha256:<控えの記録>" ./inspection/legacy-record.json "sha256:<旧側の記録>" ./inspection/candidate-record.json "sha256:<候補側の記録>"
+```
+
+現在の停止コピーと、それに対して独立に保管したチェックポイントを使う。 初回の 6
+ファイルが一致すれば `initialMeasurementsVerified` と初回の件数を返す。
+照合不能なら終了コード 1。個別の別名、サイズ、照合値は出力しない。
+この試験で確認できるのは記録どうしの一致まで。測定方法や取得元の独立性、
+全台帳に共通する欠落、取得後の内容変更は判定できない。
+実際の添付や会話の取得・審査、投稿の許可、担当変更は行わない。
+
 ## 2. 模擬 DB に登録し、未処理分から再開する
 
 [MockServices](outbox.ts) の `threads` は [LegacyStore](legacy_store.ts)
