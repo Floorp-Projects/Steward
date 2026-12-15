@@ -1,3 +1,4 @@
+import { DeliveryReviews } from "./delivery_review.ts";
 import { DashboardHours } from "./dashboard_hours.ts";
 import {
   preserveHold,
@@ -165,6 +166,7 @@ function workspaceStop(reason: unknown): WorkspaceStop | undefined {
 export class Queue {
   private db: DatabaseSync;
   readonly outbox: Outbox;
+  readonly deliveryReviews: DeliveryReviews;
   readonly progress: ServiceProgress;
   readonly observations: ServiceObservations;
   readonly formalWaits: FormalWaits;
@@ -304,6 +306,7 @@ export class Queue {
       }
     });
     this.outbox = new Outbox(this.db);
+    this.deliveryReviews = new DeliveryReviews(this, this.db);
     this.progress = this.tx(() => new ServiceProgress(this.db));
     this.observations = new ServiceObservations(this.db);
     this.formalWaits = new FormalWaits(this.db);

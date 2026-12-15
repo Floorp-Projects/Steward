@@ -354,6 +354,10 @@ function readSnapshot(
     occupied: q.occupied(),
     resources: measure(jobs.find((j) => j.stage === "working"), sample),
     delivery,
+    deliveryExceptions:
+      decision && delivery.some((d) => d.uncertain || d.exhausted)
+        ? q.deliveryReviews.list()
+        : undefined,
     monitors: q.observations.report(),
     knowledge: page?.knowledge?.(),
     ...q.github.branches.dashboardCounts(),

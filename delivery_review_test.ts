@@ -1,0 +1,188 @@
+import { DatabaseSync } from "node:sqlite";
+import { dashboardApi } from "./dashboard.ts";
+import { Queue } from "./queue.ts";
+import { opened } from "./demo.ts";
+import { NotSent } from "./outbox.ts";
+import type { Principal } from "./controls.ts";
+import type { DeliveryException } from "./ui/delivery_types.ts";
+
+const origin = "https://dashboard.invalid";
+const operator: Principal = {
+  id: "google/manager",
+  grants: ["view", "decision"],
+};
+function client(q: Queue, who = operator) {
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: "supervised",
+    identify: () => who,
+  });
+  return async (
+    item?: DeliveryException,
+    id: string | undefined = crypto.randomUUID(),
+    reason = "private-reason",
+  ) => {
+    const headers = new Headers({ origin, "Content-Type": "text/plain" });
+    if (id) headers.set("X-Steward-Command", id);
+    if (item) headers.set("X-Steward-Revision", String(item.revision));
+    return await api(
+      new Request(origin + "/api", {
+        headers,
+        method: item ? "POST" : "GET",
+        body: item
+          ? "/redeliver #" + item.issue + " " + item.source + " " + reason
+          : undefined,
+      }),
+    );
+  };
+}
+function check(v: unknown): asserts v {
+  if (!v) throw Error("Delivery review failed");
+}
+async function disk(test: (file: string) => Promise<void>) {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  try {
+    await test(path);
+  } finally {
+    Deno.removeSync(path);
+  }
+}
+Deno.test("上限到達でも未確定なら照合だけ行い、未送信確定後の判断を再起動後も一度だけ反映", () =>
+  disk(async (path) => {
+    let q = new Queue(path);
+    const keys: string[] = [];
+    try {
+      q.receive(opened(1));
+      const adapter = {
+        apply: (key: string) => {
+          keys.push(key);
+          if (keys.length <= 2) throw new NotSent();
+          throw Error("private-error");
+        },
+        lookup: () => ({ kind: "unknown" as const }),
+      };
+      for (let i = 0; i < 4; i++) {
+        await q.outbox.drainRoutes(() => adapter, false, "discord");
+      }
+      check(keys.length === 3 && new Set(keys).size === 1);
+      const [unknown] = q.deliveryReviews.list();
+      check(unknown.state === "uncertain" && !unknown.source);
+      const api = client(q);
+      check((await api({ ...unknown, source: "a".repeat(64) })).status === 409);
+      await q.outbox.drainRoutes(
+        () => ({ ...adapter, lookup: () => ({ kind: "absent" as const }) }),
+        false,
+        "discord",
+      );
+      const [item] = q.deliveryReviews.list();
+      check(
+        item.source && item.state === "exhausted" &&
+          item.target === "discord" && item.kind === "opened",
+      );
+      const id = crypto.randomUUID();
+      check((await api(item, "")).status === 428);
+      check((await api(item, id)).status === 200 && keys.length === 3);
+      q.close();
+      q = new Queue(path);
+      const next = client(q);
+      check(
+        (await next(item, id)).status === 200 &&
+          (await next(item)).status === 409,
+      );
+      check((await next(item, id, "other")).status === 409);
+      const data = await (await next(undefined, id)).text();
+      check(
+        !data.includes("private-") && !data.includes(keys[0]) &&
+          JSON.parse(data).commandResult.allowed,
+      );
+      const op = q.outbox.pending("discord")[0];
+      check(op.tries === 0 && op.generation === 1);
+      await q.outbox.drainRoutes(
+        () => ({
+          ...adapter,
+          apply: (key) => {
+            keys.push(key);
+            return "confirmed";
+          },
+        }),
+        false,
+        "discord",
+      );
+      check(
+        Number(keys.length) === 4 && keys[3] === keys[0] &&
+          !q.outbox.pending("discord").length,
+      );
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        check(
+          db.prepare(
+            "SELECT count(*) n FROM delivery_reviews WHERE reason='private-reason'",
+          ).get()?.n === 1,
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      q.close();
+    }
+  }));
+Deno.test("応答消失・取下げ・機密・再審査と未送信の上限を混同せず、古い判断で別予約を解除しない", () =>
+  disk(async (path) => {
+    const q = new Queue(path), db = new DatabaseSync(path);
+    try {
+      for (const i of [1, 2, 3]) q.receive(opened(i));
+      q.receive(opened(77), false, "secret", "security");
+      q.outbox.reserve(77, "private-event", ["discord"], "private-message");
+      q.outbox.reserve(1, "private-event", ["github"], "private-message");
+      db.exec(
+        "UPDATE operations SET tries=3,error='not sent';UPDATE operations SET withdrawn=1,error=NULL WHERE issue=2 AND target='discord';UPDATE operations SET error='private-error' WHERE issue=3",
+      );
+      const api = client(q);
+      const text = await (await api()).text();
+      check(!text.includes("private-") && !text.includes("Floorp/discord/"));
+      const items: DeliveryException[] = JSON.parse(text).deliveryExceptions;
+      check(
+        items.every((i) => i.issue !== 77) && items.some((i) =>
+          i.state === "withdrawn" && !i.source
+        ) && items.some((i) => i.kind === "other" && !i.source),
+      );
+      check(
+        items.filter((i) => i.issue === 3).every((i) =>
+          i.state === "uncertain" && !i.source
+        ),
+      );
+      const viewer = client(q, { id: "viewer", grants: ["view"] });
+      check(!(await (await viewer()).json()).deliveryExceptions);
+      const item = items.find((i) => i.issue === 1 && i.target === "discord")!;
+      check(item.source && (await viewer(item)).status === 403);
+      check(
+        (await api({ ...item, issue: 2, revision: q.revision(2) })).status ===
+          409,
+      );
+      check(q.requestMode("paused") && (await api(item)).status === 409);
+      check(q.requestMode("running") && (await api(item)).status === 409);
+      const current = q.deliveryReviews.list().find((i) =>
+        i.issue === 1 && i.target === "discord"
+      )!;
+      db.exec(
+        "UPDATE operations SET payload='changed' WHERE issue=1 AND target='discord'",
+      );
+      check((await api(current)).status === 409);
+      const changed = q.deliveryReviews.list().find((i) =>
+        i.issue === 1 && i.target === "discord"
+      )!;
+      db.exec(
+        "UPDATE operations SET withdrawn=1 WHERE issue=1 AND target='discord'",
+      );
+      check((await api(changed)).status === 409);
+      check(
+        !db.prepare("SELECT 1 FROM delivery_reviews").get() &&
+          !db.prepare("SELECT 1 FROM operations WHERE tries<>3").get(),
+      );
+    } finally {
+      db.close();
+      q.close();
+    }
+  }));

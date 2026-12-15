@@ -83,7 +83,7 @@ function recoveryCommand(text: string) {
 }
 function retryCommand(text: string) {
   const match =
-    /^\/(?:retry|restore) #([1-9]\d*) ([a-f0-9]{64}) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
+    /^\/(?:retry|restore|redeliver) #([1-9]\d*) ([a-f0-9]{64}) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
       .exec(
         text,
       );
@@ -91,7 +91,9 @@ function retryCommand(text: string) {
   return {
     action: "decision" as const,
     issue: +match[1],
-    ...text.startsWith("/restore ")
+    ...text.startsWith("/redeliver ")
+      ? { redeliver: match[2] }
+      : text.startsWith("/restore ")
       ? { restore: match[2] }
       : { retry: match[2] },
     reason: match[3].trim(),
@@ -277,7 +279,8 @@ export function dashboardApi(
             "week" in command
               ? hoursIntent(command.week)
               : "recover" in command || "choice" in command ||
-                  "restore" in command || "retry" in command
+                  "redeliver" in command || "restore" in command ||
+                  "retry" in command
               ? {
                 ...command,
                 reason: createHash("sha256").update(command.reason).digest(
@@ -293,7 +296,8 @@ export function dashboardApi(
         command &&
         ("week" in command || "proposal" in command || "eventId" in command ||
           "choice" in command ||
-          "restore" in command || "retry" in command || "recover" in command) &&
+          "redeliver" in command || "restore" in command ||
+          "retry" in command || "recover" in command) &&
         (!request || revision === undefined)
       ) return fail(428);
       if (!user.grants.includes("view")) {
@@ -328,6 +332,16 @@ export function dashboardApi(
               queue.proposeReopen(command.issue, revision!, command.proposal),
             { ...request!, forbidden: !user.grants.includes("decision") },
           )
+          : "redeliver" in command
+          ? !demo &&
+            queue.deliveryReviews.decide(
+              user,
+              command.issue,
+              revision!,
+              command.redeliver,
+              command.reason,
+              request!,
+            )
           : "restore" in command
           ? queue.auditedCommand(
             user.id,
