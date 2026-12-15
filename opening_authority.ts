@@ -61,7 +61,7 @@ export function openingAuthority(options: {
   const url = new URL(origin);
   if (
     url.protocol !== "https:" || url.origin !== origin ||
-    !/^[\w.:-]{1,100}$/.test(authority) ||
+    typeof authority !== "string" || !/^[\w.:-]{1,100}$/.test(authority) ||
     !positive(limit) || limit > 100 || !positive(timeoutMs) ||
     timeoutMs > 2147483647 ||
     typeof request !== "function" || typeof manual !== "function"
@@ -125,18 +125,14 @@ export function openingAuthority(options: {
     }
   }
   const receipt = (issue: number, ref: ClassificationRef, raw: unknown) => {
+    const fields = ["authority", "reservation", "step", "state"];
     if (
-      !exact(raw, [
-        "authority",
-        "reservation",
-        "step",
-        "state",
-        ...(raw && typeof raw === "object" && "state" in raw &&
-            raw.state === "decided"
-          ? ["decision"]
-          : []),
-      ]) ||
-      raw.authority !== authority || raw.reservation !== ref.reservation ||
+      raw && typeof raw === "object" && "state" in raw &&
+      raw.state === "decided"
+    ) fields.push("decision");
+    if (
+      !exact(raw, fields) || raw.authority !== authority ||
+      raw.reservation !== ref.reservation ||
       raw.step !== ref.step
     ) return null;
     const id = { authority, reservation: ref.reservation, step: ref.step };

@@ -346,3 +346,75 @@ Deno.test("作業中の機密再判定は非公開引継ぎと停止予約を同
     Deno.removeSync(path);
   }
 });
+Deno.test("判定元の転送、過大・部分・不正応答、別主体、追加項目を採用しない", async () => {
+  for (
+    const url of [
+      "http://review.example.invalid",
+      origin + "/path",
+      origin + "?query",
+      origin + "#anchor",
+    ]
+  ) {
+    let rejected = false;
+    try {
+      openingAuthority({ ...config, origin: url });
+    } catch {
+      rejected = true;
+    }
+    check(rejected);
+  }
+  const json = { "content-type": "application/json" };
+  for (
+    const response of [
+      new Response(null, { status: 302, headers: { location: origin } }),
+      Response.json(decision, { status: 206 }),
+      Response.json(decision, { headers: { "content-range": "bytes 0-3/10" } }),
+      Response.json(decision, { headers: { "content-length": "99" } }),
+      Response.json(decision, { headers: { "content-encoding": "gzip" } }),
+      new Response(" ".repeat(8192) + JSON.stringify(decision), {
+        headers: json,
+      }),
+      new Response(JSON.stringify(decision)),
+      new Response(Uint8Array.of(255), { headers: json }),
+      Response.json({ ...decision, authority: "other" }),
+      Response.json({ ...decision, body: "synthetic-extra" }),
+      Response.json({ ...decision, issue: issue + 1 }),
+      Response.json({ ...decision, revision: 0 }),
+      Response.json({ ...decision, record: 0 }),
+    ]
+  ) {
+    const { readOpening } = openingAuthority({
+      ...config,
+      request: () => Promise.resolve(response),
+    });
+    check(await readOpening.automatic(issue, signal) === null);
+  }
+});
+Deno.test("判定本文の受信中断と期限後に届いた応答は破棄し、後続の照合を妨げない", async () => {
+  for (const late of [false, true]) {
+    const waiting = Promise.withResolvers<Response>();
+    let cancelled = false, calls = 0;
+    const response = new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { headers: { "content-type": "application/json" } },
+    );
+    const { readOpening } = openingAuthority({
+      ...config,
+      timeoutMs: 100,
+      request: () =>
+        ++calls === 1
+          ? (late ? waiting.promise : Promise.resolve(response))
+          : Promise.resolve(Response.json(decision)),
+    });
+    check(await readOpening.automatic(issue, signal) === null);
+    if (late) waiting.resolve(response);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check(
+      cancelled && (await readOpening.automatic(issue, signal))?.record === 11,
+    );
+  }
+});
