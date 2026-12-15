@@ -1,3 +1,5 @@
+import { dashboardApi } from "../dashboard.ts";
+import { snapshotDigest } from "../snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened } from "../demo.ts";
 import { Queue } from "../queue.ts";
@@ -46,9 +48,31 @@ export async function exerciseOrphan() {
   Deno.mkdirSync(".test", { recursive: true });
   const id = crypto.randomUUID();
   const [queue, channel, file] = paths(id);
+  const manager = queue + "-manager";
+  try {
+    await exerciseQueue(id, queue, channel, file, manager);
+    await checkDetached(queue, manager);
+  } finally {
+    for (const path of [queue, channel, file, manager]) removeFixture(path);
+  }
+}
+function removeFixture(path: string) {
+  try {
+    Deno.removeSync(path);
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+}
+async function exerciseQueue(
+  id: string,
+  queue: string,
+  channel: string,
+  file: string,
+  manager: string,
+) {
   const q = new Queue(queue),
     transport = new DatabaseSync(channel),
-    db = new DatabaseSync(":memory:");
+    db = new DatabaseSync(manager);
   const stop = new AbortController();
   const unknown = { state: "unknown" } as const;
   let running = false,
@@ -137,6 +161,27 @@ export async function exerciseOrphan() {
     );
   }
   try {
+    const origin = "https://dashboard.invalid";
+    const api = dashboardApi({
+      queue: q,
+      origin,
+      worker: "supervised",
+      identify: () => ({ id: "google/synthetic", grants: ["view", "hours"] }),
+    });
+    const saved = await api(
+      new Request(origin + "/api", {
+        method: "POST",
+        headers: {
+          origin,
+          "Content-Type": "text/plain",
+          "X-Steward-Command": crypto.randomUUID(),
+          "X-Steward-Revision": String(q.modeRevision()),
+        },
+        body:
+          "/hours 2026-01-01 investigation=98765 review=0 rework=1 supervision=2 research=4 release=3",
+      }),
+    );
+    check(saved.status === 200, "weekly baseline");
     q.receive(opened(1));
     q.receive(opened(2));
     const binding = initializeManager(db, profile);
@@ -191,9 +236,84 @@ export async function exerciseOrphan() {
     db.close();
     transport.close();
     q.close();
-    for (const path of [queue, channel, file]) Deno.removeSync(path);
   }
 }
+// Only closed synthetic files are copied. The child cannot write or even
+// read the supervisor's queue, manager channel or registration.
+async function checkDetached(source: string, owner: string) {
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const queue = dir + "/queue", manager = dir + "/manager";
+  try {
+    Deno.copyFileSync(source, queue);
+    Deno.copyFileSync(owner, manager);
+    const inventory = snapshotDigest(manager);
+    const inspect = async (valid: boolean) => {
+      const digest = snapshotDigest(queue);
+      const result = await new Deno.Command("deno", {
+        args: [
+          "run",
+          "--cached-only",
+          "--no-prompt",
+          "--deny-net",
+          "--deny-write",
+          "--allow-read=" + dir,
+          "snapshot.ts",
+          queue,
+          digest,
+          manager,
+          inventory,
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+      }).output();
+      check(
+        digest === snapshotDigest(queue) &&
+          inventory === snapshotDigest(manager),
+        "read-only",
+      );
+      const output = new TextDecoder().decode(result.stdout);
+      if (!valid) {
+        check(
+          result.code === 1 && !output &&
+            new TextDecoder().decode(result.stderr).trim() ===
+              "Snapshot unverified. Keep delivery and workers stopped.",
+          "inconsistent copy",
+        );
+        return;
+      }
+      const state = JSON.parse(output);
+      check(
+        result.code === 0 && !result.stderr.length &&
+          !output.includes("98765") && !output.includes("synthetic") &&
+          state.releaseAllowed === false && state.weeklyTotals === 1 &&
+          state.retirements?.verified === 1 &&
+          state.retirements?.unconfirmed === 0 &&
+          state.workspaces?.retired === 1 && !state.working,
+        "combined evidence",
+      );
+    };
+    await inspect(true);
+    for (
+      const sql of [
+        "UPDATE weekly_hours SET review=1",
+        "DELETE FROM workspace_starts",
+      ]
+    ) {
+      Deno.copyFileSync(source, queue);
+      const db = new DatabaseSync(queue);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+      await inspect(false);
+    }
+  } finally {
+    for (const path of [queue, manager]) removeFixture(path);
+    Deno.removeSync(dir);
+  }
+}
+
 if (import.meta.main) {
   if (Deno.args.length) loseOwner(Deno.args[0]);
   else await exerciseOrphan();
