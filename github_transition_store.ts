@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import type { Followup } from "./github_followups.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { Operation } from "./outbox.ts";
@@ -53,7 +54,9 @@ export class TransitionStore {
       WHERE w.operation=? AND w.generation=? AND w.tries=? AND o.issue=? AND o.payload=?
       AND o.target='github' AND o.event=?`,
     ).get(op.id, op.generation, op.tries, op.issue, op.payload, op.event);
-    if (row) return JSON.parse(String(row.intent));
+    if (row) {
+      return parseUniqueJson(new TextEncoder().encode(String(row.intent)));
+    }
   }
   // Only bind an isolated signed notification. A pending edit or assignment
   // must go through intake review before any ownership inference.

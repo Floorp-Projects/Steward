@@ -216,12 +216,30 @@ function render(op: Readonly<Operation>, target: Target) {
 // Preserve the original approval format so pre-upgrade reservations can
 // still be reconciled. Include the internal decision without publishing it.
 function transitionDigest(
-  op: Readonly<Operation>,
+  op: Pick<Operation, "event" | "payload">,
   draft: Omit<Intent, "digest">,
 ) {
   return "sha256:" +
     createHash("sha256").update(JSON.stringify([draft, op.event, op.payload]))
       .digest("hex");
+}
+export function validSavedTransition(
+  op: Pick<Operation, "event" | "payload" | "id" | "issue">,
+  saved: TransitionIntent,
+) {
+  const { digest, ...draft } = saved;
+  const close = op.event === "closed";
+  return (close || op.event === "reopened") && saved.repo === REPO &&
+    positive(saved.botId) &&
+    positive(op.id) && positive(op.issue) && saved.issue === op.issue &&
+    saved.key === "Floorp/github/" + op.issue + "/" + op.id &&
+    saved.from === (close ? "open" : "closed") &&
+    saved.to === (close ? "closed" : "open") &&
+    (positive(saved.predecessor) || (close && saved.predecessor === null)) &&
+    timestamp(saved.updatedAt) &&
+    typeof saved.body === "string" &&
+    saved.body.endsWith("\n\n<!-- " + saved.key + " -->") &&
+    transitionDigest(op, draft) === digest;
 }
 function buildTransition(
   op: Readonly<Operation>,
@@ -377,8 +395,7 @@ export function githubTransitions(
             stored.key === key && stored.botId === botId &&
             stored.issue === op.issue,
         );
-        const { digest, ...draft } = stored;
-        check(transitionDigest(op, draft) === digest);
+        check(validSavedTransition(op, stored));
         return {
           kind: "confirmed",
           receipt: await confirm(stored, op.id),

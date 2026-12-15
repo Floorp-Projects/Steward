@@ -1,3 +1,4 @@
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { githubIssueWriter } from "./github_issue_writer.ts";
 import { watchQueue } from "./queue_monitor.ts";
 import { followupProof } from "./github_reassessment.ts";
@@ -1592,6 +1593,16 @@ scenario(
       await s.pass();
       eq(s.pending()[0]?.uncertain, true);
       replace.run(op.payload, op.id);
+      const original =
+        db.prepare("SELECT intent FROM github_state_writes WHERE operation=?")
+          .get(op.id)!.intent;
+      const update = db.prepare(
+        "UPDATE github_state_writes SET intent=? WHERE operation=?",
+      );
+      update.run('{"key":"different",' + String(original).slice(1), op.id);
+      await s.pass();
+      eq(s.pending()[0]?.uncertain, true);
+      update.run(original, op.id);
       await s.pass();
       eq(s.pending().length, 0);
       eq(s.writes.length, 1);
@@ -1704,5 +1715,69 @@ scenario(
       eq(s.writes.length, round);
       eq(calls, sent + 8);
     }
+  },
+);
+
+scenario(
+  "開閉の復旧コピーは元予約・案内・先行イベント・世代を突き合わせる",
+  async (s) => {
+    function inspect(sql = "") {
+      const copy = Deno.makeTempFileSync({ dir: ".test" });
+      try {
+        s.q.close();
+        try {
+          snapshotDigest(s.file);
+          Deno.copyFileSync(s.file, copy);
+        } finally {
+          s.q = new Queue(s.file);
+        }
+        if (sql) {
+          const db = new DatabaseSync(copy);
+          try {
+            db.exec(sql);
+          } finally {
+            db.close();
+          }
+        }
+        const digest = snapshotDigest(copy);
+        const result = inspectSnapshot(copy, digest);
+        eq(snapshotDigest(copy), digest);
+        return result;
+      } finally {
+        Deno.removeSync(copy);
+      }
+    }
+    await s.approve();
+    s.lose = true;
+    await s.pass();
+    eq(inspect()?.issueTransitions.pending, 1);
+    eq(inspect("DELETE FROM github_state_writes"), null);
+    eq(inspect("UPDATE github_state_writes SET generation=generation+1"), null);
+    eq(
+      inspect(
+        "UPDATE operations SET payload='{}' WHERE target='github' AND event='closed'",
+      ),
+      null,
+    );
+    await s.pass();
+    eq(s.q.reopen(1, "new-report", "internal"), true);
+    await s.approve();
+    await s.pass();
+    const waiting = inspect();
+    eq(waiting?.issueTransitions.confirmed, 1);
+    eq(waiting?.issueTransitions.pending, 1);
+    eq(waiting?.releaseAllowed, false);
+    await s.pass();
+    eq(inspect()?.issueTransitions.confirmed, 2);
+    const close = " WHERE target='github' AND event='closed'";
+    for (
+      const sql of [
+        "DELETE FROM operations",
+        "UPDATE operations SET receipt=json_set(receipt,'$.event',99)",
+        "UPDATE operations SET receipt=json_set(receipt,'$.comment',42)",
+        "UPDATE operations SET receipt=json_set(receipt,'$.eventAt','2027-01-01T00:00:00Z')",
+      ]
+    ) eq(inspect(sql + close), null);
+    eq(s.writes.length, 2);
   },
 );

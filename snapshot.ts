@@ -1,3 +1,4 @@
+import { inspectIssueTransitions } from "./github_transition_snapshot.ts";
 import { privateHandoffsIntact } from "./private_handoff.ts";
 import { inspectPriorities } from "./priority_evidence.ts";
 import { inspectDeliveryReviews } from "./delivery_review.ts";
@@ -214,6 +215,7 @@ export function inspectSnapshot(
     try {
       if (!verified(db) || !privateHandoffsIntact(db)) return null;
       const branches = inspectBranches(db);
+      const issueTransitions = inspectIssueTransitions(db);
       const partialSweeps = inspectProgress(db);
       const priorityReviews = inspectPriorities(db);
       const weeklyTotals = inspectHours(db);
@@ -243,6 +245,7 @@ export function inspectSnapshot(
         branchChecks: branches.pending,
         branchConfirmed: branches.confirmed,
         branchRejections: branches.rejected,
+        issueTransitions,
         jiraTransitions: Number(row.transitions),
         outstanding: Number(row.outstanding),
         uncertain: Number(row.uncertain),
