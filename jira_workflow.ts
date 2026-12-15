@@ -19,7 +19,9 @@ export type JiraApproval =
     to: string;
     transition: string;
   }>;
-export type JiraIntent = JiraApproval & Readonly<{ dispatch: string }>;
+export type JiraIntent =
+  & JiraApproval
+  & Readonly<{ dispatch: string; authority?: string }>;
 export type JiraReceipt = {
   kind: "transitioned" | "fenced-absent";
   intent: JiraIntent;
@@ -33,6 +35,7 @@ export type JiraReceipt = {
 // fenced-absent requires proof of permanent rejection, including late arrivals.
 export type JiraWorkflow = {
   guarantee: "compare-and-transition";
+  readonly authority?: string;
   // May shorten the ten-second preflight and receipt lookup budget.
   readTimeoutMs?: number;
   reviewed: (issue: number) => JiraApproval | null;
@@ -56,7 +59,7 @@ const code = (s: string) =>
   typeof s === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(s);
 const id = (s: string) => typeof s === "string" && /^[1-9][0-9]{0,29}$/.test(s);
 function matches(expected: JiraIntent, actual: JiraIntent) {
-  return !!actual &&
+  return !!actual && actual.authority === expected.authority &&
     Object.entries(expected).every(([k, v]) =>
       actual[k as keyof JiraIntent] === v
     );
@@ -104,6 +107,7 @@ function approved(p: JiraWorkflow, issue: number): JiraIntent | null {
     from,
     to,
     transition,
+    ...(p.authority === undefined ? {} : { authority: p.authority }),
     dispatch: "Floorp/jira-transition/" + issue + "/" + operation,
   });
 }
@@ -132,6 +136,7 @@ export async function reconcileWorkflow(
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > 10000) return;
   for (const intent of q.jira.pending(scope)) {
     if (stopped()) return;
+    if (intent.authority !== p.authority) continue;
     try {
       const r = await bounded(
         signal,

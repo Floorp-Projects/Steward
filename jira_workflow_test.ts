@@ -1,3 +1,4 @@
+import { jiraWorkflowClient } from "./jira_workflow_client.ts";
 import { DatabaseSync } from "node:sqlite";
 import { snapshotDigest } from "./snapshot.ts";
 import { inspectTracking } from "./tracking_snapshot.ts";
@@ -499,3 +500,120 @@ Deno.test("Jira 遷移の送信開始後に運転世代が変わっても書き�
     ledger.close();
   }
 });
+
+for (const kind of ["transitioned", "fenced-absent"] as const) {
+  Deno.test(
+    "Jira 条件付き変更の応答消失後に同じ実行先だけで照合 " + kind,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { q, ledger, run, workflow, approval } = await setup(path);
+      const origin = "https://workflow.invalid";
+      const prefix = "/v1/jira/" + approval.scope;
+      const sends: JiraIntent[] = [];
+      const requests: string[] = [];
+      const nonces = new Set<string>();
+      let variant = "duplicate";
+      const client = (host = origin) =>
+        jiraWorkflowClient(
+          host,
+          approval.scope,
+          workflow.reviewed,
+          async (req) => {
+            requests.push(req.method + " " + req.url);
+            check(
+              req.redirect === "error" && req.credentials === "omit" &&
+                req.cache === "no-store",
+            );
+            if (req.method === "POST") {
+              check(req.url === origin + prefix + "/transitions");
+              const payload = await req.json();
+              sends.push(payload.intent);
+              throw Error("receipt lost");
+            }
+            const nonce = req.headers.get("X-Steward-Nonce");
+            check(req.method === "GET" && nonce && !nonces.has(nonce));
+            nonces.add(nonce);
+            if (req.url === origin + prefix + "/tasks/23") {
+              const t = { id: "30", to: "20" };
+              return Response.json({
+                nonce,
+                scope: approval.scope,
+                key: approval.key,
+                task: "23",
+                status: "10",
+                version: "v1",
+                available: variant === "duplicate" ? [t, t] : [t],
+              });
+            }
+            check(
+              req.url ===
+                origin + prefix + "/transitions/88/" + approval.operation,
+            );
+            const intent = { ...sends[0] };
+            if (variant === "wrong") intent.approval = "other";
+            const receipt = {
+              nonce: variant === "stale" ? "old" : nonce,
+              kind,
+              intent,
+              event: "event-42",
+              version: "v2",
+            };
+            if (variant === "extra") Object.assign(receipt, { pending: true });
+            return Response.json(receipt);
+          },
+        );
+      try {
+        try {
+          await run(q, ledger, client());
+          check(
+            Number(sends.length) === 0 && q.jira.waiting() === 0 &&
+              requests.length === 1,
+          );
+          variant = "ok";
+          await run(q, ledger, client());
+          check(
+            Number(sends.length) === 1 && q.jira.waiting() === 1 &&
+              sends[0].authority === origin,
+          );
+        } finally {
+          q.close();
+          ledger.close();
+        }
+        const reopened = new Queue(path), store = new TrackingLedger(path);
+        try {
+          const before = requests.length;
+          await run(reopened, store, client("https://elsewhere.invalid"));
+          check(requests.length === before && reopened.jira.waiting() === 1);
+          for (variant of ["wrong", "stale", "extra"]) {
+            await run(reopened, store, client());
+            check(reopened.jira.waiting() === 1);
+          }
+          variant = "ok";
+          await run(reopened, store, client());
+          await run(reopened, store, client());
+          check(
+            !reopened.jira.waiting() && requests.length === before + 4 &&
+              sends.length === 1,
+          );
+          check(
+            reopened.jira.unresolved(approval.scope).length ===
+              (kind === "transitioned" ? 0 : 1),
+          );
+        } finally {
+          reopened.close();
+          store.close();
+        }
+        const file = { path, digest: snapshotDigest(path) };
+        const result = await inspectTracking(file, file);
+        check(
+          result?.transitions[
+            kind === "transitioned" ? "transitioned" : "rejected"
+          ] === 1,
+        );
+      } finally {
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
