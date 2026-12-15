@@ -1,3 +1,4 @@
+import { auditDeliveries, readAuditBatch } from "./receiver_audit.ts";
 import { snapshotDigest } from "./snapshot_digest.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue, REPO } from "./queue.ts";
@@ -30,6 +31,15 @@ function requireBinding(db: DatabaseSync, id: number) {
   if (
     rows.length !== 1 || rows[0].repo !== REPO || rows[0].installation !== id
   ) throw Error("Receiver identity mismatch");
+}
+export function receiverAudit(path: string, id: number, bytes: Uint8Array) {
+  const db = existing(path, true);
+  try {
+    requireBinding(db, id);
+    return auditDeliveries(db, id, bytes);
+  } finally {
+    db.close();
+  }
 }
 export function receiverStatus(path: string, id: number) {
   const db = existing(path, true);
@@ -112,7 +122,17 @@ export function initializeReceiver(path: string, id: number, adopt = false) {
 }
 if (import.meta.main) {
   try {
-    if (Deno.args.length === 1 && Deno.args[0] === "checkpoint") {
+    if (Deno.args.length === 1 && Deno.args[0] === "audit") {
+      const result = receiverAudit(
+        "steward.sqlite",
+        installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
+        readAuditBatch(),
+      );
+      console.log(JSON.stringify(result));
+      if (
+        result.idOnly.length || result.missing.length || result.conflict.length
+      ) Deno.exitCode = 2;
+    } else if (Deno.args.length === 1 && Deno.args[0] === "checkpoint") {
       console.log(
         receiverCheckpoint(
           "steward.sqlite",

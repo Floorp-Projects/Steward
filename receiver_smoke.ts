@@ -49,6 +49,48 @@ async function prepare(
     );
   }
 }
+async function audit(dir: string, digest: string, code: 0 | 1 | 2) {
+  const args = config.tasks["receiver-audit"].split(" ");
+  check(
+    args.shift() === "deno" && args.pop() === "audit" &&
+      args.pop() === "receiver_store.ts",
+  );
+  const child = new Deno.Command("deno", {
+    cwd: dir,
+    clearEnv: true,
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+    args: [...args, import.meta.resolve("./receiver_store.ts"), "audit"],
+    env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: "7" },
+  }).spawn();
+  const writer = child.stdin.getWriter();
+  await writer.write(
+    new TextEncoder().encode(
+      JSON.stringify({
+        repo: REPO,
+        installation: 7,
+        expected: code === 1 ? [] : [{
+          delivery: "synthetic-2",
+          issue,
+          digest: code === 2 ? null : digest,
+        }],
+      }),
+    ),
+  );
+  await writer.close();
+  const r = await child.output();
+  check(
+    r.code === code &&
+      new TextDecoder().decode(r.stdout).trim() ===
+        (code === 1 ? "" : JSON.stringify({
+          matched: code === 0 ? 1 : 0,
+          idOnly: code === 2 ? [1] : [],
+          missing: [],
+          conflict: [],
+        })),
+  );
+}
 async function launch(
   dir: string,
   secret: string,
@@ -171,6 +213,7 @@ async function smoke() {
     false,
     ["sign"],
   );
+  let expectedDigest = "";
   const post = async (action: string, second: number, status: number) => {
     const body = new TextEncoder().encode(
       JSON.stringify({
@@ -185,6 +228,15 @@ async function smoke() {
         },
       }),
     );
+    if (status === 202 && second === 2) {
+      const prefix = new TextEncoder().encode("issues\0");
+      expectedDigest = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new Uint8Array([...prefix, ...body]),
+        ),
+      ).toHex();
+    }
     const signature = new Uint8Array(
       await crypto.subtle.sign("HMAC", key, body),
     ).toHex();
@@ -258,8 +310,11 @@ async function smoke() {
     );
     inspect(path, 2);
     await prepare(dir, "status", true, 2);
+    for (const code of [0, 1, 2] as const) {
+      await audit(dir, expectedDigest, code);
+    }
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, verified restore, delivery conflict, deduplication, writer timeout, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore, delivery conflict, receipt audit, deduplication, writer timeout, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);

@@ -1,9 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
-import { Queue } from "./queue.ts";
+import { Queue, REPO } from "./queue.ts";
 import {
   initializeReceiver,
   installationId,
   openReceiver,
+  receiverAudit,
   receiverCheckpoint,
   receiverStatus,
 } from "./receiver_store.ts";
@@ -150,4 +151,70 @@ Deno.test("復元時は同一設定・同件数でも別配信の台帳を拒否
     Deno.copyFileSync(path, other);
     openReceiver(other, 7, expected).close();
     check(receiverStatus(other, 7).deliveries === 1);
+  }));
+Deno.test("独立配信一覧との照合は未着、確認不足、別案件、本文違いを行番号で報告し、台帳は変更しない", () =>
+  fixture((path) => {
+    initializeReceiver(path, 7);
+    const db = new DatabaseSync(path);
+    const digest = "a".repeat(64);
+    try {
+      for (const name of ["equal", "other", "body", "legacy", "unknown"]) {
+        db.prepare("INSERT INTO deliveries VALUES(?,123)").run(name);
+        if (name !== "legacy") {
+          db.prepare("INSERT INTO webhook_receipts VALUES(?,?)").run(
+            name,
+            digest,
+          );
+        }
+      }
+    } finally {
+      db.close();
+    }
+    const before = snapshotDigest(path);
+    const row = { delivery: "equal", issue: 123, digest };
+    const encode = (expected: unknown[], installation = 7) =>
+      new TextEncoder().encode(
+        JSON.stringify({ repo: REPO, installation, expected }),
+      );
+    const audit = (bytes: Uint8Array) => receiverAudit(path, 7, bytes);
+    check(
+      JSON.stringify(
+        audit(
+          encode([
+            row,
+            { ...row, delivery: "other", issue: 456 },
+            { ...row, delivery: "body", digest: "0".repeat(64) },
+            { ...row, delivery: "legacy" },
+            { ...row, delivery: "unknown", digest: null },
+            { ...row, delivery: "missing" },
+          ]),
+        ),
+      ) ===
+        JSON.stringify({
+          matched: 1,
+          idOnly: [4, 5],
+          missing: [6],
+          conflict: [2, 3],
+        }),
+    );
+    for (
+      const input of [
+        encode([]),
+        encode([row, row]),
+        encode([row], 8),
+        encode([{ ...row, digest: "bad" }]),
+        encode([{ ...row, body: "discard" }]),
+        new Uint8Array(262145),
+      ]
+    ) refused(() => audit(input));
+    check(snapshotDigest(path) === before);
+    const old = new DatabaseSync(path);
+    try {
+      old.exec("DROP TABLE webhook_receipts");
+    } finally {
+      old.close();
+    }
+    const legacy = snapshotDigest(path);
+    check(audit(encode([row])).idOnly[0] === 1);
+    check(snapshotDigest(path) === legacy);
   }));
