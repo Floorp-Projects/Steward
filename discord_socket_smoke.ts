@@ -1,4 +1,4 @@
-import { discordConnections } from "./discord_connection.ts";
+import { superviseDiscord } from "./discord_reconnect.ts";
 import {
   check,
   frame,
@@ -68,7 +68,9 @@ export async function socketSmoke() {
     };
     return response;
   });
-  const controller = discordConnections(
+  let release: (() => boolean) | undefined;
+  let disconnectedAt: number | undefined;
+  const controller = superviseDiscord(
     state.q,
     state.worker,
     state.inbox,
@@ -81,8 +83,12 @@ export async function socketSmoke() {
         room.channelId,
         room.generation,
       ]]),
-      open: () =>
-        new WebSocket("ws://127.0.0.1:" + server.addr.port + "/fixture"),
+      open: () => {
+        if (count === 1) {
+          check(disconnectedAt !== undefined && Date.now() >= disconnectedAt);
+        }
+        return new WebSocket("ws://127.0.0.1:" + server.addr.port + "/fixture");
+      },
       timeoutMs: 2000,
       identify(socket) {
         socket.send("fixture-identify");
@@ -93,20 +99,21 @@ export async function socketSmoke() {
           if (owner.signal.aborted) return;
           if (kind === "ready") {
             if (count === 1) {
-              check(current?.release() && peer);
+              check(release?.() && peer);
               peer.close();
             }
             return;
           }
           if (kind === "disconnected" && count === 1) {
             peer = undefined;
-            current = controller.connect();
-            check(current);
+            const state = controller.status();
+            check(state.state === "waiting" && !release?.());
+            disconnectedAt = state.nextAt;
             return;
           }
           check(count === 2 && peer);
           if (kind === "unconfirmed") {
-            check(!waiting && !state.fake.calls && current?.release());
+            check(!waiting && !state.fake.calls && release?.());
             peer.send(JSON.stringify(frame(3, undefined, { id: "102" })));
           } else if (kind === "duplicate") {
             check(!waiting && !state.fake.calls);
@@ -118,17 +125,28 @@ export async function socketSmoke() {
         }
       },
     },
+    {
+      minMs: 30,
+      maxMs: 100,
+      attempts: 2,
+      windowMs: 5000,
+      permit: () => true,
+      ready: (authorize) => {
+        release = authorize;
+      },
+    },
   );
-  let current: ReturnType<typeof controller.connect>;
   const timer = setTimeout(
     () => complete.reject(Error("Gateway exercise expired")),
     5000,
   );
   try {
-    current = controller.connect();
-    check(current);
+    check(controller.status().state === "connecting");
     await complete.promise;
-    check(confirmed && state.q.mode() === "emergency");
+    check(
+      confirmed && state.q.mode() === "emergency" && count === 2 &&
+        controller.status().state === "released",
+    );
     check(
       state.inbox.outcome({ ...initial, ...room, messageId: "101" }) ===
         "accepted",
@@ -137,7 +155,7 @@ export async function socketSmoke() {
     stalled.resolve(new Response(null, { status: 503 }));
     await new Promise((resolve) => setTimeout(resolve, 0));
     check(state.inbox.outcome(initial) === "unconfirmed");
-    return "Gateway loopback OK: HELLO, simulated identification, fresh connection, held replay, heartbeat, stalled case lookup, independent emergency stop, shutdown";
+    return "Gateway loopback OK: HELLO, simulated identification, paced reconnect, held replay, heartbeat, stalled case lookup, independent emergency stop, shutdown";
   } finally {
     clearTimeout(timer);
     owner.abort();
