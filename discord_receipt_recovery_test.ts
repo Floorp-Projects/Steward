@@ -163,13 +163,27 @@ for (
           ),
         );
         check(count() === files);
-        const result = await prepareDiscordReceipts(
+        const attempt = prepareDiscordReceipts(
           queue,
           delivery,
           dir,
           source,
           before.checkpoint,
         );
+        const selected = { ...queue };
+        if (variant === "split") {
+          const alternate = dir + "/alternate";
+          Deno.copyFileSync(path, alternate);
+          const extra = new DatabaseSync(alternate);
+          try {
+            extra.exec("CREATE TABLE unrelated(id INTEGER)");
+          } finally {
+            extra.close();
+          }
+          Object.assign(queue, copy(alternate));
+        }
+        const result = await attempt;
+        Object.assign(queue, selected);
         check(
           snapshotDigest(path) === queue.digest &&
             snapshotDigest(peer) === delivery.digest,
@@ -211,6 +225,39 @@ for (
             result.candidateCheckpoint,
           ),
         );
+        if (variant === "shared") {
+          const n = count();
+          check(
+            !await prepareDiscordReceipts(
+              queue,
+              candidate,
+              dir,
+              source,
+              before.checkpoint,
+            ),
+          );
+          check(
+            !await inspectDiscord(
+              candidate,
+              queue,
+              source,
+              result.candidateCheckpoint,
+            ),
+          );
+          check(count() === n);
+        }
+        if (variant === "split") {
+          const saved = new DatabaseSync(candidate.path, { readOnly: true });
+          try {
+            check(
+              !saved.prepare(
+                "SELECT 1 FROM sqlite_schema WHERE name='unrelated'",
+              ).get(),
+            );
+          } finally {
+            saved.close();
+          }
+        }
         const reopened = new Queue(candidate.path);
         try {
           const pending = reopened.outbox.pending("discord");

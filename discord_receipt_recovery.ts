@@ -83,6 +83,10 @@ export async function prepareDiscordReceipts(
 ) {
   let partial: string | undefined;
   try {
+    // Keep the inspected image and the clone source identical across awaits.
+    queue = { ...queue };
+    delivery = { ...delivery };
+    source = { ...source };
     const state = await reviewDiscord(queue, delivery, source, expected);
     if (
       !state?.summary.checkpointVerified || !state.summary.registrationsVerified

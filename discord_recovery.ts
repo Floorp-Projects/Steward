@@ -31,6 +31,10 @@ export async function prepareDiscordRecovery(
 ) {
   let partial: string | undefined;
   try {
+    // Keep the inspected image and the clone source identical across awaits.
+    queue = { ...queue };
+    delivery = { ...delivery };
+    if (source) source = { ...source };
     const state = await reviewDiscord(queue, delivery, source, expected);
     if (!state?.summary.registrationsVerified) return null;
     const inbox = state.summary.inbox;

@@ -121,21 +121,19 @@ for (
           );
           check(count() === inputs);
         }
-        const result = await prepareDiscordRecovery(
-          {
-            path: queue,
-            digest: before,
-          },
-          {
-            path: delivery,
-            digest: variant === "digest"
-              ? "sha256:" + "0".repeat(64)
-              : original,
-          },
+        const choice = {
+          path: delivery,
+          digest: variant === "digest" ? "sha256:" + "0".repeat(64) : original,
+        };
+        const attempt = prepareDiscordRecovery(
+          queueCopy,
+          choice,
           dir,
           source,
           state?.checkpoint ?? undefined,
         );
+        if (variant === "split") Object.assign(choice, queueCopy);
+        const result = await attempt;
         check(
           before === snapshotDigest(queue) &&
             original === snapshotDigest(delivery),
@@ -154,6 +152,28 @@ for (
         );
         const path = dir + "/" + result.file;
         const recovered = { path, digest: result.digest };
+        if (variant === "shared") {
+          const n = count();
+          check(
+            !await prepareDiscordRecovery(
+              queueCopy,
+              recovered,
+              dir,
+              source,
+              result.candidateCheckpoint,
+            ),
+          );
+          check(
+            !await prepareDiscordRecovery(
+              recovered,
+              deliveryCopy,
+              dir,
+              source,
+              state?.checkpoint ?? undefined,
+            ),
+          );
+          check(count() === n);
+        }
         check(
           (await inspectDiscord(
             result.combined ? recovered : queueCopy,
