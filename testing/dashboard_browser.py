@@ -524,6 +524,7 @@ def exercise_retirement(browser, root, command, screenshots=None):
             return route.continue_()
 
         context.route("**/*", retirement_route)
+        context.route(base + "/assets/PublicationStatus-*", lambda route: route.abort(), times=1)
         context.route(base + "/assets/QuotaReport-*", lambda route: route.abort(), times=1)
         context.route(base + "/assets/Flow-*", lambda route: route.abort(), times=1)
         context.route(base + "/assets/Outcomes-*", lambda route: route.abort(), times=1)
@@ -540,6 +541,7 @@ def exercise_retirement(browser, root, command, screenshots=None):
         storage_toggle.click()
         expect(page.get_by_text(re.compile("保管先と測定権限を確認"))).to_be_visible()
         storage_toggle.click()
+        expect(page.get_by_text(re.compile("^掲載状況を読み込めません"))).to_be_visible()
         expect(page.get_by_text(re.compile("^契約枠の表示を読み込めません"))).to_be_visible()
         expect(page.get_by_text(re.compile("^滞留とレビュー待ちの集計を読み込めません"))).to_be_visible()
         expect(page.get_by_text(re.compile("^月別集計の操作を読み込めません"))).to_be_visible()
