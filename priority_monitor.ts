@@ -1,3 +1,4 @@
+import { priorityBreakdown } from "./priority_evidence.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { unconfirmedClosures } from "./github_followups.ts";
 import { priorityModel, type PriorityRules } from "./priority_model.ts";
@@ -43,6 +44,9 @@ export class PriorityReviews {
  issue INTEGER NOT NULL,authority TEXT NOT NULL,record INTEGER NOT NULL,
  policy TEXT NOT NULL,result_revision INTEGER NOT NULL,decision TEXT NOT NULL,PRIMARY KEY(issue,authority,record))`);
   }
+  breakdown() {
+    return priorityBreakdown(this.db);
+  }
   candidates(after: number, limit: number) {
     return this.db.prepare(
       `SELECT j.issue,coalesce((SELECT max(id) FROM history WHERE issue=j.issue),0) revision,
@@ -51,6 +55,7 @@ export class PriorityReviews {
  WHERE j.issue>? AND j.hold IS NULL AND j.stage='queued' AND j.manual IS NULL
  AND g.pending IS NOT 1 AND g.assigned IS NOT 1 AND g.state IS NOT 'closed'
  AND NOT EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue)
+ AND NOT EXISTS(SELECT 1 FROM github_rechecks w WHERE w.issue=j.issue AND w.github_revision=coalesce(g.revision,0))
  AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.issue=j.issue AND o.target='github'
  AND o.event='reopened' AND o.receipt IS NULL AND o.withdrawn=0)
  ORDER BY j.issue LIMIT ?`,

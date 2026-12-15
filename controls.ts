@@ -295,8 +295,14 @@ function readSnapshot(
   const handoffs = decision && page?.handoffs
     ? handoffSummaries(page.handoffs, user.id, visibleJobs)
     : undefined;
+  const scores = decision ? q.priorities.breakdown() : undefined;
   const jobs = visibleJobs.map((job) => ({
     ...job,
+    ranking: scores?.get(job.issue)?.priority === job.priority
+      ? scores?.get(job.issue)
+      : scores?.has(job.issue)
+      ? null
+      : undefined,
     handoff: handoffs?.get(job.issue),
     change: page?.failureReview && user.grants.includes("decision") &&
         (job.hold === "limit" || job.hold === "unchanged")

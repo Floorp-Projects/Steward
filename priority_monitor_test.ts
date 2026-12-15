@@ -1,47 +1,14 @@
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
+import { snapshot } from "./controls.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { monitorServices } from "./service_monitor.ts";
-import { priorityModel } from "./priority_model.ts";
+import { config, factors, policy } from "./testing/ranking.ts";
 import type { RankingOptions } from "./priority_monitor.ts";
 function check(value: unknown): asserts value {
   if (!value) throw Error("Ranking monitor mismatch");
 }
-const levels = { minor: 0, major: 2 };
-const rules = {
-  points: {
-    severity: levels,
-    impact: levels,
-    frequency: levels,
-    workaround: levels,
-    release: levels,
-  },
-  aging: [{ seconds: 1000, points: 1 }],
-  minimum: [10, 8, 6, 4] as [number, number, number, number],
-};
-const policy = priorityModel(rules).digest;
-const factors = {
-  severity: "major",
-  impact: "major",
-  frequency: "major",
-  workaround: "major",
-  release: "minor",
-};
-const config: RankingOptions = {
-  authority: "review",
-  rules,
-  limit: 3,
-  timeoutMs: 500,
-  read: (subject) =>
-    Promise.resolve({
-      ...subject,
-      record: subject.issue,
-      authority: "review",
-      policy,
-      factors,
-      expires: Date.now() + 60000,
-    }),
-};
 async function pass(q: Queue, read = config.read, limit = 3) {
   const stop = new AbortController();
   let state = "";
@@ -245,6 +212,85 @@ Deno.test("判定・順位・履歴・配信予約のどれかが書き込まれ
   } finally {
     q.close();
     db.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("審査した順位の内訳は判断権限に限定し、隔離コピーで元の設定と履歴から再計算", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path);
+  try {
+    q.receive(opened(1));
+    q.receive(opened(2));
+    check(
+      await pass(q, async (subject, s) => {
+        const result = (await config.read(subject, s))!;
+        return subject.issue === 1 ? result : {
+          ...result,
+          factors: { ...factors, frequency: "minor", workaround: "minor" },
+        };
+      }) === "processed",
+    );
+    check(
+      q.get(2)?.priority === 3 &&
+        q.outbox.pending().filter((o) =>
+            o.issue === 2 && o.event === "priority"
+          ).length === 0,
+    );
+    const see = (decision: boolean) =>
+      snapshot(
+        q,
+        { id: "operator", grants: decision ? ["view", "decision"] : ["view"] },
+        undefined,
+        {},
+      ).jobs.find((j) => j.issue === 1)?.ranking;
+    check(
+      see(false) === undefined && see(true)?.score === 8 &&
+        !JSON.stringify(see(true)).includes("major"),
+    );
+    const inspect = (sql?: string) => {
+      const copy = path + "-review";
+      Deno.copyFileSync(path, copy);
+      try {
+        if (sql) {
+          const db = new DatabaseSync(copy);
+          try {
+            db.exec(sql);
+          } finally {
+            db.close();
+          }
+        }
+        const hash = snapshotDigest(copy), result = inspectSnapshot(copy, hash);
+        check(
+          hash === snapshotDigest(copy) &&
+            !JSON.stringify(result).includes("major"),
+        );
+        return result;
+      } finally {
+        Deno.removeSync(copy);
+      }
+    };
+    const report = inspect();
+    check(
+      report?.priorityReviews?.checked === 2 &&
+        report.priorityReviews.changed === 1 && !report.releaseAllowed,
+    );
+    for (
+      const sql of [
+        "UPDATE priority_models SET definition='{}'",
+        "UPDATE priority_reviews SET decision=json_set(decision,'$.points.impact',50) WHERE issue=2",
+        "UPDATE history SET detail='{}' WHERE event='priority'",
+        "DELETE FROM priority_reviews WHERE issue=1",
+        "DELETE FROM service_progress WHERE service='ranking'",
+        "DROP TABLE priority_models",
+      ]
+    ) check(inspect(sql) === null);
+    check(
+      q.rank(1, 4, "operator", "human") && see(true) === undefined &&
+        inspect()?.priorityReviews?.checked === 2,
+    );
+  } finally {
+    q.close();
     Deno.removeSync(path);
   }
 });

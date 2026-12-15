@@ -1,3 +1,5 @@
+import { config as rankingFixture } from "./testing/ranking.ts";
+import { rankingPage } from "./priority_monitor.ts";
 import { Queue } from "./queue.ts";
 import { opened } from "./demo.ts";
 import { TrackingFixture } from "./testing/services.ts";
@@ -9,10 +11,11 @@ import { prioritize } from "./triage.ts";
 function eq(a: unknown, b: unknown) {
   if (a !== b) throw Error("Priority delivery mismatch");
 }
-for (const human of [true, false]) {
+for (const source of ["manual", "agent", "reviewed"]) {
+  const human = source === "manual";
   Deno.test(
     "Jiraの順位は審査した要約だけを記録し、取消・受領消失・再起動に対応 " +
-      (human ? "manual" : "agent"),
+      source,
     async () => {
       Deno.mkdirSync(".test", { recursive: true });
       const path = Deno.makeTempFileSync({ dir: ".test" }),
@@ -46,7 +49,13 @@ for (const human of [true, false]) {
         await deliver();
         eq(pending(), undefined);
         if (human) eq(q.rank(88, 1, "excluded-note", "human"), true);
-        else {
+        else if (source === "reviewed") {
+          eq(
+            (await rankingPage(q, rankingFixture, signal)(0)).state,
+            "processed",
+          );
+          eq(pending().payload.includes("private-ranking"), true);
+        } else {
           eq(
             prioritize(q, 88, q.revision(88), {
               severity: "high",
@@ -87,6 +96,8 @@ for (const human of [true, false]) {
         eq(comment.includes(human ? "手動" : "自動"), true);
         eq(comment.includes("local-approval"), false);
         eq(comment.includes("excluded-note"), false);
+        eq(comment.includes("private-ranking"), false);
+        eq(comment.includes("severity"), false);
         approval = null;
         ledger.close();
         q.close();

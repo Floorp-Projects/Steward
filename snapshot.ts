@@ -1,3 +1,4 @@
+import { inspectPriorities } from "./priority_evidence.ts";
 import { inspectDeliveryReviews } from "./delivery_review.ts";
 import { inspectRetirements } from "./retirement_snapshot.ts";
 import { inspectHours } from "./dashboard_hours.ts";
@@ -213,6 +214,7 @@ export function inspectSnapshot(
       if (!verified(db)) return null;
       const branches = inspectBranches(db);
       const partialSweeps = inspectProgress(db);
+      const priorityReviews = inspectPriorities(db);
       const weeklyTotals = inspectHours(db);
       const deliveryRetries = inspectDeliveryReviews(db);
       const retirements = inspectRetirements(db);
@@ -229,6 +231,7 @@ export function inspectSnapshot(
       if (snapshotDigest(path) !== expected) return null;
       return {
         releaseAllowed: false as const,
+        priorityReviews,
         weeklyTotals,
         deliveryRetries,
         retirements,
