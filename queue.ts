@@ -415,8 +415,15 @@ export class Queue {
   private inCommand = false;
   intakeReady() {
     return tryObservation(this.db, () => {
-      this.github.list(1);
-      return true;
+      // A reader can succeed while another process holds the only writer.
+      // Probe admission without waiting or changing intake records.
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.github.list(1);
+        return true;
+      } finally {
+        this.db.exec("ROLLBACK");
+      }
     }) === true;
   }
   private tx<T>(fn: () => T): T {

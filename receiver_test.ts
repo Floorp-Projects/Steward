@@ -218,6 +218,10 @@ Deno.test("別接続の書込待ちで受信処理を止めず、解放後に同
   try {
     const { handler, send } = await fixture(q);
     peer.exec("BEGIN IMMEDIATE");
+    const beforeProbe = performance.now();
+    eq((await handler(new Request("http://localhost/readyz"))).status, 503);
+    eq((await handler(new Request("http://localhost/healthz"))).status, 204);
+    eq(performance.now() - beforeProbe < 1000, true);
     let released = false;
     timer = setTimeout(() => {
       peer.exec("ROLLBACK");

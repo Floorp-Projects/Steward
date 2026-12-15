@@ -153,12 +153,27 @@ async function smoke() {
     await launch(dir, secret, async () => {
       await send("/readyz", 204);
       await post("opened", 1, 204);
+      const peer = new DatabaseSync(path);
+      try {
+        peer.exec("BEGIN IMMEDIATE");
+        await send("/healthz", 204);
+        await send("/readyz", 503);
+        await post("edited", 2, 503);
+        check(
+          peer.prepare("SELECT revision FROM github_intake").get()?.revision ===
+            1,
+        );
+      } finally {
+        if (peer.isTransaction) peer.exec("ROLLBACK");
+        peer.close();
+      }
+      await send("/readyz", 204);
       await post("edited", 2, 202);
       await post("edited", 2, 204);
     });
     inspect(path, 2);
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, deduplication, edits, pending only",
+      "Receiver entry point OK: signed intake, crash restart, deduplication, writer timeout, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);
