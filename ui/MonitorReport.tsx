@@ -87,6 +87,15 @@ function resultLabel(key: MonitorKey, result: MonitorResult | null) {
   if (key === "discordInbox" && result === "idle") return "未確認の受信なし";
   return results[result];
 }
+const reviewHelp: Partial<Record<MonitorKey, string>> = {
+  openings:
+    "元の判定記録を照合してください。編集前の判定で新版を承認しないでください。",
+  answers: "質問の受領記録と報告者の最新の回答を確認してください。",
+  transitions:
+    "開閉の受領と最新の履歴を照合してください。開閉操作は繰り返さないでください。",
+  reassessments:
+    "終了後の追記と最新の開閉履歴を確認してください。人が閉じた案件は再開の提案に留めます。",
+};
 const guidance: Partial<Record<MonitorResult, string>> = {
   capacityLow: "次の取り込み前に、保管上限とディスクの空きを確認してください。",
   capacityFull:
@@ -95,6 +104,10 @@ const guidance: Partial<Record<MonitorResult, string>> = {
 };
 export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   if (!rows) return <p className="notice">巡回記録を取得できません。</p>;
+  const reviews =
+    rows.filter((r) =>
+      "result" in r && r.result === "waiting" && reviewHelp[r.key]
+    ).length;
   const warnings =
     rows.filter((r) => phaseProblem(r) || resultProblem(r)).length;
   const active = rows.find((r) => r.key === "activeIssue" && resultProblem(r));
@@ -159,6 +172,7 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
               Discord 投稿 · {resultLabel(posts.key, posts.result)}
             </span>
           )}
+          {reviews > 0 && <span>GitHub 照合待ち {reviews} 種類</span>}
           <span>終了未確認 {unfinished} 件</span>
           {prolonged > 0 && (
             <span className="attention">うち長時間 {prolonged} 件</span>
@@ -200,6 +214,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                     {resultLabel(r.key, r.result)}
                   </span>
                 </div>
+                {r.result === "waiting" && reviewHelp[r.key] && (
+                  <p className="attention">{reviewHelp[r.key]}</p>
+                )}
                 {r.key === "githubReceiver" && (
                   <>
                     {r.failed != null && (

@@ -119,6 +119,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle).to_contain_text("要確認 8 件")
         expect(toggle).to_contain_text("Discord 投稿 · 送信中の記録あり")
         expect(toggle.get_by_text("QA 保管先 · 残量わずか")).to_be_visible()
+        expect(toggle).to_contain_text("GitHub 照合待ち 1 種類")
         expect(toggle).to_contain_text("終了未確認 1 件")
         expect(toggle).to_contain_text("記録なし 6 件")
         expect(toggle.get_by_text("Discord 受信結果が未確認")).to_be_visible()
@@ -148,6 +149,11 @@ def exercise(browser, base, width, screenshots=None):
         expect(monitors.get_by_role("listitem").filter(has_text="正式 QA")).to_contain_text("記録なし")
         expect(monitors.get_by_text(re.compile("指示を再送せず"))).to_be_visible()
         expect(monitors.get_by_text(re.compile("返信は元投稿と送信予約"))).to_be_visible()
+        recheck = monitors.get_by_role("listitem").filter(has_text="終了案件の再評価")
+        expect(recheck.get_by_text(re.compile("人が閉じた案件は再開の提案"))).to_be_visible()
+        assert recheck.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            recheck.screenshot(path=screenshots / f"Steward-Reassessment-{width}.png")
         # Both warnings must remain legible without a clipped or orphaned last line.
         warning = monitors.get_by_role("listitem").filter(has_text="Discord 受信台帳").locator("p.attention")
         assert warning.evaluate("""p => {
