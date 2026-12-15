@@ -118,6 +118,12 @@ Deno.test("共通判定元で初回・確定前の照合後、着手前に最新
           !!host.active === (mode === "same"),
       );
       check(start.state === (mode === "same" ? "started" : "held"));
+      if (mode === "withdrawn") {
+        check(
+          q.get(issue)?.hold === "security" &&
+            q.github.referrals.pending().length === 1,
+        );
+      }
     } finally {
       q.close();
     }
@@ -198,9 +204,10 @@ Deno.test("配信準備後に判定撤回を観測したら公開処理を止め
     }, signal);
     check(
       cloud.reads > 0 && !cloud.writes.length &&
-        q.github.get(issue)?.revision === 2 && q.outbox.pending().every((o) =>
-          o.tries === 0
-        ),
+        q.get(issue)?.hold === "security" &&
+        q.github.referrals.pending().length === 1 &&
+        !q.openingProof(issue) && q.github.restricted(issue) &&
+        q.outbox.pending().every((o) => o.tries === 0),
     );
   } finally {
     ledger.close();
@@ -273,5 +280,69 @@ Deno.test("作業中に判定元で承認が撤回されたら QA を停止し�
       clearTimeout(timer);
       q.close();
     }
+  }
+});
+Deno.test("作業中の機密再判定は非公開引継ぎと停止予約を同時に残し、再起動後の通常承認を拒否", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const peer = new Queue(path);
+  const stop = new AbortController();
+  const host = new MockGVisor();
+  try {
+    receive(q);
+    const { openings, activeIssue } = openingAuthority({
+      ...config,
+      request: (req) =>
+        Promise.resolve(Response.json(
+          req.method === "POST"
+            ? answer(req)
+            : { ...decision, record: 24, verdict: "security" },
+        )),
+    });
+    check((await reviewOpenings(q, openings, signal)).queued === 1);
+    const job = new Worker(q, host).start()!;
+    q.prepareStop(job, "checkpoint", { stage: "qa", sha: "a".repeat(40) });
+    let outcome = "";
+    await monitorServices(
+      peer,
+      { activeIssue: { config: activeIssue, intervalMs: 100 } },
+      stop.signal,
+      (r) => {
+        outcome = r.state;
+        stop.abort();
+      },
+    );
+    check(
+      outcome === "unconfirmed" && q.get(issue)?.hold === "security" &&
+        q.stopPlan(job)?.next.stage === "blocked" && q.occupied(),
+    );
+    check(
+      q.github.referrals.pending().length === 1 &&
+        q.dashboardJobs().length === 0 && !q.openingProof(issue) &&
+        !q.github.list().length,
+    );
+    q.close();
+    q = new Queue(path);
+    check(
+      q.github.referrals.pending().length === 1 && q.github.restricted(issue) &&
+        q.github.confirm(issue, 2, "normal", subject) === "stale",
+    );
+    const worker = new Worker(q, host);
+    host.confirm = false;
+    check(!worker.recover() && q.occupied());
+    host.confirm = true;
+    check(
+      worker.recover() && !q.occupied() && q.get(issue)?.hold === "security" &&
+        !q.claimCandidate(),
+    );
+    check(
+      !q.outbox.pending().length &&
+        !q.github.observe({ ...subject, action: "edited", delivery: "later" }),
+    );
+  } finally {
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
   }
 });

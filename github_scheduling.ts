@@ -50,10 +50,19 @@ export async function reviewActiveIssue(
       if (signal.aborted) return "waiting";
       // Recheck the original attempt and operating mode in the transaction,
       // including after a slow or failed authority read.
-      const same =
-        compareAutomatic(proof, current, observation.state.updatedAt) ===
-          "same";
-      result = q.github.checkActive(target, same ? observation : null);
+      const status = compareAutomatic(
+        proof,
+        current,
+        observation.state.updatedAt,
+      );
+      if (
+        status === "security" && current &&
+        q.github.quarantineAutomatic(proof.id, current, target)
+      ) return "unconfirmed";
+      result = q.github.checkActive(
+        target,
+        status === "same" ? observation : null,
+      );
     }
   }
   return result === "processed" && q.github.activeReviewPending()
@@ -139,7 +148,10 @@ export async function startVerified(
       !await verifyOpening(q, proof, readOpening, signal, reviewed)
     ) {
       if (signal.aborted) return { state: "aborted" } as const;
-      if (q.github.get(candidate.issue)) return { state: "held" } as const;
+      if (
+        q.github.get(candidate.issue) ||
+        q.get(candidate.issue)?.hold === "security"
+      ) return { state: "held" } as const;
       return q.deferClaim(candidate, current)
         ? { state: "held" } as const
         : { state: "stale" } as const;

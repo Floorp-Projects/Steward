@@ -109,6 +109,9 @@ export class GitHubIntake {
         UNIQUE(authority,record));
       CREATE INDEX IF NOT EXISTS github_opening_handoffs
         ON github_opening_reviews(id) WHERE verdict='security';
+      CREATE TABLE IF NOT EXISTS github_opening_revocations(
+        issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL, authority TEXT NOT NULL,
+        record INTEGER NOT NULL, contentDigest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS github_transitions(
         issue INTEGER PRIMARY KEY, state TEXT NOT NULL,updatedAt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS github_waits(
@@ -241,7 +244,8 @@ export class GitHubIntake {
       LEFT JOIN github_manual_reviews m ON m.issue=g.issue AND m.revision=(
         SELECT max(revision) FROM github_manual_reviews WHERE issue=g.issue AND revision<=g.revision)
       LEFT JOIN github_opening_reviews r ON r.issue=g.issue AND r.revision<=g.revision AND r.verdict='normal'
-      WHERE g.issue=? AND g.pending=0 AND (m.issue IS NOT NULL OR r.issue IS NOT NULL)`)
+      WHERE g.issue=? AND g.pending=0 AND (m.issue IS NOT NULL OR r.issue IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM jobs WHERE issue=g.issue AND hold='security')`)
       .get(issue);
     if (!row) return;
     const common = {
@@ -329,6 +333,72 @@ export class GitHubIntake {
     return bound
       ? timestamp(closedAt) && bound.closed_at === closedAt
       : !required;
+  }
+  // Reclassification can arrive while a stop is already planned. Keep the
+  // original approval immutable and commit withdrawal, private referral and
+  // any change to the stop plan together.
+  quarantineAutomatic(
+    proofId: string,
+    finding: {
+      issue: number;
+      revision: number;
+      authority: string;
+      record: number;
+      contentDigest: string;
+      verdict: string;
+    },
+    target?: ActiveTarget,
+  ) {
+    const { issue, revision, authority, record, contentDigest, verdict } =
+      finding;
+    if (
+      verdict !== "security" || !Number.isSafeInteger(record) || record <= 0 ||
+      typeof contentDigest !== "string" ||
+      !/^sha256:[a-f0-9]{64}$/.test(contentDigest)
+    ) return false;
+    return this.tx(() => {
+      const proof = this.openingProof(issue);
+      const job = this.job(issue);
+      if (
+        !job || proof?.source !== "automatic" || proof.id !== proofId ||
+        authority !== proof.authority || revision !== proof.revision
+      ) return false;
+      if (target) {
+        const active = this.activeTarget();
+        if (
+          !active || active.issue !== issue ||
+          active.attempt !== target.attempt ||
+          active.revision !== target.revision ||
+          active.modeRevision !== target.modeRevision ||
+          active.updatedAt !== target.updatedAt
+        ) return false;
+      }
+      this.db.prepare(
+        "INSERT INTO github_opening_revocations VALUES(?,?,?,?,?)",
+      ).run(issue, revision, authority, record, contentDigest);
+      if (job.stage === "working") this.suspend(job);
+      this.db.prepare(
+        `UPDATE jobs SET stage=CASE WHEN stage='working' THEN stage ELSE 'blocked' END,
+        hold='security',reason='security',expected=NULL WHERE issue=?`,
+      ).run(issue);
+      this.db.prepare("DELETE FROM github_waits WHERE issue=?").run(issue);
+      this.db.prepare(
+        "UPDATE operations SET withdrawn=1 WHERE issue=? AND receipt IS NULL",
+      ).run(issue);
+      this.db.prepare(
+        "UPDATE github_intake SET revision=revision+1 WHERE issue=?",
+      ).run(issue);
+      const before = JSON.stringify({ issue, revision });
+      this.log(
+        issue,
+        "intake-reviewed",
+        JSON.stringify({ revision: revision + 1, result: "security" }),
+      );
+      this.db.prepare(
+        "INSERT INTO audit(actor,action,before,after,allowed) VALUES('automatic/intake','classify',?,'security',1)",
+      ).run(before);
+      return true;
+    });
   }
   activeReviewPending() {
     return !!this.db.prepare(
@@ -421,6 +491,7 @@ export class GitHubIntake {
   restricted(issue: number) {
     return !!this.db.prepare(`SELECT 1 FROM github_intake g WHERE issue=?
       AND (pending=1 OR assigned=1 OR state='closed' OR
+        EXISTS(SELECT 1 FROM jobs WHERE issue=g.issue AND hold='security') OR
         EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=g.issue))`)
       .get(issue);
   }

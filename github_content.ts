@@ -46,6 +46,7 @@ export function compareAutomatic(
     value.authority !== proof.authority || value.revision !== proof.revision ||
     value.verdict === "unknown"
   ) return "unavailable";
+  if (value.verdict === "security") return "security";
   return value.verdict === "normal" && value.state === proof.state &&
       value.assigned === proof.assigned &&
       value.updatedAt === updatedAt && value.record === proof.record &&
@@ -111,7 +112,11 @@ export async function verifyOpening(
       return false;
     }
     const result = compareAutomatic(proof, value);
-    if (result !== "changed") return result === "same";
+    if (
+      result === "security" && value &&
+      q.github.quarantineAutomatic(proof.id, value)
+    ) return false;
+    if (result !== "changed" && result !== "security") return result === "same";
     // No webhook may have arrived yet. Reuse intake suspension, never infer
     // closure or apply a new classification from the content check itself.
     q.github.observe({
