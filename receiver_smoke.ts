@@ -186,6 +186,13 @@ function inspect(path: string, revision: number) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     check(db.prepare("PRAGMA integrity_check").get()?.integrity_check === "ok");
+    if (revision === 2) {
+      check(
+        db.prepare(
+          "SELECT 1 FROM intake_observation WHERE id=1 AND conflicted IS NOT NULL AND conflicted<=rejected",
+        ).get(),
+      );
+    }
     const rows = db.prepare("SELECT issue,revision,pending FROM github_intake")
       .all();
     check(

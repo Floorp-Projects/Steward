@@ -58,5 +58,6 @@ export type MonitorRow =
       result: MonitorResult | null;
       rejected?: number | null;
       failed?: number | null;
+      recentConflictAt?: number | null;
     }
   );

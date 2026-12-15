@@ -58,11 +58,12 @@ Deno.test("受付失敗は再起動・後続成功・旧担当の終了をまた
       current.drain();
       now += 500;
       current.response(503);
+      current.response(409);
       current.stop();
       const late = read(o, now);
       check(
         late.phase === "scheduled" && late.failed === now &&
-          late.lastAt === now - 1000,
+          late.lastAt === now - 1000 && late.recentConflictAt === now,
       );
       next.stop();
       const stopped = read(o, now);
@@ -97,12 +98,16 @@ Deno.test("受信監視の書込競合中は待たずに失敗時刻を保持し
     now = 200;
     const started = performance.now();
     watch.response(503);
+    watch.response(409);
     check(performance.now() - started < 1000);
     peer.exec("ROLLBACK");
     now = 300;
     watch.pulse();
     const row = read(o, now);
-    check(row.phase === "scheduled" && row.failed === 200);
+    check(
+      row.phase === "scheduled" && row.failed === 200 &&
+        row.recentConflictAt === 200,
+    );
     db.exec("UPDATE intake_observation SET failed=600");
     check(read(o, 500).phase === "unknown");
     db.exec("DROP TABLE intake_observation");
@@ -113,5 +118,54 @@ Deno.test("受信監視の書込競合中は待たずに失敗時刻を保持し
     peer.close();
     db.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("旧受信監視を引き継ぎ、409 を他の 4xx と独立に残し、24 時間で警告を解消", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(
+      `CREATE TABLE intake_observation(id INTEGER PRIMARY KEY, owner TEXT NOT NULL,pulse INTEGER NOT NULL,stopped INTEGER,rejected INTEGER,failed INTEGER);
+ INSERT INTO intake_observation VALUES(1,'old',1,NULL,1,NULL)`,
+    );
+    const o = new ServiceObservations(db);
+    const before = read(o, 10);
+    check(
+      before.phase === "scheduled" && before.rejected === 1 &&
+        before.recentConflictAt === null,
+    );
+    let now = 10;
+    const watch = o.receiver(() => now);
+    watch.pulse();
+    watch.response(400);
+    now = 20;
+    watch.response(409);
+    const first = read(o, now);
+    check(
+      first.phase === "scheduled" && first.recentConflictAt === 20 &&
+        first.rejected === 20,
+    );
+    now = 30;
+    watch.response(409);
+    now = 40;
+    watch.response(413);
+    watch.stop();
+    const next = new ServiceObservations(db);
+    const fresh = next.receiver(() => now);
+    fresh.pulse();
+    fresh.response(204);
+    const after = read(next, now);
+    check(
+      after.phase === "scheduled" && after.recentConflictAt === 30 &&
+        after.rejected === 40,
+    );
+    now = 86400030;
+    fresh.pulse();
+    const expired = read(next, now);
+    check(
+      expired.phase === "scheduled" && expired.recentConflictAt === null &&
+        expired.result === "intakeErrors",
+    );
+  } finally {
+    db.close();
   }
 });
