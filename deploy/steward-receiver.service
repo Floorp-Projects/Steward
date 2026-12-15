@@ -1,0 +1,37 @@
+[Unit]
+Description=Floorp Steward GitHub receiver (8c0c6856f427)
+ConditionPathExists=/etc/floorp-steward/receiver.env
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+DynamicUser=yes
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=1G
+CPUQuota=200%
+TasksMax=128
+StateDirectory=steward-receiver
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/steward-receiver
+Environment=DENO_NO_UPDATE_CHECK=1 DENO_DIR=/tmp/deno
+EnvironmentFile=/etc/floorp-steward/receiver.env
+ExecStartPre=/usr/bin/test -s /var/lib/steward-receiver/steward.sqlite
+ExecStart=/opt/floorp-steward/releases/8c0c6856f427/bin/deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite --allow-write=./steward.sqlite /opt/floorp-steward/releases/8c0c6856f427/receiver/github.ts
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
