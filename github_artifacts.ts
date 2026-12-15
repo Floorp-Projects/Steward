@@ -1,3 +1,4 @@
+import { formalExpired, type FormalWindow } from "./formal_window.ts";
 import {
   type ExecutionRef,
   type FormalInputs,
@@ -10,7 +11,11 @@ import type { WorkflowBinding } from "./github_workflow_runs.ts";
 import { type Queue, REPO } from "./queue.ts";
 
 type File = Metadata & { size: number };
-type Catalog = { ref: ExecutionRef; files: Map<number, File> };
+type Catalog = {
+  window: FormalWindow;
+  ref: ExecutionRef;
+  files: Map<number, File>;
+};
 
 function positive(n: unknown): n is number {
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0;
@@ -71,7 +76,7 @@ export function githubArtifacts(options: {
       const ref = Object.freeze({ ...run });
       // Invalidate immediately, including a pending earlier read. Publish
       // entries only if this is still the most recent request for this run.
-      const catalog: Catalog = { ref, files: new Map() };
+      const catalog: Catalog = { window: {}, ref, files: new Map() };
       catalogs.set(run, catalog);
       const candidates = policies.filter((p) => sameSelector(p, ref));
       const binding = candidates[0];
@@ -91,6 +96,14 @@ export function githubArtifacts(options: {
           !Array.isArray(index.entries) || !index.entries.length ||
           index.entries.length > 100
         ) return null;
+        if (index.validUntil !== undefined) {
+          if (!positive(index.validUntil)) return null;
+          catalog.window = {
+            validUntil: index.validUntil,
+            expiresAt: performance.now() + (index.validUntil - Date.now()),
+          };
+          if (formalExpired(catalog.window)) return null;
+        }
         const rows = await actionPages(
           request,
           "/actions/runs/" + ref.runId + "/artifacts?per_page=100",
@@ -131,7 +144,12 @@ export function githubArtifacts(options: {
           remaining -= item.size_in_bytes;
         }
         if (catalogs.get(run) !== catalog || !matches(ref, run)) return null;
-        if (!queue.bindArtifactOrigins(binding, ref, files) || signal.aborted) {
+        if (
+          !queue.bindArtifactOrigins(binding, ref, files, {
+            ...catalog.window,
+            signal,
+          }) || signal.aborted || formalExpired(catalog.window)
+        ) {
           return null;
         }
         catalog.files = files;
@@ -142,7 +160,10 @@ export function githubArtifacts(options: {
     },
     async original(run, id, signal) {
       const catalog = catalogs.get(run), file = catalog?.files.get(id);
-      if (!catalog || !file || signal.aborted || !matches(catalog.ref, run)) {
+      if (
+        !catalog || !file || signal.aborted || formalExpired(catalog.window) ||
+        !matches(catalog.ref, run)
+      ) {
         return null;
       }
       try {
@@ -153,7 +174,8 @@ export function githubArtifacts(options: {
           signal,
         );
         if (
-          !bytes || signal.aborted || catalogs.get(run) !== catalog ||
+          !bytes || signal.aborted || formalExpired(catalog.window) ||
+          catalogs.get(run) !== catalog ||
           !matches(catalog.ref, run)
         ) return null;
         // assessArchives computes the SHA-256 of the private byte snapshot.

@@ -3171,3 +3171,55 @@ Deno.test("QA 設定・変更・実行履歴・結果・目録の期限切れは
     }
   }
 });
+
+Deno.test("QA 目録の期限切れ後に新しい出所を固定せず、保存済み原本も読み出さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const f = setup();
+  const now = Date.now;
+  const until = now() + 5000;
+  let expire = false, calls = 0;
+  const index = f.source.index;
+  f.source.index = async (...args) => {
+    const value = await index(...args);
+    return value && { ...value, validUntil: until };
+  };
+  const run = {
+    ...f.definition.qa,
+    repo: REPO,
+    issue,
+    pr: target.pr,
+    sha,
+    revision: f.definition.revision,
+    check: null,
+    runId: 22,
+    attempt: 2,
+  };
+  try {
+    Deno.writeTextFileSync(dir + "/9.zip", "abc");
+    const reader = artifactInputs(f, dir, () => {
+      calls++;
+      if (expire) Date.now = () => until;
+      return false;
+    });
+    const signal = new AbortController().signal;
+    Date.now = () => until;
+    eq(await reader.index(run, signal), null);
+    eq(calls, 0);
+    Date.now = now;
+    expire = true;
+    eq(await reader.index(run, signal), null);
+    eq(calls, 1);
+    Date.now = now;
+    expire = false;
+    eq((await reader.index(run, signal))?.validUntil, until);
+    eq((await reader.original(run, 9, signal))?.id, 9);
+    Date.now = () => until;
+    eq(await reader.original(run, 9, signal), null);
+  } finally {
+    Date.now = now;
+    f.q.close();
+    Deno.removeSync(dir + "/9.zip");
+    Deno.removeSync(dir);
+  }
+});

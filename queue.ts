@@ -2464,8 +2464,10 @@ export class Queue {
     },
     run: { runId: number; attempt: number },
     files: ReadonlyMap<number, { digest: string; size: number }>,
+    window?: FormalWindow,
   ) {
     return this.tx(() => {
+      if (window && formalExpired(window)) return false;
       const lookup = this.db.prepare(
         "SELECT * FROM github_artifact_origins WHERE repository=? AND artifact=?",
       );
@@ -2497,6 +2499,9 @@ export class Queue {
           file.digest,
           file.size,
         );
+      }
+      if (window && formalExpired(window)) {
+        throw Error("Artifact approval expired");
       }
       return true;
     });
