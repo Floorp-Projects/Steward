@@ -729,9 +729,9 @@ Deno.test("Jira 遷移は進捗の送信回・世代と掲載元を照合し、�
     };
     await run(q, ledger, {
       ...workflow,
-      lookup: async () => {
+      lookup: () => {
         edit("error='not sent'");
-        return state.result;
+        return Promise.resolve(state.result);
       },
     });
     check(q.jira.waiting() === 1);
@@ -766,19 +766,19 @@ Deno.test("読めない別案件の Jira 予約があっても正常な照合を
     let reads = 0;
     await run(q, ledger, {
       ...workflow,
-      lookup: async () => {
+      lookup: () => {
         reads++;
         db.prepare("UPDATE jira_workflow_writes SET issue=98 WHERE operation=?")
           .run(approval.operation);
-        return state.result;
+        return Promise.resolve(state.result);
       },
     });
     check(reads === 1 && q.jira.waiting() === 2);
     await run(q, ledger, {
       ...workflow,
-      lookup: async () => {
+      lookup: () => {
         reads++;
-        return state.result;
+        return Promise.resolve(state.result);
       },
     });
     check(reads === 1 && q.jira.waiting() === 2);

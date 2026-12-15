@@ -292,6 +292,15 @@ def exercise(browser, base, width, screenshots=None):
         assert change_status.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             change_status.screenshot(path=screenshots / f"Steward-Jira-{width}.png")
+        for number in (7, 8, 12):
+            expect(page.get_by_role("link", name=f"#{number} Jira（新しいタブ）")).to_have_attribute(
+                "href", f"https://tracking.invalid/browse/DEMO-{number}")
+        jira_state = "limited"
+        refresh.click()
+        expect(change_status.locator("dd")).to_have_text(["1 件", "0 件"])
+        expect(change_status).not_to_contain_text("新しい進捗記録と承認")
+        expect(page.get_by_role("link", name="#8 Jira（新しいタブ）")).to_have_count(0)
+        expect(page.get_by_role("link", name="#12 Jira（新しいタブ）")).to_have_count(0)
         jira_state = "finished"
         refresh.click()
         expect(jira).to_contain_text("次回待ち")

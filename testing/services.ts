@@ -20,7 +20,11 @@ export const updated = "2026-01-01T00:00:00Z";
 
 // Synthetic HTTP transport only. No credentials, external URLs or requests.
 export class TrackingFixture {
-  constructor(private issue = 88, private origin = site.origin) {}
+  constructor(
+    private issue = 88,
+    private origin = site.origin,
+    private jira = { id: "23", key: "DEMO-1" },
+  ) {}
   writes: string[] = [];
   reads = 0;
   tasks: { id: string }[] = [];
@@ -49,6 +53,7 @@ export class TrackingFixture {
         req.credentials === "omit",
     );
     check(!req.headers.has("authorization"));
+    const comment = task + "/" + this.jira.id + "/comment";
     if (req.method === "GET") {
       this.reads++;
       if (path === "/rest/api/3/search/jql") {
@@ -61,10 +66,9 @@ export class TrackingFixture {
         check(url.searchParams.get("space-id") === site.spaceId);
         return Response.json({ results: this.pageIds });
       }
-      if (path === task + "/23") {
+      if (path === task + "/" + this.jira.id) {
         return Response.json({
-          id: "23",
-          key: "DEMO-1",
+          ...this.jira,
           fields: {
             ...this.fields,
             description: this.description,
@@ -107,7 +111,7 @@ export class TrackingFixture {
       );
       this.fields = { ...body.fields, updated };
       this.description = body.fields.description;
-      id = "23";
+      id = this.jira.id;
       this.tasks.push({ id });
     } else if (path === comment && req.method === "POST") {
       id = String(27 + this.comments.length);

@@ -1,3 +1,4 @@
+import { stageTransition } from "./dashboard_jira.ts";
 import { dashboardAuthority } from "./dashboard_authority.ts";
 import { config as rankingFixture } from "./ranking.ts";
 import { rankingPage } from "../priority_monitor.ts";
@@ -31,9 +32,13 @@ const queue = new Queue();
 const host = new MockGVisor();
 const worker = new Worker(queue, host);
 const retirement = Deno.args[0] === "--retirement";
+const trackingLedger = new TrackingLedger(":memory:");
+let jiraVisible = "recent";
 queue.receive(opened(7));
+await stageTransition(queue, trackingLedger, 7);
 const active = worker.start()!;
 queue.receive(opened(8));
+await stageTransition(queue, trackingLedger, 8);
 queue.note(8, "tabs", "approved", "spec-2", "owner", "new");
 const { driver } = driverFixture();
 const expires = Date.now() + 3600000;
@@ -121,7 +126,7 @@ const change = {
 queue.receive(opened(11));
 const qaJob = queue.claim();
 if (qaJob?.issue !== 11) throw Error("Expected QA fixture");
-const trackingLedger = new TrackingLedger(":memory:");
+
 let canReadNotes = true;
 if (
   !recordBaseline(queue, qaJob, {
@@ -188,6 +193,7 @@ if (
   )("mergeProof")
 ) throw Error("Expected pending merge");
 queue.receive(opened(12));
+await stageTransition(queue, trackingLedger, 12, true);
 const stoppedJob = queue.claim();
 if (stoppedJob?.issue !== 12) throw Error("Expected stopped fixture");
 queue.release(stoppedJob, "private-checkpoint", {
@@ -684,7 +690,9 @@ const handle = dashboardServer({
     site,
     ledger: trackingLedger,
     canView: (_actor, service, issue) =>
-      issue !== 11 || service !== "confluence" || canReadNotes,
+      service === "jira"
+        ? jiraVisible === "late" || (jiraVisible === "limited" && issue === 7)
+        : issue !== 11 || canReadNotes,
   },
   provider: {
     audience: "synthetic",
@@ -810,7 +818,8 @@ Deno.serve({
       queue.observations.finish(current, "processed", at);
     }
   }
-  canReadNotes = delay !== "late";
+  jiraVisible = delay ?? "recent";
+  canReadNotes = delay !== "late" && delay !== "limited";
   headers.delete("X-Fixture-Jira");
   headers.delete("X-Fixture-Archive");
   headers.delete("X-Fixture-Post");
@@ -827,18 +836,6 @@ Deno.serve({
       body: req.method === "POST" ? await req.arrayBuffer() : undefined,
     }),
   );
-  // Isolate presentation cases from the synthetic monitor timeline.
-  // No Jira request or workflow dispatch is made by the browser fixture.
-  if (
-    req.method === "GET" && u.pathname === "/api" && res.status === 200 &&
-    delay === "late"
-  ) {
-    const data = await res.json();
-    return Response.json({
-      ...data,
-      jiraWorkflow: { uncertain: 2, rejected: 1 },
-    }, { headers: res.headers });
-  }
   if (res.status === 303 && u.pathname === "/auth/login") {
     const auth = new URL(res.headers.get("Location")!);
     if (auth.origin !== "https://accounts.google.com") {
