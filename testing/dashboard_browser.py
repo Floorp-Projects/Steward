@@ -20,6 +20,7 @@ def exercise(browser, base, width, screenshots=None):
     missing_month = width == 320
     missing_decisions = width == 390
     missing_classify = width == 1366
+    quota_mode = None
     capacity = None
     post_state = "dispatching"
     jira_state = "recent"
@@ -46,6 +47,8 @@ def exercise(browser, base, width, screenshots=None):
             return route.abort()
         if req.url == base + "/api" and req.method == "POST" and faults:
             return faults.pop(0)(route)
+        if quota_mode and req.url == base + "/api" and req.method == "GET":
+            return route.continue_(headers={**req.headers, "X-Fixture-Quota": quota_mode})
         if capacity and req.url == base + "/api" and req.method == "GET":
             return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity,
                                             "X-Fixture-Gateway": gateway_state,
@@ -97,6 +100,20 @@ def exercise(browser, base, width, screenshots=None):
         expect(quota.get_by_text(re.compile("確認期限を過ぎています"))).to_be_visible()
         expect(quota.locator("time")).to_have_count(2)
         assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        quota_mode = "fail"
+        refresh.click()
+        warning = quota.get_by_role("status")
+        expect(warning).to_contain_text("直近の契約枠の照会に失敗しました")
+        expect(warning).to_contain_text("現在の残量は確認できません")
+        expect(quota.locator("time")).to_have_count(3)
+        assert quota.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            quota.screenshot(path=screenshots / f"Steward-Quota-Read-{width}.png")
+        quota_mode = "restore"
+        refresh.click()
+        expect(warning).to_have_count(0)
+        expect(quota.locator("time")).to_have_count(2)
+        quota_mode = None
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
         expect(toggle).to_contain_text("要確認 8 件")

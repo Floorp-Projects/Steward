@@ -448,7 +448,12 @@ export function dashboardApi(
           ? weeklyReport(queue)
           : undefined,
         measurementFailed: measurement === null,
-        quota: contract ? queue.contracts.report(contract) : undefined,
+        ...(contract
+          ? queue.readView(() => ({
+            quota: queue.contracts.report(contract),
+            quotaRead: queue.contracts.readStatus(contract),
+          }))
+          : {}),
         ...result,
       }, {
         headers,

@@ -598,6 +598,10 @@ Deno.test("管理画面は指定した契約の最終観測のみを返し、再
         !raw.includes(scope.contract) && !raw.includes(scope.unit) &&
           !raw.includes('"remaining"') && !raw.includes('"nonce"'),
       );
+      check(
+        !data.quotaRead ||
+          Object.keys(data.quotaRead).sort().join() === "started,state",
+      );
       return data.quota;
     };
     let asOf = Date.now() - 30000,
@@ -642,10 +646,21 @@ Deno.test("管理画面は指定した契約の最終観測のみを返し、再
       check(
         (await (await endpoint(peer)(request())).json()).quota === undefined,
       );
+      const failed = new ContractQuota({
+        ...scope,
+        maxAgeMs: 10000,
+        read: () => Promise.resolve(null),
+      }, q.contracts);
+      check(!await failed.refresh(signal));
+      check(
+        (await (await build()(request())).json()).quotaRead.state === "failed",
+      );
+      check((await read()).outcome === "positive");
       remaining = 0;
       check(
         !await gate().refresh(signal) && (await read()).outcome === "exhausted",
       );
+      check((await (await build()(request())).json()).quotaRead === null);
       remaining = 1;
       check(
         !await gate().refresh(signal) && (await read()).outcome === "exhausted",

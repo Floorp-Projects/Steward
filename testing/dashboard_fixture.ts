@@ -143,21 +143,23 @@ if (!queue.deferIssueRead(queue.claimCandidate()!, 404, Date.now() + 3600000)) {
   throw Error("Expected recheck");
 }
 const contractScope = { contract: "private-fixture", unit: "fixture-unit" };
-const observed = Date.now() - 60000;
-await new ContractQuota({
-  ...contractScope,
-  maxAgeMs: 10000,
-  read: (nonce) =>
-    Promise.resolve({
-      ...contractScope,
-      nonce,
-      asOf: observed,
-      expires: observed + 120000,
-      active: true,
-      paidFallback: false,
-      remaining: 3,
-    }),
-}, queue.contracts).refresh(new AbortController().signal);
+let observed = Date.now() - 60000;
+const sampleQuota = (fail = false) =>
+  new ContractQuota({
+    ...contractScope,
+    maxAgeMs: 10000,
+    read: (nonce) =>
+      fail ? Promise.resolve(null) : Promise.resolve({
+        ...contractScope,
+        nonce,
+        asOf: observed,
+        expires: observed + 120000,
+        active: true,
+        paidFallback: false,
+        remaining: 3,
+      }),
+  }, queue.contracts).refresh(new AbortController().signal);
+await sampleQuota();
 let nonce = "";
 const opening = {
   issue: 9,
@@ -643,6 +645,15 @@ Deno.serve({
     headers.get("X-Fixture-Hours") === "revoke"
   ) hoursRevoked = true;
   headers.delete("X-Fixture-Hours");
+  const quota = headers.get("X-Fixture-Quota");
+  if (
+    req.method === "GET" && u.pathname === "/api" &&
+    (quota === "fail" || quota === "restore")
+  ) {
+    observed++;
+    await sampleQuota(quota === "fail");
+  }
+  headers.delete("X-Fixture-Quota");
   const sample = headers.get("X-Fixture-Archive");
   if (
     req.method === "GET" && u.pathname === "/api" &&

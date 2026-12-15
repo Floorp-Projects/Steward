@@ -8,7 +8,7 @@ import { type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { PublicationCounts } from "./PublicationStatus.tsx";
 import type { MonitorRow } from "./monitor_types.ts";
 import { type Denial, denialReasons } from "./audit.ts";
-import type { QuotaObservation } from "./QuotaReport.tsx";
+import type { QuotaObservation, QuotaRead } from "./QuotaReport.tsx";
 import type { DecisionJob } from "./Decisions.tsx";
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useState } from "react";
@@ -153,6 +153,7 @@ type State = summary.Summary & PublicationCounts & {
   monitors?: MonitorRow[] | null;
   outcomes?: OutcomeReport | null;
   quota?: QuotaObservation | null;
+  quotaRead?: QuotaRead | null;
   mode: string;
   demo: boolean;
   jiraWorkflow?: { uncertain: number; rejected: number };
@@ -726,7 +727,7 @@ function App() {
                 : <p>現在の作業枠の計測値はありません。</p>}
               {!error && data.quota !== undefined && (
                 <Suspense fallback="契約枠を読み込み中…">
-                  <QuotaReport data={data.quota} />
+                  <QuotaReport data={data.quota} read={data.quotaRead} />
                 </Suspense>
               )}
             </section>

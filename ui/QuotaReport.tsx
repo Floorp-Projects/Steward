@@ -17,7 +17,10 @@ function timestamp(ms: number) {
   const iso = new Date(ms).toISOString();
   return <time dateTime={iso}>{iso.slice(0, 19).replace("T", " ")} UTC</time>;
 }
-export function QuotaReport({ data }: { data: QuotaObservation | null }) {
+export type QuotaRead = { state: "pending" | "failed"; started: number };
+export function QuotaReport(
+  { data, read }: { data: QuotaObservation | null; read?: QuotaRead | null },
+) {
   const until = data?.expires ?? 0;
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
@@ -32,6 +35,17 @@ export function QuotaReport({ data }: { data: QuotaObservation | null }) {
   return (
     <div role="group" aria-label="契約枠の最終確認" className="investigations">
       <h3>契約枠の最終確認</h3>
+      {read && (
+        <div className="notice" role="status">
+          <strong>
+            {read.state === "failed"
+              ? "直近の契約枠の照会に失敗しました。"
+              : "直近の契約枠の照会結果は未確定です。"}
+          </strong>
+          <p>照会開始&#x3000;{timestamp(read.started)}</p>
+          {data && <p>以下は過去の記録です。現在の残量は確認できません。</p>}
+        </div>
+      )}
       {data
         ? (
           <>
