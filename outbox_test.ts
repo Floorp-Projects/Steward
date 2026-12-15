@@ -325,3 +325,68 @@ for (
     },
   );
 }
+
+Deno.test("大量の配信保留中にも停止を受け付けて後続の送信枠を消費しない", async () => {
+  const q = new Queue();
+  try {
+    for (let i = 1; i <= 200; i++) q.outbox.reserve(i, "case", ["jira"], "{}");
+    let seen = 0;
+    const controller = new AbortController();
+    await q.outbox.drainRoutes(
+      () => {
+        if (++seen === 1) setTimeout(() => controller.abort(), 0);
+        return undefined;
+      },
+      false,
+      "jira",
+      () => controller.signal.aborted,
+    );
+    eq(seen > 0 && seen < 200, true);
+    eq(q.outbox.pending().every((op) => op.tries === 0), true);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("配信ページの境界でも照合待ちを飛び越さず、追加分は次回の巡回で処理する", async () => {
+  const q = new Queue();
+  try {
+    q.outbox.reserve(
+      1,
+      "knowledge",
+      ["confluence"],
+      JSON.stringify({ feature: "tabs" }),
+    );
+    q.outbox.reserve(2, "first", ["confluence"], "{}");
+    for (let i = 3; i <= 150; i++) {
+      q.outbox.reserve(i, "case", ["confluence"], "{}");
+    }
+    q.outbox.reserve(
+      151,
+      "knowledge",
+      ["confluence"],
+      JSON.stringify({ feature: "tabs" }),
+    );
+    q.outbox.reserve(2, "second", ["confluence"], "{}");
+    q.outbox.reserve(152, "last", ["confluence"], "{}");
+    const sent: number[] = [];
+    const adapter = {
+      lookup: () => ({ kind: "unknown" } as const),
+      apply: (_key: string, op: Operation) => {
+        if (op.issue === 1) q.outbox.reserve(153, "new", ["confluence"], "{}");
+        if (op.issue <= 2) throw Error("no receipt");
+        sent.push(op.issue);
+        return "ack/" + op.id;
+      },
+    };
+    await q.outbox.drainRoutes(() => adapter, true, "confluence");
+    eq(sent.length, 149);
+    eq(sent.at(-1), 152);
+    eq(q.outbox.pending().map((op) => op.tries).join(), "1,1,0,0,0");
+    await q.outbox.drainRoutes(() => adapter, true, "confluence");
+    eq(sent.at(-1), 153);
+    eq(q.outbox.pending().map((op) => op.tries).join(), "1,1,0,0");
+  } finally {
+    q.close();
+  }
+});

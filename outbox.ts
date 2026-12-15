@@ -55,6 +55,7 @@ function streamKey(op: Operation, featurePages: boolean) {
 }
 
 // An obsolete post may still need a receipt check. Never retry it.
+const pageSize = 32;
 const outstanding = `receipt IS NULL AND
  (withdrawn=0 OR (tries>0 AND error IS NOT 'not sent'))`;
 
@@ -147,6 +148,10 @@ export class Outbox {
           "ALTER TABLE operations ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0",
         );
       }
+      db.exec(
+        `CREATE INDEX IF NOT EXISTS delivery_by_target ON operations(target,id) WHERE ${outstanding};
+        CREATE INDEX IF NOT EXISTS delivery_by_id ON operations(id) WHERE ${outstanding};`,
+      );
       // Recurrence during a close leaves that close in lookup-only mode.
       // If it was never delivered, there is nothing for the Bot to reopen.
       db.exec(`CREATE TRIGGER IF NOT EXISTS cancel_unneeded_reopen
@@ -374,16 +379,45 @@ export class Outbox {
     ).get(issue, intakeRevision, issue);
   }
   pending(target?: Target): Operation[] {
-    const rows = this.db.prepare(
+    return Array.from(this.pendingPages(target)).flat();
+  }
+
+  // Freeze the upper bound, not a SQLite read transaction. No iterator or
+  // database lock survives an adapter call. Recheck each reservation at claim.
+  private *pendingPages(target?: Target) {
+    const through = Number(
+      this.db.prepare("SELECT max(id) AS id FROM operations").get()?.id,
+    );
+    if (!through) return;
+    const query = this.db.prepare(
       `SELECT * FROM operations WHERE ${outstanding} ${
         target === undefined ? "" : "AND target=?"
-      } ORDER BY id`,
-    ).all(...(target === undefined ? [] : [target]));
-    return rows.map((row) => ({
-      ...row,
-      // Old versions incremented tries before sending and could crash before setting error.
-      uncertain: Number(row.tries) > 0 && row.error !== "not sent",
-    } as unknown as Operation));
+      } AND id>? AND id<=? ORDER BY id LIMIT ?`,
+    );
+    const args = target === undefined ? [] : [target];
+    let after = 0;
+    while (after < through) {
+      const rows = query.all(...args, after, through, pageSize);
+      if (!rows.length) return;
+      after = Number(rows[rows.length - 1].id);
+      yield rows.map((row) => ({
+        ...row,
+        // Old versions incremented tries before sending and could crash before setting error.
+        uncertain: Number(row.tries) > 0 && row.error !== "not sent",
+      } as unknown as Operation));
+      if (rows.length < pageSize) return;
+    }
+  }
+
+  async *pendingAsync(target: Target, stopped: () => boolean) {
+    for (const page of this.pendingPages(target)) {
+      for (const op of page) {
+        if (stopped()) return;
+        yield op;
+      }
+      if (page.length === pageSize) await nextTurn();
+      if (stopped()) return;
+    }
   }
   // Dashboard aggregate only. Never load payloads, receipt keys or error text.
   deliverySummary(target?: Target) {
@@ -523,9 +557,14 @@ export class Outbox {
   }
   // Both drivers use the same ordered pass. Each statement finishes before
   // yielding to the adapter. An unresolved row blocks only its service and issue.
-  private *deliveries(route?: Route, featurePages = false, target?: Target) {
-    const blocked = new Set<string>();
-    for (const candidate of this.pending(target)) {
+  private *deliveries(
+    page: Operation[],
+    blocked: Set<string>,
+    route?: Route,
+    featurePages = false,
+    stopped?: () => boolean,
+  ) {
+    for (const candidate of page) {
       const stream = streamKey(candidate, featurePages);
       if (blocked.has(stream)) continue;
       if (
@@ -533,6 +572,7 @@ export class Outbox {
       ) break;
       blocked.add(stream);
       const adapter = route?.({ ...candidate });
+      if (stopped?.()) return;
       if (route && !adapter) continue;
       const op = this.prepare(candidate);
       if (!op) continue;
@@ -569,26 +609,58 @@ export class Outbox {
     }
   }
   drain(adapter: Adapter) {
-    for (const call of this.deliveries()) {
-      try {
-        call.complete(adapter[call.method](call.key, call.op));
-      } catch (error) {
-        call.failed(error);
+    const blocked = new Set<string>();
+    for (const page of this.pendingPages()) {
+      if (
+        this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
+      ) return;
+      for (const call of this.deliveries(page, blocked)) {
+        try {
+          call.complete(adapter[call.method](call.key, call.op));
+        } catch (error) {
+          call.failed(error);
+        }
       }
     }
   }
   drainAsync(adapter: AsyncAdapter) {
     return this.drainRoutes(() => adapter);
   }
-  async drainRoutes(route: Route, featurePages = false, target?: Target) {
-    for (const call of this.deliveries(route, featurePages, target)) {
-      try {
-        call.complete(await call.adapter![call.method](call.key, call.op));
-      } catch (error) {
-        call.failed(error);
+  async drainRoutes(
+    route: Route,
+    featurePages = false,
+    target?: Target,
+    stopped?: () => boolean,
+  ) {
+    const blocked = new Set<string>();
+    for (const page of this.pendingPages(target)) {
+      if (stopped?.()) return;
+      for (
+        const call of this.deliveries(
+          page,
+          blocked,
+          route,
+          featurePages,
+          stopped,
+        )
+      ) {
+        try {
+          call.complete(await call.adapter![call.method](call.key, call.op));
+        } catch (error) {
+          call.failed(error);
+        }
       }
+      if (page.length === pageSize) await nextTurn();
+      if (
+        stopped?.() ||
+        this.db.prepare("SELECT mode FROM settings").get()?.mode === "emergency"
+      ) return;
     }
   }
+}
+
+function nextTurn() {
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
 // Separate database models a remote service, including a lost response after commit.

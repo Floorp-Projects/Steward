@@ -81,3 +81,50 @@ for (const change of ["interrupted", "withdrawn", "pending", "cancelled"]) {
     },
   );
 }
+
+Deno.test("配信中に別接続で緊急停止と再開が続いても、以前の巡回から送信を続けない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new Queue(path);
+  try {
+    for (let i = 1; i <= 155; i++) {
+      q.outbox.reserve(i, "opened", ["jira"], "{}");
+    }
+    const sent = new Set<number>();
+    const deliver = () =>
+      deliverConfigured(
+        q,
+        () => ({
+          tracking: {
+            lookup: () => ({ kind: "unknown" }),
+            apply(key, op) {
+              if (sent.size === 0) {
+                setTimeout(() => {
+                  peer.requestMode("emergency");
+                  peer.requestMode("running");
+                  peer.outbox.reserve(156, "opened", ["jira"], "{}");
+                }, 0);
+              }
+              sent.add(op.issue);
+              return key;
+            },
+          },
+        }),
+        new AbortController().signal,
+        undefined,
+        "jira",
+      );
+    await deliver();
+    eq(sent.size > 0 && sent.size < 155, true);
+    const left = q.outbox.pending("jira");
+    eq(left.length, 156 - sent.size);
+    eq(left.every((op) => op.tries === 0), true);
+    await deliver();
+    eq(sent.size, 156);
+    eq(q.outbox.pending("jira").length, 0);
+  } finally {
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});

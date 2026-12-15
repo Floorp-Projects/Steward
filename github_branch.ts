@@ -75,7 +75,7 @@ export async function prepareBranches(
     } catch { /* Retain uncertainty until positive evidence. */ }
   }
   const seen = new Set<number>();
-  for (const op of q.outbox.pending("github")) {
+  for await (const op of q.outbox.pendingAsync("github", stopped)) {
     if (stopped() || q.mode() !== "running") return;
     if (seen.has(op.issue)) continue;
     seen.add(op.issue);

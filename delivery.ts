@@ -101,5 +101,6 @@ export async function deliverConfigured(
     },
     routes.featurePages,
     target,
+    stopped,
   );
 }
