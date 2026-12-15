@@ -1,3 +1,4 @@
+import { requireBinding } from "./existing_queue.ts";
 import { measurementAnchor } from "./discord_measurements.ts";
 import type { Transfer } from "./discord_progress.ts";
 import { createHash } from "node:crypto";
@@ -31,6 +32,46 @@ const deliveryTables = [
   ["discord_connect_attempts", "account,started"],
 ] as const;
 
+// A shared database must be supplied as one identical stopped image.
+// Otherwise never treat two different combined images as independent
+// ledgers: doing so would hide one of their ownership or receipt histories.
+export function separateDiscordLedgers(q: DatabaseSync, d: DatabaseSync) {
+  const absent = (db: DatabaseSync, names: string[]) => {
+    const has = db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE",
+    );
+    return names.every((name) => !has.get(name));
+  };
+  return absent(q, [
+    ...deliveryTables.map(([name]) => name),
+    "handoff_registrations",
+    "discord_measurements",
+  ]) &&
+    absent(d, [
+      ...queueTables.map(([name]) => name),
+      "receiver_identity",
+      "github_intake",
+      "jobs",
+    ]);
+}
+
+function receiverIdentity(q: DatabaseSync) {
+  if (
+    !q.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE name='receiver_identity' COLLATE NOCASE",
+    ).get()
+  ) return;
+  const row = q.prepare(
+    "SELECT installation FROM receiver_identity WHERE singleton=1",
+  ).get();
+  const id = row?.installation;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+    throw Error("Invalid receiver installation");
+  }
+  requireBinding(q, id);
+  return id;
+}
+
 export function discordCheckpoint(
   q: DatabaseSync,
   d: DatabaseSync,
@@ -53,6 +94,12 @@ export function discordCheckpoint(
   hash.update(
     JSON.stringify([scope, inventoryDigest ?? null]) + "\n",
   );
+  // A restored queue can have identical Discord rows but belong to a
+  // different installation. Legacy unbound queues keep their old anchors.
+  const installation = receiverIdentity(q);
+  if (installation !== undefined) {
+    hash.update(JSON.stringify(["steward-receiver-v1", installation]) + "\n");
+  }
   const anchor = measurementAnchor(d, inventoryDigest);
   if (anchor) {
     hash.update(JSON.stringify(["discord-measurements-v1", ...anchor]) + "\n");

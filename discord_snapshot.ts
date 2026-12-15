@@ -1,5 +1,8 @@
 import { inspectGatewayWindow } from "./discord_retry_window.ts";
-import { discordCheckpoint } from "./discord_checkpoint.ts";
+import {
+  discordCheckpoint,
+  separateDiscordLedgers,
+} from "./discord_checkpoint.ts";
 import { replyBinding } from "./discord_reply_evidence.ts";
 import { readInventoryFile } from "./discord_inventory_file.ts";
 import { inventory } from "./legacy_migration.ts";
@@ -406,7 +409,13 @@ export function reviewDiscord(
   source?: Copy,
   expected?: string,
 ) {
+  queue = { ...queue };
+  delivery = { ...delivery };
+  if (source) source = { ...source };
   return inspectPair(queue, delivery, async (q, d) => {
+    if (queue.digest !== delivery.digest && !separateDiscordLedgers(q, d)) {
+      return null;
+    }
     if (
       expected !== undefined &&
       (!source || !/^sha256:[a-f0-9]{64}$/.test(expected))

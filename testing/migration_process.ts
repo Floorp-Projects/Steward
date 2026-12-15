@@ -5,7 +5,7 @@ import {
 } from "../discord_measurement_review.ts";
 import type { MeasurementSource } from "../discord_measure_inventory.ts";
 import { measureInventory } from "../discord_measure_inventory.ts";
-import { Queue } from "../queue.ts";
+import { initializeReceiver } from "../receiver_store.ts";
 import { inspectDiscord } from "../discord_snapshot.ts";
 import { snapshotDigest } from "../snapshot.ts";
 import fixture from "../legacy.synthetic.json" with { type: "json" };
@@ -44,7 +44,9 @@ export async function exerciseMigrationProcess() {
       source = dir + "/original",
       legacy = dir + "/legacy",
       candidate = dir + "/candidate";
-    new Queue(queue).close();
+    initializeReceiver(queue, 7);
+    const other = dir + "/other";
+    initializeReceiver(other, 8);
     Deno.writeTextFileSync(source, JSON.stringify(fixture.legacy));
     const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
     const baseline = copy(source), initial = copy(queue);
@@ -218,30 +220,37 @@ export async function exerciseMigrationProcess() {
         }
       }
       Deno.mkdirSync(nextDir);
-      const result = await new Deno.Command("deno", {
-        args: [
-          "run",
-          "--cached-only",
-          "--no-prompt",
-          "--deny-net",
-          "--allow-read=" + dir,
-          "--allow-write=" + nextDir,
-          "discord_ownership.ts",
-          queue,
-          initial.digest,
-          current.path,
-          current.digest,
-          nextDir,
-          source,
-          baseline.digest,
-          current.checkpoint,
-          from,
-          ...progress,
-        ],
-        clearEnv: true,
-        env: { DENO_NO_UPDATE_CHECK: "1" },
-        stdin: "null",
-      }).output();
+      const transfer = (input: typeof initial) =>
+        new Deno.Command("deno", {
+          args: [
+            "run",
+            "--cached-only",
+            "--no-prompt",
+            "--deny-net",
+            "--allow-read=" + dir,
+            "--allow-write=" + nextDir,
+            "discord_ownership.ts",
+            input.path,
+            input.digest,
+            current.path,
+            current.digest,
+            nextDir,
+            source,
+            baseline.digest,
+            current.checkpoint,
+            from,
+            ...progress,
+          ],
+          clearEnv: true,
+          env: { DENO_NO_UPDATE_CHECK: "1" },
+          stdin: "null",
+        }).output();
+      const rejected = await transfer(copy(other));
+      check(
+        rejected.code === 1 && !rejected.stdout.length &&
+          !Array.from(Deno.readDirSync(nextDir)).length,
+      );
+      const result = await transfer(initial);
       check(result.success && snapshotDigest(current.path) === current.digest);
       const report = JSON.parse(new TextDecoder().decode(result.stdout));
       check(

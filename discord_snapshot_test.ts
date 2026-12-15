@@ -1,3 +1,4 @@
+import { initializeReceiver } from "./receiver_store.ts";
 import { DiscordRetryWindow } from "./discord_retry_window.ts";
 import { control } from "./controls.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
@@ -71,6 +72,31 @@ Deno.test("Discord 受領前後の別時点コピーから再送せず、古い�
       inspectDiscord(copy(q), copy(d), approved, key);
     check((await pinned())?.checkpointVerified);
     check(point.gateway === null);
+    const bound = dir + "/registered";
+    Deno.copyFileSync(queue, bound);
+    initializeReceiver(bound, 7, true);
+    const registered = await inspectDiscord(
+      copy(bound),
+      copy(delivery),
+      approved,
+    );
+    check(registered?.checkpoint && registered.checkpoint !== expected);
+    check(
+      (await pinned(bound, delivery, registered.checkpoint))
+        ?.checkpointVerified,
+    );
+    check(!await pinned(bound));
+    const other = new DatabaseSync(bound);
+    try {
+      other.exec("UPDATE receiver_identity SET installation=8");
+      check(!await pinned(bound, delivery, registered.checkpoint));
+      other.exec("UPDATE receiver_identity SET repo='other'");
+      check(!await inspectDiscord(copy(bound), copy(delivery), approved));
+      other.exec("DROP TABLE receiver_identity");
+      check(!await pinned(bound, delivery, registered.checkpoint));
+    } finally {
+      other.close();
+    }
     const paced = dir + "/paced";
     Deno.copyFileSync(delivery, paced);
     const gatewayDb = new DatabaseSync(paced);

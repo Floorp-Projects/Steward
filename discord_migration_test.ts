@@ -427,6 +427,32 @@ Deno.test("キューと受信が同一ファイルでも元を更新せず担当
       report.pendingUnsent === before.pendingUnsent,
   );
   const after = copy(f.dir + "/" + report.file);
+  // Both files have a complete queue AND delivery history. Combining halves
+  // can otherwise verify the wrong side of the ownership boundary.
+  for (
+    const [q, d, point] of [[both, after, report.checkpoint], [
+      after,
+      both,
+      before.checkpoint,
+    ]] as const
+  ) {
+    check(!await inspectDiscord(q, d, f.source, point));
+    check(!await inspectDiscord(q, d, f.source));
+    check(
+      snapshotDigest(q.path) === q.digest &&
+        snapshotDigest(d.path) === d.digest,
+    );
+  }
+  check(
+    !await prepareDiscordOwnership(
+      both,
+      after,
+      f.dir,
+      f.source,
+      report.checkpoint,
+      "steward",
+    ),
+  );
   const verified = await inspectDiscord(
     after,
     after,
