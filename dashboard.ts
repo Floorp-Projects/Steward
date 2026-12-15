@@ -1,4 +1,5 @@
-import { fields, parseWeek } from "./hours.ts";
+import { hoursIntent } from "./dashboard_hours.ts";
+import { parseWeek } from "./hours.ts";
 import {
   type DashboardKnowledge,
   knowledgeCounts,
@@ -37,7 +38,7 @@ function hoursCommand(text: string) {
 }
 function weeklyReport(queue: Queue) {
   try {
-    return queue.hours.weeks();
+    return queue.readView(() => queue.hours.verifiedWeeks());
   } catch {
     return null;
   }
@@ -274,15 +275,7 @@ export function dashboardApi(
           id,
           intent: JSON.stringify([
             "week" in command
-              ? {
-                action: "hours",
-                digest: createHash("sha256").update(
-                  JSON.stringify([
-                    command.week.start,
-                    ...fields.map((k) => command.week[k]),
-                  ]),
-                ).digest("hex"),
-              }
+              ? hoursIntent(command.week)
               : "recover" in command || "choice" in command ||
                   "restore" in command || "retry" in command
               ? {
@@ -318,6 +311,11 @@ export function dashboardApi(
           ? queue.auditedCommand(user.id, "hours", undefined, (reject) => {
             if (queue.mode() === "emergency") return reject("emergency");
             if (queue.modeRevision() !== revision) return reject("stale");
+            try {
+              queue.hours.verifiedWeeks();
+            } catch {
+              return reject("conflict");
+            }
             return queue.hours.append(command.week) ||
               queue.hours.matches(command.week);
           }, { ...request!, forbidden: demo || !user.grants.includes("hours") })

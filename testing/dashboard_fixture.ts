@@ -1,3 +1,4 @@
+import { dashboardApi } from "../dashboard.ts";
 import { Checkpoints } from "../checkpoints.ts";
 import { dashboardBacklog } from "./dashboard_backlog.ts";
 import { api as githubApi, signedDelivery } from "./signed_case.ts";
@@ -342,18 +343,30 @@ queue.observations.finish(
 const incoming = queue.observations.begin("discordInbox", 3600000, now - 1200);
 queue.observations.finish(incoming, "unconfirmed", now - 1000);
 if (retirement) {
+  const seed = dashboardApi({
+    origin,
+    queue,
+    worker: "supervised",
+    identify: () => ({
+      id: "google/synthetic-hours",
+      grants: ["view", "hours"],
+    }),
+  });
   for (const start of ["2026-01-01", "2026-01-15"]) {
-    if (
-      !queue.hours.append({
-        start,
-        investigation: 120,
-        review: 60,
-        rework: 40,
-        supervision: 0,
-        research: 90,
-        release: 10,
-      })
-    ) throw Error("Missing baseline week");
+    const response = await seed(
+      new Request(origin + "/api", {
+        method: "POST",
+        headers: {
+          origin,
+          "Content-Type": "text/plain",
+          "X-Steward-Command": crypto.randomUUID(),
+          "X-Steward-Revision": String(queue.modeRevision()),
+        },
+        body: "/hours " + start +
+          " investigation=120 review=60 rework=40 supervision=0 research=90 release=10",
+      }),
+    );
+    if (!response.ok) throw Error("Missing baseline week");
   }
   // Drive the real queue projection with synthetic reservations. No writer.
   queue.receive(opened(18));

@@ -1,3 +1,4 @@
+import { inspectHours } from "./dashboard_hours.ts";
 import { inspectBranches } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
 import { validProfile } from "./workspace_manager.ts";
@@ -210,6 +211,7 @@ export function inspectSnapshot(
       if (!verified(db)) return null;
       const branches = inspectBranches(db);
       const partialSweeps = inspectProgress(db);
+      const weeklyTotals = inspectHours(db);
       const earlyFollowups = inspectEarlyFollowups(db);
       const workspaces = manager ? managerSummary(db, manager) : undefined;
       if (workspaces === null) return null;
@@ -223,6 +225,7 @@ export function inspectSnapshot(
       if (snapshotDigest(path) !== expected) return null;
       return {
         releaseAllowed: false as const,
+        weeklyTotals,
         partialSweeps,
         earlyFollowups,
         ...(workspaces ? { workspaces } : {}),
