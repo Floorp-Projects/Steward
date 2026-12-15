@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
 import { type ActorDirectory, actorIndex } from "./formal_actors.ts";
+import type { Review, Verification } from "./formal_qa.ts";
 import type { FormalInputs } from "./formal_sources.ts";
 import { REPO } from "./queue.ts";
 function shape(v: unknown, keys: string[]): v is Record<string, unknown> {
@@ -11,26 +12,23 @@ function shape(v: unknown, keys: string[]): v is Record<string, unknown> {
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
-// Normalized, read-only decisions from an independent QA authority. An event
-// ID is required for withdrawal. No PR or workflow body can provide approval.
-export function formalAuthority(
-  config: {
-    authority: string;
-    origin: string;
-    maxAgeMs: number;
-    timeoutMs: number;
-    request?: AuthorityRequest;
-  },
-): Required<Pick<FormalInputs, "actors" | "pullState">> {
+export type FormalAuthorityConfig = {
+  authority: string;
+  origin: string;
+  maxAgeMs: number;
+  timeoutMs: number;
+  request?: AuthorityRequest;
+};
+function reader(config: FormalAuthorityConfig) {
   const { authority, origin, maxAgeMs, timeoutMs, request } = config;
   if (
     typeof authority !== "string" || !/^[-\w.:]{1,100}$/.test(authority) ||
     !positive(maxAgeMs) || maxAgeMs > 2147483647
   ) throw Error("Invalid QA authority");
   const get = authorityJson(origin, timeoutMs, request);
-  async function read(
+  return async function read(
     issue: number,
-    kind: "actors" | "pull",
+    kind: "actors" | "pull" | "verification" | "review",
     signal: AbortSignal,
   ) {
     if (!positive(issue) || signal.aborted) return null;
@@ -57,7 +55,14 @@ export function formalAuthority(
       performance.now() - start >= maxAgeMs
     ) return null;
     return { validUntil, value: result.value };
-  }
+  };
+}
+// Normalized, read-only decisions from an independent QA authority.
+export function formalAuthority(
+  config: FormalAuthorityConfig,
+): Required<Pick<FormalInputs, "actors" | "pullState">> {
+  const { origin, authority } = config;
+  const read = reader(config);
   return {
     async actors(issue, signal) {
       const result = await read(issue, "actors", signal);
@@ -118,6 +123,58 @@ export function formalAuthority(
         positive(eventId)
       ) return { ...subject, status, eventId };
       return null;
+    },
+  };
+}
+const alias = (value: unknown) =>
+  typeof value === "string" && /^[\w.:-]{1,128}$/.test(value);
+function finding(value: unknown) {
+  return shape(value, ["caseIndex", "outcome"]) &&
+    typeof value.caseIndex === "number" &&
+    Number.isSafeInteger(value.caseIndex) && value.caseIndex >= 0 &&
+    (value.outcome === "passed" || value.outcome === "failed" ||
+      value.outcome === "pending");
+}
+function decision(value: unknown, extra: string[]) {
+  return shape(value, ["id", "actor", "context", ...extra]) &&
+    alias(value.id) && alias(value.actor) &&
+    typeof value.context === "string" &&
+    /^sha256:[a-f0-9]{64}$/.test(value.context);
+}
+// Keep the identity of each decision source in the review proof. Installing
+// a replacement authority cannot silently renew the old provider's decision.
+export function formalDecisions(
+  config: FormalAuthorityConfig,
+): Pick<FormalInputs, "verification" | "review"> {
+  const read = reader(config);
+  const authorityDigest = "sha256:" +
+    createHash("sha256").update(
+      JSON.stringify([config.origin, config.authority]),
+    ).digest("hex");
+  return {
+    async verification(issue, signal) {
+      const result = await read(issue, "verification", signal);
+      if (!result || !decision(result.value, ["criteria", "regression"])) {
+        return null;
+      }
+      const v = result.value as Verification;
+      if (
+        !Array.isArray(v.criteria) || !v.criteria.length ||
+        !v.criteria.every(finding) || !finding(v.regression)
+      ) return null;
+      return { ...v, authorityDigest, validUntil: result.validUntil };
+    },
+    async review(issue, signal) {
+      const result = await read(issue, "review", signal);
+      if (!result || !decision(result.value, ["verdict", "unresolvedMajor"])) {
+        return null;
+      }
+      const v = result.value as Review;
+      if (
+        !["approved", "changes_requested", "pending"].includes(v.verdict) ||
+        !Number.isSafeInteger(v.unresolvedMajor) || v.unresolvedMajor < 0
+      ) return null;
+      return { ...v, authorityDigest, validUntil: result.validUntil };
     },
   };
 }

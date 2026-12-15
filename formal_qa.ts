@@ -33,7 +33,12 @@ type Execution = {
 type Check = Required<Report["checks"][number]> & { repo: string };
 export type FormalFacts = { change: Change; qa: Execution; checks: Check[] };
 
-type Decision = { id: string; actor: string; context: string };
+type Decision = {
+  id: string;
+  actor: string;
+  context: string;
+  authorityDigest?: string;
+};
 type Finding = { caseIndex: number; outcome: "passed" | "failed" | "pending" };
 export type Verification = Decision & {
   // One finding per baseline criterion in its original order. Each index
@@ -171,7 +176,8 @@ function decisions(
 ) {
   const { change, qa } = facts;
   function independent(d: Decision) {
-    return alias(d.id) && alias(d.actor) && d.context === context.digest &&
+    return (d.authorityDigest === undefined || digest(d.authorityDigest)) &&
+      alias(d.id) && alias(d.actor) && d.context === context.digest &&
       !change.implementers.includes(d.actor);
   }
   function passed(f: Finding) {
@@ -193,6 +199,9 @@ function decisions(
   if (verified) {
     provenance.verification = verify.id;
     provenance.verifier = verify.actor;
+    if (verify.authorityDigest) {
+      provenance.verificationAuthority = verify.authorityDigest;
+    }
     provenance.criteria = verify.criteria.map((f) => f.caseIndex);
     provenance.regression = verify.regression.caseIndex;
   }
@@ -201,6 +210,9 @@ function decisions(
   if (reviewed) {
     provenance.review = review.id;
     provenance.reviewer = review.actor;
+    if (review.authorityDigest) {
+      provenance.reviewAuthority = review.authorityDigest;
+    }
   }
   return { verified: !!verified, reviewed: !!reviewed, provenance };
 }

@@ -9,6 +9,8 @@ import {
   formalExpired,
   type FormalFacts,
   type FormalSources,
+  type Review,
+  type Verification,
 } from "./formal_qa.ts";
 import { type Queue, REPO } from "./queue.ts";
 
@@ -91,11 +93,11 @@ export interface FormalInputs extends SchedulingInputs {
   verification(
     issue: number,
     signal: AbortSignal,
-  ): ReturnType<FormalSources["verification"]>;
+  ): Promise<(Verification & { validUntil?: number }) | null>;
   review(
     issue: number,
     signal: AbortSignal,
-  ): ReturnType<FormalSources["review"]>;
+  ): Promise<(Review & { validUntil?: number }) | null>;
   results(
     run: Readonly<ExecutionRef>,
     signal: AbortSignal,
@@ -658,6 +660,27 @@ export function formalSources(
   const actors = source.actors?.bind(source);
   let evidenceDeadline = target?.expiresAt ?? Infinity,
     validUntil = target?.validUntil ?? Infinity;
+  // Renewals can change expiry between reads without changing the decision.
+  // Keep the earliest limit for this sweep and compare only stable evidence.
+  function decisionSnapshot<
+    T extends { validUntil?: number; authorityDigest?: string },
+  >(value: T | null) {
+    if (!value) return null;
+    const copy = structuredClone(value);
+    const until = copy.validUntil;
+    if (until === undefined) {
+      ensure(copy.authorityDigest === undefined);
+      return copy;
+    }
+    ensure(positive(until));
+    validUntil = Math.min(validUntil, until);
+    evidenceDeadline = Math.min(
+      evidenceDeadline,
+      performance.now() + (until - Date.now()),
+    );
+    delete copy.validUntil;
+    return copy;
+  }
   async function collect() {
     const input = requireQA(await readPlan(q, issue, source, signal, target));
     validUntil = Math.min(validUntil, input.pullWindow?.validUntil ?? Infinity);
@@ -721,7 +744,7 @@ export function formalSources(
       const [{ d, directory }, v] = await Promise.all([
         read(id),
         readBounded(source, signal, (s) => source.verification(id, s)).then(
-          (value) => structuredClone(value),
+          decisionSnapshot,
         ),
       ]);
       if (
@@ -735,9 +758,7 @@ export function formalSources(
     async review(id) {
       ensure(id === issue);
       const decision = readBounded(source, signal, (s) => source.review(id, s))
-        .then(
-          (value) => structuredClone(value),
-        );
+        .then(decisionSnapshot);
       if (!actors) return decision;
       const [{ directory }, v] = await Promise.all([read(id), decision]);
       ensure(directory);

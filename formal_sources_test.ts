@@ -1,4 +1,4 @@
-import { formalAuthority } from "./formal_authority.ts";
+import { formalAuthority, formalDecisions } from "./formal_authority.ts";
 import { collectMirror } from "./artifact_mirror.ts";
 import { collectArtifacts } from "./artifact_import.ts";
 import { inspectArchivedArtifacts } from "./artifact_snapshot.ts";
@@ -2610,3 +2610,136 @@ Deno.test("通知の予約挿入後に判定期限を過ぎたら送信元・宛
     db.close();
   }
 });
+
+for (const role of ["verification", "review"] as const) {
+  Deno.test(
+    "独立判定の期限を原本照合中に超えたら承認を確定しない " + role,
+    async () => {
+      const f = setup();
+      try {
+        acknowledge(f.q);
+        await f.sync();
+        await f.decide();
+        const original = f.source.original;
+        const get = f.source[role];
+        let delay = true;
+        const until = Date.now() + 100;
+        Object.assign(f.source, {
+          [role]: async () => ({
+            ...await get(issue, f.stop.signal),
+            authorityDigest: digest,
+            validUntil: delay ? until : Date.now() + 5000,
+          }),
+        });
+        f.source.original = async (...args) => {
+          if (delay) await new Promise((resolve) => setTimeout(resolve, 180));
+          return original(...args);
+        };
+        eq(await f.assess(), "ignored");
+        eq(f.q.get(issue)?.stage, "qa");
+        eq(f.q.reviewProof(issue), undefined);
+        delay = false;
+        eq(
+          await assessFormalQA(
+            f.q,
+            issue,
+            formalSources(f.q, issue, f.source, f.stop.signal),
+          ),
+          "review",
+        );
+      } finally {
+        f.q.close();
+      }
+    },
+  );
+}
+for (
+  const reason of [
+    "replacement",
+    "changes_requested",
+    "major",
+    "regression",
+    "wrong_context",
+    "lost",
+  ]
+) {
+  Deno.test(
+    "検証とレビューの照会から承認を確定し、変更時は通知前に撤回 " + reason,
+    async () => {
+      const f = setup();
+      const bind = (authority: string) =>
+        Object.assign(
+          f.source,
+          formalDecisions({
+            origin: "https://qa.example.invalid",
+            authority,
+            maxAgeMs: 60000,
+            timeoutMs: 1000,
+            request: (req) => {
+              const observed = Date.now();
+              const value = req.url.endsWith("/review") ? f.review : f.verify;
+              return Promise.resolve(
+                Response.json({
+                  nonce: req.headers.get("X-Steward-Nonce"),
+                  issue,
+                  repo: REPO,
+                  authority,
+                  observed,
+                  expires: observed + 30000,
+                  value,
+                }),
+              );
+            },
+          }),
+        );
+      const scan = () =>
+        reviewFormalPage(
+          f.q,
+          { inputs: f.source, limit: 1, timeoutMs: 3000 },
+          f.stop.signal,
+        );
+      try {
+        acknowledge(f.q);
+        await f.sync();
+        await f.decide();
+        bind("first");
+        eq((await scan()).review, 1);
+        const proof = f.q.reviewProof(issue)!.provenance;
+        eq(typeof proof.reviewAuthority, "string");
+        eq(typeof proof.verificationAuthority, "string");
+        eq((await scan()).invalidated, 0);
+        switch (reason) {
+          case "replacement":
+            bind("second");
+            break;
+          case "changes_requested":
+            f.review.verdict = "changes_requested";
+            break;
+          case "major":
+            f.review.unresolvedMajor = 1;
+            break;
+          case "regression":
+            f.verify.regression.outcome = "failed";
+            break;
+          case "wrong_context":
+            f.verify.context = digest;
+            break;
+          case "lost":
+            f.source.review = () => Promise.resolve(null);
+            break;
+        }
+        eq((await scan()).invalidated, 1);
+        eq(f.q.get(issue)?.stage, "qa");
+        eq(f.q.reviewProof(issue), undefined);
+        eq(
+          f.q.outbox.pending().some((op) =>
+            op.target === "discord" && op.event === "result"
+          ),
+          false,
+        );
+      } finally {
+        f.q.close();
+      }
+    },
+  );
+}
