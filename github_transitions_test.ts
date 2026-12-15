@@ -1554,3 +1554,44 @@ for (const human of [true, false]) {
     },
   );
 }
+
+scenario(
+  "完了承認の先行イベントが照会中に変われば同じ承認ハッシュでも送信しない",
+  async (s) => {
+    await s.approve();
+    s.onRead = () => {
+      s.approvals.values().next().value!.predecessor = 99;
+    };
+    await s.pass();
+    eq(s.writes.length, 0);
+    eq(s.pending()[0].uncertain, false);
+  },
+);
+scenario(
+  "完了応答の消失後に元予約の内容が異なる場合は受領を確定しない",
+  async (s) => {
+    await s.approve();
+    s.lose = true;
+    await s.pass();
+    const op = s.pending()[0];
+    eq(op.uncertain, true);
+    s.restart();
+    s.approvals.clear();
+    const db = new DatabaseSync(s.file);
+    try {
+      const replace = db.prepare("UPDATE operations SET payload=? WHERE id=?");
+      replace.run(
+        JSON.stringify({ ...JSON.parse(op.payload), other: true }),
+        op.id,
+      );
+      await s.pass();
+      eq(s.pending()[0]?.uncertain, true);
+      replace.run(op.payload, op.id);
+      await s.pass();
+      eq(s.pending().length, 0);
+      eq(s.writes.length, 1);
+    } finally {
+      db.close();
+    }
+  },
+);

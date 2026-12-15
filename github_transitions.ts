@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readReply } from "./github_answers.ts";
 import { deliveryTransport } from "./delivery_transport.ts";
 import type { DispatchCheck } from "./delivery.ts";
@@ -207,18 +208,28 @@ function render(op: Readonly<Operation>, target: Target) {
     body: message + "\n\n<!-- " + key + " -->",
   } as const;
 }
-export async function previewTransition(
+// Preserve the original approval format so pre-upgrade reservations can
+// still be reconciled. Include the internal decision without publishing it.
+function transitionDigest(
+  op: Readonly<Operation>,
+  draft: Omit<Intent, "digest">,
+) {
+  return "sha256:" +
+    createHash("sha256").update(JSON.stringify([draft, op.event, op.payload]))
+      .digest("hex");
+}
+function buildTransition(
+  op: Readonly<Operation>,
+  target: Target,
+): Intent {
+  const draft = render(op, target);
+  return Object.freeze({ ...draft, digest: transitionDigest(op, draft) });
+}
+export function previewTransition(
   op: Readonly<Operation>,
   target: Target,
 ): Promise<Intent> {
-  const draft = render(op, target);
-  // Bind even internal decision fields to approval without publishing them.
-  const bytes = new TextEncoder().encode(
-    JSON.stringify([draft, op.event, op.payload]),
-  );
-  const digest = "sha256:" +
-    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
-  return Object.freeze({ ...draft, digest });
+  return Promise.resolve().then(() => buildTransition(op, target));
 }
 export function transitionReady(
   q: Queue,
@@ -271,10 +282,10 @@ export function githubTransitions(
   stop?: AbortSignal,
 ): AsyncAdapter {
   const { writer, reviewed } = policy;
-  async function intent(key: string, op: Readonly<Operation>) {
+  function intent(key: string, op: Readonly<Operation>) {
     const approval = structuredClone(reviewed(op.id));
     check(approval && approval.botId === botId);
-    const draft = await previewTransition(op, approval);
+    const draft = buildTransition(op, approval);
     check(key === draft.key && draft.digest === approval.approvedDigest);
     return draft;
   }
@@ -348,6 +359,8 @@ export function githubTransitions(
           stored && stored.key === key && stored.botId === botId &&
             stored.issue === op.issue,
         );
+        const { digest, ...draft } = stored;
+        check(transitionDigest(op, draft) === digest);
         return {
           kind: "confirmed",
           receipt: await confirm(stored, op.id),
@@ -360,11 +373,11 @@ export function githubTransitions(
       const op = Object.freeze({ ...input });
       let submitted = false;
       try {
-        const d = await intent(key, op);
+        const d = intent(key, op);
         const guard = () =>
           check(
             writer.guarantee === "conditional-once" &&
-              reviewed(op.id)?.approvedDigest === d.digest && canPublish(op),
+              canPublish(op) && intent(key, op).digest === d.digest,
           );
         guard();
         const raw = await githubJson(request, "/issues/" + d.issue) as {
