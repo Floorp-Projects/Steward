@@ -72,6 +72,18 @@ Deno.test("別時点の Jira・調査ページ台帳を検出し、受領不明�
     check(!await inspect(queue, late));
     for (
       const [path, sql] of [
+        [
+          ledger,
+          "INSERT INTO creation_hints VALUES('tracking_steps','missing','23')",
+        ],
+        [
+          ledger,
+          "INSERT OR REPLACE INTO creation_hints SELECT 'tracking_steps', operation,'9999' FROM tracking_steps ORDER BY serial LIMIT 1",
+        ],
+        [
+          ledger,
+          "INSERT OR REPLACE INTO creation_hints SELECT 'tracking_steps',operation,json_extract(result,'$.id') FROM tracking_steps WHERE json_type(intent,'$.prior')='object'",
+        ],
         [queue, "UPDATE operations SET payload=payload||' '"],
         [queue, "UPDATE operations SET receipt='other'"],
         [

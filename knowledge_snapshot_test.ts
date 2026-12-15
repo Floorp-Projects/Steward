@@ -106,6 +106,18 @@ Deno.test("知識ページの別時点コピー、出典欠落、版飛びを拒
     check(!await inspect(queue, oldL));
     for (
       const [path, sql] of [
+        [
+          ledger,
+          "INSERT INTO creation_hints VALUES('knowledge_steps','missing','23')",
+        ],
+        [
+          ledger,
+          "INSERT OR REPLACE INTO creation_hints SELECT 'knowledge_steps', operation,'9999' FROM knowledge_steps ORDER BY serial LIMIT 1",
+        ],
+        [
+          ledger,
+          "INSERT OR REPLACE INTO creation_hints SELECT 'knowledge_steps',operation,json_extract(result,'$.id') FROM knowledge_steps WHERE json_type(intent,'$.prior')='object'",
+        ],
         [queue, "UPDATE knowledge SET source='another' WHERE id=2"],
         [queue, "DELETE FROM history WHERE event='knowledge' AND issue=1"],
         [

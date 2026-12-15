@@ -532,6 +532,47 @@ for (const service of ["jira", "confluence"] as const) {
   );
 }
 
+Deno.test("Jira の作成 ID は検索に反映されるまで再起動後も維持し、同じ本文の別課題へ移さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const object = { id: "23", key: "DEMO-1" },
+    mock = new Services(issue, site.origin, object);
+  async function pass(first = false) {
+    const q = new Queue(path), ledger = new TrackingLedger(path);
+    try {
+      if (first) reserve(q, "opened", ["jira"]);
+      await q.outbox.drainAsync(trackingAdapter(ledger, {
+        ...mock.options(q),
+        send: async (request) => {
+          const result = await mock.http(request);
+          if (first && request.method === "POST") mock.tasks = [];
+          return result;
+        },
+      }));
+      return {
+        pending: q.outbox.pending("jira")[0]?.uncertain,
+        id: ledger.confirmed("jira", issue)?.result?.id,
+      };
+    } finally {
+      q.close();
+      ledger.close();
+    }
+  }
+  try {
+    check((await pass(true)).pending);
+    object.id = "99";
+    mock.tasks = [{ id: object.id }];
+    const wrong = await pass();
+    check(wrong.pending && !wrong.id);
+    object.id = "23";
+    mock.tasks = [{ id: object.id }];
+    const right = await pass();
+    check(!right.pending && right.id === "23" && mock.writes.length === 1);
+  } finally {
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("検索結果なし・複数件・本文違いでは未送信と決めず、後続も書き込まない", () =>
   withCloud(async (q, ledger, mock) => {
     const adapter = trackingAdapter(ledger, mock.options(q));

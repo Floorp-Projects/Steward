@@ -1,3 +1,4 @@
+import { validCreationHints } from "./creation_hint.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type JiraIntent,
@@ -65,6 +66,7 @@ function workflow(q: DatabaseSync, t: DatabaseSync, scope: string) {
 // Detached issue tracking copies only. Knowledge pages have a separate
 // ledger. An unmatched dispatch is never proof of absence.
 function compare(q: DatabaseSync, t: DatabaseSync) {
+  if (!validCreationHints(t, "tracking_steps")) return null;
   const find = q.prepare("SELECT * FROM operations WHERE id=?");
   const touched = Number(
     q.prepare(`SELECT count(*) AS n FROM operations

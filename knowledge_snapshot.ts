@@ -1,3 +1,4 @@
+import { validCreationHints } from "./creation_hint.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { type Copy, inspectPair } from "./snapshot.ts";
 import { knowledgeSource } from "./knowledge_source.ts";
@@ -8,6 +9,7 @@ import type { RemoteVersion } from "./tracking_ledger.ts";
 // Walk the queue's feature history, including never-attempted notes. A gap
 // blocks later entries of the same feature, even from a different issue.
 function compare(q: DatabaseSync, ledger: DatabaseSync) {
+  if (!validCreationHints(ledger, "knowledge_steps")) return null;
   const records = q.prepare(
     `SELECT id FROM operations WHERE target='confluence' AND event='knowledge'
     ORDER BY json_extract(payload,'$.feature'),id`,
