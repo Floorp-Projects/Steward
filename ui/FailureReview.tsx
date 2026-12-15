@@ -13,9 +13,9 @@ export type PendingChange = {
   kind: keyof typeof kinds;
   summary: string;
 };
-export function FailureReview(
-  { change, issue, revision, hold, attempt, disabled, send }: {
-    change: PendingChange;
+export function RestartReview(
+  { review, issue, revision, hold, attempt, disabled, send }: {
+    review: { change: PendingChange } | { modeRevision: number };
     issue: number;
     revision: number;
     hold: string | null;
@@ -26,9 +26,14 @@ export function FailureReview(
 ) {
   const [reason, explain] = useState("");
   const [confirmed, confirm] = useState(false);
-  const title = "#" + issue + " 再試行の判断";
-  const command = "/retry #" + issue + " " + change.source + " " +
-    reason.trim();
+  const change = "change" in review ? review.change : undefined;
+  const title = "#" + issue +
+    (change ? " 再試行の判断" : " 緊急停止後の再開判断");
+  const command =
+    ("change" in review
+      ? "/retry #" + issue + " " + review.change.source
+      : "/recover #" + issue + " " + attempt + " " + review.modeRevision) +
+    " " + reason.trim();
   const problem = reasonProblem(command, reason);
   const valid = !disabled && confirmed && reason.trim() && !problem;
   return (
@@ -42,20 +47,39 @@ export function FailureReview(
       >
         <fieldset disabled={disabled}>
           <legend>
-            {attempt}{" "}
-            回目で保留（{hold === "limit" ? "試行上限" : "同条件での失敗"}）
+            {attempt} 回目で保留（{!change
+              ? "緊急停止"
+              : hold === "limit"
+              ? "試行上限"
+              : "同条件での失敗"}）
           </legend>
-          <strong>{kinds[change.kind]}の変更（記録 {change.record}）</strong>
-          <p>{change.summary}</p>
+          {change
+            ? (
+              <>
+                <strong>
+                  {kinds[change.kind]}の変更（記録 {change.record}）
+                </strong>
+                <p>{change.summary}</p>
+              </>
+            )
+            : (
+              <p>
+                作業環境の終了を確認しました。再開しても以前の失敗回数と履歴は残ります。
+              </p>
+            )}
           <label className="spec-check">
             <input
               type="checkbox"
               checked={confirmed}
               onChange={(e) => confirm(e.target.checked)}
-            />変更記録と前回の失敗との関係を確認しました
+            />
+            {change
+              ? "変更記録と前回の失敗との関係を確認しました"
+              : "停止原因と再開条件を確認済み"}
           </label>
           <label>
-            再試行の理由<input
+            {change ? "再試行の理由" : "再開の理由"}
+            <input
               type="text"
               autoComplete="off"
               required
@@ -66,7 +90,11 @@ export function FailureReview(
           {problem && <p role="alert">{problem}</p>}
         </fieldset>
         <div className="bar">
-          <span>失敗回数をリセットし、着手待ちに戻します。</span>
+          <span>
+            {change
+              ? "失敗回数をリセットし、着手待ちに戻します。"
+              : "この案件だけを着手待ちに戻します。"}
+          </span>
           <Button
             type="submit"
             size="md"
@@ -75,7 +103,7 @@ export function FailureReview(
             _hover={{ bg: "#064e47" }}
             disabled={!valid}
           >
-            再試行を記録する
+            {change ? "再試行を記録する" : "再開を記録する"}
           </Button>
         </div>
       </form>

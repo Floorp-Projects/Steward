@@ -1162,6 +1162,11 @@ export class Queue {
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
+      emergencyReview: showProposals && row.stage === "blocked" &&
+          row.hold === "interrupted" && row.reason === "emergency" &&
+          !row.quotaPending
+        ? true
+        : undefined,
       quotaPending: row.quotaPending === 1 ? true : undefined,
       closurePending: row.closurePending === 1,
       earlyFollowups: row.awaiting === null ? undefined : {
@@ -2177,10 +2182,14 @@ export class Queue {
       if (evidence && "question" in evidence && evidence.proof) {
         this.github.answers.complete(evidence.proof);
       }
-      this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
+      // An interruption does not establish that the earlier failure changed.
+      const retain = j.hold === "interrupted" || j.hold === "quota";
+      if (!retain) {
+        this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
+      }
       this.db.prepare(
-        "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=0,expected=NULL WHERE issue=?",
-      ).run(issue);
+        "UPDATE jobs SET stage='queued',reason=NULL,hold=NULL,failures=?,expected=NULL WHERE issue=?",
+      ).run(retain ? j.failures : 0, issue);
       this.log(
         issue,
         from === "closed" ? "reopened" : "resumed",

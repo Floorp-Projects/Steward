@@ -1,3 +1,4 @@
+import { Supervisor } from "./supervisor.ts";
 import { ContractQuota } from "./contract_quota.ts";
 import { control, type Principal } from "./controls.ts";
 import { dashboardApi } from "./dashboard.ts";
@@ -867,6 +868,152 @@ Deno.test("中断後の通常判断は緊急停止中・古い版・空の理由
     check(decide("復旧確認", revision) && q.get(1)?.stage === "queued");
     check(!decide("復旧確認", revision));
     check(q.history().filter((h) => h.event === "resumed").length === 1);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("緊急中断の再開は運転版と案件版を照合し、前回の失敗と反復条件を維持する", () =>
+  shared(async (path) => {
+    let q = new Queue(path);
+    const host = new MockGVisor();
+    let user: Principal = { id: "operator", grants: ["view", "decision"] };
+    const api = () =>
+      dashboardApi({
+        origin,
+        queue: q,
+        worker: "supervised",
+        identify: () => user,
+      });
+    try {
+      q.receive(opened(1));
+      const w = new Worker(q, host);
+      check(w.stop(w.start()!, "first", { stage: "failed", reason: "same" }));
+      check(w.start() && q.requestMode("emergency") && w.recover());
+      const revision = q.revision(1);
+      const id = crypto.randomUUID();
+      const send = (
+        mode = q.modeRevision(),
+        version = revision,
+        key: string | undefined = crypto.randomUUID(),
+        attempt = 2,
+      ) =>
+        api()(
+          request(
+            key,
+            "/recover #1 " + attempt + " " + mode + " private-note",
+            version,
+          ),
+        );
+      check((await send()).status === 409);
+      check(q.requestMode("running"));
+      const current = q.modeRevision();
+      check(
+        (await api()(
+          request(
+            undefined,
+            "/recover #1 2 " + current + " private-note",
+            revision,
+          ),
+        )).status === 428,
+      );
+      check((await send(current, revision - 1)).status === 409);
+      check(
+        (await send(current, revision, crypto.randomUUID(), 1)).status === 409,
+      );
+      check(q.requestMode("paused") && q.requestMode("running"));
+      check((await send(current)).status === 409);
+      user = { ...user, grants: ["view"] };
+      check((await send()).status === 403);
+      user = { ...user, grants: ["view", "decision"] };
+      const mode = q.modeRevision();
+      check((await send(mode, revision, id)).status === 200);
+      q.close();
+      q = new Queue(path);
+      check((await result(api(), id)).allowed);
+      const replay = await send(mode, revision, id);
+      check(replay.ok && !(await replay.text()).includes("private-note"));
+      check(q.get(1)?.stage === "queued" && q.get(1)?.failures === 1);
+      check(q.history().filter((h) => h.event === "resumed").length === 1);
+      const next = new Worker(q, host);
+      check(
+        next.stop(next.start()!, "third", { stage: "failed", reason: "same" }),
+      );
+      check(q.get(1)?.hold === "unchanged" && q.get(1)?.failures === 2);
+      check(
+        (await send(mode, q.revision(1), crypto.randomUUID(), 3)).status ===
+          409,
+      );
+    } finally {
+      q.close();
+    }
+  }));
+Deno.test("契約枠の復活記録後も運転と中断案件の再開は別操作。確認前の要求は再適用しない", async () => {
+  const q = new Queue(), host = new MockGVisor(), s = new Supervisor(q, host);
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: "supervised",
+    identify: () => ({ id: "operator", grants: ["view", "decision"] }),
+  });
+  try {
+    q.receive(opened(1));
+    check(s.tick({ quotaAvailable: true }) === "started");
+    host.confirm = false;
+    check(s.tick({ quotaAvailable: false }) === "stopping");
+    check(q.requestMode("emergency"));
+    host.confirm = true;
+    check(s.recoverPending() === "stopped" && q.requestMode("running"));
+    const job = async () => (await (await api(request())).json()).jobs[0];
+    const before = await job();
+    check(before.quotaPending && !before.emergencyReview);
+    const cmd = "/recover #1 1 " + q.modeRevision() + " 復旧確認";
+    const id = crypto.randomUUID();
+    check((await api(request(id, cmd, before.revision))).status === 409);
+    check(
+      s.tick({
+        quotaAvailable: true,
+        restored: { issue: 1, attempt: 1, changeId: "confirmed" },
+      }) === "quota-confirmed",
+    );
+    const after = await job();
+    check(
+      !after.quotaPending && after.emergencyReview &&
+        after.revision > before.revision,
+    );
+    check((await api(request(id, cmd, before.revision))).status === 409);
+    check(
+      (await api(request(crypto.randomUUID(), cmd, before.revision))).status ===
+        409,
+    );
+    check(q.get(1)?.hold === "interrupted");
+    check(
+      (await api(request(crypto.randomUUID(), cmd, after.revision))).status ===
+        200,
+    );
+    check(q.get(1)?.stage === "queued" && !q.occupied());
+  } finally {
+    q.close();
+  }
+});
+Deno.test("契約枠だけの復活でも累積失敗と反復条件を引き継ぐ", () => {
+  const q = new Queue(), s = new Supervisor(q, new MockGVisor());
+  try {
+    q.receive(opened(1));
+    const failed = () =>
+      s.worker.stop(s.worker.start()!, "saved", {
+        stage: "failed",
+        reason: "same",
+      });
+    check(failed() && s.tick({ quotaAvailable: true }) === "started");
+    check(s.tick({ quotaAvailable: false }) === "stopped");
+    check(
+      s.tick({
+        quotaAvailable: true,
+        restored: { issue: 1, attempt: 2, changeId: "verified" },
+      }) === "resumed",
+    );
+    check(q.get(1)?.failures === 1 && failed());
+    check(q.get(1)?.hold === "unchanged" && q.get(1)?.failures === 2);
   } finally {
     q.close();
   }

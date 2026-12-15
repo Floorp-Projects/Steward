@@ -67,7 +67,9 @@ export type Command = { action: "pause" | "resume" | "emergency" | "view" } | {
   issue: number;
   changeId: string;
   reason: string;
-  expected?: Pick<Job, "attempt" | "hold" | "reason">;
+  expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
+    modeRevision?: number;
+  };
 };
 export function parse(text: string): Command | null {
   const m = /^(?:\/priority|優先度) #(\d+) ([0-4])$/.exec(text.trim());

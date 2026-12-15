@@ -465,7 +465,7 @@ const handle = dashboardServer({
       new Map([[
         "fixture",
         retirement
-          ? ["view", "emergency", "resume"]
+          ? ["view", "emergency", "resume", "decision"]
           : ["view", "pause", "resume", "decision"],
       ]]),
     keys: () => [fake.key],

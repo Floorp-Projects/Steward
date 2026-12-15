@@ -1,4 +1,4 @@
-import { FailureReview, type PendingChange } from "./FailureReview.tsx";
+import { type PendingChange, RestartReview } from "./FailureReview.tsx";
 import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
 export type DecisionJob = {
   issue: number;
@@ -7,10 +7,12 @@ export type DecisionJob = {
   revision: number;
   question?: PendingChoice;
   change?: PendingChange;
+  emergencyReview?: boolean;
 };
-export default function Decisions({ jobs, mode, locked, load }: {
+export default function Decisions({ jobs, mode, modeRevision, locked, load }: {
   jobs: DecisionJob[];
   mode: string;
+  modeRevision: number;
   locked: boolean;
   load: (command: string, revision: number, label: string) => void;
 }) {
@@ -29,10 +31,11 @@ export default function Decisions({ jobs, mode, locked, load }: {
         )
       )}
       {jobs.map((j) =>
-        j.change && (
-          <FailureReview
-            key={j.issue + "/" + j.change.source + "/" + j.revision}
-            change={j.change}
+        (j.change || j.emergencyReview) && (
+          <RestartReview
+            key={j.issue + "/" + (j.change?.source ?? modeRevision) + "/" +
+              j.revision}
+            review={j.change ? { change: j.change } : { modeRevision }}
             issue={j.issue}
             revision={j.revision}
             hold={j.hold}

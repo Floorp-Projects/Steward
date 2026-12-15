@@ -50,6 +50,22 @@ function outcomeCommand(text: string) {
     outcome: m[3] as OutcomeDecision["outcome"],
   };
 }
+function recoveryCommand(text: string) {
+  const match =
+    /^\/recover #([1-9]\d*) ([1-9]\d*) (0|[1-9]\d*) ([^\p{Cc}\p{Cs}\u2028\u2029\uFFFD]+)$/u
+      .exec(text);
+  if (
+    !match || !match[4].trim() || !Number.isSafeInteger(+match[2]) ||
+    !Number.isSafeInteger(+match[3])
+  ) return null;
+  return {
+    action: "decision" as const,
+    issue: +match[1],
+    recover: +match[2],
+    modeRevision: +match[3],
+    reason: match[4].trim(),
+  };
+}
 function retryCommand(text: string) {
   const match =
     /^\/retry #([1-9]\d*) ([a-f0-9]{64}) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u.exec(
@@ -191,7 +207,8 @@ export function dashboardApi(
       const bytes = await readBoundedBody(req, 256, 3000, /^text\/plain$/);
       if (typeof bytes === "number") return fail(bytes);
       const text = new TextDecoder().decode(bytes);
-      command = retryCommand(text) ?? choiceCommand(text) ??
+      command = recoveryCommand(text) ?? retryCommand(text) ??
+        choiceCommand(text) ??
         outcomeCommand(text) ?? parse(text);
       if (!command || command.action === "view") return fail(403);
       if (
@@ -238,7 +255,7 @@ export function dashboardApi(
         ? {
           id,
           intent: JSON.stringify([
-            "choice" in command || "retry" in command
+            "recover" in command || "choice" in command || "retry" in command
               ? {
                 ...command,
                 reason: createHash("sha256").update(command.reason).digest(
@@ -253,7 +270,7 @@ export function dashboardApi(
       if (
         command &&
         ("proposal" in command || "eventId" in command || "choice" in command ||
-          "retry" in command) &&
+          "retry" in command || "recover" in command) &&
         (!request || revision === undefined)
       ) return fail(428);
       if (!user.grants.includes("view")) {
@@ -312,7 +329,20 @@ export function dashboardApi(
             queue,
             worker,
             user,
-            command,
+            "recover" in command
+              ? {
+                action: "decision",
+                issue: command.issue,
+                changeId: "emergency/recovery/" + request!.id,
+                reason: command.reason,
+                expected: {
+                  attempt: command.recover,
+                  hold: "interrupted",
+                  reason: "emergency",
+                  modeRevision: command.modeRevision,
+                },
+              }
+              : command,
             undefined,
             revision,
             request,

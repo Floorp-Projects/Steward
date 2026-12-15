@@ -511,7 +511,7 @@ time {
     white-space: nowrap;
   }
   .bar button {
-    flex: 1;
+    flex: 1 0 auto;
     min-height: 44px;
   }
 }

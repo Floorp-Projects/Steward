@@ -13,11 +13,20 @@ import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
 import type { Classification } from "./Classify.tsx";
-import { Outcomes } from "./Outcomes.tsx";
 import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const Outcomes = lazy(() =>
+  import("./Outcomes.tsx").then(({ Outcomes }) => ({ default: Outcomes }))
+    .catch(() => ({
+      default: () => (
+        <p role="status">
+          月別集計の操作を読み込めません。再読み込みしてください。
+        </p>
+      ),
+    }))
+);
 const QuotaReport = lazy(() =>
   import("./QuotaReport.tsx").then(({ QuotaReport }) => ({
     default: QuotaReport,
@@ -719,10 +728,11 @@ function App() {
               </div>
             </section>
             {!error && grants.includes("decision") &&
-              jobs.some((j) => j.question || j.change) &&
+              jobs.some((j) => j.question || j.change || j.emergencyReview) &&
               (
                 <Suspense fallback={<p>判断フォームを読み込んでいます…</p>}>
                   <Decisions
+                    modeRevision={data.modeRevision}
                     jobs={jobs}
                     mode={mode}
                     locked={locked}
@@ -731,7 +741,9 @@ function App() {
                 </Suspense>
               )}
             <Flow metrics={data.metrics} />
-            <Outcomes data={data.outcomes} busy={!!busy} change={period} />
+            <Suspense fallback={<p>月別集計の操作を読み込んでいます…</p>}>
+              <Outcomes data={data.outcomes} busy={!!busy} change={period} />
+            </Suspense>
             <section>
               <h2>
                 作業環境の使用量と上限{" "}
