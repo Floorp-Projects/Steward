@@ -1,6 +1,7 @@
 import {
   auditDeliveries,
   readAuditBatch,
+  readInventory,
   requireInventory,
 } from "./receiver_audit.ts";
 import { snapshotDigest } from "./snapshot_digest.ts";
@@ -139,6 +140,14 @@ if (import.meta.main) {
       if (
         result.idOnly.length || result.missing.length || result.conflict.length
       ) Deno.exitCode = 2;
+    } else if (Deno.args.length === 2 && Deno.args[0] === "verify-inventory") {
+      receiverCheckpoint(
+        "steward.sqlite",
+        installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
+        Deno.args[1],
+        readInventory(),
+      );
+      console.log("Receiver inventory verified");
     } else if (Deno.args.length === 1 && Deno.args[0] === "checkpoint") {
       console.log(
         receiverCheckpoint(

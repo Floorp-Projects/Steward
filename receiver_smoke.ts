@@ -49,11 +49,21 @@ async function prepare(
     );
   }
 }
-async function audit(dir: string, digest: string, code: 0 | 1 | 2) {
-  const args = config.tasks["receiver-audit"].split(" ");
+async function readOnlyReport(
+  dir: string,
+  mode: "audit" | "verify-inventory",
+  text: string,
+  checkpoint?: string,
+) {
+  const args = config.tasks[`receiver-${mode}` as const].split(" ");
   check(
-    args.shift() === "deno" && args.pop() === "audit" &&
+    args.shift() === "deno" && args.pop() === mode &&
       args.pop() === "receiver_store.ts",
+  );
+  check(
+    args.includes("--deny-net") &&
+      args.includes("--allow-env=STEWARD_INSTALLATION_ID") &&
+      !args.some((x) => x.startsWith("--allow-write")),
   );
   const child = new Deno.Command("deno", {
     cwd: dir,
@@ -61,25 +71,33 @@ async function audit(dir: string, digest: string, code: 0 | 1 | 2) {
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
-    args: [...args, import.meta.resolve("./receiver_store.ts"), "audit"],
+    args: [
+      ...args,
+      import.meta.resolve("./receiver_store.ts"),
+      mode,
+      ...(checkpoint ? [checkpoint] : []),
+    ],
     env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: "7" },
   }).spawn();
   const writer = child.stdin.getWriter();
-  await writer.write(
-    new TextEncoder().encode(
-      JSON.stringify({
-        repo: REPO,
-        installation: 7,
-        expected: code === 1 ? [] : [{
-          delivery: "synthetic-2",
-          issue,
-          digest: code === 2 ? null : digest,
-        }],
-      }),
-    ),
-  );
+  if (text) await writer.write(new TextEncoder().encode(text));
   await writer.close();
-  const r = await child.output();
+  return await child.output();
+}
+async function audit(dir: string, digest: string, code: 0 | 1 | 2) {
+  const r = await readOnlyReport(
+    dir,
+    "audit",
+    JSON.stringify({
+      repo: REPO,
+      installation: 7,
+      expected: code === 1 ? [] : [{
+        delivery: "synthetic-2",
+        issue,
+        digest: code === 2 ? null : digest,
+      }],
+    }),
+  );
   check(
     r.code === code &&
       new TextDecoder().decode(r.stdout).trim() ===
@@ -326,13 +344,36 @@ async function smoke() {
         (x) => JSON.stringify(x),
       ).join("\n");
     const valid = inventory(receipts);
+    const verified = await readOnlyReport(
+      dir,
+      "verify-inventory",
+      valid,
+      current,
+    );
+    check(
+      verified.success &&
+        new TextDecoder().decode(verified.stdout).trim() ===
+          "Receiver inventory verified",
+    );
     for (
       const invalid of [
         "",
+        "invalid-synthetic-record",
         inventory(receipts.slice(0, 1)),
         inventory([receipts[0], { ...receipts[1], digest: "0".repeat(64) }]),
       ]
     ) {
+      const denied = await readOnlyReport(
+        dir,
+        "verify-inventory",
+        invalid,
+        current,
+      );
+      check(
+        denied.code === 1 && !denied.stdout.length &&
+          new TextDecoder().decode(denied.stderr).trim() ===
+            "Receiver database check failed. Check installation, mode and database before retrying.",
+      );
       await launch(dir, secret, null, "7", current, invalid);
     }
     check(await prepare(dir, "checkpoint", true) === current);
