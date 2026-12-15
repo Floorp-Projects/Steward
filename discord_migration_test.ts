@@ -1,3 +1,4 @@
+import { measureInventory } from "./discord_measure_inventory.ts";
 import { reviewMeasurements } from "./discord_measurement_review.ts";
 import { prepareDiscordOwnership } from "./discord_ownership.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
@@ -752,4 +753,108 @@ Deno.test("照合中に記録と呼び出し元のハッシュが同時更新さ
   Deno.writeTextFileSync(input.path, JSON.stringify(r.candidate) + "\n");
   input.digest = snapshotDigest(input.path);
   check(!await pending && !f.outputs().length);
+});
+Deno.test("合成バイト列を分割して計測し、同じ長さで内容だけが変わった添付では移管しない", async () => {
+  using f = files();
+  const r = records(f);
+
+  const read = (role: "source" | "legacy" | "candidate", changed = false) =>
+    measureInventory(f[role], role, {
+      timeoutMs: 3000,
+      maxBytes: 100,
+      open: (ref) => {
+        const { id } = ref;
+        const bytes = new TextEncoder().encode(
+          id === "report-1"
+            ? (changed ? "abd" : "abc")
+            : id === "reply-1"
+            ? ""
+            : "合成",
+        );
+        return Promise.resolve({
+          ...ref,
+          size: bytes.byteLength,
+          stream: new ReadableStream<Uint8Array>({
+            start(c) {
+              for (const value of bytes) c.enqueue(Uint8Array.of(value));
+              c.close();
+            },
+          }),
+        });
+      },
+    }, new AbortController().signal);
+  for (const role of ["source", "legacy", "candidate"] as const) {
+    const measured = await read(role);
+    check(
+      measured && measured.entries.length === 7 && measured.entries.find((e) =>
+            e.id === "report-1"
+          )?.digest ===
+          "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+        measured.entries.find((e) => e.id === "reply-1")?.size === 0,
+    );
+    r[role] = measured;
+  }
+  const changed = await read("candidate", true);
+  check(
+    changed && !await compare(f, { ...r, candidate: changed }) &&
+      !f.outputs().length,
+  );
+  check((await compare(f, r))?.measurementsCompared);
+});
+Deno.test("移管計測は不足・超過・累計上限・中断・期限切れ・入力の変更で部分記録を返さない", async () => {
+  using f = files();
+  for (
+    const mode of [
+      "short",
+      "long",
+      "total",
+      "abort",
+      "timeout",
+      "changed",
+      "issue",
+      "id",
+      "role",
+      "inventory",
+    ]
+  ) {
+    let calls = 0, cancelled = 0;
+    const ac = new AbortController();
+    const copy = f.save("measured-" + mode, fixture.legacy);
+    const result = await measureInventory(copy, "legacy", {
+      timeoutMs: mode === "timeout" ? 100 : 2000,
+      maxBytes: mode === "total" ? 3 : 100,
+      open: (ref) => {
+        calls++;
+        if (mode === "changed" && calls === 1) {
+          Deno.writeTextFileSync(copy.path, "{}");
+          copy.digest = snapshotDigest(copy.path);
+        }
+        return Promise.resolve({
+          id: mode === "id" ? "report-999" : ref.id,
+          issue: mode === "issue" ? 123 : ref.issue,
+          role: mode === "role" ? "source" : ref.role,
+          inventory: mode === "inventory" ? "invalid" : ref.inventory,
+          size: mode === "short" ? 3 : mode === "long" ? 1 : 2,
+          stream: new ReadableStream<Uint8Array>({
+            start(c) {
+              if (mode === "abort") {
+                ac.abort();
+                return;
+              }
+              if (mode === "timeout") return;
+              c.enqueue(Uint8Array.of(1, 2));
+              c.close();
+            },
+            cancel() {
+              cancelled++;
+            },
+          }),
+        });
+      },
+    }, ac.signal);
+    check(result === null);
+    if (mode === "timeout" || mode === "abort") check(cancelled === 1);
+    if (mode === "total") check(calls === 2);
+    if (mode === "changed") check(calls === 7);
+  }
 });
