@@ -143,7 +143,9 @@ export class DeliveryReviews {
       for (const { item, id, generation, context } of this.entries(issue)) {
         if (item.source !== source) continue;
         if (!this.q.outbox.retry(id)) return false;
-        this.db.prepare("INSERT INTO delivery_reviews VALUES(?,?,?,?,?,?)").run(
+        const decision = this.db.prepare(
+          "INSERT INTO delivery_reviews VALUES(?,?,?,?,?,?)",
+        ).run(
           id,
           generation,
           source,
@@ -151,10 +153,14 @@ export class DeliveryReviews {
           request.id,
           reason.trim(),
         );
-        this.db.prepare("INSERT INTO delivery_review_context VALUES(?,?)").run(
+        ensure(decision.changes === 1);
+        const observation = this.db.prepare(
+          "INSERT INTO delivery_review_context VALUES(?,?)",
+        ).run(
           source,
           JSON.stringify(context),
         );
+        ensure(observation.changes === 1);
         return true;
       }
       return reject("stale");

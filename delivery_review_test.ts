@@ -213,6 +213,31 @@ Deno.test("同じ案件・種別の複数予約を区別し、判断記録の書
           !q.commandResult(operator.id, id),
       );
       db.exec("DROP TRIGGER disk_failure");
+      for (
+        const table of [
+          "delivery_reviews",
+          "delivery_review_context",
+          "dashboard_commands",
+          "audit",
+        ]
+      ) {
+        db.exec(
+          `CREATE TRIGGER skipped BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE);END`,
+        );
+        try {
+          check(
+            (await api(b, id)).status === 503 &&
+              !q.commandResult(operator.id, id) &&
+              q.deliveryReviews.list()[1]?.source === b.source &&
+              !db.prepare("SELECT 1 FROM delivery_reviews").get() &&
+              !db.prepare("SELECT 1 FROM delivery_review_context").get() &&
+              !db.prepare("SELECT 1 FROM audit WHERE action='delivery-retry'")
+                .get(),
+          );
+        } finally {
+          db.exec("DROP TRIGGER skipped");
+        }
+      }
       check(
         (await api(b, id)).status === 200 &&
           q.deliveryReviews.list()[0].source === a.source,

@@ -711,9 +711,12 @@ export class Queue {
             : request.forbidden
             ? "forbidden"
             : "conflict";
-          this.db.prepare(
+          const recorded = this.db.prepare(
             "INSERT INTO dashboard_commands(actor,id,action,intent,reason) VALUES(?,?,?,?,?)",
           ).run(actor, request.id, action, request.intent, reason);
+          if (recorded.changes !== 1) {
+            throw Error("Missing dashboard command result");
+          }
         }
         return ok;
       } finally {
