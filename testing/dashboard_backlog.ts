@@ -1,3 +1,4 @@
+import { reviewOpenings } from "../github_openings.ts";
 import { importBacklogPage } from "../github_scheduling.ts";
 import { reviewIntake } from "../review_intake.ts";
 import type { Queue } from "../queue.ts";
@@ -30,11 +31,42 @@ export async function dashboardBacklog(q: Queue) {
     });
   eq((await sweep()).added, 3);
   for (const report of reports) await approve(report);
+  const automatic = { ...reports[1], number: 94 };
+  reports.push(automatic);
+  eq(
+    q.github.observe({
+      issue: 94,
+      delivery: "synthetic-94",
+      action: "opened",
+      assigned: false,
+      state: "open",
+      updatedAt: automatic.updated_at,
+    }),
+    true,
+  );
+  const result = await reviewOpenings(q, {
+    authority: "synthetic-classifier",
+    after: 93,
+    limit: 1,
+    timeoutMs: 2000,
+    request: () => Promise.resolve(Response.json(automatic)),
+    classify: (subject) =>
+      Promise.resolve({
+        ...subject,
+        authority: "synthetic-classifier",
+        record: 94,
+        verdict: "normal",
+        contentDigest: "sha256:" + "9".repeat(64),
+      }),
+  }, signal);
+  eq(result.queued, 1);
+  eq(q.openingProof(94)?.source, "automatic");
   const advance = async () => {
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     Object.assign(reports[0], { assignees: [{ id: 8 }] });
     reports[1].body = "fixture-content-changed";
-    eq((await sweep()).held, 2);
+    automatic.title = "fixture-title-edited";
+    eq((await sweep()).held, 3);
     console.log("held");
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     await approve(reports[1]);

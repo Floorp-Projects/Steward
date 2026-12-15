@@ -518,7 +518,7 @@ def exercise_backlog(browser, root, command):
         refresh = page.get_by_role("button", name="更新", exact=True)
         def link(issue):
             return page.locator(f'.jobs a[href="https://github.com/Floorp-Projects/Floorp/issues/{issue}"]')
-        for issue in (91, 92, 93):
+        for issue in (91, 92, 93, 94):
             expect(link(issue)).to_be_visible()
         for visible in (False, True):
             process.stdin.write("1")
@@ -532,11 +532,15 @@ def exercise_backlog(browser, root, command):
                 page.set_viewport_size({"width": width, "height": 900})
                 expect(link(93)).to_be_visible()
                 expect(page.get_by_text("#91", exact=True)).to_have_count(0)
+                expect(page.get_by_text("#94", exact=True)).to_have_count(0)
+                expect(link(94)).to_have_count(0)
                 if visible:
                     expect(link(92)).to_be_visible()
                 else:
                     expect(page.get_by_text("#92", exact=True)).to_have_count(0)
                 expect(page.locator("body")).not_to_contain_text("fixture-content")
+                expect(page.locator("body")).not_to_contain_text("fixture-title")
+                expect(page.locator("body")).not_to_contain_text("synthetic-classifier")
         print(browser.version, "Backlog assignment and edit held, only reapproved issue restored")
     finally:
         context.close()
