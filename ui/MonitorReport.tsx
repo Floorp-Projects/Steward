@@ -148,6 +148,10 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
               {phaseProblem(receiver) ? phases[receiver.phase] : "受付失敗"}
             </span>
           )}
+          {receiver && "recentConflictAt" in receiver &&
+            receiver.recentConflictAt != null && (
+            <span className="attention">配信 ID の衝突（409）</span>
+          )}
           {archive && "result" in archive && (
             <span className="attention">
               QA 保管先 · {resultLabel(archive.key, archive.result)}
@@ -193,7 +197,8 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
             <div>
               <strong>{labels[r.key]}</strong>
               <b className={phaseProblem(r) ? "attention" : ""}>
-                {r.key === "discordGateway" && r.phase === "scheduled"
+                {(r.key === "discordGateway" || r.key === "githubReceiver") &&
+                    r.phase === "scheduled"
                   ? "更新期限内"
                   : phases[r.phase]}
               </b>
@@ -241,17 +246,33 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                         {stamp(r.rejected)}
                       </div>
                     )}
+                    {r.recentConflictAt != null && (
+                      <div className="attention">
+                        <span>配信 ID の衝突（409）</span>
+                        {stamp(r.recentConflictAt)}
+                      </div>
+                    )}
                     {phaseProblem(r) && (
                       <p className="attention">
                         受信プロセスと監視記録の更新を確認してください。
                       </p>
                     )}
-                    {resultProblem(r) && (
-                      <p className="attention">
-                        GitHub
-                        の配信記録と受付台帳を照合し、未受理分を確認してください。
-                      </p>
-                    )}
+                    {r.recentConflictAt != null
+                      ? (
+                        <p className="attention">
+                          <span>同じ配信 ID で異なる通知を受信しました。</span>
+                          <span>
+                            再送せず、GitHub
+                            の配信記録と受付台帳を照合してください。
+                          </span>
+                        </p>
+                      )
+                      : resultProblem(r) && (
+                        <p className="attention">
+                          GitHub
+                          の配信記録と受付台帳を照合し、未受理分を確認してください。
+                        </p>
+                      )}
                   </>
                 )}
                 {r.key === "activeIssue" && r.result === "unconfirmed" && (

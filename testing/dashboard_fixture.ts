@@ -387,6 +387,8 @@ const now = Date.now();
 let receiverAt = now - 300000;
 const receiverWatch = queue.observations.receiver(() => receiverAt);
 receiverWatch.pulse();
+receiverWatch.response(409);
+receiverAt += 5000;
 receiverWatch.response(413);
 receiverAt += 10000;
 receiverWatch.response(503);
