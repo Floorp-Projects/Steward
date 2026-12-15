@@ -396,6 +396,24 @@ if (retirement) {
       })
     ) throw Error("Missing deadline fixture");
   }
+  queue.receive(opened(20));
+  const interrupted = worker.start();
+  if (interrupted?.issue !== 20) {
+    throw Error("Missing interrupted quota fixture");
+  }
+  host.confirm = false;
+  if (
+    worker.stop(interrupted, "private-stop-ref", {
+      stage: "blocked",
+      hold: "quota",
+      reason: "contract quota exhausted",
+    }) ||
+    !queue.requestMode("emergency")
+  ) throw Error("Quota interruption unavailable");
+  host.confirm = true;
+  if (!worker.recover("20/1") || !queue.requestMode("running")) {
+    throw Error("Missing interrupted quota");
+  }
   queue.receive(opened(15));
   const job = worker.start();
   if (job?.issue !== 15) throw Error("Missing retirement fixture");

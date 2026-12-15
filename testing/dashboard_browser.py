@@ -426,7 +426,7 @@ def exercise(browser, base, width, screenshots=None):
         context.close()
 
 
-def exercise_retirement(browser, root, command):
+def exercise_retirement(browser, root, command, screenshots=None):
     process = subprocess.Popen(command + ["--retirement"], cwd=root,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
@@ -470,6 +470,13 @@ def exercise_retirement(browser, root, command):
             expect(page.get_by_text("Floorp/branch/", exact=False)).to_have_count(0)
             expect(job.locator(".workspace-stop")).to_contain_text("終了・削除の証明を確認できませんでした")
             expect(job).not_to_contain_text("private-stop")
+            quota_job = page.locator(".jobs tr").filter(has=page.get_by_text("#20", exact=True))
+            expect(quota_job).to_contain_text("中断")
+            pending = quota_job.locator(".quota-pending")
+            expect(pending).to_contain_text("契約枠の復活を確認後、案件の再開判断が必要です")
+            assert quota_job.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots:
+                pending.screenshot(path=screenshots / f"Steward-Quota-Hold-{width}.png")
             for issue, label in [(16, "担当の準備が時間内に完了しませんでした"),
                                  (17, "担当の作業が時間内に完了しませんでした")]:
                 held = page.locator(".jobs tr").filter(has=page.get_by_text(f"#{issue}", exact=True))
@@ -495,6 +502,7 @@ def exercise_retirement(browser, root, command):
         resume.click()
         expect(page.get_by_text("稼働中", exact=True)).to_be_visible()
         expect(slots).to_have_text("0 / 1")
+        expect(pending).to_be_visible()
         print(browser.version, "Retirement confirmation and emergency resume OK")
     finally:
         context.close()
@@ -629,7 +637,7 @@ def main():
             for width in (320, 390, 1366):
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
-            exercise_retirement(browser, root, command)
+            exercise_retirement(browser, root, command, args.screenshots)
             exercise_backlog(browser, root, command, args.screenshots)
             browser.close()
     finally:

@@ -102,6 +102,7 @@ const labels: Record<string, string> = {
   knowledge: "知識を記録",
   backlog: "既存案件を受付",
   resumed: "作業再開",
+  "quota-restored": "契約枠の復活を確認",
   reopened: "完了後の再開",
   failure: "作業失敗",
   head: "変更を検出",
@@ -188,6 +189,7 @@ type State = summary.Summary & {
     links: { kind: keyof typeof referenceNames; href: string }[];
     stopping: boolean;
     retirementWait?: RetirementWait;
+    quotaPending?: boolean;
     retryAt: number | null;
     reopening: boolean;
     closing: boolean;
@@ -622,6 +624,11 @@ function App() {
                         </td>
                         <td data-label="セッション・待機理由">
                           <SessionSummary job={j} />
+                          {!error && j.quotaPending && (
+                            <div className="attention quota-pending">
+                              契約枠の復活を確認後、案件の再開判断が必要です。
+                            </div>
+                          )}
                           {!error && grants.includes("decision") &&
                             j.handoff !== undefined && (
                             <div className="discord-handoff">
