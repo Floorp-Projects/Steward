@@ -3,6 +3,23 @@ import { intakeListener } from "./intake_listener.ts";
 import { Queue, REPO } from "./queue.ts";
 import { reviewIntake } from "./review_intake.ts";
 
+async function completion<T>(pending: Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(Error("No HTTP completion signal")),
+          5000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Optional local HTTP exercise. No persistent DB, deployment settings or real
 // identities. Only the randomly assigned loopback port is used by the client.
 export async function smoke() {
@@ -112,13 +129,16 @@ export async function smoke() {
         client.abort();
       }
       if (
-        !await partial || ![400, 408].includes(await interrupted.promise) ||
+        !await partial ||
+        ![400, 408].includes(await completion(interrupted.promise)) ||
         intake.active ||
         q.github.list().length
       ) throw Error("Incomplete delivery accepted");
       await request("/readyz", 204);
       await request("/hooks/github", 202, post);
-      if (!await delivered.promise) throw Error("Success reported as abort");
+      if (!await completion(delivered.promise)) {
+        throw Error("Success reported as abort");
+      }
       await request("/hooks/github", 204, post);
       if (
         q.github.list().length !== 1 || q.claim() || q.outbox.pending().length

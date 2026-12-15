@@ -41,7 +41,7 @@ deno task demo
 の応答はテスト用関数で置き換える。
 
 ```sh
-deno run --cached-only --no-prompt --allow-net=127.0.0.1 intake_smoke.ts
+deno task intake-smoke
 deno run --cached-only --no-prompt --allow-net=127.0.0.1 discord_socket_smoke.ts
 ```
 
