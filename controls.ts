@@ -463,7 +463,19 @@ export function control(
             observedRevision,
             reject,
           });
-        case "decision":
+        case "decision": {
+          // A change ID alone cannot establish that the condition behind a
+          // repeated failure has changed. FailureReviews owns this decision.
+          if (q.mode() === "emergency") return reject("emergency");
+          const hold = q.get(c.issue)?.hold;
+          if (
+            hold === "limit" || hold === "unchanged" || !c.reason.trim() ||
+            !c.changeId.trim()
+          ) return reject("conflict");
+          if (
+            observedRevision !== undefined &&
+            q.revision(c.issue) !== observedRevision
+          ) return reject("stale");
           return q.resume(
             c.issue,
             c.changeId,
@@ -471,6 +483,7 @@ export function control(
             "blocked",
             c.expected,
           );
+        }
         case "handoff":
         case "reinvestigate": {
           if (

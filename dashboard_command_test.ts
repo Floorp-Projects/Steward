@@ -1,5 +1,5 @@
 import { ContractQuota } from "./contract_quota.ts";
-import type { Principal } from "./controls.ts";
+import { control, type Principal } from "./controls.ts";
 import { dashboardApi } from "./dashboard.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
@@ -757,6 +757,116 @@ Deno.test("資源計測が停止中も画面の読込と緊急停止の受領確
     check(stopped.status === 200 && q.mode() === "emergency");
     check((await result(api, id)).allowed);
     check(q.audits().filter((a) => a.action === "emergency").length === 1);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("通常の判断指示では上限・同条件反復を解除せず、審査済み変更に限り元の失敗履歴を残して再開", async () => {
+  for (const hold of ["limit", "unchanged"] as const) {
+    const q = new Queue(":memory:", hold === "limit" ? 1 : 3);
+    try {
+      const actor: Principal = { id: "operator", grants: ["decision", "view"] };
+      q.receive(opened(1));
+      const attempts = hold === "limit" ? 1 : 2;
+      for (let i = 0; i < attempts; i++) {
+        q.release(q.claim()!, "checkpoint", {
+          stage: "failed",
+          reason: "same failure",
+        });
+      }
+      const job = q.get(1)!;
+      const revision = q.revision(1);
+      check(job.hold === hold && job.failures === attempts);
+      for (const expected of [undefined, job]) {
+        check(
+          !control(q, "supervised", actor, {
+            action: "decision",
+            issue: 1,
+            changeId: "manual-" + String(!!expected),
+            reason: "review needed",
+            expected,
+          }),
+        );
+        check(q.audits().at(-1)?.reason === "conflict");
+        check(
+          q.revision(1) === revision && q.get(1)?.hold === hold && !q.claim(),
+        );
+      }
+      const entry = {
+        authority: "fixture",
+        record: 2,
+        issue: 1,
+        revision,
+        attempt: attempts,
+        hold,
+        kind: "implementation" as const,
+        summary: "変更を確認",
+        before: "sha256:" + "a".repeat(64),
+        after: "sha256:" + "b".repeat(64),
+        expires: Date.now() + 60000,
+      };
+      const api = dashboardApi({
+        origin,
+        queue: q,
+        worker: "supervised",
+        identify: () => actor,
+        failureReview: { authority: entry.authority, read: () => entry },
+      });
+      const source =
+        (await (await api(request())).json()).jobs[0].change.source;
+      const retry = () =>
+        api(
+          request(
+            crypto.randomUUID(),
+            "/retry #1 " + source + " 検証記録を照合",
+            revision,
+          ),
+        );
+      check((await retry()).ok);
+      check(q.get(1)?.failures === 0 && q.get(1)?.attempt === attempts);
+      check(q.failureReviews.record(1, revision)?.record === entry.record);
+      check(
+        q.history().filter((h) => h.event === "failure").length === attempts,
+      );
+      check(q.claim()?.attempt === attempts + 1);
+    } finally {
+      q.close();
+    }
+  }
+});
+Deno.test("中断後の通常判断は緊急停止中・古い版・空の理由で拒否し、有効な指示だけ一度受理する", () => {
+  const q = new Queue();
+  try {
+    q.receive(opened(1));
+    const worker = new Worker(q, new MockGVisor());
+    check(worker.start());
+    check(q.requestMode("emergency") && worker.recover());
+    const revision = q.revision(1);
+    const issue = 1;
+    const user: Principal = { id: "operator", grants: ["view", "decision"] };
+    const decide = (reason: string, version: number) =>
+      control(
+        q,
+        worker,
+        user,
+        { action: "decision", issue, changeId: "restored", reason },
+        undefined,
+        version,
+      );
+    check(
+      !decide("復旧確認", revision) &&
+        q.audits().at(-1)?.reason === "emergency",
+    );
+    check(q.requestMode("running"));
+    check(
+      !decide("復旧確認", revision - 1) &&
+        q.audits().at(-1)?.reason === "stale",
+    );
+    check(!decide("  ", revision) && q.audits().at(-1)?.reason === "conflict");
+    check(q.get(1)?.hold === "interrupted" && q.revision(1) === revision);
+    check(decide("復旧確認", revision) && q.get(1)?.stage === "queued");
+    check(!decide("復旧確認", revision));
+    check(q.history().filter((h) => h.event === "resumed").length === 1);
   } finally {
     q.close();
   }
