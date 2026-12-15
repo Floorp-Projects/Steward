@@ -18,12 +18,15 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
-const Guidance = lazy(() =>
-  import("./QAGuidance.tsx").catch(() => ({
+function loadFailure(section: string, role: "status" | "alert" = "status") {
+  return () => ({
     default: () => (
-      <p role="status">確認手順を読み込めません。再読み込みしてください。</p>
+      <p role={role}>{section}を読み込めません。再読み込みしてください。</p>
     ),
-  }))
+  });
+}
+const Guidance = lazy(() =>
+  import("./QAGuidance.tsx").catch(loadFailure("確認手順"))
 );
 function QAHelp({ reason }: { reason: QAWait }) {
   const [open, setOpen] = useState(false);
@@ -42,11 +45,7 @@ function QAHelp({ reason }: { reason: QAWait }) {
   );
 }
 const PublicationStatus = lazy(() =>
-  import("./PublicationStatus.tsx").catch(() => ({
-    default: () => (
-      <p role="status">掲載状況を読み込めません。再読み込みしてください。</p>
-    ),
-  }))
+  import("./PublicationStatus.tsx").catch(loadFailure("掲載状況"))
 );
 const Ranking = lazy(() =>
   import("./Ranking.tsx").catch(() => ({
@@ -54,51 +53,23 @@ const Ranking = lazy(() =>
   }))
 );
 const Flow = lazy(() =>
-  import("./Flow.tsx").catch(() => ({
-    default: () => (
-      <p role="status">
-        滞留とレビュー待ちの集計を読み込めません。再読み込みしてください。
-      </p>
-    ),
-  }))
+  import("./Flow.tsx").catch(loadFailure("滞留とレビュー待ちの集計"))
 );
 const DeliveryReview = lazy(() =>
-  import("./DeliveryReview.tsx").catch(() => ({
-    default: () => (
-      <p role="status">配信の詳細を読み込めません。再読み込みしてください。</p>
-    ),
-  }))
+  import("./DeliveryReview.tsx").catch(loadFailure("配信の詳細"))
 );
 const Outcomes = lazy(() =>
   import("./Outcomes.tsx").then(({ Outcomes }) => ({ default: Outcomes }))
-    .catch(() => ({
-      default: () => (
-        <p role="status">
-          月別集計の操作を読み込めません。再読み込みしてください。
-        </p>
-      ),
-    }))
+    .catch(loadFailure("月別集計の操作"))
 );
 const QuotaReport = lazy(() =>
   import("./QuotaReport.tsx").then(({ QuotaReport }) => ({
     default: QuotaReport,
-  })).catch(() => ({
-    default: () => (
-      <p role="status">
-        契約枠の表示を読み込めません。再読み込みしてください。
-      </p>
-    ),
-  }))
+  })).catch(loadFailure("契約枠の表示"))
 );
 const Classify = lazy(() =>
   import("./Classify.tsx").then(({ Classify }) => ({ default: Classify }))
-    .catch(() => ({
-      default: () => (
-        <p role="alert">
-          判定フォームを読み込めません。再読み込みしてください。
-        </p>
-      ),
-    }))
+    .catch(loadFailure("判定フォーム", "alert"))
 );
 const MonitorReport = lazy(() =>
   import("./MonitorReport.tsx").catch(() => ({
@@ -110,18 +81,10 @@ const MonitorReport = lazy(() =>
   }))
 );
 const Decisions = lazy(() =>
-  import("./Decisions.tsx").catch(() => ({
-    default: () => (
-      <p role="alert">判断フォームを読み込めません。再読み込みしてください。</p>
-    ),
-  }))
+  import("./Decisions.tsx").catch(loadFailure("判断フォーム", "alert"))
 );
 const Reconsider = lazy(() =>
-  import("./Reconsider.tsx").catch(() => ({
-    default: () => (
-      <p role="alert">提案フォームを読み込めません。再読み込みしてください。</p>
-    ),
-  }))
+  import("./Reconsider.tsx").catch(loadFailure("提案フォーム", "alert"))
 );
 const labels: Record<string, string> = {
   "github-check": "GitHub 確認待ち",
