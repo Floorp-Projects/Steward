@@ -94,6 +94,14 @@ def exercise(browser, base, width, screenshots=None):
             page.reload()
             expect(page.get_by_role("region", name="#7 互換性の判断")).to_be_visible()
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
+        intake = page.locator(".manual-intake")
+        expect(intake).to_be_visible()
+        expect(intake).to_contain_text("初回分類の手動確認待ち 1 件")
+        expect(intake).to_contain_text("非公開の受付一覧")
+        expect(page.locator("body")).not_to_contain_text("920817")
+        assert intake.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            intake.screenshot(path=screenshots / f"Steward-Manual-Intake-{width}.png")
         expect(page.get_by_text("閲覧できる調査記録の掲載状況")).to_be_visible()
         measurement = page.get_by_text("使用量を取得できません。次の更新時に再確認します。", exact=True)
         expect(measurement).to_be_visible()
@@ -343,6 +351,7 @@ def exercise(browser, base, width, screenshots=None):
         refresh.click()
         expect(jira).to_contain_text("次回待ち")
         expect(change_status).to_have_count(0)
+        expect(intake).to_be_visible()
         expect(page.locator(".case-transition")).to_have_count(0)
         expect(page_link).to_be_visible()
         expect(notes.locator("li").first).to_be_hidden()
@@ -491,6 +500,7 @@ def exercise(browser, base, width, screenshots=None):
         faults.append(lambda r: r.abort())
         pause.click()
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
+        expect(intake).to_have_count(0)
         expect(change_status).to_have_count(0)
         expect(page.locator(".case-transition")).to_have_count(0)
         jira_state = "recent"
@@ -505,6 +515,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(page.get_by_role("alert")).to_contain_text("未確認 1 件")
 
         expect(measurement).to_be_visible()
+        expect(intake).to_be_visible()
 
         def drop_after_commit(route):
             assert route.fetch().status == 200
@@ -647,6 +658,7 @@ def exercise(browser, base, width, screenshots=None):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.get_by_role("button", name="ログアウト").click()
         expect(login).to_be_visible()
+        expect(intake).to_have_count(0)
         page.reload()
         expect(login).to_be_visible()
         assert not errors and not faults

@@ -1,3 +1,4 @@
+import { deferOpening } from "./manual_intake.ts";
 import { review } from "./dashboard_review.ts";
 import { stageTransition } from "./dashboard_jira.ts";
 import { dashboardAuthority } from "./dashboard_authority.ts";
@@ -681,6 +682,7 @@ const withdraw = scenario === "--authority"
   ? await dashboardAuthority(queue)
   : undefined;
 let hoursRevoked = false;
+if (!scenario) deferOpening(queue, 920817);
 const { handler: handle } = openDashboard(registered, 17, {
   handoffs,
   sample: () => {

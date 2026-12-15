@@ -807,3 +807,16 @@ time {
   background: #f1f6fa;
   color: #243954;
 }
+.manual-intake {
+  margin-bottom: 12px;
+  border-inline-start: 4px solid #b45a10;
+  text-wrap: pretty;
+  word-break: auto-phrase;
+}
+.manual-intake strong {
+  display: block;
+  margin-bottom: 3px;
+}
+.manual-intake strong span {
+  white-space: nowrap;
+}

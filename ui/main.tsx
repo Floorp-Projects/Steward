@@ -141,6 +141,7 @@ const CaseLinks = lazy(() =>
   import("./CaseLinks.tsx").catch(loadFailure("関連記録"))
 );
 type State = HistoryRows & summary.Summary & PublicationCounts & {
+  manualIntake?: number;
   monitors?: MonitorRow[] | null;
   outcomes?: OutcomeReport | null;
   quota?: QuotaObservation | null;
@@ -486,6 +487,16 @@ function App() {
                   </div>
                 ))}
               </div>
+              {grants.includes("decision") && !!data.manualIntake && (
+                <div className="notice manual-intake" role="status">
+                  <strong>
+                    初回分類の手動確認待ち <span>{data.manualIntake} 件</span>
+                  </strong>
+                  <p>
+                    自動判定を保留しました。受付担当者は非公開の受付一覧で最新の報告を確認してください。
+                  </p>
+                </div>
+              )}
               {other.length > 0 && (
                 <p className="held">
                   その他の保留 {other.length}{" "}
