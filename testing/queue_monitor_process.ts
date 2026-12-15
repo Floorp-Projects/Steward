@@ -9,7 +9,7 @@ function check(value: unknown): asserts value {
 export async function exerciseQueueMonitor() {
   Deno.mkdirSync(".test", { recursive: true });
   const dir = Deno.makeTempDirSync({ dir: ".test" }),
-    path = dir + "/monitor.sqlite";
+    path = dir + "/steward.sqlite";
   initializeReceiver(path, 17);
   const q = openReceiver(path, 17);
   const observe = (service: "backlog" | "aging", state: string) =>
@@ -40,6 +40,52 @@ export async function exerciseQueueMonitor() {
       { STEWARD_INSTALLATION_ID: "17" },
     );
   try {
+    const updatedAt = "2026-12-10T12:00:00Z";
+    check(
+      q.github.observe({
+        issue: 42,
+        action: "opened",
+        delivery: "fixture",
+        state: "open",
+        assigned: false,
+        updatedAt,
+      }),
+    );
+    for (const id of ["18", "17", "17"]) {
+      const result = await new Deno.Command("deno", {
+        cwd: dir,
+        args: [
+          "run",
+          "--cached-only",
+          "--no-prompt",
+          "--deny-net",
+          "--allow-read=./steward.sqlite",
+          "--allow-write=./steward.sqlite",
+          "--allow-env=STEWARD_INSTALLATION_ID",
+          import.meta.resolve("../review_intake.ts"),
+          "list",
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: id },
+        signal: AbortSignal.timeout(7000),
+      }).output();
+      if (id === "18") {
+        check(
+          result.code === 1 && !result.stdout.length &&
+            new TextDecoder().decode(result.stderr).trim() ===
+              JSON.stringify({ ok: false, error: "database" }),
+        );
+      } else {
+        const data = JSON.parse(new TextDecoder().decode(result.stdout));
+        check(
+          result.code === 0 && !result.stderr.length && data.ok &&
+            data.pending.length === 1 && data.pending[0].issue === 42 &&
+            data.pending[0].revision === 1 &&
+            data.pending[0].updatedAt === updatedAt,
+        );
+      }
+      check(!q.get(42) && !q.outbox.pending().length);
+    }
     q.receive(opened(7));
     q.receive(opened(9));
     const db = new DatabaseSync(path);
