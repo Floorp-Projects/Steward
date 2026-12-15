@@ -1,3 +1,4 @@
+import { inspectOpeningGuards } from "./github_opening_guard.ts";
 import {
   channelState,
   readRegistration,
@@ -248,6 +249,7 @@ export function inspectSnapshot(
       const workflows = workflowSummary(db);
       const branches = inspectBranches(db);
       const issueTransitions = inspectIssueTransitions(db);
+      const openingGuards = inspectOpeningGuards(db);
       const partialSweeps = inspectProgress(db);
       const priorityReviews = inspectPriorities(db);
       const weeklyTotals = inspectHours(db);
@@ -274,6 +276,7 @@ export function inspectSnapshot(
         deliveryRetries,
         retirements,
         partialSweeps,
+        openingGuards,
         earlyFollowups,
         ...(workspaces ? { workspaces } : {}),
         working: Number(row.working),

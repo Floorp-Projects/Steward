@@ -1,3 +1,4 @@
+import { inspectOpeningGuards } from "./github_opening_guard.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue, REPO } from "./queue.ts";
 
@@ -55,6 +56,7 @@ export function openExistingIntake(path: string, id?: number) {
 }
 
 export function requireIntakeSchema(check: DatabaseSync) {
+  inspectOpeningGuards(check);
   if (check.prepare("PRAGMA user_version").get()?.user_version !== 1) {
     throw Error("Expected initialized intake");
   }

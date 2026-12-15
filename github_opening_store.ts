@@ -1,3 +1,8 @@
+import {
+  initializeOpeningGuards,
+  inspectOpeningGuards,
+  replaceOpeningGuard,
+} from "./github_opening_guard.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { Opening } from "./github_intake.ts";
 import type { IssueState } from "./github_reader.ts";
@@ -37,7 +42,9 @@ export class OpeningStore {
     private db: DatabaseSync,
     private tx: <T>(fn: () => T) => T,
   ) {
-    db.exec(`CREATE TABLE IF NOT EXISTS github_opening_claims(
+    tx(() => {
+      if (inspectOpeningGuards(db)) return;
+      db.exec(`CREATE TABLE IF NOT EXISTS github_opening_claims(
       issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL,
       updatedAt TEXT NOT NULL, assigned INTEGER NOT NULL, author TEXT,
       authority TEXT NOT NULL, reservation TEXT NOT NULL UNIQUE,
@@ -47,6 +54,8 @@ export class OpeningStore {
       CREATE TABLE IF NOT EXISTS github_opening_manual(
         issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL,
         reservation TEXT NOT NULL, step INTEGER NOT NULL)`);
+      initializeOpeningGuards(db);
+    });
   }
   get(issue: number): Claim | undefined {
     const row = this.db.prepare(
@@ -128,7 +137,9 @@ export class OpeningStore {
         subject.revision,
         mode,
       );
-      if (row) return Object.freeze({ reservation, step: Number(row.step) });
+      if (!row) return;
+      replaceOpeningGuard(this.db, subject.issue, "create");
+      return Object.freeze({ reservation, step: Number(row.step) });
     });
   }
   // A definitive unknown ends this revision's automatic review. Record
@@ -144,21 +155,31 @@ export class OpeningStore {
         VALUES(?,?,?,?)`,
       ).run(row.issue, row.revision, ref.reservation, ref.step);
       if (saved.changes !== 1) throw Error("Missing manual review record");
+      replaceOpeningGuard(this.db, Number(row.issue), "replace");
       return true;
     });
   }
   // Even after cancellation retain a valid private finding. A delayed
   // non-private response can only clear the barrier, never publish a job.
   settle(ref: ClassificationRef, evidence: Evidence | null) {
-    return !!this.db.prepare(`UPDATE github_opening_claims
+    return this.tx(() => {
+      const row = this.db.prepare(`UPDATE github_opening_claims
       SET phase=?,record=?,contentDigest=?
-      WHERE reservation=? AND step=? AND phase='checking'`).run(
-      evidence?.verdict === "security" ? "security" : "reading",
-      evidence?.record ?? null,
-      evidence?.contentDigest ?? null,
-      ref.reservation,
-      ref.step,
-    ).changes;
+      WHERE reservation=? AND step=? AND phase='checking' RETURNING issue`).get(
+        evidence?.verdict === "security" ? "security" : "reading",
+        evidence?.record ?? null,
+        evidence?.contentDigest ?? null,
+        ref.reservation,
+        ref.step,
+      );
+      if (!row) return false;
+      replaceOpeningGuard(
+        this.db,
+        Number(row.issue),
+        evidence?.verdict === "security" ? "replace" : "clear",
+      );
+      return true;
+    });
   }
   release(reservation: string) {
     this.tx(() => {
@@ -191,11 +212,23 @@ export class OpeningStore {
           row.expires > Date.now());
   }
   finish(issue: number) {
-    this.db.prepare("DELETE FROM github_opening_manual WHERE issue=?").run(
-      issue,
-    );
+    const manual = this.db.prepare(
+      "DELETE FROM github_opening_manual WHERE issue=?",
+    ).run(issue);
     const prior = this.get(issue);
-    if (!prior) return;
+    if (
+      manual.changes || prior?.phase === "checking" ||
+      prior?.phase === "security"
+    ) replaceOpeningGuard(this.db, issue, "clear");
+    if (!prior) {
+      if (
+        this.db.prepare("SELECT 1 FROM github_opening_guards WHERE issue=?")
+          .get(issue)
+      ) {
+        throw Error("Unresolved opening guard");
+      }
+      return;
+    }
     // When a later edit requires manual quarantine, keep the private
     // evidence tied to the original revision which actually raised it.
     if (prior.phase === "security") {
@@ -206,8 +239,9 @@ export class OpeningStore {
         issue,
       );
     }
-    this.db.prepare("DELETE FROM github_opening_claims WHERE issue=?").run(
-      issue,
-    );
+    const removed = this.db.prepare(
+      "DELETE FROM github_opening_claims WHERE issue=?",
+    ).run(issue);
+    if (removed.changes !== 1) throw Error("Unresolved opening claim");
   }
 }
