@@ -1349,3 +1349,27 @@ disk(
     }
   },
 );
+
+disk(
+  "対象外の判定中に回答・質問・報告のどれかが同秒に変わっても候補を捨てない",
+  async (q) => {
+    const f = await fixture(q);
+    eq(await f.send(q, "reply"), 202);
+    for (const row of [f.comment, f.question, f.issue]) {
+      const original = row.body;
+      eq(
+        await reviewAnswer(q, 51, {
+          ...f.policy,
+          classify() {
+            row.body = "synthetic-edit";
+            return { classification: "unrelated" };
+          },
+        }),
+        "unconfirmed",
+      );
+      eq(q.github.answers.list()[0], 51);
+      row.body = original;
+    }
+    eq(await reviewAnswer(q, 51, f.policy), "resumed");
+  },
+);

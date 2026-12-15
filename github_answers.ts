@@ -132,12 +132,10 @@ export async function reviewAnswer(
     if (decision?.classification === "security") {
       return q.github.quarantineAnswer(c) ? "security" : "stale";
     }
-    if (decision?.classification === "unrelated") {
-      return store.ignore(c) ? "unrelated" : "stale";
-    }
     check(
-      decision?.classification === "normal" &&
-        decision.replyTo === sent.comment,
+      decision?.classification === "unrelated" ||
+        (decision?.classification === "normal" &&
+          decision.replyTo === sent.comment),
     );
     // Re-read after the decision. Edits can share a timestamp, and deletion,
     // reassignment, or a withdrawn question need not have arrived by webhook.
@@ -150,6 +148,9 @@ export async function reviewAnswer(
       before.updatedAt === after.updatedAt && before.title === after.title &&
         before.report === after.report && current(),
     );
+    if (decision.classification === "unrelated") {
+      return store.ignore(c) ? "unrelated" : "stale";
+    }
     return receiveAnswer(q, {
         repo: REPO,
         issue: c.issue,
