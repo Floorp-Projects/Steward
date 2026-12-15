@@ -347,16 +347,28 @@ export async function reviewOpenings(
   const mode = q.modeRevision();
   const counts = { queued: 0, assigned: 0, isolated: 0, held: 0 };
   let cursor = options.after ?? 0;
-  const fresh = q.github.openings(options.limit, cursor);
-  const receipts = options.lookup
-    ? q.github.openingClaims.superseded(
-      options.authority,
-      cursor,
-      options.limit,
-    )
-    : [];
-  const candidates = [...fresh, ...receipts].sort((a, b) => a.issue - b.issue)
-    .slice(0, options.limit);
+  // Read the two work lists and existing manual holds at one SQLite
+  // snapshot. Manual reviews contribute to held, never to the work limit.
+  // End the transaction before making any external request.
+  const { candidates, deferred } = q.readView(() => {
+    const fresh = q.github.openings(options.limit, cursor);
+    const receipts = options.lookup
+      ? q.github.openingClaims.superseded(
+        options.authority,
+        cursor,
+        options.limit,
+      )
+      : [];
+    const candidates = [...fresh, ...receipts].sort((a, b) => a.issue - b.issue)
+      .slice(0, options.limit);
+    const through = candidates.length === options.limit
+      ? candidates.at(-1)!.issue
+      : undefined;
+    return {
+      candidates,
+      deferred: q.github.manualIntakeCount(cursor, through),
+    };
+  });
   for (const opening of candidates) {
     if (!current(q, mode, signal)) break;
     if ("reservation" in opening) {
@@ -380,6 +392,7 @@ export async function reviewOpenings(
     else counts.held++;
   }
   const stopped = !current(q, mode, signal);
+  if (!stopped) counts.held += deferred;
   const next = stopped || candidates.length === options.limit ? cursor : null;
   return { ...counts, next, stopped };
 }

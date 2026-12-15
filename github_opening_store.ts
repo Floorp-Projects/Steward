@@ -82,7 +82,7 @@ export class OpeningStore {
             AND g.assigned=? AND g.assigned=i.assigned AND i.backlog=0
             AND NOT EXISTS (SELECT 1 FROM jobs WHERE issue=g.issue)
             AND NOT EXISTS (SELECT 1 FROM github_opening_manual m
-              WHERE m.issue=g.issue AND m.revision=g.revision)
+              WHERE m.issue=g.issue AND m.revision<=g.revision)
             AND (SELECT mode FROM settings WHERE id=1)='running'
             AND (SELECT revision FROM mode_revision WHERE id=1)=?
         ON CONFLICT(issue) DO UPDATE SET authority=excluded.authority,

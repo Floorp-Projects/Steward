@@ -192,12 +192,12 @@ export class GitHubIntake {
   }
   // A later edit still needs operator review. The marker identifies the
   // original deferral, never a decision about the current revision.
-  manualIntakeCount() {
+  manualIntakeCount(after = 0, through = Number.MAX_SAFE_INTEGER) {
     const row = this.db.prepare(
       `SELECT count(*) AS total FROM github_opening_manual m
       JOIN github_intake g ON g.issue=m.issue AND g.revision>=m.revision
-      WHERE g.pending=1 AND g.tracked=1`,
-    ).get();
+      WHERE g.pending=1 AND g.tracked=1 AND m.issue>? AND m.issue<=?`,
+    ).get(after, through);
     return Number(row!.total);
   }
   list(limit = 100, after = 0) {
@@ -228,6 +228,8 @@ export class GitHubIntake {
       SELECT g.issue,g.revision,g.updatedAt,g.assigned FROM github_first_openings g
       JOIN inbox i USING(issue)
       WHERE g.assigned=i.assigned AND i.backlog=0
+        AND NOT EXISTS(SELECT 1 FROM github_opening_manual m
+          WHERE m.issue=g.issue AND m.revision<=g.revision)
         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.issue=g.issue)
         AND g.issue>? ORDER BY g.issue LIMIT ?
     `).all(after, limit).map((r) => ({

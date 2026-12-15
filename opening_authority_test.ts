@@ -1,3 +1,5 @@
+import { deferOpening } from "./testing/manual_intake.ts";
+import { initializeReceiver, openReceiver } from "./receiver_store.ts";
 import { DatabaseSync } from "node:sqlite";
 import { watchQueue } from "./queue_monitor.ts";
 import { reviewActiveIssue } from "./github_scheduling.ts";
@@ -638,5 +640,71 @@ Deno.test("重複する判定を含む応答は承認せず、同じ判定の照
     check(q.get(issue)?.hold === "security");
   } finally {
     q.close();
+  }
+});
+Deno.test("登録済み台帳の単独巡回は手動確認を飛ばし、再起動・停止を挟んで元の照合だけを実施する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const path = dir + "/queue";
+  initializeReceiver(path, 7);
+  const q = openReceiver(path, 7);
+  const calls: string[] = [];
+  let receipt: ReturnType<typeof answer> | undefined;
+  const visit = async () => {
+    const stop = new AbortController();
+    let result = "";
+    await watchQueue(
+      ["openings", path, "1000", origin, authority, "1500", "1"],
+      stop.signal,
+      (state) => {
+        result = state;
+        stop.abort();
+      },
+      manual,
+      (req: Request) => {
+        calls.push(req.method + " " + req.url);
+        if (req.method === "POST") {
+          receipt = answer(req, { ...decision, verdict: "unknown" });
+          return Promise.reject(Error("lost"));
+        }
+        return Promise.resolve(Response.json(receipt));
+      },
+      7,
+    );
+    return result;
+  };
+  try {
+    for (const n of [1, 2, 3, 4, 5, 90]) deferOpening(q, n);
+    receive(q);
+    check(
+      await visit() === "waiting" && calls.length === 1 &&
+        q.progress.read("openings")?.position === issue,
+    );
+    check(q.requestMode("paused"));
+    check(await visit() === "waiting" && calls.length === 1);
+    check(q.requestMode("running"));
+    check(
+      await visit() === "waiting" &&
+        q.progress.read("openings")?.position === 0,
+    );
+    check(
+      await visit() === "waiting" &&
+        calls.join() === calls[0] + "," + calls[0].replace("POST", "GET"),
+    );
+    check(q.github.manualIntakeCount() === 7);
+    for (let i = 0; i < 2; i++) {
+      check(
+        await visit() === "waiting" &&
+          q.progress.read("openings")?.position === 0,
+      );
+    }
+    check(
+      calls.join() === calls[0] + "," + calls[0].replace("POST", "GET") &&
+        !q.outbox.pending().length && !q.get(issue),
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+    Deno.removeSync(dir);
   }
 });

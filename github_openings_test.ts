@@ -1,3 +1,4 @@
+import { deferOpening } from "./testing/manual_intake.ts";
 import { reviewIntake } from "./review_intake.ts";
 import { readReviewedIssue } from "./github_reader.ts";
 import { snapshot } from "./controls.ts";
@@ -1023,6 +1024,54 @@ Deno.test("手動確認の記録が残らなければ元の分類予約を維持
     check(!db.prepare("SELECT 1 FROM github_opening_manual").get());
   } finally {
     db.close();
+    q.close();
+    Deno.removeSync(file);
+  }
+});
+Deno.test("手動確認は巡回の処理枠を消費せず、再起動後も応答照合と新着を順に処理する", async () => {
+  const file = path();
+  let q = new Queue(file);
+  try {
+    q.github.observe(notice(120));
+    const options = policy();
+    options.classify = () => Promise.reject(Error("lost"));
+    check((await run(q, options)).held === 1);
+    q.github.observe({ ...notice(120), action: "edited", delivery: "changed" });
+    for (let i = 1; i <= 110; i++) deferOpening(q, i);
+    deferOpening(q, 130);
+    deferOpening(q, 150);
+    q.github.observe(notice(140));
+    const seen: string[] = [];
+    options.limit = 1;
+    options.lookup = (s, _, ref) => {
+      seen.push("lookup" + s.issue);
+      return Promise.resolve({
+        ...ref,
+        authority,
+        state: "decided",
+        decision: decide(s),
+      });
+    };
+    options.classify = (s) => {
+      seen.push("post" + s.issue);
+      return Promise.resolve(decide(s));
+    };
+    const first = await run(q, options);
+    check(
+      first.next === 120 && first.held === 111 && seen.join() === "lookup120",
+    );
+    q.close();
+    q = new Queue(file);
+    const second = await run(q, { ...options, after: first.next });
+    check(second.next === 140 && second.held === 1 && second.queued === 1);
+    const end = await run(q, { ...options, after: second.next });
+    check(end.next === null && end.held === 1);
+    check(seen.join() === "lookup120,post140,post140");
+    check(q.github.manualIntakeCount() === 112 && !q.get(120));
+    check((await run(q, options)).next === null);
+    check(q.github.confirm(1, 1, "security") === "security");
+    check(q.github.manualIntakeCount() === 111);
+  } finally {
     q.close();
     Deno.removeSync(file);
   }
