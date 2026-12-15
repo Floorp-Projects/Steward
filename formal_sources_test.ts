@@ -1503,6 +1503,7 @@ for (
     "disabled",
     "merged",
     "observed-ci",
+    "failed-ci",
     "origin-change",
     "origin-channel",
   ]
@@ -1552,13 +1553,18 @@ for (
           }
           if (kind === "revoked") f.review.unresolvedMajor = 1;
           if (kind === "rerun") f.ci.test.attempt++;
-          if (kind === "observed-ci") {
-            q.observeWorkflowAttempts({
-              pr: target.pr,
-              sha,
-              repositoryId: 7,
-              workflowId: 103,
-            }, new Map([[49, 2]]));
+          if (kind === "observed-ci" || kind === "failed-ci") {
+            q.observeWorkflowAttempts(
+              {
+                pr: target.pr,
+                sha,
+                repositoryId: 7,
+                workflowId: 103,
+              },
+              new Map([[49, kind === "failed-ci" ? 1 : 2]]),
+              1,
+              kind === "failed-ci" ? new Set([49]) : undefined,
+            );
           }
           if (kind === "unavailable") {
             source.review = () => Promise.reject(Error("offline"));

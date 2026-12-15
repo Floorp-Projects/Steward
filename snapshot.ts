@@ -203,9 +203,6 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
 // A valid truncated listing can leave a known total above the number of
 // identified runs. Report this hold separately from broken ledger references.
 function workflowSummary(db: DatabaseSync) {
-  const hasFailures = !!db.prepare(
-    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_nonpassing'",
-  ).get();
   const invalid = (column: string) =>
     `(typeof(${column})<>'integer' OR ${column} NOT BETWEEN 1 AND 9007199254740991)`;
   const invalidRun = ["repository", "workflow", "pr", "run", "attempt"].map(
@@ -226,21 +223,19 @@ function workflowSummary(db: DatabaseSync) {
       LEFT JOIN workflow_attempts a USING(repository,workflow,pr,sha)
       GROUP BY c.repository,c.workflow,c.pr,c.sha)`).get()!;
   if (totals.broken) throw Error("Orphaned workflow totals");
-  const failures = hasFailures
-    ? db.prepare(`SELECT count(*) AS recorded,
+  const failures = db.prepare(`SELECT count(*) AS recorded,
     count(*) FILTER(WHERE a.attempt=f.attempt) AS current,
     count(*) FILTER(WHERE a.attempt IS NULL OR f.attempt>a.attempt OR ${
-      invalid("f.attempt")
-    }) AS broken
+    invalid("f.attempt")
+  }) AS broken
     FROM workflow_nonpassing f LEFT JOIN workflow_attempts a USING(repository,workflow,pr,sha,run)`)
-      .get()
-    : null;
-  if (failures?.broken) throw Error("Orphaned workflow outcome");
+    .get()!;
+  if (failures.broken) throw Error("Orphaned workflow outcome");
   return {
     runs: Number(totals.runs ?? 0),
     partialListings: Number(totals.partial),
-    nonpassing: failures ? Number(failures.current) : null,
-    recordedNonpassing: failures ? Number(failures.recorded) : null,
+    nonpassing: Number(failures.current),
+    recordedNonpassing: Number(failures.recorded),
   };
 }
 

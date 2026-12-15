@@ -709,9 +709,15 @@ Deno.test("QA 復元検査は未完の一覧、既知の不合格と再試行を
     check(!read());
     mutate("UPDATE workflow_nonpassing SET attempt=2,run=99");
     check(!read());
+    mutate(
+      "UPDATE workflow_nonpassing SET run=22; DELETE FROM workflow_run_counts",
+    );
+    check(!read());
+    mutate(
+      "INSERT INTO workflow_run_counts SELECT repository,workflow,pr,sha,count(*) FROM workflow_attempts GROUP BY repository,workflow,pr,sha",
+    );
+    check(read()?.workflows.recordedNonpassing === 1);
     mutate("DROP TABLE workflow_nonpassing");
-    check(read()?.workflows.nonpassing === null);
-    mutate("DELETE FROM workflow_run_counts");
     check(!read());
   } finally {
     Deno.removeSync(path);
