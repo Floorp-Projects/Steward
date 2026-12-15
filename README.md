@@ -462,8 +462,9 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./.test --allow-write
 - 新規受付は対象リポジトリの `issues.opened`
   から開始する。担当変更、編集、Close、再開などは 照合待ちにし、受信した版と公開
   API の現況を確認する。既存未解決分は `importBacklogPage`
-  でページ単位に分類待ちにする。本文は保存しない。機密の疑いは入力側で security
-  に分類し、非公開引き継ぎまで保留。通常の同期と管理画面から除外する。
+  でページ単位に分類待ちにする。登録済みの案件も、一覧で担当者が見つかった場合や、
+  手動承認済みの内容と一致しない場合に再確認へ回す。本文は保存しない。機密の疑いは入力側で
+  security に分類し、非公開引き継ぎまで保留。通常の同期と管理画面から除外する。
   `queue.github.referrals.pending(limit, after)`
   は非公開担当専用で、旧保留・手動分類・
   回答の再分類も含む。初回分類の資料だけを扱う `privateHandoffs()`
