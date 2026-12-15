@@ -97,7 +97,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(toggle.get_by_text("スレッド作成結果が未確認")).to_be_visible()
         toggle.focus()
         toggle.press("Enter")
-        expect(monitors.get_by_role("listitem")).to_have_count(17)
+        expect(monitors.get_by_role("listitem")).to_have_count(18)
         for service, phase, result in (
             ("GitHub 開閉通知の照合", "次回待ち", "処理あり"),
             ("終了案件の再評価", "次回待ち", "確認待ちあり"),
@@ -503,7 +503,7 @@ def exercise_retirement(browser, root, command):
             process.wait(timeout=5)
 
 
-def exercise_backlog(browser, root, command):
+def exercise_backlog(browser, root, command, screenshots=None):
     process = subprocess.Popen(command + ["--backlog"], cwd=root,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
@@ -541,7 +541,29 @@ def exercise_backlog(browser, root, command):
                 expect(page.locator("body")).not_to_contain_text("fixture-content")
                 expect(page.locator("body")).not_to_contain_text("fixture-title")
                 expect(page.locator("body")).not_to_contain_text("synthetic-classifier")
-        print(browser.version, "Backlog assignment and edit held, only reapproved issue restored")
+        expect(link(95)).to_be_visible()
+        process.stdin.write("1")
+        process.stdin.flush()
+        for _ in range(12):
+            refresh.click()
+            if not link(95).count():
+                break
+            page.wait_for_timeout(100)
+        monitors = page.locator("details.monitor-report")
+        toggle = monitors.locator("summary")
+        expect(toggle).to_contain_text("作業中の Issue · 停止・再確認待ち")
+        toggle.click()
+        active = monitors.get_by_role("listitem").filter(has_text="作業中の Issue 照合")
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            expect(active).to_contain_text("作業環境の終了を確認")
+            expect(page.get_by_text("#95", exact=True)).to_have_count(0)
+            expect(link(93)).to_be_visible()
+            assert active.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            assert toggle.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots:
+                active.screenshot(path=screenshots / f"Steward-Active-Issue-{width}.png")
+        print(browser.version, "Backlog reapproval and active Issue stop after missed closure OK")
     finally:
         context.close()
         if process.poll() is None:
@@ -572,7 +594,7 @@ def main():
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
             exercise_retirement(browser, root, command)
-            exercise_backlog(browser, root, command)
+            exercise_backlog(browser, root, command, args.screenshots)
             browser.close()
     finally:
         if process.poll() is None:

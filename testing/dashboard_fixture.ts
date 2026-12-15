@@ -309,6 +309,12 @@ queue.observations.finish(
   now - 5000,
 );
 const observedWorker = queue.observations.begin("worker", 3600000, now - 6000);
+const activeCheck = queue.observations.begin(
+  "activeIssue",
+  3600000,
+  now - 6000,
+);
+queue.observations.finish(activeCheck, "idle", now - 5000);
 queue.observations.finish(observedWorker, "idle", now - 5000);
 const backlog = queue.observations.begin("backlog", 60000, now - 180000);
 queue.observations.finish(backlog, "processed", now - 170000);
@@ -411,7 +417,7 @@ if (retirement) {
     console.log("released");
   });
 }
-if (Deno.args[0] === "--backlog") await dashboardBacklog(queue);
+if (Deno.args[0] === "--backlog") await dashboardBacklog(queue, worker);
 const handle = dashboardServer({
   sample: () => {
     throw Error("synthetic measurement unavailable");

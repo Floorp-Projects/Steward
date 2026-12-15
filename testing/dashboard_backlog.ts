@@ -1,12 +1,13 @@
 import { reviewOpenings } from "../github_openings.ts";
-import { importBacklogPage } from "../github_scheduling.ts";
+import { importBacklogPage, reviewActiveIssue } from "../github_scheduling.ts";
+import type { Worker } from "../worker.ts";
 import { reviewIntake } from "../review_intake.ts";
 import type { Queue } from "../queue.ts";
 import { eq, signal, state } from "./signed_case.ts";
 
 // Keep private review outside the dashboard. Only synthetic fixture stdin
 // can advance the simulated missing-webhook and subsequent approval.
-export async function dashboardBacklog(q: Queue) {
+export async function dashboardBacklog(q: Queue, worker: Worker) {
   const reports = [91, 92, 93].map((number) => ({
     ...state,
     number,
@@ -71,7 +72,31 @@ export async function dashboardBacklog(q: Queue) {
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     await approve(reports[1]);
     eq((await sweep()).held, 0);
+    const active = { ...reports[2], number: 95 };
+    eq(
+      q.github.observe({
+        issue: 95,
+        delivery: "new-active",
+        action: "opened",
+        assigned: false,
+        state: "open",
+        updatedAt: active.updated_at,
+      }),
+      true,
+    );
+    await approve(active);
+    eq(worker.start()?.issue, 95);
     console.log("approved");
+    eq(await Deno.stdin.read(new Uint8Array(1)), 1);
+    const finish = q.observations.watch("activeIssue", 3600000).start();
+    const status = await reviewActiveIssue(q, {
+      signal,
+      request: () =>
+        Promise.resolve(Response.json({ ...active, state: "closed" })),
+    });
+    eq(status, "unconfirmed");
+    eq(finish(status), true);
+    console.log("closed");
   };
   void advance();
 }

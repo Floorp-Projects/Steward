@@ -2,6 +2,8 @@ import { Queue } from "../queue.ts";
 import { eq, issue, signal, signedDelivery, state } from "./signed_case.ts";
 import { reviewIntake } from "../review_intake.ts";
 import { importBacklogPage } from "../github_scheduling.ts";
+import { monitorServices } from "../service_monitor.ts";
+import { MockGVisor, Worker } from "../worker.ts";
 
 const report = {
   ...state,
@@ -12,6 +14,32 @@ const report = {
 const edited = { ...report, body: "synthetic-intake-after" };
 const original = () => Promise.resolve(Response.json(report));
 const list = () => Promise.resolve(Response.json([edited]));
+
+export async function activeIssueChild(path: string) {
+  const q = new Queue(path);
+  const watchdog = setTimeout(() => Deno.exit(86), 4000);
+  try {
+    await monitorServices(
+      q,
+      {
+        activeIssue: {
+          intervalMs: 1000,
+          config: {
+            request: () =>
+              Promise.resolve(Response.json({ ...edited, state: "closed" })),
+          },
+        },
+      },
+      signal,
+      ({ state }) => {
+        Deno.exit(state === "unconfirmed" ? 85 : 87);
+      },
+    );
+  } finally {
+    clearTimeout(watchdog);
+    q.close();
+  }
+}
 
 export async function editedPageChild(path: string) {
   const q = new Queue(path);
@@ -100,6 +128,7 @@ export async function exerciseIntake(
     throw Error("Intake text persisted");
   }
   const resumed = new Queue(path);
+  const host = new MockGVisor();
   try {
     eq(resumed.claimCandidate(), null);
     eq(resumed.github.get(issue)?.revision, 2);
@@ -123,7 +152,31 @@ export async function exerciseIntake(
       0,
     );
     eq(resumed.claimCandidate()?.issue, issue);
+    const job = new Worker(resumed, host).start()!;
+    eq(job.issue, issue);
+    resumed.prepareStop(job, "retained-work", {
+      stage: "qa",
+      sha: "a".repeat(40),
+    });
+    await run("active-issue-close", 85);
+    eq(resumed.stopPlan(job)?.next.stage, "blocked");
+    eq(resumed.stopPlan(job)?.ref, "retained-work");
   } finally {
     resumed.close();
+  }
+  const interrupted = new Queue(path);
+  try {
+    const worker = new Worker(interrupted, host);
+    host.confirm = false;
+    eq(worker.recover(), false);
+    eq(interrupted.occupied(), true);
+    host.confirm = true;
+    eq(worker.recover(), true);
+    eq(interrupted.get(issue)?.hold, "github-check");
+    eq(interrupted.outbox.pending().some((o) => o.event === "qa"), false);
+    eq(interrupted.github.get(issue)?.revision, 3);
+    eq(interrupted.claimCandidate(), null);
+  } finally {
+    interrupted.close();
   }
 }

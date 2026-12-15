@@ -1,5 +1,6 @@
 import { autoLost, automaticRecovery } from "./testing/automatic_recovery.ts";
 import {
+  activeIssueChild,
   editedPageChild,
   exerciseIntake,
   intakeChild,
@@ -59,6 +60,9 @@ async function child(step: string, id: string) {
   const [local, remote] = paths(id);
   if (step === "automatic-receipt") {
     return await automaticRecovery(local + "-automatic", true);
+  }
+  if (step === "active-issue-close") {
+    return await activeIssueChild(local + "-intake");
   }
   if (step === "intake-edited-page") {
     return await editedPageChild(local + "-intake");
@@ -783,7 +787,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: automatic intake edit after remote Jira commit without replay, signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: missed active Issue closure with durable QA cancellation, automatic intake edit after remote Jira commit without replay, signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {
