@@ -1,3 +1,7 @@
+import {
+  interruptedWorkflow,
+  workflowRecovery,
+} from "./testing/workflow_recovery.ts";
 import { branchLost, branchRecovery } from "./testing/branch_recovery.ts";
 import { exerciseArchivedTransfer } from "./testing/discord_archive_process.ts";
 import { exerciseQueueMonitor } from "./testing/queue_monitor_process.ts";
@@ -75,6 +79,9 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "workflow-lost") {
+    return await workflowRecovery(local + "-workflow", true);
+  }
   if (step === "private-sweep") {
     return await privateSweepRecovery(local + "-sweep-private", true);
   }
@@ -684,6 +691,11 @@ async function exercise() {
     await run("automatic-receipt", autoLost);
     await automaticRecovery(local + "-automatic", false);
     await exerciseReceiver(local + "-receiver", run);
+    await run("workflow-lost", interruptedWorkflow);
+    await workflowRecovery(local + "-workflow", false);
+    console.log(
+      "Workflow recovery OK: partial failed rerun survived child exit, older and conflicting successes refused, fresh attempt accepted",
+    );
     await run("branch-lost", branchLost);
     await branchRecovery(local + "-branch", remote + "-branch", false);
     console.log(
@@ -884,6 +896,7 @@ async function exercise() {
     removeExercise(local + "-intake");
     removeExercise(local + "-receiver.receiver.sqlite");
     removeExercise(local + "-receiver");
+    removeExercise(local + "-workflow");
     removeExercise(local + "-branch");
     removeExercise(remote + "-branch");
     removeExercise(local + "-creation");

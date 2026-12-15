@@ -1,0 +1,40 @@
+import type { WorkflowBinding } from "../github_workflow_runs.ts";
+import { REPO } from "../queue.ts";
+import type { Execution } from "../formal_sources.ts";
+export const sha = "a".repeat(40);
+export const binding: WorkflowBinding = {
+  repo: REPO,
+  issue: 4,
+  pr: 5,
+  sha,
+  authority: "release",
+  workflow: "qa",
+  revision: "1",
+  check: null,
+  repositoryId: 7,
+  headRepositoryId: 9,
+  workflowId: 11,
+};
+export const current: Execution = {
+  ...binding,
+  runId: 20,
+  attempt: 2,
+  status: "passed",
+  mode: "enforce",
+};
+export const row = {
+  id: 20,
+  run_attempt: 2,
+  workflow_id: 11,
+  event: "pull_request",
+  head_sha: sha,
+  repository: { id: 7, full_name: REPO },
+  head_repository: { id: 9 },
+  pull_requests: [{
+    number: 5,
+    head: { sha, repo: { id: 9 } },
+    base: { repo: { id: 7 } },
+  }],
+  status: "completed",
+  conclusion: "success",
+};
