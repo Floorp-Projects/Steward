@@ -268,8 +268,10 @@ def exercise(browser, base, width, screenshots=None):
         worker = monitors.get_by_role("listitem").filter(has_text="作業監視")
         worker_state = "held"
         refresh.click()
-        expect(toggle).to_contain_text("未登録の作業環境あり")
+        expect(toggle).to_contain_text("作業環境の確認待ち")
         expect(toggle).to_contain_text("要確認 6 件")
+        expect(worker).to_contain_text("作業環境の照合が必要")
+        expect(worker).to_contain_text("未登録の環境を検出したか、環境一覧の確認が中断されました")
         expect(worker).to_contain_text("生成・削除記録")
         expect(worker).to_contain_text("再起動だけでは保留は解除されません")
         assert worker.evaluate("e => e.scrollWidth <= e.clientWidth")
@@ -279,7 +281,8 @@ def exercise(browser, base, width, screenshots=None):
         worker_state = "normal"
         refresh.click()
         expect(worker).to_contain_text("今回の処理なし")
-        expect(toggle).not_to_contain_text("未登録の作業環境あり")
+        expect(worker).not_to_contain_text("環境一覧の確認が中断")
+        expect(toggle).not_to_contain_text("作業環境の確認待ち")
         expect(toggle).to_contain_text("要確認 5 件")
         jira = monitors.get_by_role("listitem").filter(has_text="Jira 配信")
         expect(jira).to_contain_text("前回の結果")

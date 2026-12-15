@@ -28,7 +28,7 @@ const results: Record<MonitorResult, string> = {
   gatewayWaiting: "再接続待ち",
   gatewayReleased: "通常指示の受付を許可",
   gatewayDenied: "接続許可を確認できず",
-  workspaceUntracked: "未登録の作業環境を検出",
+  workspaceUntracked: "作業環境の照合が必要",
   intakeErrors: "24 時間以内に受付失敗",
   dispatching: "送信中の記録あり",
   lookupOnly: "投稿の照合待ち",
@@ -147,7 +147,7 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           {rows.some((r) =>
             r.key === "worker" && "result" in r &&
             r.result === "workspaceUntracked"
-          ) && <span className="attention">未登録の作業環境あり</span>}
+          ) && <span className="attention">作業環境の確認待ち</span>}
           {receiver && (
             <span className="attention">
               GitHub 受信 ·{" "}
@@ -228,6 +228,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 {r.key === "worker" && r.result === "workspaceUntracked" && (
                   <p className="attention">
                     <span>新しい作業の開始を保留しています。</span>
+                    <span>
+                      未登録の環境を検出したか、環境一覧の確認が中断されました。
+                    </span>
                     <span>
                       管理台帳と作業キュー、環境の生成・削除記録を照合してください。
                     </span>
