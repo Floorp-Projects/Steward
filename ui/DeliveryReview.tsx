@@ -30,7 +30,7 @@ function RetryDelivery(
           send(
             command,
             item.revision,
-            serviceNames[item.target] + " #" + item.issue + " の配信再試行",
+            serviceNames[item.target] + " #" + item.issue + " の再試行予約",
           );
         }
       }}
@@ -77,7 +77,7 @@ export default function DeliveryReview({ items, locked, send }: Props) {
       role="group"
       aria-label="配信の確認が必要な案件"
     >
-      <h3>配信の確認が必要な案件（このページに {items.length} 件）</h3>
+      <h3>配信の確認が必要な案件（表示中 {items.length} 件）</h3>
       {items.map((item) => {
         const label = serviceNames[item.target] + " #" + item.issue + " ・ " +
           deliveryEvents[item.kind];

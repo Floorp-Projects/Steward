@@ -453,7 +453,9 @@ function App() {
         {!error && resolved && (
           <p className="notice" role="status">
             操作履歴と照合しました。{name(resolved.action)}は{resolved.allowed
-              ? "実行済みです。"
+              ? resolved.action === "delivery-retry"
+                ? "受付済みです。配信結果は別途確認してください。"
+                : "実行済みです。"
               : resolved.reason === "forbidden"
               ? "権限不足で拒否されました。"
               : "状態の変更により拒否されました。"}

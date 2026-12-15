@@ -427,6 +427,18 @@ def exercise(browser, base, width, screenshots=None):
         context.close()
 
 
+def interrupt_acknowledgment(page, base):
+    writes = []
+    def lose_receipt(route):
+        if route.request.method != "POST":
+            return route.continue_()
+        writes.append(1)
+        assert route.fetch().status == 200
+        route.abort()
+    page.route(base + "/api", lose_receipt)
+    return writes, lose_receipt
+
+
 def exercise_hours(page, base, screenshots):
     panel = page.get_by_role("region", name="週次工数")
     panel.locator("summary").click()
@@ -455,14 +467,7 @@ def exercise_hours(page, base, screenshots):
         if screenshots:
             panel.locator("form").screenshot(path=screenshots / f"Steward-Hours-Form-{width}.png")
 
-    writes = []
-    def lose_receipt(route):
-        if route.request.method != "POST":
-            return route.continue_()
-        writes.append(1)
-        assert route.fetch().status == 200
-        route.abort()
-    page.route(base + "/api", lose_receipt)
+    writes, lose_receipt = interrupt_acknowledgment(page, base)
     submit.click()
     expect(page.get_by_role("alert").filter(has_text="操作結果が不明")).to_be_visible()
     page.reload()
@@ -684,10 +689,16 @@ def exercise_retirement(browser, root, command, screenshots=None):
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             if screenshots:
                 delivery.screenshot(path=screenshots / f"Steward-Delivery-{width}.png")
+        writes, lose_receipt = interrupt_acknowledgment(page, base)
         retry.click()
-        expect(delivery).not_to_contain_text("Discord #21")
+        expect(page.get_by_role("alert").filter(has_text="操作結果が不明")).to_be_visible()
+        expect(retry).to_have_count(0)
         page.reload()
+        expect(page.get_by_text(re.compile("配信の再試行予約は受付済みです。配信結果は別途確認"))).to_be_visible()
+        expect(delivery).not_to_contain_text("Discord #21")
         expect(delivery).to_contain_text("Discord #16")
+        assert writes == [1]
+        page.unroute(base + "/api", lose_receipt)
         expect(delivery).to_contain_text("取り下げ済み")
         expect(delivery.get_by_role("button")).to_have_count(0)
         exercise_hours(page, base, screenshots)
