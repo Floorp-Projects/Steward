@@ -1,3 +1,4 @@
+import { formalAuthority } from "./formal_authority.ts";
 import { collectMirror } from "./artifact_mirror.ts";
 import { collectArtifacts } from "./artifact_import.ts";
 import { inspectArchivedArtifacts } from "./artifact_snapshot.ts";
@@ -2444,6 +2445,69 @@ Deno.test("既存レビューの再照合中に本人対応表の有効期限を
       ),
       false,
     );
+  } finally {
+    f.q.close();
+  }
+});
+Deno.test("独立した PR 状態の有効期間を成果物照合中に超えたら承認せず、新しい照会でのみ復帰する", async () => {
+  let slow = false, authority = "fixture", pulls = 0;
+  const make = () =>
+    formalAuthority({
+      origin: "https://formal.example.invalid",
+      authority,
+      timeoutMs: 1000,
+      maxAgeMs: 60000,
+      request: (req) => {
+        const pull = req.url.endsWith("/pull");
+        const observed = Date.now();
+        return Promise.resolve(Response.json({
+          repo: REPO,
+          issue,
+          nonce: req.headers.get("X-Steward-Nonce"),
+          authority,
+          observed,
+          expires: observed + (pull && slow && ++pulls === 2 ? 100 : 30000),
+          value: pull
+            ? { pr: target.pr, sha, complete: true, status: "clear" }
+            : {
+              revision: "a",
+              bindings: [
+                { role: "implementer", handle: "author", actor: "author" },
+                { role: "verification", handle: "verifier", actor: "verifier" },
+                { role: "review", handle: "reviewer", actor: "reviewer" },
+              ],
+            },
+        }));
+      },
+    });
+  const client = make();
+  const f = setup(new Queue(), client.actors);
+  Object.assign(f.source, client);
+  const run = () =>
+    reviewFormalPage(
+      f.q,
+      { inputs: f.source, limit: 1, timeoutMs: 3000 },
+      f.stop.signal,
+    );
+  try {
+    acknowledge(f.q);
+    await f.sync();
+    await f.decide();
+    const original = f.source.original;
+    f.source.original = async (...args) => {
+      if (slow) await new Promise((resolve) => setTimeout(resolve, 180));
+      return original(...args);
+    };
+    slow = true;
+    eq((await run()).unavailable, 1);
+    eq(f.q.get(issue)?.stage, "qa");
+    slow = false;
+    eq((await run()).review, 1);
+    authority = "replacement";
+    Object.assign(f.source, make());
+    eq((await run()).invalidated, 1);
+    eq(f.q.get(issue)?.stage, "qa");
+    eq(f.q.reviewProof(issue), undefined);
   } finally {
     f.q.close();
   }

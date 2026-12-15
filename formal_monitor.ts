@@ -1,4 +1,5 @@
 import {
+  bindPullWindow,
   type FormalInputs,
   formalSources,
   type FormalTarget,
@@ -89,6 +90,7 @@ async function inspect(
       options.inputs,
       combined,
     );
+    target = bindPullWindow(target, finding);
     if (finding.status === "merged") {
       target = { ...target, merged: true };
       q.suppressMergedNotice(
@@ -113,13 +115,23 @@ async function inspect(
         again.status !== finding.status ||
         again.eventId !== finding.eventId
       ) return revoke();
+      target = bindPullWindow(target, again);
       const applied = q.reviewChange(
         issue,
         target.attempt,
         target.sha,
         finding.status,
         finding.eventId,
-        { revision, modeRevision: target.modeRevision, pr: target.pr },
+        {
+          revision,
+          modeRevision: target.modeRevision,
+          pr: target.pr,
+          window: {
+            signal: combined,
+            expiresAt: target.expiresAt,
+            validUntil: target.validUntil,
+          },
+        },
       );
       return applied ? "requeued" : revoke(true);
     }
@@ -131,13 +143,14 @@ async function inspect(
       options.inputs,
       combined,
       target,
+      (window) => target = window,
     );
     if (!active() || signal.aborted) return "stale";
     if (original.stage === "review" && q.get(issue)?.stage === "qa") {
       return "invalidated";
     }
     if (
-      status === "unavailable" || combined.aborted ||
+      status === "unavailable" || combined.aborted || formalExpired(target) ||
       performance.now() >= expiresAt
     ) return revoke();
     if (status === "ignored") return "stale";
@@ -343,12 +356,13 @@ export async function confirmReviewNotice(
 ) {
   if (signal.aborted) return false;
   if (withdrawChangedOrigins(q, issue, q.modeRevision())) return false;
-  const target = reviewNoticeTarget(q, issue, payload);
+  let target: FormalTarget | undefined = reviewNoticeTarget(q, issue, payload);
   if (!target) return false;
   const revision = q.revision(issue), run = q.get(issue)?.expected;
   if (!run) return false;
   try {
     const finding = await readPullState(issue, target, inputs, signal);
+    target = bindPullWindow(target, finding);
     if (
       signal.aborted || revision !== q.revision(issue) ||
       target.modeRevision !== q.modeRevision()

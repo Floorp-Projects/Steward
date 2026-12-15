@@ -24,6 +24,7 @@ export type FormalTarget = Readonly<{
   attempt: number;
   modeRevision: number;
   merged?: boolean;
+  validUntil?: number;
   // Local monotonic deadline of this sweep, never sent to a provider.
   expiresAt?: number;
 }>;
@@ -56,7 +57,7 @@ export type Execution = ExecutionRef & {
 export type Metadata = Pick<Artifact, "id" | "digest" | "version" | "build">;
 type PullState =
   & Subject
-  & { complete: true }
+  & { complete: true; validUntil?: number }
   & ({ status: "clear" } | { status: "merged" } | {
     status: "conflict" | "changes-requested";
     eventId: number;
@@ -352,6 +353,8 @@ export async function readPullState(
   ensure(
     !formalExpired(target) &&
       state?.complete === true &&
+      (state.validUntil === undefined ||
+        (positive(state.validUntil) && state.validUntil > Date.now())) &&
       sameSubject(state, { repo: REPO, issue, sha: target.sha, pr: target.pr }),
   );
   ensure(
@@ -360,6 +363,23 @@ export async function readPullState(
         positive(state.eventId)),
   );
   return state;
+}
+
+// Do not extend an earlier grant when re-reading the same PR.
+export function bindPullWindow(
+  target: FormalTarget,
+  state: PullState,
+): FormalTarget {
+  if (state.validUntil === undefined) return target;
+  const validUntil = Math.min(target.validUntil ?? Infinity, state.validUntil);
+  return {
+    ...target,
+    validUntil,
+    expiresAt: Math.min(
+      target.expiresAt ?? Infinity,
+      performance.now() + (validUntil - Date.now()),
+    ),
+  };
 }
 
 async function readPlan(
@@ -394,10 +414,9 @@ async function readPlan(
   // cannot be borrowed for the Steward-owned PR recorded in the outbox.
   if (target) {
     ensure(change.pr === target.pr && change.sha === target.sha);
-    ensure(
-      (await readPullState(issue, target, source, signal)).status ===
-        (target.merged ? "merged" : "clear"),
-    );
+    const pull = await readPullState(issue, target, source, signal);
+    ensure(pull.status === (target.merged ? "merged" : "clear"));
+    target = bindPullWindow(target, pull);
     bound();
   }
   const input = policy(q, issue, change, definition);
@@ -441,6 +460,7 @@ async function readPlan(
     checks,
     complete: checks.length === input.checks.length,
     selector: input.qa,
+    pullWindow: target,
     qa,
     d,
   };
@@ -453,18 +473,20 @@ export async function syncFormalPlan(
   source: SchedulingInputs,
   signal: AbortSignal,
   target?: FormalTarget,
+  retainWindow?: (value: FormalTarget) => void,
 ) {
   const revision = q.revision(issue), mode = q.modeRevision();
   try {
-    const { plan, complete, checks, qa } = await readPlan(
+    const { plan, complete, checks, qa, pullWindow } = await readPlan(
       q,
       issue,
       source,
       signal,
       target,
     );
+    if (pullWindow) retainWindow?.(pullWindow);
     if (
-      signal.aborted || (target && formalExpired(target)) ||
+      signal.aborted || (pullWindow && formalExpired(pullWindow)) ||
       q.modeRevision() !== mode ||
       q.revision(issue) !== revision
     ) return "ignored";
@@ -634,9 +656,15 @@ export function formalSources(
   target?: FormalTarget,
 ): FormalSources {
   const actors = source.actors?.bind(source);
-  let actorDeadline = Infinity, validUntil = Infinity;
+  let evidenceDeadline = target?.expiresAt ?? Infinity,
+    validUntil = target?.validUntil ?? Infinity;
   async function collect() {
     const input = requireQA(await readPlan(q, issue, source, signal, target));
+    validUntil = Math.min(validUntil, input.pullWindow?.validUntil ?? Infinity);
+    evidenceDeadline = Math.min(
+      evidenceDeadline,
+      input.pullWindow?.expiresAt ?? Infinity,
+    );
     const directory = actors
       ? await actorIndex(
         issue,
@@ -650,8 +678,8 @@ export function formalSources(
       );
       change.actorDirectoryDigest = directory.digest;
       validUntil = Math.min(validUntil, directory.expires);
-      actorDeadline = Math.min(
-        actorDeadline,
+      evidenceDeadline = Math.min(
+        evidenceDeadline,
         performance.now() + directory.expires - Date.now(),
       );
     } else ensure(input.change.actorDirectoryDigest === undefined);
@@ -684,7 +712,7 @@ export function formalSources(
       return validUntil;
     },
     get expiresAt() {
-      return Math.min(target?.expiresAt ?? Infinity, actorDeadline);
+      return evidenceDeadline;
     },
     change: async (id) => structuredClone((await read(id)).change),
     latestQA: async (id) => structuredClone((await read(id)).qa),

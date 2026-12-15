@@ -1561,7 +1561,12 @@ export class Queue {
     sha: string,
     reason: "changes-requested" | "conflict",
     eventId: number,
-    guard?: { revision: number; modeRevision: number; pr: number },
+    guard?: {
+      revision: number;
+      modeRevision: number;
+      pr: number;
+      window?: FormalWindow;
+    },
   ) {
     return this.tx(() => {
       if (
@@ -1576,6 +1581,7 @@ export class Queue {
       if (!state || state.job.sha !== sha || state.job.attempt !== attempt) {
         return false;
       }
+      if (guard?.window && formalExpired(guard.window)) return false;
       if (
         !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
           issue,
