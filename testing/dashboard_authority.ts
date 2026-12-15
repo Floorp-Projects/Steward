@@ -68,7 +68,7 @@ export async function dashboardAuthority(queue: Queue) {
   });
   eq((await reviewOpenings(queue, openings, signal)).queued, 1);
   const proof = queue.openingProof(issue)!;
-  let requested = false;
+  let requested = false, lookups = 0;
   return async () => {
     if (queue.github.referrals.receipt(issue)) return;
     if (!requested) {
@@ -88,6 +88,9 @@ export async function dashboardAuthority(queue: Queue) {
           requested = true;
           throw Error("Synthetic receipt lost");
         }
+        if (++lookups === 1) {
+          return Promise.resolve(new Response(null, { status: 202 }));
+        }
         return Promise.resolve(
           Response.json({
             ...ref,
@@ -103,8 +106,21 @@ export async function dashboardAuthority(queue: Queue) {
       eq(await service.submit(queue, ref, signal), "unconfirmed");
       eq(requested, true);
     } else {
-      eq(await service.lookup(queue, ref, signal), "accepted");
-      eq(queue.github.referrals.receipt(issue)?.recipient, 778835);
+      const stop = new AbortController();
+      let status = "";
+      await service.monitor(queue, {
+        limit: 1,
+        intervalMs: 100,
+        record: (state) => {
+          status = state;
+          stop.abort();
+        },
+      }, stop.signal);
+      eq(status, lookups === 1 ? "waiting" : "processed");
+      eq(
+        queue.github.referrals.receipt(issue)?.recipient,
+        lookups === 1 ? undefined : 778835,
+      );
       eq(queue.get(issue)?.hold, "security");
     }
   };
