@@ -760,6 +760,18 @@ Deno.serve({
       body: req.method === "POST" ? await req.arrayBuffer() : undefined,
     }),
   );
+  // Isolate presentation cases from the synthetic monitor timeline.
+  // No Jira request or workflow dispatch is made by the browser fixture.
+  if (
+    req.method === "GET" && u.pathname === "/api" && res.status === 200 &&
+    delay === "late"
+  ) {
+    const data = await res.json();
+    return Response.json({
+      ...data,
+      jiraWorkflow: { uncertain: 2, rejected: 1 },
+    }, { headers: res.headers });
+  }
   if (res.status === 303 && u.pathname === "/auth/login") {
     const auth = new URL(res.headers.get("Location")!);
     if (auth.origin !== "https://accounts.google.com") {

@@ -51,6 +51,12 @@ main {
   font-size: 14px;
   line-height: 1.7;
 }
+.workflow-status p {
+  text-wrap: balance;
+}
+.workflow-status :is(dl, p) + p {
+  margin-top: 8px;
+}
 .investigations h3 {
   font-weight: 650;
   margin-bottom: 4px;

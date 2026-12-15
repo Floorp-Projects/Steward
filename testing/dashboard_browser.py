@@ -255,9 +255,20 @@ def exercise(browser, base, width, screenshots=None):
         assert jira.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             jira.screenshot(path=screenshots / f"Steward-Prolonged-{width}.png")
+        change_status = page.get_by_role("status", name="Jira のステータス変更")
+        expect(change_status).to_contain_text("このページで")
+        expect(change_status).to_contain_text("再送せず")
+        expect(change_status).to_contain_text("新しい進捗記録と承認")
+        for label, count in (("照合待ち", "2 件"), ("未反映確定", "1 件")):
+            row = change_status.locator("dl > div").filter(has_text=label)
+            expect(row.locator("dd")).to_have_text(count)
+        assert change_status.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            change_status.screenshot(path=screenshots / f"Steward-Jira-{width}.png")
         jira_state = "finished"
         refresh.click()
         expect(jira).to_contain_text("次回待ち")
+        expect(change_status).to_have_count(0)
         expect(jira).to_contain_text("処理あり")
         expect(toggle).to_contain_text("要確認 5 件")
         expect(toggle).not_to_contain_text("うち長時間")

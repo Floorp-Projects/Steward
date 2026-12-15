@@ -40,6 +40,7 @@ function ApprovalStatus(
   );
 }
 export type PublicationCounts = {
+  jiraWorkflow?: { uncertain: number; rejected: number };
   investigations?: ApprovalCounts | null;
   knowledge?: ApprovalCounts | null;
   priorities?: ApprovalCounts | null;
@@ -49,6 +50,42 @@ export default function PublicationStatus(
 ) {
   return (
     <>
+      {data.jiraWorkflow &&
+        (data.jiraWorkflow.uncertain > 0 ||
+          data.jiraWorkflow.rejected > 0) &&
+        (
+          <div
+            className="investigations workflow-status"
+            role="status"
+            aria-labelledby="workflow-title"
+          >
+            <h3 id="workflow-title">Jira のステータス変更</h3>
+            <p>
+              このページで Jira
+              を閲覧できる案件が対象です。進捗コメントは含みません。
+            </p>
+            <dl className="approvalCounts">
+              <div data-active={data.jiraWorkflow.uncertain > 0}>
+                <dt>照合待ち</dt>
+                <dd>{data.jiraWorkflow.uncertain} 件</dd>
+              </div>
+              <div data-active={data.jiraWorkflow.rejected > 0}>
+                <dt>未反映確定</dt>
+                <dd>{data.jiraWorkflow.rejected} 件</dd>
+              </div>
+            </dl>
+            {data.jiraWorkflow.uncertain > 0 && (
+              <p>
+                照合待ちの変更は再送せず、元の実行先で変更履歴と受領記録を確認してください。
+              </p>
+            )}
+            {data.jiraWorkflow.rejected > 0 && (
+              <p>
+                未反映確定後は、新しい進捗記録と承認が必要です。
+              </p>
+            )}
+          </div>
+        )}
       <ApprovalStatus
         title="閲覧できる調査記録の掲載状況"
         counts={data.investigations}

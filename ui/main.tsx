@@ -141,7 +141,6 @@ type State = HistoryRows & summary.Summary & PublicationCounts & {
   quotaRead?: QuotaRead | null;
   mode: string;
   demo: boolean;
-  jiraWorkflow?: { uncertain: number; rejected: number };
   occupied: boolean;
   modeRevision: number;
   limit: number;
@@ -816,21 +815,8 @@ function App() {
                     <p>再試行には、未反映の記録を指定した再承認が必要です。</p>
                   </div>
                 )}
-                {data.jiraWorkflow &&
-                  (data.jiraWorkflow.uncertain > 0 ||
-                    data.jiraWorkflow.rejected > 0) &&
-                  (
-                    <div className="investigations" role="status">
-                      <h3>閲覧できる Jira のステータス変更</h3>
-                      <p>
-                        照合待ち {data.jiraWorkflow.uncertain} 件 ／ 未反映確定
-                        {" "}
-                        {data.jiraWorkflow.rejected} 件
-                      </p>
-                      <p>進捗コメントの送信とは別に集計しています。</p>
-                    </div>
-                  )}
-                {(data.investigations !== undefined ||
+                {(data.jiraWorkflow?.uncertain || data.jiraWorkflow?.rejected ||
+                  data.investigations !== undefined ||
                   data.knowledge !== undefined ||
                   data.priorities !== undefined) && (
                   <Suspense fallback={<p>掲載状況を読み込み中…</p>}>
