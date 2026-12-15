@@ -15,6 +15,8 @@ No webhook routing, real credentials or production ledger were provisioned.
   working directory. Two starts with the same synthetic ledger, graceful SIGTERM,
   /healthz and /readyz 204 both times. Unsigned JSON POST /hooks/github returned
   401 both times. Zero deliveries, pending items, jobs and operations.
+- Separate DynamicUser units reused the same synthetic StateDirectory database
+  across two starts (same inode, /readyz 204 both times). Test state removed.
 - Installed unit skipped startup with missing environment file. No persistent
   database or listener. Four Coolify-related containers running after checks.
 - Not tested with real GitHub traffic, production storage, network routing or host reboot.
@@ -25,7 +27,7 @@ Follow RECEIVER.md for receiver identity, initialisation and restore. This unit 
 /var/lib/steward-receiver as the working directory for steward.sqlite and absolute
 module paths in the pinned release. Keep the state directory managed by systemd
 (DynamicUser). Do not initialise a ledger in the release tree. Before activation
-test persistent state under this identity, establish backup and restore, and
+establish production backup and restore, and
 provision the installation ID and signing secret via the approved secret manager
 in a root-only /etc/floorp-steward/receiver.env. Never commit this file.
 No automatic ledger creation. The service binds only 127.0.0.1:8788.
