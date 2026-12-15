@@ -1,3 +1,4 @@
+import { serviceNames } from "./delivery_types.ts";
 type Bucket = {
   open: number;
   oldestSeconds: number | null;
@@ -83,13 +84,7 @@ export function duration(seconds: number | null) {
 }
 
 export function serviceRows(delivery: Delivery[]) {
-  const services = {
-    github: "GitHub",
-    jira: "Jira",
-    confluence: "Confluence",
-    discord: "Discord",
-  };
-  return Object.entries(services).map(([target, name]) => {
+  return Object.entries(serviceNames).map(([target, name]) => {
     const row = delivery.find((item) => item.target === target);
     return {
       name,

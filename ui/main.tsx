@@ -26,6 +26,13 @@ const Flow = lazy(() =>
     ),
   }))
 );
+const DeliveryReview = lazy(() =>
+  import("./DeliveryReview.tsx").catch(() => ({
+    default: () => (
+      <p role="status">配信の詳細を読み込めません。再読み込みしてください。</p>
+    ),
+  }))
+);
 const Outcomes = lazy(() =>
   import("./Outcomes.tsx").then(({ Outcomes }) => ({ default: Outcomes }))
     .catch(() => ({
@@ -126,6 +133,7 @@ const labels: Record<string, string> = {
   head: "変更を検出",
   expect: "検証を予約",
   result: "検証結果を記録",
+  "delivery-retry": "配信の再試行予約",
   hours: "週次工数の登録",
   decision: "判断の記録",
   view: "状況確認",
@@ -196,6 +204,7 @@ type State = summary.Summary & {
   occupied: boolean;
   modeRevision: number;
   limit: number;
+  deliveryExceptions?: import("./delivery_types.ts").DeliveryException[];
   grants: string[];
   hours?: import("./hours.ts").Week[] | null;
   measurementFailed?: boolean;
@@ -831,6 +840,16 @@ function App() {
                   送信予約の合計 <b>{data.pending} 件</b>
                 </div>
                 <p>照合待ちと試行上限に達した分も送信予約に含みます。</p>
+                {!data.demo && !error && !!data.deliveryExceptions?.length &&
+                  grants.includes("decision") && (
+                  <Suspense fallback={<p>配信の詳細を読み込んでいます…</p>}>
+                    <DeliveryReview
+                      items={data.deliveryExceptions}
+                      locked={locked}
+                      send={load}
+                    />
+                  </Suspense>
+                )}
                 {!data.demo && !error && data.monitors !== undefined &&
                   (
                     <Suspense fallback={<p>巡回記録を読み込み中…</p>}>

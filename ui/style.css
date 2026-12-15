@@ -706,3 +706,21 @@ time {
   font-size: 13px;
   line-height: 1.55;
 }
+.delivery-item {
+  padding: 14px 0;
+  border-top: 1px solid #d8e0ec;
+  overflow-wrap: anywhere;
+}
+.delivery-item > span {
+  color: #475772;
+  white-space: nowrap;
+}
+.delivery-item p {
+  margin-top: 4px;
+}
+.delivery-item button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 42px;
+}

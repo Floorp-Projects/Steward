@@ -1,3 +1,4 @@
+import { NotSent } from "../outbox.ts";
 import { dashboardApi } from "../dashboard.ts";
 import { Checkpoints } from "../checkpoints.ts";
 import { dashboardBacklog } from "./dashboard_backlog.ts";
@@ -477,6 +478,23 @@ if (retirement) {
       })
     ) throw Error("Missing deadline fixture");
   }
+  // All attempts stop at the synthetic boundary. Only #21 is proven unsent.
+  queue.outbox.reserve(17, "reporter", ["github"], "private-question");
+  for (let i = 0; i < 3; i++) {
+    await queue.outbox.drainRoutes((op) =>
+      (op.issue === 17 && op.target === "github") ||
+        ([21, 16].includes(op.issue) && op.target === "discord")
+        ? {
+          apply() {
+            if (op.issue === 21) throw new NotSent();
+            throw Error("private-response");
+          },
+          lookup: () => ({ kind: "unknown" }),
+        }
+        : undefined
+    );
+  }
+  queue.outbox.withdrawGitHub(17);
   queue.receive(opened(20));
   const interrupted = worker.start();
   if (interrupted?.issue !== 20) {
