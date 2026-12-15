@@ -1,4 +1,8 @@
-import { formalAuthority, formalDecisions } from "./formal_authority.ts";
+import {
+  formalAuthority,
+  formalDecisions,
+  mergeAuthority,
+} from "./formal_authority.ts";
 import { REPO } from "./queue.ts";
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Unexpected formal authority result");
@@ -153,4 +157,63 @@ Deno.test("検証とレビューで承認、保留、指摘を区別し、別用
   check(!await client.review(42, signal));
   value = verify;
   check(!await client.verification(42, signal));
+});
+Deno.test("マージ時点の権限は案件・PR・本人・時刻・変更・ブランチすべてを照合し外部に本人情報を渡さない", async () => {
+  const subject = { issue: 42, pr: 7, sha: pull.sha, branch: "stable", signal };
+  const value = {
+    userId: 123456,
+    mergedAt: "2026-01-01T12:00:00Z",
+    commit: "d".repeat(40),
+    pr: 7,
+    sha: pull.sha,
+    branch: "stable",
+    allowed: true,
+    reference: "audit-71",
+  };
+  let change = {};
+  const confirm = mergeAuthority({
+    ...config,
+    request: (req) => {
+      check(
+        req.url === config.origin + "/v1/qa/42/merge" && req.method === "GET" &&
+          !req.body && !JSON.stringify([...req.headers]).includes(value.commit),
+      );
+      return Promise.resolve(response(req, { ...value, ...change }));
+    },
+  });
+  const read = () =>
+    confirm(value.userId, value.mergedAt, value.commit, subject);
+  const proof = await read();
+  check(
+    proof && typeof proof !== "string" && proof.reference === "audit-71" &&
+      proof.validUntil > Date.now(),
+  );
+  for (
+    change of [
+      { pr: 8 },
+      { userId: 9 },
+      { mergedAt: "2026-02-01T12:00:00Z" },
+      { commit: pull.sha },
+      { sha: value.commit },
+      { branch: "other" },
+      { allowed: false },
+      { allowed: "true" },
+      { reference: "" },
+      { extra: "hidden" },
+    ]
+  ) check(await read() === null);
+  const recent = new Date(Date.now() - 1000).toISOString().replace(
+    /\.\d{3}Z$/,
+    "Z",
+  );
+  const early = mergeAuthority({
+    ...config,
+    request: (req) =>
+      Promise.resolve(
+        response(req, { ...value, mergedAt: recent }, {
+          observed: Date.parse(recent) - 1,
+        }),
+      ),
+  });
+  check(await early(value.userId, recent, value.commit, subject) === null);
 });

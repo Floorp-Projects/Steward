@@ -873,6 +873,7 @@ export class Queue {
       parents: [string, string];
       mergedAt: string;
       authority: string;
+      authorityDigest?: string;
     },
     window?: FormalWindow,
   ) {

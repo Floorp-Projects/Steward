@@ -1,4 +1,8 @@
-import { formalAuthority, formalDecisions } from "./formal_authority.ts";
+import {
+  formalAuthority,
+  formalDecisions,
+  mergeAuthority,
+} from "./formal_authority.ts";
 import { collectMirror } from "./artifact_mirror.ts";
 import { collectArtifacts } from "./artifact_import.ts";
 import { inspectArchivedArtifacts } from "./artifact_snapshot.ts";
@@ -1749,7 +1753,46 @@ Deno.test("再確認中に停止・再開やPR通知があれば以前の指摘�
 Deno.test("PRのマージ済み表示だけでは完了せず、本人権限とマージ両親を正式巡回で確認する", async () => {
   const f = setup(), { q, source, stop } = f;
   const commit = "d".repeat(40), repo = { full_name: REPO };
-  let allowed = false, withdraw = false;
+  let allowed = false, withdraw = false, short = false, delay = false;
+  const grant = mergeAuthority({
+    origin: "https://audit.example.invalid",
+    authority: "directory",
+    timeoutMs: 500,
+    maxAgeMs: 10000,
+    request: (req) => {
+      if (withdraw) f.review.verdict = "changes_requested";
+      if (short) delay = true;
+      const observed = Date.now();
+      return Promise.resolve(
+        Response.json({
+          authority: "directory",
+          repo: REPO,
+          issue,
+          nonce: req.headers.get("X-Steward-Nonce"),
+          observed,
+          expires: observed + (short ? 100 : 5000),
+          value: {
+            pr: target.pr,
+            sha,
+            branch: "stable",
+            commit,
+            userId: 6,
+            mergedAt: "2026-01-01T12:00:00Z",
+            allowed,
+            reference: "operator-6",
+          },
+        }),
+      );
+    },
+  });
+  const review = source.review;
+  source.review = async (...args) => {
+    if (delay) {
+      delay = false;
+      await new Promise((resolve) => setTimeout(resolve, 180));
+    }
+    return review(...args);
+  };
   const run = () =>
     reviewFormalPage(q, {
       limit: 1,
@@ -1759,10 +1802,7 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
         locale: () => "ja",
         policy: {
           targetBranch: "stable",
-          authority: (id) => {
-            if (withdraw) f.review.verdict = "changes_requested";
-            return Promise.resolve(allowed && id === 6 ? "operator-6" : null);
-          },
+          authority: grant,
         },
         request: (input, init) => {
           eq(init?.method, "GET");
@@ -1804,6 +1844,11 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     eq((await run()).merged, 0);
     eq(q.get(issue)?.stage, "review");
     allowed = true;
+    short = true;
+    eq((await run()).pending, 1);
+    eq(q.get(issue)?.stage, "review");
+    eq(delay, false);
+    short = false;
     withdraw = true;
     eq((await run()).invalidated, 1);
     eq(q.get(issue)?.stage, "qa");
@@ -1814,6 +1859,10 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     eq((await run()).review, 1);
     eq((await run()).merged, 1);
     eq(q.get(issue)?.stage, "closed");
+    const { confirmation } = JSON.parse(String(q.history().at(-1)?.detail));
+    eq(confirmation.authority, "operator-6");
+    eq(confirmation.authorityDigest.startsWith("sha256:"), true);
+    eq(Object.hasOwn(confirmation, "userId"), false);
   } finally {
     q.close();
   }

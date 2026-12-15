@@ -17,7 +17,20 @@ export type MergePolicy = {
     userId: number,
     mergedAt: string,
     commit: string,
-  ) => Promise<string | null>;
+    target: Readonly<
+      {
+        issue: number;
+        pr: number;
+        sha: string;
+        branch: string;
+        signal: AbortSignal;
+      }
+    >,
+  ) => Promise<
+    | string
+    | { reference: string; validUntil: number; authorityDigest: string }
+    | null
+  >;
 };
 
 type Pull = {
@@ -45,13 +58,14 @@ export async function inspectHumanMerge(
 ): Promise<"merged" | "pending" | "changed" | "stale" | "unavailable"> {
   const revision = q.revision(issue), modeRevision = q.modeRevision();
   const proof = q.reviewProof(issue);
+  const branch = policy.targetBranch;
   const changed = () =>
     signal.aborted || formalExpired(sources) || q.mode() !== "running" ||
     q.modeRevision() !== modeRevision ||
     q.revision(issue) !== revision || q.github.restricted(issue) ||
     q.get(issue)?.stage !== "review";
   if (
-    !proof || proof.originsChanged || !policy.targetBranch.trim() || changed()
+    !proof || proof.originsChanged || !branch.trim() || changed()
   ) return "pending";
   try {
     const pull = await readPublicGitHub(
@@ -68,7 +82,7 @@ export async function inspectHumanMerge(
       pull.head?.repo?.full_name !== REPO ||
       pull.head.ref !== "steward/" + issue || pull.head.sha !== proof.sha ||
       pull.base?.repo?.full_name !== REPO ||
-      pull.base.ref !== policy.targetBranch ||
+      pull.base.ref !== branch ||
       pull.merged_by?.type !== "User" || typeof id !== "number" ||
       !Number.isSafeInteger(id) || id <= 0 ||
       !timestamp(mergedAt) || Date.parse(mergedAt) > Date.now() ||
@@ -81,7 +95,28 @@ export async function inspectHumanMerge(
       !parents || parents[0] !== proof.provenance.base ||
       parents[1] !== proof.sha || changed()
     ) return "pending";
-    const authority = await policy.authority(id, mergedAt, commit);
+    const granted = await policy.authority(id, mergedAt, commit, {
+      issue,
+      pr: proof.pr,
+      sha: proof.sha,
+      branch,
+      signal,
+    });
+    if (!granted) return "pending";
+    const authority = typeof granted === "string" ? granted : granted.reference;
+    const permit = typeof granted === "string" ? undefined : {
+      validUntil: granted.validUntil,
+      authorityDigest: granted.authorityDigest,
+    };
+    if (
+      permit &&
+      (!Number.isSafeInteger(permit.validUntil) || formalExpired(permit) ||
+        typeof permit.authorityDigest !== "string" ||
+        !/^sha256:[0-9a-f]{64}$/.test(permit.authorityDigest))
+    ) return "pending";
+    const permitEnd = permit
+      ? performance.now() + (permit.validUntil - Date.now())
+      : Infinity;
     if (
       typeof authority !== "string" || !/^[\w.:-]{1,128}$/.test(authority) ||
       changed()
@@ -89,6 +124,7 @@ export async function inspectHumanMerge(
     const review = await formalReviewState(q, issue, sources);
     if (review !== "same") return review;
     if (changed()) return "stale";
+    const window = captureWindow(sources, signal);
     return q.finish(issue, proof.sha, locale, {
         revision,
         modeRevision,
@@ -98,7 +134,15 @@ export async function inspectHumanMerge(
         commit,
         mergedAt,
         authority,
-      }, captureWindow(sources, signal))
+        ...(permit ? { authorityDigest: permit.authorityDigest } : {}),
+      }, {
+        ...window,
+        validUntil: Math.min(
+          window.validUntil ?? Infinity,
+          permit?.validUntil ?? Infinity,
+        ),
+        expiresAt: Math.min(window.expiresAt ?? Infinity, permitEnd),
+      })
       ? "merged"
       : "pending";
   } catch {

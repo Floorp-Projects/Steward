@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
 import { type ActorDirectory, actorIndex } from "./formal_actors.ts";
+import { timestamp } from "./github_time.ts";
+import type { MergePolicy } from "./github_merge.ts";
 import type { Review, Verification } from "./formal_qa.ts";
 import type { FormalInputs } from "./formal_sources.ts";
 import { REPO } from "./queue.ts";
@@ -19,6 +21,12 @@ export type FormalAuthorityConfig = {
   timeoutMs: number;
   request?: AuthorityRequest;
 };
+function providerDigest(config: FormalAuthorityConfig) {
+  return "sha256:" +
+    createHash("sha256").update(
+      JSON.stringify([config.origin, config.authority]),
+    ).digest("hex");
+}
 function reader(config: FormalAuthorityConfig) {
   const { authority, origin, maxAgeMs, timeoutMs, request } = config;
   if (
@@ -28,7 +36,7 @@ function reader(config: FormalAuthorityConfig) {
   const get = authorityJson(origin, timeoutMs, request);
   return async function read(
     issue: number,
-    kind: "actors" | "pull" | "verification" | "review",
+    kind: "actors" | "pull" | "verification" | "review" | "merge",
     signal: AbortSignal,
   ) {
     if (!positive(issue) || signal.aborted) return null;
@@ -54,7 +62,7 @@ function reader(config: FormalAuthorityConfig) {
       signal.aborted || result.observed > now || validUntil <= now ||
       performance.now() - start >= maxAgeMs
     ) return null;
-    return { validUntil, value: result.value };
+    return { validUntil, observed: result.observed, value: result.value };
   };
 }
 // Normalized, read-only decisions from an independent QA authority.
@@ -147,10 +155,7 @@ export function formalDecisions(
   config: FormalAuthorityConfig,
 ): Pick<FormalInputs, "verification" | "review"> {
   const read = reader(config);
-  const authorityDigest = "sha256:" +
-    createHash("sha256").update(
-      JSON.stringify([config.origin, config.authority]),
-    ).digest("hex");
+  const authorityDigest = providerDigest(config);
   return {
     async verification(issue, signal) {
       const result = await read(issue, "verification", signal);
@@ -176,5 +181,50 @@ export function formalDecisions(
       ) return null;
       return { ...v, authorityDigest, validUntil: result.validUntil };
     },
+  };
+}
+export function mergeAuthority(
+  config: FormalAuthorityConfig,
+): MergePolicy["authority"] {
+  const read = reader(config);
+  const authorityDigest = providerDigest(config);
+  return async (
+    userId,
+    mergedAt,
+    commit,
+    { issue, pr, sha, branch, signal },
+  ) => {
+    if (
+      !positive(userId) || !positive(pr) || !timestamp(mergedAt) ||
+      !branch.trim() || !/^[a-f0-9]{40}$/.test(sha) ||
+      !/^[a-f0-9]{40}$/.test(commit)
+    ) return null;
+    const result = await read(issue, "merge", signal);
+    if (
+      !result ||
+      !shape(result.value, [
+        "userId",
+        "mergedAt",
+        "commit",
+        "pr",
+        "sha",
+        "branch",
+        "allowed",
+        "reference",
+      ])
+    ) return null;
+    const v = result.value;
+    if (
+      result.observed < Date.parse(mergedAt) || v.userId !== userId ||
+      v.mergedAt !== mergedAt || v.commit !== commit ||
+      v.pr !== pr || v.sha !== sha || v.branch !== branch ||
+      v.allowed !== true || typeof v.reference !== "string" ||
+      !alias(v.reference)
+    ) return null;
+    return {
+      reference: v.reference,
+      validUntil: result.validUntil,
+      authorityDigest,
+    };
   };
 }
