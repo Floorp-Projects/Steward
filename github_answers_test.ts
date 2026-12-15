@@ -1492,3 +1492,68 @@ disk(
     eq(q.github.answers.list()[0], 51);
   },
 );
+
+disk(
+  "再評価の最終照会で機密の疑いが判明した追記は提案せず同じ版だけ隔離",
+  async (q, path) => {
+    const { post, issue, comment } = await closedFixture(q);
+    eq(await post("recheck"), 202);
+    const target = q.closedTarget(1)!;
+    const request = (req: Request) =>
+      Promise.resolve(Response.json(
+        req.url === issueUrl
+          ? { ...issue, closed_by: { type: "User", id: 41 } }
+          : comment,
+      ));
+    const proof = await followupProof(q, target, 51, request);
+    if (!proof) {
+      throw Error("missing comparison");
+    }
+    const common = { ...target, repo: REPO, record: 13 };
+    for (const changed of [true, false]) {
+      let reads = 0;
+      const result = await reassessClosed(q, 1, 13, {
+        botId: 88,
+        request,
+        reviewed: () =>
+          Promise.resolve(
+            ++reads === 1
+              ? {
+                ...common,
+                event: 18,
+                actor: 41,
+                reason: "additional-info",
+                followup: proof,
+              }
+              : {
+                ...common,
+                revision: common.revision + Number(changed),
+                reason: "security",
+                comment: 51,
+              },
+          ),
+        latest: () =>
+          Promise.resolve({
+            issue: 1,
+            repo: REPO,
+            actor: 41,
+            event: 18,
+            action: "closed",
+            updatedAt: target.closedAt,
+          }),
+      });
+      eq(reads, 2);
+      eq(result, changed ? "held" : "isolated");
+      eq(q.history().some((row) => row.event === "reopen-proposed"), false);
+    }
+    const peer = new Queue(path);
+    try {
+      eq(peer.get(1)?.hold, "security");
+      eq(peer.dashboardJobs(true).length, 0);
+      eq(peer.outbox.pending().length, 0);
+      eq(peer.github.referrals.pending().length, 1);
+    } finally {
+      peer.close();
+    }
+  },
+);

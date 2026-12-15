@@ -156,22 +156,26 @@ export async function reassessClosed(
       const now = q.closedTarget(issue);
       return !!now && sameClosedTarget(now, target);
     };
-    const read = () =>
-      bounded(async (signal) => await source.reviewed(record, signal), stop);
-    const original = await read();
-    if (!original || stop?.aborted || !current()) return "held";
-    const review = { ...original };
-    if (
-      review.repo !== REPO || review.record !== record ||
-      !sameClosedTarget(review, target)
-    ) return "held";
-    // No public reads or write authority are needed for private isolation.
-    if (review.reason === "security") {
-      return positive(review.comment) && !stop?.aborted &&
-          q.github.quarantineFollowup(target, review.comment)
-        ? "isolated"
-        : "held";
-    }
+    const read = async () => {
+      const value = await bounded(
+        async (signal) => await source.reviewed(record, signal),
+        stop,
+      );
+      if (
+        !value || stop?.aborted || !current() || source.botId !== botId ||
+        value.repo !== REPO || value.record !== record ||
+        !sameClosedTarget(value, target)
+      ) return null;
+      return { ...value };
+    };
+    // A newly reported private concern takes precedence over any proposal.
+    const isolate = (comment: number) =>
+      positive(comment) && q.github.quarantineFollowup(target, comment)
+        ? "isolated" as const
+        : "held" as const;
+    const review = await read();
+    if (!review || stop?.aborted || !current()) return "held";
+    if (review.reason === "security") return isolate(review.comment);
     const proof = review.followup === undefined
       ? undefined
       : { ...review.followup };
@@ -223,15 +227,15 @@ export async function reassessClosed(
     if (!current() || stop?.aborted) return "held";
     const confirmed = await read();
     if (
-      stop?.aborted || !current() || latest?.repo !== REPO ||
+      !confirmed || stop?.aborted || !current()
+    ) return "held";
+    if (confirmed.reason === "security") return isolate(confirmed.comment);
+    if (
+      latest.repo !== REPO ||
       latest.issue !== issue ||
       latest.updatedAt !== target.closedAt ||
       latest.actor !== review.actor || latest.action !== "closed" ||
       latest.event !== review.event ||
-      source.botId !== botId ||
-      !confirmed || confirmed.reason === "security" ||
-      !sameClosedTarget(confirmed, target) ||
-      confirmed.record !== record || confirmed.repo !== REPO ||
       confirmed.actor !== review.actor || confirmed.event !== review.event ||
       confirmed.reason !== review.reason ||
       !sameProof(proof, confirmed.followup)
