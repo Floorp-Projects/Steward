@@ -1,6 +1,6 @@
 import { tryObservation } from "./service_observations.ts";
 import type { DatabaseSync } from "node:sqlite";
-import { type QAWait, qaWaitLabels } from "./ui/qa_wait.ts";
+import { isMergeWait, type QAWait, qaWaitLabels } from "./ui/qa_wait.ts";
 const reasons = new Map<string, QAWait>([
   ["formal workflow pins required", "schedule"],
   ["required CI schedule incomplete", "schedule"],
@@ -23,9 +23,15 @@ const reasons = new Map<string, QAWait>([
 export function qaWait(
   observation: unknown,
   reason: unknown,
+  stage: unknown = "qa",
 ): QAWait | undefined {
+  if (stage === "review") {
+    return isMergeWait(observation) ? observation : undefined;
+  }
+  if (stage !== "qa") return undefined;
   if (
-    typeof observation === "string" && Object.hasOwn(qaWaitLabels, observation)
+    !isMergeWait(observation) && typeof observation === "string" &&
+    Object.hasOwn(qaWaitLabels, observation)
   ) return observation as QAWait;
   return typeof reason === "string" ? reasons.get(reason) : undefined;
 }
@@ -37,7 +43,12 @@ export class FormalWaits {
     db.exec(`CREATE TABLE IF NOT EXISTS formal_waits(
     issue INTEGER PRIMARY KEY,cycle TEXT NOT NULL, revision INTEGER,reason TEXT)`);
   }
-  begin(issue: number, mode: number, revision: number) {
+  begin(
+    issue: number,
+    mode: number,
+    revision: number,
+    stage: "qa" | "review" = "qa",
+  ) {
     const cycle = crypto.randomUUID();
     const started = tryObservation(
       this.db,
@@ -57,14 +68,17 @@ export class FormalWaits {
       if (reason !== null && !Object.hasOwn(qaWaitLabels, reason)) {
         throw Error("Invalid QA wait");
       }
-      if (!started) return false;
+      if (
+        !started ||
+        (reason !== null && isMergeWait(reason) !== (stage === "review"))
+      ) return false;
       return !!tryObservation(this.db, () =>
         this.db.prepare(
           `UPDATE formal_waits SET revision=?,reason=? WHERE issue=? AND cycle=?
        AND (SELECT revision FROM mode_revision WHERE id=1)=?
        AND (SELECT mode FROM settings WHERE id=1)='running'
        AND (SELECT max(id) FROM history WHERE issue=?)=?
-       AND EXISTS(SELECT 1 FROM jobs WHERE issue=? AND stage='qa' AND hold IS NULL)
+       AND EXISTS(SELECT 1 FROM jobs WHERE issue=? AND stage=? AND hold IS NULL)
        AND NOT EXISTS(SELECT 1 FROM github_intake WHERE issue=? AND (pending=1 OR assigned=1 OR state='closed'))`,
         )
           .run(
@@ -76,6 +90,7 @@ export class FormalWaits {
             issue,
             observed,
             issue,
+            stage,
             issue,
           ).changes);
     };

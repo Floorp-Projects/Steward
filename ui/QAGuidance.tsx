@@ -1,5 +1,11 @@
 import type { QAWait } from "./qa_wait.ts";
 const qaGuidance: Record<QAWait, string> = {
+  mergeProof:
+    "対象 PR、マージコミットの両親、マージ時点の担当者の権限を確認してください。照合が済むまで完了案内は送られません。",
+  mergeSetup:
+    "マージの確認先と対象ブランチが登録されているか運用担当者に確認してください。",
+  mergeLocale:
+    "報告者の言語と完了案内の対応言語を確認してください。次回の照合で再確認します。",
   publication:
     "対象 PR と公開の受領記録を照合してください。結果が不明な間は再投稿を控えてください。",
   pull: "対象 PR の開閉状態、最新の変更と読み取り権限を確認してください。",

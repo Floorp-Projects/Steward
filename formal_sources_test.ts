@@ -1843,6 +1843,7 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     );
     eq((await run()).merged, 0);
     eq(q.get(issue)?.stage, "review");
+    eq(q.dashboardJobs()[0].qaWait, "mergeProof");
     allowed = true;
     short = true;
     eq((await run()).pending, 1);
@@ -1859,6 +1860,7 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     eq((await run()).review, 1);
     eq((await run()).merged, 1);
     eq(q.get(issue)?.stage, "closed");
+    eq(q.dashboardJobs()[0].qaWait, undefined);
     const { confirmation } = JSON.parse(String(q.history().at(-1)?.detail));
     eq(confirmation.authority, "operator-6");
     eq(confirmation.authorityDigest.startsWith("sha256:"), true);
@@ -2836,7 +2838,61 @@ Deno.test("未マージなら完了文の言語を読まず、言語台帳の障
     eq((await scan()).pending, 1);
     eq(calls, 1);
     eq(f.q.get(issue)?.stage, "review");
+    eq(f.q.dashboardJobs()[0].qaWait, "mergeLocale");
+    const revision = f.q.revision(issue);
+    eq(
+      (await reviewFormalPage(f.q, {
+        inputs: f.source,
+        limit: 1,
+        timeoutMs: 2000,
+      }, f.stop.signal)).pending,
+      1,
+    );
+    eq(f.q.dashboardJobs()[0].qaWait, "mergeSetup");
+    f.source.pullState = () =>
+      Promise.resolve({ ...target, complete: true, status: "clear" });
+    eq((await scan()).unchanged, 1);
+    eq(f.q.dashboardJobs()[0].qaWait, undefined);
+    eq(f.q.revision(issue), revision);
   } finally {
     f.q.close();
+  }
+});
+
+Deno.test("完了確認の待機理由は再起動後も同じ版だけ。古い巡回・停止前・別段階の理由は反映しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const f = setup(new Queue(file));
+  let q = f.q;
+  try {
+    acknowledge(q);
+    await f.sync();
+    await f.decide();
+    eq(await f.assess(), "review");
+    const revision = q.revision(issue);
+    const begin = () =>
+      q.formalWaits.begin(issue, q.modeRevision(), revision, "review");
+    const old = begin(), latest = begin();
+    eq(latest("mergeLocale"), true);
+    eq(old("mergeSetup"), false);
+    eq(latest("schedule"), false);
+    eq(q.dashboardJobs()[0].qaWait, "mergeLocale");
+    const save = begin();
+    q.requestMode("emergency");
+    q.requestMode("running");
+    eq(save("mergeSetup"), false);
+    eq(q.revision(issue), revision);
+    q.close();
+    q = new Queue(file);
+    eq(q.dashboardJobs()[0].qaWait, "mergeLocale");
+    eq(begin()("mergeProof"), true);
+    eq(q.dashboardJobs()[0].qaWait, "mergeProof");
+    eq(q.revision(issue), revision);
+    eq(q.observePullRequest(issue, target.pr, "new-observation"), true);
+    eq(q.dashboardJobs()[0].qaWait === "mergeProof", false);
+    eq(begin()("mergeLocale"), false);
+  } finally {
+    q.close();
+    Deno.removeSync(file);
   }
 });

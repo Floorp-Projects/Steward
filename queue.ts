@@ -1192,9 +1192,7 @@ export class Queue {
       workspaceStop: workspaceStop(
         row.stage === "blocked" ? row.reason : row.stop_reason,
       ),
-      qaWait: row.stage === "qa"
-        ? qaWait(row.observation, row.reason)
-        : undefined,
+      qaWait: qaWait(row.observation, row.reason, row.stage),
       workspaceReview: showProposals && row.stage === "blocked" &&
           workspaceRecovery(row.reason, row.hold)
         ? this.workspaceReview(Number(row.issue))

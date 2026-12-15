@@ -1,5 +1,15 @@
 // Stable, public categories only. Never display a provider error or free-form reason.
+const mergeLabels = {
+  mergeProof: "マージの証拠を確認できません",
+  mergeSetup: "マージの確認先が未設定です",
+  mergeLocale: "完了案内の言語を確認できません",
+};
+export type MergeWait = keyof typeof mergeLabels;
+export function isMergeWait(value: unknown): value is MergeWait {
+  return typeof value === "string" && Object.hasOwn(mergeLabels, value);
+}
 export const qaWaitLabels = {
+  ...mergeLabels,
   publication: "PR の受領を確認できません",
   pull: "PR の最新状態を確認できません",
   schedule: "QA・必須 CI の実行計画を確認できません",

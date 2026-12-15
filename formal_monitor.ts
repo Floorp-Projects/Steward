@@ -57,6 +57,9 @@ async function inspect(
   const wait = original.stage === "qa"
     ? q.formalWaits.begin(issue, target.modeRevision, revision)
     : undefined;
+  const mergeWait = original.stage === "review"
+    ? q.formalWaits.begin(issue, target.modeRevision, revision, "review")
+    : undefined;
   let phase: "pull" | "schedule" | "evidence" = "pull";
   let phaseRevision = revision;
   function revoke(changed = false): Outcome {
@@ -198,9 +201,15 @@ async function inspect(
     if (combined.aborted || performance.now() >= expiresAt) return revoke();
     if (state === "stale" || revision !== q.revision(issue)) return "stale";
     if (state !== "same") return revoke(state === "changed");
-    if (!target.merged) return "unchanged";
+    if (!target.merged) {
+      mergeWait?.(null);
+      return "unchanged";
+    }
     const merge = options.merge;
-    if (!merge) return "pending";
+    if (!merge) {
+      mergeWait?.("mergeSetup");
+      return "pending";
+    }
     let locale: Locale | null;
     try {
       locale = merge.locale(issue);
@@ -211,7 +220,10 @@ async function inspect(
       return "stale";
     }
     if (formalExpired(source)) return revoke();
-    if (!locale) return "pending";
+    if (!locale) {
+      mergeWait?.("mergeLocale");
+      return "pending";
+    }
     const merged = await Promise.race([
       cancelled.promise,
       inspectHumanMerge(
@@ -230,7 +242,9 @@ async function inspect(
     }
     if (merged === "changed") return revoke(true);
     if (merged === "unavailable" || formalExpired(source)) return revoke();
-    return merged === "stale" ? "stale" : "pending";
+    if (merged === "stale") return "stale";
+    mergeWait?.("mergeProof");
+    return "pending";
   } catch {
     return revoke();
   } finally {

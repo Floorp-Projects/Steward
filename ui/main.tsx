@@ -4,7 +4,7 @@ import {
   type WorkspaceStop,
   workspaceStopLabels,
 } from "./workspace_stop.ts";
-import { type QAWait, qaWaitLabels } from "./qa_wait.ts";
+import { isMergeWait, type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { PublicationCounts } from "./PublicationStatus.tsx";
 import type { MonitorRow } from "./monitor_types.ts";
 import { type Denial, denialReasons } from "./audit.ts";
@@ -231,10 +231,12 @@ function SessionSummary(
       Object.hasOwn(workspaceStopLabels, job.workspaceStop)
     ? workspaceStopLabels[job.workspaceStop]
     : null;
-  const wait = job.stage === "qa" && job.qaWait &&
+  const wait =
+    (job.stage === "qa" || job.stage === "review" && isMergeWait(job.qaWait)) &&
+      job.qaWait &&
       Object.hasOwn(qaWaitLabels, job.qaWait)
-    ? qaWaitLabels[job.qaWait]
-    : null;
+      ? qaWaitLabels[job.qaWait]
+      : null;
   return (
     <>
       {job.roles.map(name).join(" · ") ||
@@ -551,6 +553,9 @@ function App() {
                                 ? "開閉の確認待ち"
                                 : j.retryAt
                                 ? "再照合待ち"
+                                : j.stage === "review" && !j.hold &&
+                                    isMergeWait(j.qaWait)
+                                ? "完了確認待ち"
                                 : j.hold ?? j.stage,
                             )}
                           </Badge>

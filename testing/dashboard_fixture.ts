@@ -125,6 +125,20 @@ if (
     "schedule",
   )
 ) throw Error("Expected QA wait");
+queue.receive(opened(23));
+const mergeJob = queue.claim();
+if (mergeJob?.issue !== 23) throw Error("Expected merge fixture");
+queue.release(mergeJob, "merge-fixture", { stage: "qa", sha: sample.sha });
+queue.expect(23, sample.sha, sample.run);
+if (
+  queue.result(23, sample) !== "review" ||
+  !queue.formalWaits.begin(
+    23,
+    queue.modeRevision(),
+    queue.revision(23),
+    "review",
+  )("mergeProof")
+) throw Error("Expected pending merge");
 queue.receive(opened(12));
 const stoppedJob = queue.claim();
 if (stoppedJob?.issue !== 12) throw Error("Expected stopped fixture");
