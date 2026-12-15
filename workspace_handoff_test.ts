@@ -2,126 +2,19 @@ import { dashboardApi } from "./dashboard.ts";
 import { inspectCheckpoints } from "./checkpoint_snapshot.ts";
 import { snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
-import { Checkpoints } from "./checkpoints.ts";
+import { checkpointReference, Checkpoints } from "./checkpoints.ts";
 import { opened, sample } from "./demo.ts";
 import { Queue } from "./queue.ts";
 import { runRoleFlow } from "./role_flow.ts";
+import { modelOutput } from "./testing/role_fixture.ts";
+import { key, Worker } from "./worker.ts";
 import {
-  driverFixture,
-  evidence,
-  fake,
-  modelOutput,
-} from "./testing/role_fixture.ts";
-import { key, MockGVisor, Worker } from "./worker.ts";
-import type { WorkspaceHandoff } from "./workspace_handoff.ts";
-
-const lineage = crypto.randomUUID();
-const base = "b".repeat(40);
-const change = Uint8Array.of(0, 17, 0, 255);
-const plan = {
-  approval: 23,
-  next: "synthetic next step",
-  condition: "synthetic condition",
-};
-function check(ok: unknown): asserts ok {
-  if (!ok) throw Error("Workspace handoff assertion failed");
-}
-
-function setup(
-  manager: string | null = lineage,
-  path = ":memory:",
-  data = ":memory:",
-) {
-  const q = new Queue(path), store = new Checkpoints(data);
-  const host = Object.assign(
-      new MockGVisor(),
-      manager ? { lineage: manager } : {},
-    ),
-    worker = new Worker(q, host);
-  const { driver, prompts, loaded } = driverFixture();
-  const installs: Parameters<WorkspaceHandoff["install"]>[0][] = [];
-  const observed: string[] = [], calls: string[] = [];
-  const bytes = change.slice();
-  let latest: typeof installs[number] | undefined;
-  const handoff: WorkspaceHandoff = {
-    lineage,
-    maxBytes: 100,
-    store,
-    capture(origin) {
-      check(host.active?.id === origin.source && origin.sha === sample.sha);
-      check(host.active.files.get("approved") === change.toHex());
-      return Promise.resolve({ ...origin, base, bytes });
-    },
-    review(request) {
-      check(request.lineage === lineage && request.author === 3);
-      return Promise.resolve({
-        ...request,
-        ...plan,
-        approved: true,
-        eligible: request.destination !== null,
-        validUntil: Date.now() + 60000,
-      });
-    },
-    async inspect(destination) {
-      check(host.active?.id === destination.generation);
-      if (!host.active.files.size) return { ...destination, state: "clean" };
-      check(latest && host.active.files.size === 1);
-      const effective = Uint8Array.fromHex(host.active.files.get("approved")!);
-      const hash = await crypto.subtle.digest("SHA-256", effective);
-      return {
-        ...latest,
-        state: "restored",
-        digest: "sha256:" + new Uint8Array(hash).toHex(),
-      };
-    },
-    install(target, bytes) {
-      check(host.active?.id === target.generation && !host.active.files.size);
-      installs.push(target);
-      latest = target;
-      host.active.files.set("approved", bytes.toHex());
-      return Promise.resolve();
-    },
-  };
-  driver.handoff = handoff;
-  driver.open = ({ issue, attempt, role }) => {
-    const generation = issue + "/" + attempt;
-    check(host.active?.id === generation);
-    calls.push(generation + "/" + role);
-    if (role === "triage") {
-      observed.push([...host.active.files.values()].join());
-    }
-    // The previous external ACP session is gone. Only reviewed continuity is available.
-    return fake(generation + "/" + role, prompts, loaded, false);
-  };
-  driver.inspect = (request) => {
-    if (request.role === "implement") {
-      host.active!.files.set("approved", change.toHex());
-      host.active!.files.set("unrelated", "unrelated synthetic file");
-    }
-    return Promise.resolve(evidence(request));
-  };
-  q.receive(opened(7));
-  const first = worker.start()!;
-  return {
-    q,
-    store,
-    host,
-    worker,
-    first,
-    handoff,
-    driver,
-    installs,
-    prompts,
-    loaded,
-    calls,
-    observed,
-    bytes,
-    close() {
-      store.close();
-      q.close();
-    },
-  };
-}
+  change,
+  check,
+  lineage,
+  plan,
+  setup,
+} from "./testing/managed_change.ts";
 
 type Setup = ReturnType<typeof setup>;
 function retry(q: Queue, sha = sample.sha) {
@@ -582,3 +475,75 @@ for (const revoked of [false, true]) {
     },
   );
 }
+Deno.test("成果の保存直後に登録が中断された場合も原本と出所を検査し、自動で再登録しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const qp = Deno.makeTempFileSync({ dir: ".test" }),
+    cp = Deno.makeTempFileSync({ dir: ".test" });
+  const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
+  const inspect = () => inspectCheckpoints(copy(qp), copy(cp));
+  try {
+    const s = setup(lineage, qp, cp);
+    try {
+      const save = s.store.save.bind(s.store);
+      let interrupted = false;
+      s.store.save = (q, job, role, session, bytes, guard) => {
+        let checked = false;
+        return save(q, job, role, session, bytes, () => {
+          guard?.();
+          if (checked) {
+            interrupted = true;
+            throw Error("Synthetic registration interruption");
+          }
+          checked = true;
+        });
+      };
+      await runRoleFlow(s.q, s.worker, s.first, s.driver);
+      check(interrupted && !s.installs.length);
+    } finally {
+      s.close();
+    }
+    const original = copy(qp), before = copy(cp);
+    const result = await inspect();
+    check(
+      result?.unlinked === 1 && result.published === 0 &&
+        !result.releaseAllowed,
+    );
+    check(
+      original.digest === snapshotDigest(qp) &&
+        before.digest === snapshotDigest(cp),
+    );
+    const wrongSource = new DatabaseSync(qp);
+    try {
+      wrongSource.exec(
+        "UPDATE role_observations SET actor=actor+1 WHERE role='implement'",
+      );
+      check(await inspect() === null);
+      wrongSource.exec(
+        "UPDATE role_observations SET actor=actor-1 WHERE role='implement'",
+      );
+    } finally {
+      wrongSource.close();
+    }
+    check((await inspect())?.unlinked === 1);
+    const db = new DatabaseSync(cp);
+    try {
+      const stored = db.prepare(
+        "SELECT bytes FROM checkpoints WHERE role='implement'",
+      ).get();
+      check(stored?.bytes instanceof Uint8Array);
+      const bytes = new Uint8Array(stored.bytes);
+      bytes[bytes.length - 1] ^= 1;
+      const ref = await checkpointReference(7, 1, "implement", bytes);
+      db.prepare("UPDATE checkpoints SET bytes=?,ref=? WHERE role='implement'")
+        .run(bytes, ref);
+      check(await inspect() === null);
+      db.exec("UPDATE checkpoints SET bytes=x'010203'");
+    } finally {
+      db.close();
+    }
+    check(await inspect() === null);
+  } finally {
+    Deno.removeSync(qp);
+    Deno.removeSync(cp);
+  }
+});

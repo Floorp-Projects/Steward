@@ -13,23 +13,31 @@ async function compare(q: DatabaseSync, c: DatabaseSync) {
   if (typeof lineage !== "string" || !/^[a-f0-9-]{36}$/.test(lineage)) {
     return null;
   }
-  const rows = q.prepare(
-    `SELECT p.*,j.stage,j.attempt AS latest,m.outcome,r.actor,r.detail,b.record
- FROM published_changes p JOIN jobs j USING(issue)
- JOIN managed_claims m ON m.generation=p.issue||'/'||p.attempt
- JOIN workspace_starts w ON w.issue=p.issue AND w.attempt=p.attempt
- JOIN role_observations r ON r.issue=p.issue AND r.attempt=p.attempt AND r.role='implement' AND r.session=p.session
- JOIN case_records b ON b.issue=p.issue AND b.attempt=p.attempt AND b.kind='baseline'`,
+  // Start from the stored bytes, including interrupted publications. A
+  // separate count below catches publications with no corresponding object.
+  const sourceRow = q.prepare(
+    `SELECT j.stage,j.attempt AS latest,m.outcome,r.actor,r.session,r.detail,b.record,
+   p.ref,p.session AS publishedSession
+ FROM role_observations r JOIN jobs j ON j.issue=r.issue
+ JOIN managed_claims m ON m.generation=r.issue||'/'||r.attempt
+ JOIN workspace_starts w ON w.issue=r.issue AND w.attempt=r.attempt
+ JOIN case_records b ON b.issue=r.issue AND b.attempt=r.attempt AND b.kind='baseline'
+ LEFT JOIN published_changes p ON p.issue=r.issue AND p.attempt=r.attempt
+ WHERE r.issue=? AND r.attempt=? AND r.role='implement'`,
   );
   const stored = c.prepare(
-    "SELECT ref,bytes FROM checkpoints WHERE issue=? AND attempt=? AND role='implement'",
+    "SELECT issue,attempt,ref,bytes FROM checkpoints WHERE role='implement'",
   );
-  let published = 0;
-  for (const row of rows.iterate()) {
-    const issue = Number(row.issue),
-      attempt = Number(row.attempt),
-      source = issue + "/" + attempt;
+  let published = 0, unlinked = 0;
+  for (const data of stored.iterate()) {
+    const { issue, attempt } = data;
+    if (typeof issue !== "number" || typeof attempt !== "number") return null;
+    const source = issue + "/" + attempt;
+    const row = sourceRow.get(issue, attempt);
     if (
+      !row ||
+      (row.ref !== null &&
+        (row.ref !== data.ref || row.publishedSession !== row.session)) ||
       !validGeneration(source) || attempt > Number(row.latest) ||
       row.outcome !==
         (row.stage === "working" && row.latest === attempt ? null : "exited")
@@ -41,13 +49,11 @@ async function compare(q: DatabaseSync, c: DatabaseSync) {
       observation.outcome !== "changed" ||
       JSON.parse(String(row.record)).reproduced !== true
     ) return null;
-    const data = stored.get(issue, attempt);
-    if (!data || data.ref !== row.ref || !(data.bytes instanceof Uint8Array)) {
-      return null;
-    }
+    if (!(data.bytes instanceof Uint8Array)) return null;
     const packed = new Uint8Array(data.bytes);
     if (
-      await checkpointReference(issue, attempt, "implement", packed) !== row.ref
+      await checkpointReference(issue, attempt, "implement", packed) !==
+        data.ref
     ) return null;
     await checkedChange(packed, packed.length, {
       source,
@@ -56,7 +62,8 @@ async function compare(q: DatabaseSync, c: DatabaseSync) {
       author: observation.actor,
       decisionId: observation.decisionId,
     });
-    published++;
+    if (row.ref === null) unlinked++;
+    else published++;
   }
   if (
     q.prepare("SELECT count(*) AS n FROM published_changes").get()?.n !==
@@ -99,16 +106,12 @@ async function compare(q: DatabaseSync, c: DatabaseSync) {
     } else if (job.checkpoint !== link.ref) return null;
     current++;
   }
-  const total = Number(
-    c.prepare("SELECT count(*) AS n FROM checkpoints WHERE role='implement'")
-      .get()?.n,
-  );
   return {
     releaseAllowed: false as const,
     published,
     current,
     awaitingStop,
-    unlinked: total - published,
+    unlinked,
   };
 }
 export function inspectCheckpoints(queue: Copy, changes: Copy) {
@@ -122,8 +125,10 @@ if (import.meta.main) {
       digest: hash,
     })
     : null;
-  if (result) console.log(JSON.stringify(result));
-  else {
+  if (result) {
+    console.log(JSON.stringify(result));
+    if (result.unlinked) Deno.exitCode = 2;
+  } else {
     console.error("Checkpoint snapshots unverified. Keep workers stopped.");
     Deno.exitCode = 1;
   }
