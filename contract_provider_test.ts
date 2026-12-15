@@ -129,3 +129,50 @@ Deno.test("契約元が応答しなくても期限で保留し、遅着分を破
     check(cancelled && await gate.refresh(signal));
   }
 });
+Deno.test("先行照会で届いた同時刻以降の枠切れと短い期限は採用し、古い失効では現在の許可を取り消さない", async () => {
+  for (const mode of ["older", "same", "newer", "shorter", "longer"]) {
+    const q = new Queue();
+    try {
+      const at = Date.now() - 1000;
+      const first = Promise.withResolvers<Response>();
+      let delayed!: Request, reads = 0;
+      const gate = new ContractQuota(
+        contractProvider({
+          ...settings,
+          request: (req) => {
+            if (++reads === 1) {
+              delayed = req;
+              return first.promise;
+            }
+            return Promise.resolve(
+              Response.json({ ...entry(req), asOf: at, expires: at + 12000 }),
+            );
+          },
+        }),
+        q.contracts,
+      );
+      const pending = gate.refresh(signal);
+      check(await gate.refresh(signal));
+      const shortened = mode === "shorter";
+      first.resolve(
+        Response.json({
+          ...entry(delayed),
+          asOf: at + (mode === "older" ? -1 : mode === "newer" ? 1 : 0),
+          remaining: shortened || mode === "longer" ? 1 : 0,
+          expires: at + (shortened ? 4000 : 18000),
+        }),
+      );
+      check(!await pending);
+      check(
+        gate.available() ===
+          (mode === "older" || shortened || mode === "longer"),
+      );
+      const report = q.contracts.report(settings);
+      if (mode === "same" || mode === "newer") {
+        check(report?.outcome === "exhausted" && !await gate.refresh(signal));
+      } else check(report?.expires === at + (shortened ? 4000 : 12000));
+    } finally {
+      q.close();
+    }
+  }
+});

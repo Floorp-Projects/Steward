@@ -166,31 +166,46 @@ export class ContractQuota {
     try {
       if (!signal.aborted) entry = structuredClone(await read(nonce, signal));
     } catch { /* Missing evidence cannot renew an allowance. */ }
-    if (nonce !== this.latest) return false;
+    const superseded = nonce !== this.latest;
     const previousDeadline = this.deadline;
-    this.deadline = 0;
+    if (!superseded) this.deadline = 0;
     const now = Date.now();
     if (
       signal.aborted || !entry || entry.nonce !== nonce ||
       entry.contract !== contract ||
       entry.unit !== unit ||
-      !Number.isSafeInteger(entry.asOf) || entry.asOf < this.asOf ||
+      !Number.isSafeInteger(entry.asOf) || entry.asOf <= 0 ||
+      entry.asOf < this.asOf ||
       entry.asOf > now || entry.asOf <= this.unavailableAt
     ) return false;
     const same = entry.asOf === this.asOf && this.expires > 0;
-    this.asOf = entry.asOf;
     const outcome = assess(entry, now), permitted = outcome === "positive";
     const until = Number.isSafeInteger(entry.expires)
       ? Math.max(entry.asOf, Math.min(entry.expires, entry.asOf + maxAgeMs))
       : entry.asOf;
+    // Superseded requests can only narrow a grant, never refresh one.
+    // Order denials by provider observation time, not by network arrival.
+    if (superseded && permitted) {
+      if (same && until < this.expires) {
+        this.expires = until;
+        this.deadline = Math.min(
+          previousDeadline,
+          performance.now() + Math.max(0, until - now),
+        );
+        this.observations?.accept(this.scope, entry.asOf, outcome, until);
+      }
+      return false;
+    }
+    this.asOf = entry.asOf;
+    if (!permitted) {
+      this.deadline = 0;
+      this.unavailableAt = entry.asOf;
+    }
     if (
       this.observations &&
       !this.observations.accept(this.scope, this.asOf, outcome, until)
     ) return false;
-    if (!permitted) {
-      this.unavailableAt = entry.asOf;
-      return false;
-    }
+    if (!permitted) return false;
     this.expires = same ? Math.min(this.expires, until) : until;
     // A backwards wall-clock jump cannot lengthen a grant.
     this.deadline = Math.min(
