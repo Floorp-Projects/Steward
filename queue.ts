@@ -1,7 +1,17 @@
-import { preserveHold, quotaHold, savedStopPlan } from "./stop_policy.ts";
+import {
+  needsWorkspaceReview,
+  preserveHold,
+  quotaHold,
+  savedStopPlan,
+} from "./stop_policy.ts";
 import { resultOriginDigest } from "./artifact_origins.ts";
 import { managedPublication } from "./github_branch_evidence.ts";
-import { currentManagedClaim, startEvidence } from "./workspace_evidence.ts";
+import {
+  currentManagedClaim,
+  retirementDigest,
+  retirementReview,
+  startEvidence,
+} from "./workspace_evidence.ts";
 import {
   lastProposal,
   readyFollowups,
@@ -151,6 +161,8 @@ function workspaceStop(reason: unknown): WorkspaceStop | undefined {
       return "executionTimeout";
     case "workspace ownership unconfirmed":
       return "ownership";
+    case "workspace start unconfirmed":
+      return "start";
     case "workspace owner lost":
       return "lost";
   }
@@ -239,6 +251,7 @@ export class Queue {
     CREATE TABLE IF NOT EXISTS managed_claims(
        generation TEXT PRIMARY KEY, outcome TEXT CHECK(outcome IN ('exited','never-started')));
     CREATE UNIQUE INDEX IF NOT EXISTS managed_owner ON managed_claims(1) WHERE outcome IS NULL;
+    CREATE TABLE IF NOT EXISTS workspace_retirements(generation TEXT PRIMARY KEY,digest TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workspace_starts(
       issue INTEGER NOT NULL,attempt INTEGER NOT NULL,PRIMARY KEY(issue,attempt));
     CREATE TABLE IF NOT EXISTS github_rechecks(
@@ -1162,6 +1175,10 @@ export class Queue {
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
+      workspaceReview: showProposals && row.stage === "blocked" &&
+          needsWorkspaceReview(row.reason)
+        ? this.workspaceReview(Number(row.issue))
+        : undefined,
       emergencyReview: showProposals && row.stage === "blocked" &&
           row.hold === "interrupted" && row.reason === "emergency" &&
           !row.quotaPending
@@ -2008,6 +2025,15 @@ export class Queue {
         );
         return;
       }
+      if (
+        lineage !== undefined && outcome && next.stage === "blocked" &&
+        !next.hold && needsWorkspaceReview(next.reason)
+      ) {
+        this.db.prepare("INSERT INTO workspace_retirements VALUES(?,?)").run(
+          job.issue + "/" + job.attempt,
+          retirementDigest(this.get(job.issue)!, lineage, outcome),
+        );
+      }
       this.log(job.issue, next.stage, JSON.stringify({ checkpoint, ...next }));
     });
   }
@@ -2061,6 +2087,38 @@ export class Queue {
   ) {
     return this.continueJob(issue, changeId, reason, from, expected);
   }
+  workspaceReview(issue: number) {
+    const j = this.get(issue);
+    if (
+      j?.stage !== "blocked" || j.hold !== null ||
+      !needsWorkspaceReview(j.reason) || this.mode() !== "running" ||
+      this.pendingQuota(issue, j.attempt) || this.github.restricted(issue) ||
+      this.stopPlan(j)
+    ) return;
+    return retirementReview(
+      this.db,
+      j,
+      this.revision(issue),
+      this.modeRevision(),
+    );
+  }
+  restoreWorkspace(
+    issue: number,
+    revision: number,
+    source: string,
+    id: string,
+    reason: string,
+  ) {
+    return this.inCommand && revision === this.revision(issue) &&
+      this.continueJob(
+        issue,
+        "workspace/recovery/" + id,
+        reason,
+        "blocked",
+        undefined,
+        { workspace: source },
+      );
+  }
   assignmentReleased(issue: number, revision: number, changeId: number) {
     return this.continueJob(
       issue,
@@ -2094,7 +2152,10 @@ export class Queue {
     expected?: Pick<Job, "attempt" | "hold" | "reason"> & {
       modeRevision?: number;
     },
-    evidence?: { target: ClosedTarget; reviewedAt: string } | {
+    evidence?: { workspace: string } | {
+      target: ClosedTarget;
+      reviewedAt: string;
+    } | {
       revision: number;
     } | {
       question: number;
@@ -2119,6 +2180,15 @@ export class Queue {
       ) return false;
       if (
         from === "closed" && j.hold === "human-closed" && this.proposed(issue)
+      ) return false;
+      const restoring = evidence && "workspace" in evidence;
+      if (restoring) {
+        if (
+          !evidence.workspace ||
+          this.workspaceReview(issue)?.source !== evidence.workspace
+        ) return false;
+      } else if (
+        from === "blocked" && j.hold === null && needsWorkspaceReview(j.reason)
       ) return false;
       const reviewed = evidence && "target" in evidence;
       if (reviewed) {
@@ -2186,7 +2256,8 @@ export class Queue {
         this.github.answers.complete(evidence.proof);
       }
       // An interruption does not establish that the earlier failure changed.
-      const retain = j.hold === "interrupted" || j.hold === "quota";
+      const retain = restoring || j.hold === "interrupted" ||
+        j.hold === "quota";
       if (!retain) {
         this.db.prepare("DELETE FROM failure_signals WHERE issue=?").run(issue);
       }

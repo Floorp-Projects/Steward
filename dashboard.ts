@@ -68,14 +68,17 @@ function recoveryCommand(text: string) {
 }
 function retryCommand(text: string) {
   const match =
-    /^\/retry #([1-9]\d*) ([a-f0-9]{64}) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u.exec(
-      text,
-    );
+    /^\/(?:retry|restore) #([1-9]\d*) ([a-f0-9]{64}) ([^\p{Cc}\p{Cs}\u2028\u2029]+)$/u
+      .exec(
+        text,
+      );
   if (!match || !match[3].trim() || match[3].includes("\uFFFD")) return null;
   return {
     action: "decision" as const,
     issue: +match[1],
-    retry: match[2],
+    ...text.startsWith("/restore ")
+      ? { restore: match[2] }
+      : { retry: match[2] },
     reason: match[3].trim(),
   };
 }
@@ -255,7 +258,8 @@ export function dashboardApi(
         ? {
           id,
           intent: JSON.stringify([
-            "recover" in command || "choice" in command || "retry" in command
+            "recover" in command || "choice" in command ||
+              "restore" in command || "retry" in command
               ? {
                 ...command,
                 reason: createHash("sha256").update(command.reason).digest(
@@ -270,7 +274,7 @@ export function dashboardApi(
       if (
         command &&
         ("proposal" in command || "eventId" in command || "choice" in command ||
-          "retry" in command || "recover" in command) &&
+          "restore" in command || "retry" in command || "recover" in command) &&
         (!request || revision === undefined)
       ) return fail(428);
       if (!user.grants.includes("view")) {
@@ -291,6 +295,21 @@ export function dashboardApi(
             command.issue,
             () =>
               queue.proposeReopen(command.issue, revision!, command.proposal),
+            { ...request!, forbidden: !user.grants.includes("decision") },
+          )
+          : "restore" in command
+          ? queue.auditedCommand(
+            user.id,
+            "decision",
+            command.issue,
+            () =>
+              queue.restoreWorkspace(
+                command.issue,
+                revision!,
+                command.restore,
+                request!.id,
+                user.id + " " + command.reason,
+              ),
             { ...request!, forbidden: !user.grants.includes("decision") },
           )
           : "retry" in command

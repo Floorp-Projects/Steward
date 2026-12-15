@@ -5,11 +5,17 @@ export const quotaHold = {
   reason: "contract quota exhausted",
 } as const;
 
+export function needsWorkspaceReview(reason: unknown) {
+  return reason === "workspace owner lost" ||
+    reason === "workspace start unconfirmed";
+}
+
 // Only a previously recorded hold can survive an emergency. An ordinary
 // interruption must never replace a required specification decision.
 export function preserveHold(next?: Parameters<Queue["release"]>[2]) {
   return next?.stage === "blocked" &&
-    (next.hold === "spec" || next.hold === "interrupted");
+    (next.hold === "spec" || next.hold === "interrupted" ||
+      (next.hold === undefined && needsWorkspaceReview(next.reason)));
 }
 
 type StopPlan = { ref: string; next: Parameters<Queue["release"]>[2] };

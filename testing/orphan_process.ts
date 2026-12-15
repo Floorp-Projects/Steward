@@ -167,7 +167,7 @@ export async function exerciseOrphan() {
       await recover("--orphan", "unconfirmed");
       check(
         Number(checks) === 2 && revoked && deletions === 1 && q.occupied() &&
-          q.stopPlan(job)?.next.stage === "blocked",
+          q.stopPlan(job)?.next.stage === "blocked" && !q.workspaceReview(1),
         "missing deletion receipt",
       );
       await recover("--check", "pending");
@@ -177,6 +177,8 @@ export async function exerciseOrphan() {
       await recover("--pending", "mismatch");
       check(
         q.get(1)?.reason === "workspace owner lost" && !q.occupied() &&
+          q.workspaceReview(1)?.outcome === "exited" &&
+          !q.resume(1, "generic", "skip") &&
           q.get(2)?.attempt === 0 && creates === 1 && deletions === 1 &&
           Number(checks) === 2 && !q.sessions().length,
         "no replay",

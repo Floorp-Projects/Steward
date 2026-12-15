@@ -7,6 +7,7 @@ export const workspaceStopLabels = {
   preparationTimeout: "担当の準備が時間内に完了しませんでした",
   executionTimeout: "担当の作業が時間内に完了しませんでした",
   ownership: "作業環境の管理状態を確認できません",
+  start: "作業環境の起動を確認できませんでした",
   lost: "作業環境の管理プロセスとの連携が失われました",
 };
 export type WorkspaceStop = keyof typeof workspaceStopLabels;

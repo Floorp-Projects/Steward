@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { Supervisor } from "./supervisor.ts";
 import { ContractQuota } from "./contract_quota.ts";
 import { control, type Principal } from "./controls.ts";
@@ -57,7 +58,7 @@ function endpoint(queue: Queue) {
   });
 }
 
-async function shared(run: (path: string) => Promise<void>) {
+async function shared(run: (path: string) => void | Promise<void>) {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
   try {
@@ -1014,6 +1015,166 @@ Deno.test("契約枠だけの復活でも累積失敗と反復条件を引き継
     );
     check(q.get(1)?.failures === 1 && failed());
     check(q.get(1)?.hold === "unchanged" && q.get(1)?.failures === 2);
+  } finally {
+    q.close();
+  }
+});
+Deno.test("管理者喪失の復旧判断は終了証明と版に結び、再起動後の再送と反復失敗を区別", () =>
+  shared(async (path) => {
+    let q = new Queue(path);
+    const host = Object.assign(new MockGVisor(), {
+      lineage: crypto.randomUUID(),
+    });
+    const fail = () => {
+      const w = new Worker(q, host);
+      return w.stop(w.start()!, "private-checkpoint", {
+        stage: "failed",
+        reason: "same",
+      });
+    };
+    const user: Principal = { id: "reviewer", grants: ["view", "decision"] };
+    const api = (who = user) =>
+      dashboardApi({
+        origin,
+        queue: q,
+        worker: "supervised",
+        identify: () => who,
+      });
+    try {
+      q.receive(opened(1));
+      check(fail());
+      check(new Worker(q, host).start()?.attempt === 2);
+      host.loseOwner("1/2");
+      host.confirm = false;
+      const next = new Worker(q, host);
+      check(!next.reconcileOrphan("1/2") && !q.workspaceReview(1));
+      host.confirm = true;
+      check(next.recover("1/2") && !q.resume(1, "skip", "generic"));
+      const rev = q.revision(1);
+      const raw = await (await api()(request())).text();
+      const proof = JSON.parse(raw).jobs[0].workspaceReview;
+      check(
+        proof.kind === "lost" && proof.outcome === "exited" &&
+          !raw.includes(host.lineage) && !raw.includes("private-checkpoint"),
+      );
+      check(
+        !(await (await api(admin)(request())).json()).jobs[0].workspaceReview,
+      );
+      const cmd = (source: string) => "/restore #1 " + source + " 照合済み";
+      const send = (source: string, id = crypto.randomUUID(), v = rev) =>
+        api()(request(id, cmd(source), v)).then((r) => r.status);
+      check(
+        (await api(admin)(request(crypto.randomUUID(), cmd(proof.source), rev)))
+          .status === 403,
+      );
+      check(
+        (await api()(request(undefined, cmd(proof.source), rev))).status ===
+          428,
+      );
+      check(await send(proof.source, crypto.randomUUID(), rev + 1) === 409);
+      check(
+        q.requestMode("paused") && !q.workspaceReview(1) &&
+          q.requestMode("running"),
+      );
+      check(await send(proof.source) === 409);
+      const current = q.workspaceReview(1)!;
+      const id = crypto.randomUUID();
+      check(await send(current.source, id) === 200);
+      q.close();
+      q = new Queue(path);
+      check(
+        await send(current.source, id) === 200 &&
+          (await result(api(), id)).allowed,
+      );
+      check(
+        await send(current.source) === 409 && !q.workspaceReview(1) &&
+          !q.occupied(),
+      );
+      check(
+        q.get(1)?.failures === 1 && fail() && q.get(1)?.hold === "unchanged",
+      );
+    } finally {
+      q.close();
+    }
+  }));
+for (
+  const sql of [
+    "UPDATE workspace_manager_binding SET lineage='other'",
+    "UPDATE jobs SET checkpoint='other'",
+    "UPDATE jobs SET attempt=2",
+    "UPDATE managed_claims SET outcome='exited'",
+    "INSERT INTO workspace_starts VALUES(1,1)",
+    "DELETE FROM workspace_retirements",
+  ]
+) {
+  Deno.test(
+    "起動未確認の復旧には同じ世代と管理元の未起動証明が必要 " + sql,
+    () =>
+      shared((path) => {
+        const q = new Queue(path), db = new DatabaseSync(path);
+        try {
+          const host = Object.assign(new MockGVisor(), {
+            lineage: crypto.randomUUID(),
+          });
+          host.start = () => ({ state: "unknown" });
+          const w = new Worker(q, host);
+          q.receive(opened(1));
+          try {
+            w.start();
+            throw Error("expected stop");
+          } catch (e) {
+            check(
+              e instanceof Error && e.message === "Workspace start unconfirmed",
+            );
+          }
+          host.confirmNeverStarted("1/1");
+          check(w.recover("1/1"));
+          const review = q.workspaceReview(1);
+          check(review?.kind === "start" && review.outcome === "never-started");
+          db.exec(sql);
+          check(!q.workspaceReview(1) && !q.resume(1, "generic", "skip"));
+        } finally {
+          db.close();
+          q.close();
+        }
+      }),
+  );
+}
+Deno.test("未起動の照合中に緊急停止しても通常の中断解除では復旧できない", async () => {
+  const q = new Queue();
+  try {
+    const host = Object.assign(new MockGVisor(), {
+      lineage: crypto.randomUUID(),
+    });
+    q.receive(opened(1));
+    check(q.claim(undefined, host.lineage)?.issue === 1);
+    host.loseOwner("1/1");
+    const w = new Worker(q, host);
+    check(!w.reconcileOrphan("1/1") && q.requestMode("emergency"));
+    host.confirmNeverStarted("1/1");
+    check(w.interrupt("1/1") && !q.workspaceReview(1));
+    check(
+      q.get(1)?.reason === "workspace owner lost" && q.requestMode("running"),
+    );
+    const proof = q.workspaceReview(1);
+    check(proof?.outcome === "never-started");
+    const api = dashboardApi({
+      origin,
+      queue: q,
+      worker: "supervised",
+      identify: () => ({ id: "operator", grants: ["view", "decision"] }),
+    });
+    const send = (body: string) =>
+      api(request(crypto.randomUUID(), body, q.revision(1))).then((r) =>
+        r.status
+      );
+    check(
+      await send("/recover #1 1 " + q.modeRevision() + " 照合済み") === 409,
+    );
+    check(
+      await send("/restore #1 " + proof.source + " 未起動確認済み") === 200,
+    );
+    check(new Worker(q, host).start()?.attempt === 2);
   } finally {
     q.close();
   }
