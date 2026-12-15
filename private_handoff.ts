@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-type Referral = { id: number; issue: number; reference: string };
+export type Referral = { id: number; issue: number; reference: string };
 export type Acceptance = Referral & {
   authority: string;
   record: number;
@@ -25,6 +25,9 @@ export class PrivateHandoffs {
  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  authority TEXT,record INTEGER,recipient INTEGER,confirmed TEXT,
  UNIQUE(authority,record));
+ CREATE TABLE IF NOT EXISTS private_dispatches(
+ reference TEXT PRIMARY KEY, id INTEGER UNIQUE NOT NULL, issue INTEGER UNIQUE NOT NULL,
+ authority TEXT NOT NULL, origin TEXT NOT NULL, started TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
  CREATE INDEX IF NOT EXISTS awaiting_private_acceptance ON private_referrals(id) WHERE confirmed IS NULL;
  CREATE TRIGGER IF NOT EXISTS private_insert AFTER INSERT ON jobs WHEN NEW.hold='security'
  BEGIN INSERT INTO private_referrals(issue) VALUES(NEW.issue) ON CONFLICT(issue) DO NOTHING; END;
@@ -32,6 +35,36 @@ export class PrivateHandoffs {
  BEGIN INSERT INTO private_referrals(issue) VALUES(NEW.issue) ON CONFLICT(issue) DO NOTHING; END;
  INSERT INTO private_referrals(issue) SELECT issue FROM jobs WHERE hold='security'
  ON CONFLICT(issue) DO NOTHING;`);
+  }
+  // Persist before transport. A missing response, including a crash just
+  // before dispatch, never authorizes a second write or a destination change.
+  dispatch(
+    ref: Referral,
+    authority: string,
+    origin: string,
+    mode: number,
+    submit: boolean,
+  ) {
+    const { id, issue, reference } = ref;
+    if (
+      this.db.isTransaction || !positive(id) || !positive(issue) ||
+      typeof reference !== "string" || !/^[a-f0-9]{32}$/.test(reference)
+    ) return null;
+    const eligible = `FROM private_referrals r JOIN jobs j USING(issue)
+    WHERE r.id=? AND r.issue=? AND r.reference=? AND r.confirmed IS NULL AND j.hold='security'
+    AND (SELECT mode FROM settings)='running' AND (SELECT revision FROM mode_revision WHERE id=1)=?`;
+    if (
+      submit &&
+      this.db.prepare(
+        `INSERT INTO private_dispatches(reference,id,issue,authority,origin)
+      SELECT r.reference,r.id,r.issue,?,? ${eligible} ON CONFLICT DO NOTHING`,
+      ).run(authority, origin, id, issue, reference, mode).changes
+    ) return "submit";
+    return this.db.prepare(`SELECT 1 ${eligible}
+    AND EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=r.reference AND d.issue=r.issue AND d.id=r.id AND d.authority=? AND d.origin=?)`)
+        .get(id, issue, reference, mode, authority, origin)
+      ? "lookup"
+      : null;
   }
   pending(limit = 100, after = 0) {
     if (
@@ -47,7 +80,7 @@ export class PrivateHandoffs {
       "SELECT id,issue,reference,authority,record,recipient,confirmed FROM private_referrals WHERE issue=? AND confirmed IS NOT NULL",
     ).get(issue);
   }
-  reconcile(id: number, index: AcceptanceIndex) {
+  reconcile(id: number, index: AcceptanceIndex, mode?: number) {
     if (
       !positive(id) || typeof index.authority !== "string" ||
       !/^[-a-zA-Z0-9_.:]{1,100}$/.test(index.authority)
@@ -68,6 +101,8 @@ export class PrivateHandoffs {
       `UPDATE private_referrals SET authority=?,record=?,recipient=?,confirmed=CURRENT_TIMESTAMP
  WHERE id=? AND issue=? AND reference=? AND confirmed IS NULL
  AND EXISTS(SELECT 1 FROM jobs WHERE issue=? AND hold='security')
+ AND (? IS NULL OR ((SELECT mode FROM settings)='running' AND (SELECT revision FROM mode_revision WHERE id=1)=?))
+ AND NOT EXISTS(SELECT 1 FROM private_dispatches d WHERE d.reference=private_referrals.reference AND d.authority<>?)
  AND NOT EXISTS(SELECT 1 FROM private_referrals WHERE authority=? AND record=?)`,
     )
       .run(
@@ -78,6 +113,9 @@ export class PrivateHandoffs {
         proof.issue,
         proof.reference,
         proof.issue,
+        mode ?? null,
+        mode ?? null,
+        authority,
         authority,
         proof.record,
       ).changes;
