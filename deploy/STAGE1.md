@@ -77,3 +77,17 @@ The subsequent read-only ledger check returned zero deliveries, pending items,
 jobs and operations. No test issue or PR was created. Signed transport is
 verified. Live issue persistence, downstream work and host reboot remain
 unverified. Do not infer application processing from a successful ping.
+
+## Live Issue receipt check — 2026-12-15
+
+One explicitly synthetic public test issue was created and then closed:
+https://github.com/Floorp-Projects/Floorp/issues/3319
+
+The receiver started at zero deliveries. Before closure, a read-only query
+for issue 3319 showed one receipt with a digest, tracked=1 and pending=1.
+After closure the same issue had two receipts with digests, revision 2,
+action=closed and state=closed. It had no entry in github_first_openings.
+The intake-only deployment retains the latest revision pending classification.
+The totals were two deliveries, one pending, zero jobs and zero operations.
+No manual ledger edits were made. This verifies live Issue intake and persistence,
+not comment or PR delivery, classification, or outbound automation.
