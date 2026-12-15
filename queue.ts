@@ -1322,20 +1322,27 @@ export class Queue {
         SELECT h.issue,max(h.id) id FROM history h JOIN visible USING(issue)
         WHERE h.event='result' GROUP BY h.issue
       )
-      SELECT v.issue,v.sha,
-        CASE WHEN o.withdrawn=0 AND json_valid(o.receipt) AND json_valid(o.payload) THEN
+      SELECT v.issue,v.sha,o.receipt IS NOT NULL AS acknowledged,
+        CASE WHEN o.withdrawn=0 AND o.error IS NULL
+          AND typeof(o.tries)='integer' AND o.tries BETWEEN 1 AND 9007199254740991
+          AND typeof(o.generation)='integer' AND o.generation BETWEEN 0 AND 9007199254740991
+          AND json_valid(o.receipt) AND json_valid(o.payload) THEN
           CASE WHEN json_extract(o.receipt,'$.repo')=?
+            AND json_type(o.receipt,'$.issue')='integer'
+            AND json_type(o.receipt,'$.id')='integer'
             AND json_extract(o.receipt,'$.issue')=v.issue
             AND json_extract(o.receipt,'$.id')=o.id
             AND json_extract(o.receipt,'$.head')='steward/'||v.issue
             AND json_extract(o.receipt,'$.sha')=v.sha
             AND json_extract(o.payload,'$.job.sha')=v.sha
             AND json_type(o.receipt,'$.number')='integer'
+            AND json_extract(o.receipt,'$.number') BETWEEN 1 AND 9007199254740991
+            AND json_type(o.receipt,'$.digest')='text'
             AND length(json_extract(o.receipt,'$.digest'))=64
             AND json_extract(o.receipt,'$.digest') NOT GLOB '*[^a-f0-9]*'
           THEN json_extract(o.receipt,'$.number') END
         END AS publication,
-        CASE WHEN json_valid(h.detail) AND p.plan IS NOT NULL THEN
+        CASE WHEN json_valid(h.detail) AND json_valid(p.plan) THEN
           CASE WHEN json_extract(h.detail,'$.mode')='enforce'
             AND json_extract(h.detail,'$.sha')=v.sha
             AND json_extract(h.detail,'$.run')=v.expected
@@ -1361,7 +1368,17 @@ export class Queue {
         Number(row.issue),
         String(row.sha),
       );
-      if (pr !== undefined && (!pr || pr !== row.publication)) {
+      // A formal result can identify a PR independently, but cannot repair
+      // a contradictory delivery receipt.
+      const invalidReceipt = row.acknowledged && row.publication === null;
+      const conflict = row.publication !== null &&
+        typeof row.formal === "string" &&
+        JSON.parse(row.formal).pr !== row.publication;
+      delete row.acknowledged;
+      if (
+        invalidReceipt || conflict ||
+        (pr !== undefined && (!pr || pr !== row.publication))
+      ) {
         row.publication = null;
         row.formal = null;
       }

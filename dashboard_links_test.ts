@@ -246,6 +246,8 @@ Deno.test("正式 QA と PR の受領番号が矛盾する場合やデモでは�
     const data = await (await demo(new Request(address + "/api"))).json();
     check(!data.jobs[0].links.length && !JSON.stringify(data).includes(sha));
     proposal(q, { number: 241 });
+    check(!q.observePullRequest(issue, 241, "conflicting-observation"));
+    check(q.get(issue)?.stage === "review");
     check(!snapshot(q, viewer).jobs[0].links.length);
   } finally {
     q.close();
@@ -468,6 +470,49 @@ Deno.test("管理画面は別キューの進捗受領を使わず、掲載確認
     db.close();
     ledger.close();
     other.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("送信記録が矛盾した PR は正式 QA から補完せず、記録復旧後に再表示する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), db = new DatabaseSync(path);
+  try {
+    await review(q);
+    proposal(q);
+    const links = () => snapshot(q, viewer).jobs[0].links;
+    check(links().length === 3);
+    for (
+      const mutation of [
+        "tries=0",
+        "error='not sent'",
+        "withdrawn=1",
+        "generation=-1",
+        "receipt=json_set(receipt,'$.issue','88')",
+        "receipt=json_set(receipt,'$.number',0)",
+        "receipt=json_set(receipt,'$.number',9007199254740993)",
+        "receipt='{'",
+      ]
+    ) {
+      const original = db.prepare(
+        "SELECT id,receipt,tries,generation FROM operations WHERE target='github' AND event='qa'",
+      ).get()!;
+      db.exec(
+        "UPDATE operations SET " + mutation +
+          " WHERE target='github' AND event='qa'",
+      );
+      check(q.dashboardPublications(issue)[0]?.publication === null);
+      check(!q.observePullRequest(issue, 240, "invalid-observation"));
+      check(!links().length);
+      db.prepare(
+        "UPDATE operations SET receipt=?,tries=?,generation=?,error=NULL,withdrawn=0 WHERE id=?",
+      ).run(original.receipt, original.tries, original.generation, original.id);
+      check(links().length === 3);
+    }
+  } finally {
+    db.close();
     q.close();
     Deno.removeSync(path);
   }
