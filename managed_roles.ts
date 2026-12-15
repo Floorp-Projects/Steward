@@ -6,6 +6,24 @@ import { monitorRoles } from "./role_monitor.ts";
 import { Supervisor } from "./supervisor.ts";
 import { type Binding, pin } from "./workspace_manager.ts";
 
+// Stable sidecars on the supervisor's local filesystem. Never unlink them
+// on shutdown: a contender could already have opened the same file.
+// Recovery is independent and still requires generation-specific evidence.
+function reserve(path: string) {
+  const file = Deno.openSync(path + ".supervisor.lock", {
+    write: true,
+    create: true,
+    mode: 0o600,
+  });
+  try {
+    if (!file.tryLockSync(true)) throw Error("Supervisor already running");
+    return file;
+  } catch (error) {
+    file.close();
+    throw error;
+  }
+}
+
 // Supervisor process only. The caller supplies trusted registration and
 // providers. Never initialize a receiver, start a manager or adopt a job here.
 export async function runManagedRoles(
@@ -26,6 +44,10 @@ export async function runManagedRoles(
   ) {
     throw Error("Expected registered supervisor inputs");
   }
+  const queue = Deno.lstatSync(queuePath);
+  if (!queue.isFile || !queue.size) throw Error("Expected existing receiver");
+  using _queueLock = reserve(queuePath);
+  using _channelLock = reserve(channelPath);
   const transport = new DatabaseSync(channelPath);
   try {
     const host = new ManagedSandbox(

@@ -6,26 +6,69 @@ import { sequence } from "../role_ledger.ts";
 import { driverFixture } from "./role_fixture.ts";
 import { eq } from "./signed_case.ts";
 
+const updatedAt = "2026-12-01T00:00:00Z";
+export function roleOptions(
+  issue: number,
+  signal: AbortSignal,
+  observed: () => void,
+) {
+  return {
+    contract: {
+      contract: "fixture",
+      unit: "included",
+      maxAgeMs: 5000,
+      read: (nonce: string) =>
+        Promise.resolve({
+          nonce,
+          contract: "fixture",
+          unit: "included",
+          active: true as const,
+          paidFallback: false as const,
+          remaining: 1,
+          asOf: Date.now(),
+          expires: Date.now() + 5000,
+        }),
+    },
+    intervalMs: 10,
+    observationMs: 2000,
+    preparationMs: 2000,
+    signal,
+    observe: () => {
+      observed();
+      return Promise.resolve({ quotaAvailable: true });
+    },
+    quotaAvailable: () => true,
+    request: () =>
+      Promise.resolve(
+        Response.json({
+          repository_url: "https://api.github.com/repos/" + REPO,
+          number: issue,
+          updated_at: updatedAt,
+          state: "open",
+          assignees: [],
+        }),
+      ),
+  };
+}
+export function receiveRole(q: Queue, issue: number) {
+  const state = {
+    issue,
+    assigned: false,
+    state: "open",
+    updatedAt,
+  } as const;
+  q.github.observe({
+    ...state,
+    delivery: "roles-" + issue,
+    action: "opened",
+  });
+  q.github.confirm(issue, 1, "normal", { ...state, author: "User" });
+}
 export async function exerciseRoles(
   q: Queue,
   target: Parameters<typeof runManagedRoles>[0],
 ) {
-  const updatedAt = "2026-12-01T00:00:00Z";
-  function receive(issue: number) {
-    const state = {
-      issue,
-      assigned: false,
-      state: "open",
-      updatedAt,
-    } as const;
-    q.github.observe({
-      ...state,
-      delivery: "roles-" + issue,
-      action: "opened",
-    });
-    q.github.confirm(issue, 1, "normal", { ...state, author: "User" });
-  }
-  receive(7);
+  receiveRole(q, 7);
   const { driver, openedRoles } = driverFixture();
   let prepared = 0, observed = 0;
   async function run(
@@ -40,41 +83,11 @@ export async function exerciseRoles(
     }, 6000);
     try {
       await runManagedRoles(input, {
-        contract: {
-          contract: "fixture",
-          unit: "included",
-          maxAgeMs: 5000,
-          read: (nonce) =>
-            Promise.resolve({
-              nonce,
-              contract: "fixture",
-              unit: "included",
-              active: true,
-              paidFallback: false,
-              remaining: 1,
-              asOf: Date.now(),
-              expires: Date.now() + 5000,
-            }),
-        },
-        intervalMs: 10,
-        observationMs: 2000,
-        preparationMs: 2000,
-        signal: stop.signal,
-        observe: () => {
-          observed++;
-          return Promise.resolve({ quotaAvailable: true });
-        },
-        quotaAvailable: () => true,
-        request: () =>
-          Promise.resolve(
-            Response.json({
-              repository_url: "https://api.github.com/repos/" + REPO,
-              number: mode === "cancel" ? 8 : 7,
-              updated_at: updatedAt,
-              state: "open",
-              assignees: [],
-            }),
-          ),
+        ...roleOptions(
+          mode === "cancel" ? 8 : 7,
+          stop.signal,
+          () => observed++,
+        ),
         prepare() {
           prepared++;
           if (mode === "cancel") return new Promise(() => {});
@@ -124,6 +137,7 @@ export async function exerciseRoles(
     eq(reason, "Unexpected queue manager");
     eq(observed, before);
   } finally {
+    Deno.removeSync(channelPath + ".supervisor.lock");
     Deno.removeSync(channelPath);
   }
   await run(target, "restart");
@@ -131,7 +145,7 @@ export async function exerciseRoles(
   eq(q.get(7)?.stage, "qa");
   eq(q.get(7)?.attempt, 1);
   eq(prepared, 1);
-  receive(8);
+  receiveRole(q, 8);
   await run(target, "cancel");
   eq(prepared, 2);
   eq(q.occupied(), false);

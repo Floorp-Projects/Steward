@@ -562,6 +562,10 @@ async function runManager(sequence: Record<string, number>) {
     db.close();
     transport.close();
     q.close();
+    if (roles) {
+      Deno.removeSync(queuePath + ".supervisor.lock");
+      Deno.removeSync(channelPath + ".supervisor.lock");
+    }
     Deno.removeSync(queuePath);
     Deno.removeSync(channelPath);
     Deno.removeSync(hostPath);

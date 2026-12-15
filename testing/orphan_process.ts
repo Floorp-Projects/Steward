@@ -4,13 +4,9 @@ import { snapshotDigest } from "../snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened } from "../demo.ts";
 import { Queue } from "../queue.ts";
-import { ManagedSandbox } from "../managed_sandbox.ts";
-import { Worker } from "../worker.ts";
-import {
-  channelExchange,
-  initializeChannel,
-  serveChannel,
-} from "../manager_channel.ts";
+import { runManagedRoles } from "../managed_roles.ts";
+import { receiveRole, roleOptions } from "./managed_roles.ts";
+import { initializeChannel, serveChannel } from "../manager_channel.ts";
 import {
   initializeManager,
   WorkspaceManager,
@@ -27,20 +23,33 @@ function paths(id: string) {
   const root = ".test/orphan-" + id;
   return [root + "-queue", root + "-channel", root + "-registration"];
 }
-function loseOwner(id: string) {
-  const [queue, channel, file] = paths(id);
+async function supervise(id: string, restart: boolean) {
+  const [queuePath, channelPath, file] = paths(id);
   const binding = JSON.parse(Deno.readTextFileSync(file));
-  const q = new Queue(queue);
-  const host = new ManagedSandbox(
-    binding,
-    channelExchange(new DatabaseSync(channel), binding),
-  );
-  const job = new Worker(q, host).start();
-  check(
-    job?.issue === 1 && job.attempt === 1 && !q.stopPlan(job),
-    "initial claim",
-  );
-  Deno.exit(crashed);
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 8000);
+  let passive = false;
+  try {
+    await runManagedRoles(
+      { queuePath, channelPath, binding, installation: 17 },
+      {
+        ...roleOptions(1, stop.signal, () => {}),
+        prepare(job) {
+          if (restart || job.issue !== 1 || job.attempt !== 1) Deno.exit(74);
+          Deno.exit(crashed);
+        },
+        record(state) {
+          if (restart) {
+            passive = state === "unconfirmed";
+            stop.abort();
+          }
+        },
+      },
+    );
+    check(restart && passive, "passive restart");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Run the actual synchronous supervisor and recovery commands in child
@@ -54,7 +63,16 @@ export async function exerciseOrphan() {
     await exerciseQueue(id, queue, channel, file, manager);
     await checkDetached(queue, manager);
   } finally {
-    for (const path of [queue, channel, file, manager]) removeFixture(path);
+    for (
+      const path of [
+        queue,
+        channel,
+        file,
+        manager,
+        queue + ".supervisor.lock",
+        channel + ".supervisor.lock",
+      ]
+    ) removeFixture(path);
   }
 }
 function removeFixture(path: string) {
@@ -91,6 +109,13 @@ async function exerciseQueue(
         : [],
     }),
     create(gen) {
+      // The child must own both reservations throughout physical creation.
+      for (const path of [queue, channel]) {
+        using contender = Deno.openSync(path + ".supervisor.lock", {
+          write: true,
+        });
+        check(!contender.tryLockSync(true), "cross-process reservation");
+      }
       creates++;
       if (gen !== generation || running || revoked) return unknown;
       running = true;
@@ -137,9 +162,16 @@ async function exerciseQueue(
         "--deny-net",
         "--allow-env=STEWARD_INSTALLATION_ID",
         "--allow-read=" + [queue, channel, file].join(","),
-        ...(args.includes("--check")
-          ? ["--deny-write"]
-          : ["--allow-write=" + [queue, channel].join(",")]),
+        ...(args.includes("--check") ? ["--deny-write"] : [
+          "--allow-write=" +
+          [
+            queue,
+            channel,
+            ...(args[0] === "testing/orphan_process.ts"
+              ? [queue + ".supervisor.lock", channel + ".supervisor.lock"]
+              : []),
+          ].join(","),
+        ]),
         ...args,
       ],
       clearEnv: true,
@@ -185,7 +217,7 @@ async function exerciseQueue(
       }),
     );
     check(saved.status === 200, "weekly baseline");
-    q.receive(opened(1));
+    receiveRole(q, 1);
     q.receive(opened(2));
     const binding = initializeManager(db, profile);
     initializeChannel(transport, binding);
@@ -202,6 +234,12 @@ async function exerciseQueue(
       );
       const job = q.workingJob()!;
       check(job?.issue === 1 && !q.stopPlan(job), "no durable stop");
+      const restart = await run(["testing/orphan_process.ts", id, "restart"]);
+      check(
+        restart.success && q.occupied() && !q.stopPlan(job) && creates === 1 &&
+          !checks,
+        "restart without adoption",
+      );
       await recover("--check", "owner-unconfirmed");
       await recover("--pending", "mismatch");
       await recover("--orphan", "mismatch", "1/2");
@@ -318,6 +356,7 @@ async function checkDetached(source: string, owner: string) {
 }
 
 if (import.meta.main) {
-  if (Deno.args.length) loseOwner(Deno.args[0]);
-  else await exerciseOrphan();
+  if (Deno.args.length) {
+    await supervise(Deno.args[0], Deno.args[1] === "restart");
+  } else await exerciseOrphan();
 }
