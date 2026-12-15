@@ -272,7 +272,13 @@ export async function managerChild(id: string, phase: string, lineage: string) {
   }
 }
 // Both writers are quiescent after child exit. Inspect detached copies only.
-function verifyCopies(queue: string, manager: string, phase: string) {
+async function verifyCopies(
+  queue: string,
+  manager: string,
+  phase: string,
+  wire?: string,
+  registration?: string,
+) {
   const copies: string[] = [];
   const copy = (source: string) => {
     const digest = snapshotDigest(source);
@@ -283,7 +289,43 @@ function verifyCopies(queue: string, manager: string, phase: string) {
   };
   try {
     const q = copy(queue);
-    const result = inspectSnapshot(q.path, q.digest, copy(manager));
+    const host = copy(manager);
+    const result = inspectSnapshot(q.path, q.digest, host);
+    if (wire && registration) {
+      const inputs = [q, host, copy(wire), copy(registration)];
+      const args = inputs.flatMap((x) => [x.path, x.digest]);
+      const run = () =>
+        new Deno.Command("deno", {
+          args: [
+            "run",
+            "--cached-only",
+            "--no-prompt",
+            "--deny-net",
+            "--deny-write",
+            // Detached DB checks also need to establish that no sidecars exist.
+            "--allow-read=" + copies.flatMap((p, i) =>
+              i === 3 ? [p] : [p, p + "-wal", p + "-journal", p + "-shm"]
+            ).join(","),
+            "snapshot.ts",
+            ...args,
+          ],
+          clearEnv: true,
+          env: { DENO_NO_UPDATE_CHECK: "1" },
+          stdin: "null",
+        }).output();
+      const pass = await run();
+      check(pass.success && !pass.stderr.length);
+      const report = JSON.parse(new TextDecoder().decode(pass.stdout));
+      check(
+        report.releaseAllowed === false &&
+          report.workspaces.channelChecked === true &&
+          report.workspaces.registrationChecked === true,
+      );
+      args[7] = host.digest;
+      const denied = await run();
+      check(denied.code === 1 && !denied.stdout.length);
+      check(inputs.every((x) => snapshotDigest(x.path) === x.digest));
+    }
     if (phase === "held") {
       check(!result);
       return;
@@ -632,7 +674,13 @@ async function runManager(sequence: Record<string, number>) {
         );
       }
       if (["deleted", "recorded", "release", "held"].includes(phase)) {
-        verifyCopies(queuePath, hostPath, phase);
+        await verifyCopies(
+          queuePath,
+          hostPath,
+          phase,
+          phase === "release" ? channelPath : undefined,
+          registration,
+        );
       }
     }
     if (roles) return;
@@ -640,7 +688,7 @@ async function runManager(sequence: Record<string, number>) {
       sequence === busyPhases || sequence === duplicatePhases ||
       sequence === interruptedPhases
     ) {
-      verifyCopies(queuePath, hostPath, "held");
+      await verifyCopies(queuePath, hostPath, "held");
       return;
     }
     check(

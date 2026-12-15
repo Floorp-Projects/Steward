@@ -153,6 +153,46 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
       const clear = verify();
       check(clear?.workspaces?.channelChecked && !clear.releaseAllowed);
       const prior = copy(channel, "-original");
+      const file = dir + "/binding.json";
+      Deno.writeTextFileSync(file, JSON.stringify(binding));
+      const registration = { path: file, digest: snapshotDigest(file) };
+      const registered = () =>
+        inspectSnapshot(live.path, live.digest, before, prior, registration);
+      check(
+        registered()?.workspaces?.registrationChecked &&
+          !registered()?.releaseAllowed,
+      );
+      check(
+        !inspectSnapshot(
+          live.path,
+          live.digest,
+          before,
+          undefined,
+          registration,
+        ),
+      );
+      Deno.writeTextFileSync(file, JSON.stringify(binding, null, 2));
+      check(!registered());
+      for (
+        const changed of [
+          { ...binding, lineage: crypto.randomUUID() },
+          { ...binding, profile: { ...profile, uid: profile.uid + 1 } },
+          {
+            ...binding,
+            profile: {
+              ...profile,
+              limits: { ...profile.limits, cpu: profile.limits.cpu / 2 },
+            },
+          },
+        ]
+      ) {
+        Deno.writeTextFileSync(file, JSON.stringify(changed));
+        registration.digest = snapshotDigest(file);
+        check(!registered());
+      }
+      Deno.writeTextFileSync(file, JSON.stringify(binding));
+      registration.digest = snapshotDigest(file);
+      check(registered()?.workspaces?.registrationChecked);
       check(!inspectSnapshot(live.path, live.digest, undefined, prior));
       wire.prepare("INSERT INTO channel_inventory_hold VALUES(1,?)").run(
         binding.lineage,

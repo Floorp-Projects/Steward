@@ -1,13 +1,20 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { parseUniqueJson } from "./unique_json.ts";
 import { pin } from "./workspace_manager.ts";
 
-export function readRegistration(path: string) {
+export function readRegistration(path: string, expected?: string) {
   const file = Deno.lstatSync(path);
   if (!file.isFile || !file.size || file.size > 8192) {
     throw Error("Invalid registration");
   }
-  const input = parseUniqueJson(Deno.readFileSync(path));
+  const bytes = Deno.readFileSync(path);
+  if (
+    bytes.length !== file.size ||
+    (expected !== undefined &&
+      "sha256:" + createHash("sha256").update(bytes).digest("hex") !== expected)
+  ) throw Error("Registration copy mismatch");
+  const input = parseUniqueJson(bytes);
   if (typeof input?.lineage !== "string" || Object.keys(input).length !== 2) {
     throw Error("Invalid registration");
   }

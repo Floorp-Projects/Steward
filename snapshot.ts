@@ -1,4 +1,8 @@
-import { channelState, validManagerSlot } from "./manager_records.ts";
+import {
+  channelState,
+  readRegistration,
+  validManagerSlot,
+} from "./manager_records.ts";
 import { waitingTransitions } from "./jira_workflow_store.ts";
 import { inspectIssueTransitions } from "./github_transition_snapshot.ts";
 import { privateHandoffsIntact } from "./private_handoff.ts";
@@ -8,11 +12,11 @@ import { inspectRetirements } from "./retirement_snapshot.ts";
 import { inspectHours } from "./dashboard_hours.ts";
 import { inspectBranches } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
-import { storedProfile } from "./workspace_manager.ts";
+import { sameProfile, storedProfile } from "./workspace_manager.ts";
 import { inspectEarlyFollowups } from "./github_followups.ts";
 import { inspectProgress } from "./service_progress.ts";
 import { DatabaseSync } from "node:sqlite";
-import { snapshotDigest } from "./snapshot_digest.ts";
+import { regularFileDigest, snapshotDigest } from "./snapshot_digest.ts";
 export { regularFileDigest, snapshotDigest } from "./snapshot_digest.ts";
 
 export type Copy = { path: string; digest: string };
@@ -74,7 +78,12 @@ function clearChannel(copy: Copy, lineage: string) {
 // Compare every managed generation in both directions without attaching
 // either database to a running Queue. Matching records cannot prove that
 // storage and runtime still agree, or that the two copies are recent.
-function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
+function managerSummary(
+  q: DatabaseSync,
+  copy: Copy,
+  channel?: Copy,
+  registration?: Copy,
+) {
   if (
     !/^sha256:[a-f0-9]{64}$/.test(copy.digest) ||
     snapshotDigest(copy.path) !== copy.digest
@@ -88,12 +97,23 @@ function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
     const manager = m.prepare(
       "SELECT * FROM manager_identity WHERE id=1",
     ).get();
+    const profile = storedProfile(manager?.profile);
     if (
       typeof lineage !== "string" || !/^[a-f0-9-]{36}$/.test(lineage) ||
       manager?.lineage !== lineage ||
       ("untracked" in manager && manager.untracked !== 0) ||
-      !storedProfile(manager.profile)
+      !profile
     ) return null;
+    if (registration) {
+      const registered = readRegistration(
+        registration.path,
+        registration.digest,
+      );
+      if (
+        !channel || manager.untracked !== 0 || registered.lineage !== lineage ||
+        !sameProfile(profile, registered.profile)
+      ) return null;
+    }
     const active = q.prepare(
       "SELECT issue||'/'||attempt AS generation FROM jobs WHERE stage='working'",
     ).all();
@@ -150,6 +170,8 @@ function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
       m.prepare("SELECT count(*) AS n FROM manager_slots").get()?.n !==
         retired + pending ||
       (channel && !clearChannel(channel, lineage)) ||
+      (registration &&
+        regularFileDigest(registration.path) !== registration.digest) ||
       snapshotDigest(copy.path) !== copy.digest
     ) return null;
     return {
@@ -159,6 +181,7 @@ function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
       retiring,
       restricted,
       ...(channel ? { channelChecked: true } : {}),
+      ...(registration ? { registrationChecked: true } : {}),
     };
   } finally {
     m.close();
@@ -211,9 +234,10 @@ export function inspectSnapshot(
   expected: string,
   manager?: Copy,
   channel?: Copy,
+  registration?: Copy,
 ) {
   try {
-    if (channel && !manager) return null;
+    if ((channel && !manager) || (registration && !channel)) return null;
     if (
       !/^sha256:[a-f0-9]{64}$/.test(expected) ||
       snapshotDigest(path) !== expected
@@ -232,7 +256,7 @@ export function inspectSnapshot(
       const retirements = inspectRetirements(db);
       const earlyFollowups = inspectEarlyFollowups(db);
       const workspaces = manager
-        ? managerSummary(db, manager, channel)
+        ? managerSummary(db, manager, channel, registration)
         : undefined;
       if (workspaces === null) return null;
       const row = db.prepare(`SELECT
@@ -270,14 +294,31 @@ export function inspectSnapshot(
 }
 
 if (import.meta.main) {
-  const [path, digest, manager, managerHash, channel, channelHash] = Deno.args;
+  const [
+    path,
+    digest,
+    manager,
+    managerHash,
+    channel,
+    channelHash,
+    registration,
+    registrationHash,
+  ] = Deno.args;
   const result = Deno.args.length === 2
     ? inspectSnapshot(path, digest)
-    : Deno.args.length === 6
-    ? inspectSnapshot(path, digest, { path: manager, digest: managerHash }, {
-      path: channel,
-      digest: channelHash,
-    })
+    : Deno.args.length === 6 || Deno.args.length === 8
+    ? inspectSnapshot(
+      path,
+      digest,
+      { path: manager, digest: managerHash },
+      {
+        path: channel,
+        digest: channelHash,
+      },
+      Deno.args.length === 8
+        ? { path: registration, digest: registrationHash }
+        : undefined,
+    )
     : Deno.args.length === 4
     ? inspectSnapshot(path, digest, { path: manager, digest: managerHash })
     : null;
