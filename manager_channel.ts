@@ -9,7 +9,8 @@ import {
 
 // Private local transport for one supervisor and its dedicated manager.
 // Both must be trusted by the OS. No workspace, web server or service adapter
-// may open this file. It contains neither manager state nor queue data.
+// may open this file. Only a pending inventory hold can outlive a frame.
+// No workspace labels, manager slots or queue data are copied here.
 export function initializeChannel(db: DatabaseSync, binding: Binding) {
   const { lineage } = pin(binding);
   db.exec("BEGIN IMMEDIATE");
@@ -117,6 +118,37 @@ export function channelReceiver(
   clock = Date.now,
 ) {
   attach(db, manager.binding);
+  const lineage = manager.binding.lineage;
+  // Separate from the disposable request slot. Existing channel databases
+  // gain this table on first attachment, without changing any pending frame.
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS channel_inventory_hold(id INTEGER PRIMARY KEY CHECK(id=1),lineage TEXT NOT NULL)",
+  );
+  const held = db.prepare(
+    "SELECT lineage FROM channel_inventory_hold WHERE id=1",
+  );
+  const saveHold = db.prepare(
+    "INSERT OR IGNORE INTO channel_inventory_hold VALUES(1,?)",
+  );
+  const ackHold = db.prepare(
+    "DELETE FROM channel_inventory_hold WHERE id=1 AND lineage=?",
+  );
+  let restore = true;
+  const reconcile = () => {
+    if (restore) {
+      const row = held.get();
+      if (row) {
+        if (row.lineage !== lineage) {
+          throw Error("Inventory hold identity mismatch");
+        }
+        // Idempotent after a crash between the manager commit and this acknowledgement.
+        manager.holdUntracked();
+        ackHold.run(lineage);
+      }
+      restore = false;
+    }
+    manager.flushInventoryHold();
+  };
   const pending = db.prepare(
     "SELECT 1 FROM channel_frame WHERE slot=1 AND id=? AND phase='claimed' AND deadline=? AND deadline>? AND request=?",
   );
@@ -145,11 +177,17 @@ export function channelReceiver(
   };
   return () => {
     if (retry) {
+      // When both stores were busy, either one may recover first.
+      try {
+        manager.flushInventoryHold();
+      } catch (error) {
+        if (!contention(error)) throw error;
+      }
       flush(retry);
       return true;
     }
-    // Persist a busy inventory hold even if no supervisor reconnects.
-    manager.flushInventoryHold();
+    // Never accept even the first request before recovering an outstanding hold.
+    reconcile();
     const row = next.get(clock());
     if (!row) return false;
     const start = performance.now(), claimedAt = clock();
@@ -182,6 +220,13 @@ export function channelReceiver(
       /* Invalid or interrupted management frames never count as receipts. */
     }
     flush(() => {
+      if (manager.inventoryHoldPending) {
+        restore = true;
+        saveHold.run(lineage);
+        if (held.get()?.lineage !== lineage) {
+          throw Error("Inventory hold not saved");
+        }
+      }
       if (timely()) {
         answer.run(reply ?? null, row.id, item.request, item.deadline, clock());
       }

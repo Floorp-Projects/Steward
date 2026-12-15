@@ -261,7 +261,10 @@ export class WorkspaceManager {
       this.db.prepare("SELECT untracked FROM manager_identity WHERE id=1")
           .get()?.untracked === 1;
   }
-  private holdUntracked() {
+  get inventoryHoldPending() {
+    return this.unrecordedHold;
+  }
+  holdUntracked() {
     // Never store an unverified runtime label or fabricate a slot for it.
     this.unrecordedHold = true;
     this.flushInventoryHold();

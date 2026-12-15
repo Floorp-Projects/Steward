@@ -7,6 +7,7 @@ import { StartUnconfirmed, Worker } from "../worker.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   channelExchange,
+  channelReceiver,
   initializeChannel,
   serveChannel,
 } from "../manager_channel.ts";
@@ -50,6 +51,7 @@ const phases = {
   untracked: 83,
   held: 0,
 } as const;
+const busyPhases = { busy: 85, replayHold: 0 } as const;
 const duplicatePhases = { duplicate: 84, recheck: 0 } as const;
 export async function managerChild(id: string, phase: string, lineage: string) {
   const [channelPath, hostPath] = files(id);
@@ -60,7 +62,9 @@ export async function managerChild(id: string, phase: string, lineage: string) {
   const unknown = { state: "unknown" } as const;
   try {
     let samples = 0;
-    const expected = phase === "recheck"
+    const expected = phase === "replayHold"
+      ? 0
+      : phase === "recheck"
       ? 1
       : phase === "recover"
       ? 2
@@ -88,7 +92,7 @@ export async function managerChild(id: string, phase: string, lineage: string) {
           const entry = { generation: "1/1", profile, accessRevoked: false };
           return { complete: true, workspaces: [entry, { ...entry }] };
         }
-        if (phase === "untracked") {
+        if (phase === "untracked" || phase === "busy") {
           return {
             complete: false,
             workspaces: [{ generation: "91/1", profile, accessRevoked: false }],
@@ -158,6 +162,22 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       },
     };
     const manager = new WorkspaceManager(db, runtime, { profile, lineage });
+    if (phase === "busy") {
+      const poll = channelReceiver(transport, manager);
+      const peer = new DatabaseSync(hostPath);
+      db.exec("PRAGMA busy_timeout=0");
+      peer.exec("BEGIN IMMEDIATE");
+      while (!poll()) {
+        if (stop.signal.aborted) throw Error("No inventory request");
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      check(
+        manager.hasUntrackedWorkspace() &&
+          peer.prepare("SELECT untracked FROM manager_identity").get()
+              ?.untracked === 0,
+      );
+      Deno.exit(busyPhases.busy);
+    }
     if (phase === "untracked") {
       const status = manager.inventory.bind(manager);
       manager.inventory = () => {
@@ -242,6 +262,7 @@ function verifyCopies(queue: string, manager: string, phase: string) {
 export async function exerciseManager() {
   await runManager(phases);
   await runManager(duplicatePhases);
+  await runManager(busyPhases);
 }
 async function runManager(sequence: Record<string, number>) {
   Deno.mkdirSync(".test", { recursive: true });
@@ -286,7 +307,27 @@ async function runManager(sequence: Record<string, number>) {
       const failures: unknown[] = [];
       try {
         const worker = new Worker(q, client);
-        if (phase === "duplicate") {
+        if (phase === "busy") {
+          check(client.inventory().state === "unknown");
+          check(
+            transport.prepare("SELECT lineage FROM channel_inventory_hold")
+              .get()?.lineage === binding.lineage,
+          );
+          check(!transport.prepare("SELECT 1 FROM channel_frame").get());
+        } else if (phase === "replayHold") {
+          const fresh = connect();
+          check(fresh.start("1/1", defaults).state === "unknown");
+          check(fresh.untrackedWorkspace);
+          check(
+            !transport.prepare("SELECT 1 FROM channel_inventory_hold").get(),
+          );
+          check(
+            db.prepare("SELECT untracked FROM manager_identity").get()
+              ?.untracked === 1,
+          );
+          check(!db.prepare("SELECT 1 FROM synthetic").get());
+          check(!db.prepare("SELECT 1 FROM manager_slots").get());
+        } else if (phase === "duplicate") {
           const job = worker.start();
           check(job?.issue === 1 && client.sample("1/1").generation === "1/1");
           db.exec("UPDATE synthetic SET duplicate=1 WHERE gen='1/1'");
@@ -489,7 +530,7 @@ async function runManager(sequence: Record<string, number>) {
         verifyCopies(queuePath, hostPath, phase);
       }
     }
-    if (sequence === duplicatePhases) {
+    if (sequence === busyPhases || sequence === duplicatePhases) {
       verifyCopies(queuePath, hostPath, "held");
       return;
     }

@@ -2035,3 +2035,135 @@ Deno.test("管理側だけの巡回でも複数環境の保留を競合解消後
     Deno.removeSync(path);
   }
 });
+Deno.test("通信台帳の保留は管理先の一致と管理台帳への記録完了まで消さない", () => {
+  const { db, runtime, calls, binding } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const attach = () =>
+      channelReceiver(channel, new WorkspaceManager(db, runtime, binding));
+    const first = attach();
+    eq(first(), false);
+    channel.prepare("INSERT INTO channel_inventory_hold VALUES(1,?)").run(
+      crypto.randomUUID(),
+    );
+    const wrong = attach();
+    throws(wrong);
+    eq(
+      db.prepare("SELECT untracked FROM manager_identity").get()?.untracked,
+      0,
+    );
+    eq(
+      channel.prepare("UPDATE channel_inventory_hold SET lineage=?").run(
+        binding.lineage,
+      ).changes,
+      1,
+    );
+    db.exec(
+      "CREATE TRIGGER refuse_hold BEFORE UPDATE ON manager_identity BEGIN SELECT RAISE(IGNORE); END",
+    );
+    throws(attach());
+    eq(
+      channel.prepare("SELECT lineage FROM channel_inventory_hold").get()
+        ?.lineage,
+      binding.lineage,
+    );
+    db.exec("DROP TRIGGER refuse_hold");
+    channel.exec(
+      "CREATE TRIGGER refuse_ack BEFORE DELETE ON channel_inventory_hold BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    );
+    throws(attach());
+    eq(
+      db.prepare("SELECT untracked FROM manager_identity").get()?.untracked,
+      1,
+    );
+    eq(
+      channel.prepare("SELECT lineage FROM channel_inventory_hold").get()
+        ?.lineage,
+      binding.lineage,
+    );
+    channel.exec("DROP TRIGGER refuse_ack");
+    eq(attach()(), false);
+    eq(
+      channel.prepare("SELECT 1 FROM channel_inventory_hold").get(),
+      undefined,
+    );
+    eq(calls.creates + calls.retires + calls.revocations, 0);
+  } finally {
+    channel.close();
+    db.close();
+  }
+});
+for (const first of ["manager", "channel"]) {
+  Deno.test(
+    "管理台帳と通信台帳の同時競合で先に復旧した側に保留を保存 " + first,
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" }),
+        wire = Deno.makeTempFileSync({ dir: ".test" });
+      const { db, runtime, calls, binding, client, time, active } = setup(path);
+      const channel = new DatabaseSync(wire),
+        a = new DatabaseSync(path),
+        b = new DatabaseSync(wire);
+      try {
+        initializeChannel(channel, binding);
+        db.exec("PRAGMA busy_timeout=0");
+        const manager = new WorkspaceManager(db, runtime, binding);
+        const poll = channelReceiver(channel, manager, time);
+        const list = runtime.list;
+        let reads = 0;
+        runtime.list = () => {
+          reads++;
+          a.exec("BEGIN IMMEDIATE");
+          b.exec("BEGIN IMMEDIATE");
+          return list();
+        };
+        active.set("9/1", profile);
+        client((frame, deadline) => {
+          channel.prepare(
+            "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+          ).run("busy", deadline, frame);
+          return;
+        }).inventory();
+        throws(poll);
+        eq(manager.inventoryHoldPending, true);
+        if (first === "manager") {
+          a.exec("ROLLBACK");
+          throws(poll);
+          eq(
+            a.prepare("SELECT untracked FROM manager_identity").get()
+              ?.untracked,
+            1,
+          );
+          b.exec("ROLLBACK");
+          eq(poll(), true);
+        } else {
+          b.exec("ROLLBACK");
+          eq(poll(), true);
+          eq(
+            b.prepare("SELECT lineage FROM channel_inventory_hold").get()
+              ?.lineage,
+            binding.lineage,
+          );
+          a.exec("ROLLBACK");
+        }
+        eq(poll(), false);
+        eq(manager.inventoryHoldPending, false);
+        eq(
+          a.prepare("SELECT untracked FROM manager_identity").get()?.untracked,
+          1,
+        );
+        eq(b.prepare("SELECT 1 FROM channel_inventory_hold").get(), undefined);
+        eq(reads, 1);
+        eq(calls.creates + calls.retires + calls.revocations, 0);
+      } finally {
+        a.close();
+        b.close();
+        channel.close();
+        db.close();
+        Deno.removeSync(path);
+        Deno.removeSync(wire);
+      }
+    },
+  );
+}
