@@ -1,5 +1,6 @@
 import {
   type Measurements,
+  pinCopies,
   recordMeasurements,
   sameMeasurements,
 } from "./discord_measurements.ts";
@@ -43,6 +44,10 @@ export async function prepareDiscordMigration(
 ) {
   let partial: string | undefined;
   try {
+    // Pin expected versions before yielding to any asynchronous inspection.
+    queue = { ...queue };
+    ({ source, legacy, candidate } = pinCopies({ source, legacy, candidate }));
+    if (measurements !== undefined) measurements = pinCopies(measurements);
     const inputs = [queue, source, legacy, candidate];
     if (measurements !== undefined) {
       inputs.push(

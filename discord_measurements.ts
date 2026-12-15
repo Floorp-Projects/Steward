@@ -6,6 +6,15 @@ import type { Copy } from "./snapshot.ts";
 
 export type Measurements = { source: Copy; legacy: Copy; candidate: Copy };
 
+export function pinCopies(
+  { source, legacy, candidate }: Measurements,
+): Measurements {
+  return {
+    source: { ...source },
+    legacy: { ...legacy },
+    candidate: { ...candidate },
+  };
+}
 function shape(
   value: unknown,
   keys: string[],

@@ -731,3 +731,25 @@ Deno.test("再照合時に全員一致の異なる照合値や古いチェック
   check(!await run(result.checkpoint));
   check(copy(delivery.path).digest === delivery.digest);
 });
+Deno.test("照合中に記録と呼び出し元のハッシュが同時更新されても開始時の版から動かない", async () => {
+  using f = files();
+  const r = records(f);
+  const measurements = {
+    source: f.save("a", r.source),
+    legacy: f.save("b", r.legacy),
+    candidate: f.save("c", r.candidate),
+  };
+  const pending = prepareDiscordMigration(
+    f.queue,
+    f.source,
+    f.legacy,
+    f.candidate,
+    f.dir,
+    measurements,
+  );
+  check(f.outputs().length === 1);
+  const input = measurements.candidate;
+  Deno.writeTextFileSync(input.path, JSON.stringify(r.candidate) + "\n");
+  input.digest = snapshotDigest(input.path);
+  check(!await pending && !f.outputs().length);
+});

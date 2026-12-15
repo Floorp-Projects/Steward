@@ -3,6 +3,7 @@ import {
   measurementAnchor,
   measurementBinding,
   type Measurements,
+  pinCopies,
   sameMeasurements,
 } from "./discord_measurements.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
@@ -23,6 +24,10 @@ export async function reviewMeasurements(
       typeof checkpoint !== "string" ||
       !/^sha256:[0-9a-f]{64}$/.test(checkpoint)
     ) return null;
+    queue = { ...queue };
+    delivery = { ...delivery };
+    inputs = pinCopies(inputs);
+    records = pinCopies(records);
     const files = [
       inputs.source,
       inputs.legacy,
