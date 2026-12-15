@@ -1,3 +1,5 @@
+import { openReceiver } from "./receiver_store.ts";
+import { snapshotDigest } from "./snapshot_digest.ts";
 import config from "./deno.json" with { type: "json" };
 import { DatabaseSync } from "node:sqlite";
 import { REPO } from "./queue.ts";
@@ -237,6 +239,46 @@ function inspect(path: string, revision: number) {
     db.close();
   }
 }
+// The signed delivery is intact but its outstanding classification is
+// gone. Even a matching copy digest must not start a second receiver.
+async function missingOpening(path: string, secret: string) {
+  const dir = Deno.makeTempDirSync({ dir: ".test" });
+  const copy = dir + "/steward.sqlite";
+  try {
+    Deno.copyFileSync(path, copy);
+    const q = openReceiver(copy, 7);
+    try {
+      const opening = q.github.openings(1)[0];
+      check(opening?.issue === issue);
+      const claims = q.github.openingClaims, mode = q.modeRevision();
+      const id = claims.reserve(
+        opening,
+        "synthetic-review",
+        mode,
+        Date.now() + 60000,
+      );
+      check(id && claims.begin({ ...opening, author: "User" }, id, mode));
+    } finally {
+      q.close();
+    }
+    await prepare(dir, "status", true, 1);
+    const db = new DatabaseSync(copy);
+    try {
+      check(
+        db.prepare("DELETE FROM github_opening_claims").run().changes === 1,
+      );
+    } finally {
+      db.close();
+    }
+    const hash = snapshotDigest(copy);
+    await prepare(dir, "status", false);
+    await launch(dir, secret, null);
+    await launch(dir, secret, null, "7", hash);
+    check(snapshotDigest(copy) === hash);
+  } finally {
+    cleanup(copy, dir);
+  }
+}
 async function smoke() {
   Deno.mkdirSync(".test", { recursive: true });
   const dir = Deno.makeTempDirSync({ dir: ".test" }),
@@ -309,6 +351,7 @@ async function smoke() {
       await post("opened", 1, 202);
     });
     inspect(path, 1);
+    await missingOpening(path, secret);
     await prepare(dir, "new", false);
     await prepare(dir, "adopt", false);
     inspect(path, 1);
@@ -460,7 +503,7 @@ async function smoke() {
       await audit(dir, expectedDigest, code);
     }
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, offline gap detection, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, offline gap detection, missing classification refused, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);
