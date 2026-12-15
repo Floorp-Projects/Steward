@@ -310,6 +310,7 @@ def exercise(browser, base, width, screenshots=None):
         guide.locator("summary").click()
         expect(guide.locator("p")).to_be_visible()
         expect(guide).to_contain_text("実行番号・試行番号")
+        expect(guide).to_contain_text("片方に再実行があれば旧合格は使えません")
         assert guide.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         assert qa.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
@@ -323,6 +324,14 @@ def exercise(browser, base, width, screenshots=None):
         expect(merge.locator(".qa-wait")).to_have_text("マージの証拠を確認できません")
         merge.locator("summary").click()
         expect(merge.locator(".qa-guide p")).to_contain_text("マージ時点の担当者の権限")
+        expect(merge.locator(".qa-guide p")).to_contain_text("第2親は検証した PR の先端")
+        assert merge.locator(".qa-guide p").evaluate("""p => {
+            const range = document.createRange();
+            range.selectNodeContents(p);
+            const lines = [...range.getClientRects()].filter(r => r.width > 0);
+            const em = parseFloat(getComputedStyle(p).fontSize);
+            return lines.length > 0 && lines.every(r => r.width >= 4 * em);
+        }""")
         assert merge.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         if screenshots:
             merge.screenshot(path=screenshots / f"Steward-Merge-{width}.png")

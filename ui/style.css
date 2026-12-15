@@ -755,6 +755,7 @@ time {
   color: #465865;
 }
 .qa-guide p {
+  text-wrap: balance;
   border-inline-start: 3px solid #6f9bac;
   padding: 8px 10px;
   background: #f1f6fa;
