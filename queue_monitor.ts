@@ -1,3 +1,4 @@
+import { priorityAuthority } from "./priority_authority.ts";
 import { reassessmentAuthority } from "./reassessment_authority.ts";
 import { transitionAuthority } from "./github_observation.ts";
 import { answerAuthority } from "./answer_authority.ts";
@@ -44,6 +45,18 @@ function schedule(
     return service === "answers"
       ? { answers: { intervalMs, config: answerAuthority(options) } }
       : { transitions: { intervalMs, config: transitionAuthority(options) } };
+  }
+  if (service === "ranking" && args.length === 9) {
+    const config = priorityAuthority({
+      origin: args[3],
+      authority: args[4],
+      timeoutMs: positive(args[5]),
+      limit: positive(args[6]),
+      file: args[7],
+      policy: args[8],
+      request: review,
+    });
+    return { ranking: { intervalMs, config } };
   }
   if (service === "aging" && args.length === 5) {
     const thresholdSeconds = positive(args[3]), limit = positive(args[4]);

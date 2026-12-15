@@ -1,3 +1,4 @@
+import { watchQueue } from "./queue_monitor.ts";
 import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { snapshot } from "./controls.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -300,5 +301,147 @@ Deno.test("審査した順位の内訳は判断権限に限定し、隔離コピ
   } finally {
     q.close();
     Deno.removeSync(path);
+  }
+});
+
+Deno.test("単独順位巡回は固定した設定で独立審査を照合し、手動順位・障害・古い判断・再起動を区別", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" }),
+    file = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path);
+  try {
+    for (const id of [1, 2, 3]) q.receive(opened(id));
+    q.rank(1, 4, "reviewed", "human");
+    const args = [
+      "ranking",
+      path,
+      "10",
+      "https://ranking.invalid",
+      config.authority,
+      "1000",
+      "3",
+      file,
+      policy,
+    ];
+    const rules = JSON.stringify(config.rules);
+    let calls = 0;
+    const seen = new Set<string>();
+    const original = q.priorities.candidates(0, 3);
+    let invalid = false;
+    const pass = async (mode: string) => {
+      const stop = new AbortController(), states: string[] = [];
+      const timer = setTimeout(() => stop.abort(), 3000);
+      try {
+        await watchQueue(
+          args,
+          stop.signal,
+          (state) => {
+            states.push(state);
+            stop.abort();
+          },
+          () => Promise.reject(Error("unexpected")),
+          (req) => {
+            calls++;
+            const nonce = req.headers.get("X-Steward-Nonce");
+            const issue = Number(req.url.split("/").at(-1));
+            if (
+              !nonce || seen.has(nonce) || req.method !== "GET" || req.body ||
+              req.url !== "https://ranking.invalid/v1/priorities/" + issue ||
+              issue === 1
+            ) invalid = true;
+            if (nonce) seen.add(nonce);
+            const subject = original.find((row) => row.issue === issue)!;
+            const response = (assessment: unknown) =>
+              Promise.resolve(
+                Response.json({
+                  authority: config.authority,
+                  repo: "Floorp-Projects/Floorp",
+                  issue,
+                  nonce,
+                  assessment,
+                }),
+              );
+            if (issue === 2 && mode === "failure") {
+              return Promise.reject(Error("offline"));
+            }
+            if (issue === 3 && mode !== "failure") return response(null);
+            const a = {
+              revision: subject.revision,
+              intakeRevision: subject.intakeRevision,
+              modeRevision: subject.modeRevision,
+              policy,
+              record: 1,
+              expires: Date.now() + 60000,
+              factors,
+            };
+            if (mode === "extra") {
+              return response({
+                ...a,
+                factors: { ...factors, ageSeconds: 300 },
+              });
+            }
+            if (mode === "expired") {
+              return response({ ...a, expires: Date.now() - 1 });
+            }
+            if (mode === "policy") return response({ ...a, policy: "old" });
+            if (mode === "revision") {
+              return response({ ...a, revision: subject.revision + 1 });
+            }
+            return response(a);
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+      return states.join();
+    };
+    for (
+      const bad of [
+        rules.replace('"points":', '"points":{},"points":'),
+        JSON.stringify({ ...config.rules, other: true }),
+        JSON.stringify({ ...config.rules, minimum: [9, 8, 6, 4] }),
+      ]
+    ) {
+      Deno.writeTextFileSync(file, bad);
+      let refused = false;
+      try {
+        await pass("invalid");
+      } catch {
+        refused = true;
+      }
+      check(refused && calls === 0);
+    }
+    Deno.writeTextFileSync(file, rules);
+    check(
+      await pass("failure") === "unavailable" && q.get(3)?.priority === 1 &&
+        q.get(2)?.priority !== 1,
+    );
+    for (
+      const mode of ["extra", "expired", "revision", "policy", "ok", "repeat"]
+    ) {
+      check(await pass("wrap") === "idle");
+      const state = await pass(mode);
+      check(
+        state ===
+          (mode === "extra"
+            ? "unavailable"
+            : mode === "ok"
+            ? "processed"
+            : "waiting"),
+      );
+    }
+    check(
+      q.get(1)?.manual === 4 && q.get(2)?.priority === 1 && !invalid &&
+        seen.size === 14,
+    );
+    check(
+      q.outbox.pending("jira").filter((op) =>
+        op.event === "priority" && op.issue === 2
+      ).length === 1,
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+    Deno.removeSync(file);
   }
 });

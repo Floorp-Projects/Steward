@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Factors } from "./triage.ts";
 
-const axes = [
+export const priorityAxes = [
   "severity",
   "impact",
   "frequency",
@@ -32,7 +32,7 @@ export function priorityModel(rules: PriorityRules) {
     minimum.every((n, i) => natural(n) && n > 0 && (!i || n < minimum[i - 1])),
   );
   let total = 0;
-  const tables = axes.map((axis) => {
+  const tables = priorityAxes.map((axis) => {
     requireValid(Object.hasOwn(points, axis));
     const table = points[axis];
     const options = Object.keys(table).sort();
