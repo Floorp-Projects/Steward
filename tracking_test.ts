@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import {
   comment,
   pages,
@@ -212,6 +213,77 @@ Deno.test("新規受付だけでも不足する Jira 側のリンクを一回だ
     check(mock.writes.length === 3 && !pendingTracking(q).length);
     linkedOnce(mock);
   }));
+
+for (const service of ["jira", "confluence"] as const) {
+  for (const phase of ["busy", "revoked", "receipt"]) {
+    Deno.test(
+      "片側の追跡予約・受領の競合を区別し再起動で相互参照を復元 " + service +
+        " " + phase,
+      async () => {
+        Deno.mkdirSync(".test", { recursive: true });
+        const path = Deno.makeTempFileSync({ dir: ".test" }),
+          store = path + ".ledger";
+        const peer = new DatabaseSync(store), mock = new Services();
+        const other = service === "jira" ? "confluence" : "jira";
+        async function pass(first: boolean) {
+          const q = new Queue(path), ledger = new TrackingLedger(store);
+          try {
+            if (first) {
+              check(q.receive(opened(issue)));
+              const dispatchOne = async (target: "jira" | "confluence") => {
+                const revision = q.modeRevision();
+                const adapter = trackingAdapter(ledger, {
+                  ...mock.options(q),
+                  canWrite: (op) => q.outbox.canDispatch(op, revision),
+                });
+                await q.outbox.drainRoutes((op) =>
+                  op.target === target ? adapter : undefined
+                );
+              };
+              await dispatchOne(other);
+              check(ledger.confirmed(other, issue)?.result);
+              const begin = ledger.begin.bind(ledger);
+              ledger.begin = (...args) => {
+                if (phase === "busy") peer.exec("BEGIN IMMEDIATE");
+                if (phase === "revoked") {
+                  check(q.requestMode("emergency"));
+                  check(q.requestMode("running"));
+                }
+                const result = begin(...args);
+                if (phase === "receipt") peer.exec("BEGIN IMMEDIATE");
+                return result;
+              };
+              await dispatchOne(service);
+              const op = q.outbox.pending(service)[0];
+              check(op.uncertain === (phase === "receipt"));
+              check(op.tries === Number(phase === "receipt"));
+              check(!!ledger.head(service, issue) === (phase === "receipt"));
+              check(mock.writes.length === (phase === "receipt" ? 2 : 1));
+            } else {
+              for (let i = 0; i < 3; i++) await dispatch(q, ledger, mock);
+              check(
+                pendingTracking(q).length === 0 && mock.writes.length === 3,
+              );
+              linkedOnce(mock);
+            }
+          } finally {
+            ledger.close();
+            q.close();
+          }
+        }
+        try {
+          await pass(true);
+          if (peer.isTransaction) peer.exec("ROLLBACK");
+          await pass(false);
+        } finally {
+          peer.close();
+          Deno.removeSync(path);
+          Deno.removeSync(store);
+        }
+      },
+    );
+  }
+}
 
 Deno.test("両方の作成・相互参照の応答を失った場合も再起動後は照合と不足リンクの補完だけ", async () => {
   Deno.mkdirSync(".test", { recursive: true });

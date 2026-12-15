@@ -87,6 +87,16 @@ for (const source of ["manual", "agent", "reviewed"]) {
         eq(remote.comments.length, 0);
         revoke = false;
         approval = approved;
+        const claim = ledger.begin.bind(ledger);
+        ledger.begin = (...args) => {
+          approval = null;
+          return claim(...args);
+        };
+        await deliver();
+        eq(pending().tries, 0);
+        eq(remote.comments.length, 0);
+        ledger.begin = claim;
+        approval = approved;
         remote.lose = true;
         await deliver();
         eq(pending().uncertain, true);

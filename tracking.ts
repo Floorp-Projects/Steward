@@ -187,6 +187,25 @@ export function trackingAdapter(
     stages: names,
   };
 
+  // Reuse exactly the same publication checks before and after waiting
+  // for the ledger. Approval callbacks must be synchronous local reads.
+  function authorize(intent: Intent, op: Operation) {
+    if (intent.investigation) {
+      ensure(
+        approvedInvestigation(op, policy).digest ===
+          intent.investigation.digest,
+      );
+    }
+    if (intent.priorityDigest) {
+      try {
+        ensure(approvedPriority(op, policy)?.digest === intent.priorityDigest);
+      } catch {
+        throw new BeforeDispatch("Priority approval unavailable");
+      }
+    }
+    ensure(canWrite({ ...op }, !intent.prior) === true);
+  }
+
   async function describe(key: string, op: Operation) {
     const service = op.target;
     ensure(
@@ -384,19 +403,7 @@ export function trackingAdapter(
         };
         intent.reservation = reservationDigest(intent, op.event, op.payload);
         if (recheck) await recheck();
-        if (investigation) {
-          ensure(
-            approvedInvestigation(op, policy).digest === investigation.digest,
-          );
-        }
-        if (priority) {
-          try {
-            ensure(approvedPriority(op, policy)?.digest === priority.digest);
-          } catch {
-            throw new BeforeDispatch("Priority approval unavailable");
-          }
-        }
-        ensure(canWrite({ ...op }, !prior) === true);
+        authorize(intent, op);
       } catch (error) {
         if (ledger.get(key)) throw Error("Tracking reconciliation required");
         if (error instanceof BeforeDispatch) throw error;
@@ -405,7 +412,18 @@ export function trackingAdapter(
       // No await between this durable claim and initiating the single write.
       // Any error after the claim, even a transport's NotSent, is uncertain.
       try {
-        ensure(ledger.begin(intent));
+        ensure(ledger.begin(intent, () => {
+          try {
+            authorize(intent, op);
+          } catch {
+            throw new BeforeDispatch("Tracking authorization changed");
+          }
+        }));
+      } catch (error) {
+        if (error instanceof BeforeDispatch) throw error;
+        throw Error("Tracking reconciliation required");
+      }
+      try {
         return await receipt(intent, await cloud.write(write));
       } catch {
         throw Error("Tracking reconciliation required");

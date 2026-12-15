@@ -84,7 +84,16 @@ function begin(q: Queue) {
   return job;
 }
 
-for (const outcome of ["lost", "conflict", "manual", "revoked", "stopped"]) {
+for (
+  const outcome of [
+    "lost",
+    "conflict",
+    "manual",
+    "revoked",
+    "stopped",
+    "claim-revoked",
+  ]
+) {
   Deno.test(
     "調査追記は応答喪失・版競合・掲載保留を区別し、再起動後に再送しない " +
       outcome,
@@ -102,6 +111,13 @@ for (const outcome of ["lost", "conflict", "manual", "revoked", "stopped"]) {
         await deliver(q, ledger, options);
         const prior = mock.page, writes = mock.writes.length;
         approvals.set(op.id, approval(op));
+        if (outcome === "claim-revoked") {
+          const claim = ledger.begin.bind(ledger);
+          ledger.begin = (...args) => {
+            if (args[0].investigation) approvals.clear();
+            return claim(...args);
+          };
+        }
         mock.lose = outcome === "lost";
         mock.conflict = outcome === "conflict";
         if (outcome === "manual") {
@@ -131,6 +147,11 @@ for (const outcome of ["lost", "conflict", "manual", "revoked", "stopped"]) {
         }
         if (outcome === "revoked" || outcome === "stopped") {
           check(mock.page === prior);
+        }
+        if (outcome === "claim-revoked") {
+          check(
+            !approvals.size && mock.page === prior && notes(q)[0].tries === 0,
+          );
         }
         const after = mock.page;
         approvals.clear();

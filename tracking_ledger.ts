@@ -1,4 +1,5 @@
-import type { Outbox } from "./outbox.ts";
+import { contention } from "./sqlite_contention.ts";
+import { BeforeDispatch, type Outbox } from "./outbox.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 
@@ -246,8 +247,15 @@ export class TrackingLedger {
       ).get(service, issue),
     );
   }
-  private write<T>(fn: () => T) {
-    this.db.exec("BEGIN IMMEDIATE");
+  private write<T>(kind: "claim" | "receipt", fn: () => T) {
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      if (kind === "claim" && contention(error)) {
+        throw new BeforeDispatch("Tracking ledger busy");
+      }
+      throw error;
+    }
     try {
       const value = fn();
       this.db.exec("COMMIT");
@@ -257,8 +265,8 @@ export class TrackingLedger {
       throw error;
     }
   }
-  begin(intent: Intent) {
-    return this.write(() => {
+  begin(intent: Intent, authorize?: () => void) {
+    return this.write("claim", () => {
       const { service, issue, serial, key } = intent;
       const last = this.head(service, issue);
       if (
@@ -267,13 +275,16 @@ export class TrackingLedger {
           intent.scope !== last.intent.scope)) ||
         JSON.stringify(intent.prior) !== JSON.stringify(last?.result)
       ) return false;
+      // Only check live local policy after waiting for the writer. Never
+      // classify a pre-existing operation as a new, unsent reservation.
+      authorize?.();
       return !!this.db.prepare(
         "INSERT INTO tracking_steps(operation,service,issue,serial,intent) VALUES(?,?,?,?,?)",
       ).run(key, service, issue, serial, JSON.stringify(intent)).changes;
     });
   }
   confirm(intent: Intent, result: RemoteVersion) {
-    return this.write(() => {
+    return this.write("receipt", () => {
       const step = this.get(intent.key);
       if (
         (intent.investigation &&
