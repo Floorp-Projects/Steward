@@ -1,3 +1,4 @@
+import { exactFields } from "./unique_json.ts";
 import type { OpeningDecision, OpeningOptions } from "./github_openings.ts";
 import type { ClassificationRef } from "./github_opening_store.ts";
 import { timestamp } from "./github_time.ts";
@@ -5,11 +6,6 @@ import { REPO } from "./queue.ts";
 import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
-function exact(v: unknown, keys: string[]): v is Record<string, unknown> {
-  return !!v && typeof v === "object" && !Array.isArray(v) &&
-    Object.keys(v).length === keys.length &&
-    keys.every((k) => Object.hasOwn(v, k));
-}
 type Current = Omit<OpeningDecision, "state"> & { state: "open" | "closed" };
 function observation(
   v: unknown,
@@ -17,7 +13,7 @@ function observation(
   issue: number,
 ): Current | null {
   if (
-    !exact(v, [
+    !exactFields(v, [
       "repo",
       "issue",
       "state",
@@ -69,7 +65,7 @@ export function openingAuthority(options: {
       raw.state === "decided"
     ) fields.push("decision");
     if (
-      !exact(raw, fields) || raw.authority !== authority ||
+      !exactFields(raw, fields) || raw.authority !== authority ||
       raw.reservation !== ref.reservation ||
       raw.step !== ref.step
     ) return null;

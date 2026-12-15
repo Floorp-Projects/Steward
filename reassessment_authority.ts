@@ -1,3 +1,4 @@
+import { exactFields } from "./unique_json.ts";
 import {
   githubObservation,
   type ObservationOptions,
@@ -9,11 +10,6 @@ import type {
 import { timestamp } from "./github_time.ts";
 import { REPO } from "./queue.ts";
 
-function exact(row: unknown, fields: string[]): row is Record<string, unknown> {
-  return !!row && typeof row === "object" && !Array.isArray(row) &&
-    Object.keys(row).length === fields.length &&
-    fields.every((key) => Object.hasOwn(row, key));
-}
 function integer(value: unknown, min = 1): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) &&
     value >= min;
@@ -38,7 +34,7 @@ function reviewOf(row: unknown, record: number): ReassessmentReview {
     keys.push("event", "actor");
     if (Object.hasOwn(row, "followup")) keys.push("followup");
   }
-  if (!exact(row, keys)) return null;
+  if (!exactFields(row, keys)) return null;
   const {
     issue,
     revision,
@@ -85,7 +81,7 @@ function reviewOf(row: unknown, record: number): ReassessmentReview {
     return reason === "unrelated" ? null : { ...target, actor, event, reason };
   }
   if (
-    !exact(followup, ["comment", "digest", "updatedAt"]) ||
+    !exactFields(followup, ["comment", "digest", "updatedAt"]) ||
     !integer(followup.comment) || !timestamp(followup.updatedAt) ||
     typeof followup.digest !== "string" ||
     !/^sha256:[a-f0-9]{64}$/.test(followup.digest)
@@ -148,7 +144,7 @@ export function reassessmentAuthority(options: ObservationOptions) {
       const { entry } = row;
       if (entry === null) return null;
       if (
-        !exact(entry, ["record", "issue"]) || !integer(entry.record) ||
+        !exactFields(entry, ["record", "issue"]) || !integer(entry.record) ||
         entry.record <= after || !integer(entry.issue)
       ) throw Error("Invalid review entry");
       return { record: entry.record, issue: entry.issue };

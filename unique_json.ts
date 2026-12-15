@@ -1,3 +1,12 @@
+export function exactFields(
+  row: unknown,
+  fields: readonly string[],
+): row is Record<string, unknown> {
+  return !!row && typeof row === "object" && !Array.isArray(row) &&
+    Object.keys(row).length === fields.length &&
+    fields.every((key) => Object.hasOwn(row, key));
+}
+
 // Like JSON.parse, the result still needs the caller's domain checks.
 export function parseUniqueJson(
   bytes: Uint8Array,
