@@ -127,7 +127,7 @@ export async function monitorServices(
       });
       return {
         next: result.nextPage,
-        state: result.added ? "processed" : "idle",
+        state: result.added || result.held ? "processed" : "idle",
       };
     });
   }

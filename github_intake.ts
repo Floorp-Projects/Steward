@@ -269,6 +269,9 @@ export class GitHubIntake {
   // A listing does not classify or publish issues. Replaying a page after a
   // crash does not replace a newer notice, reopen a job, or create deliveries.
   stageBacklog(items: readonly IssueState[], mode?: number) {
+    return this.stageBacklogPage(items, mode)?.added ?? null;
+  }
+  stageBacklogPage(items: readonly IssueState[], mode?: number) {
     return this.tx(() => {
       if (
         mode !== undefined &&
@@ -277,18 +280,34 @@ export class GitHubIntake {
         WHERE r.id=1 AND r.revision=? AND s.mode='running'`,
         ).get(mode)
       ) return null;
-      let added = 0;
-      for (const { issue, assigned, state, updatedAt } of items) {
+      let added = 0, held = 0;
+      for (const item of items) {
+        const { issue, assigned, state, updatedAt } = item;
         if (
           !Number.isSafeInteger(issue) || issue < 1 || state !== "open" ||
           typeof assigned !== "boolean" || !timestamp(updatedAt)
         ) {
           throw Error("Invalid backlog item");
         }
-        if (
-          this.job(issue) ||
-          this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(issue)
-        ) continue;
+        const job = this.job(issue);
+        if (job) {
+          // An assignment may arrive here before (or without) the webhook.
+          // Only suspend. Never release, replace pending evidence or reopen.
+          if (
+            assigned && job.stage !== "closed" && job.hold !== "security" &&
+            job.hold !== "assigned" && !this.restricted(issue)
+          ) {
+            const baseline = this.approvedVersion(issue);
+            if (!baseline || updatedAt >= baseline) {
+              this.deferSnapshot(job, item);
+              held++;
+            }
+          }
+          continue;
+        }
+        if (this.db.prepare("SELECT 1 FROM inbox WHERE issue=?").get(issue)) {
+          continue;
+        }
         if (this.adoptBacklog(issue, null)) {
           added++;
           continue;
@@ -304,7 +323,7 @@ export class GitHubIntake {
         ).run(issue, Number(assigned));
         added++;
       }
-      return added;
+      return { added, held };
     });
   }
   // Queue.deferClaim has rechecked identity and priority in the same transaction.
@@ -316,6 +335,11 @@ export class GitHubIntake {
       typeof assigned !== "boolean" || !timestamp(updatedAt) ||
       (state !== "open" && state !== "closed")
     ) return false;
+    this.deferSnapshot(job, snapshot);
+    return true;
+  }
+  private deferSnapshot(job: Job, snapshot: IssueState) {
+    const { issue, assigned, state, updatedAt } = snapshot;
     if (state === "closed") this.transition(issue, "closed", updatedAt);
     this.db.prepare(
       `INSERT INTO github_intake
@@ -325,11 +349,7 @@ export class GitHubIntake {
        updatedAt=excluded.updatedAt,state=excluded.state,assigned=excluded.assigned,
        tracked=1,pending=1`,
     ).run(issue, updatedAt, state, Number(assigned));
-    this.db.prepare(
-      `UPDATE jobs SET stage='blocked',hold='github-check',reason='GitHub update',
-       expected=NULL WHERE issue=?`,
-    ).run(issue);
-    return true;
+    this.suspend(job);
   }
   // Queue.receive owns the transaction and validates the trusted backlog entry.
   // An older issue may never receive an opened delivery. Keep the latest notice

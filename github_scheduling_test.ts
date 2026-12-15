@@ -167,6 +167,116 @@ Deno.test("未解決の全ページで PR・既知案件を除外し、再起動
   }
 });
 
+Deno.test("担当通知を失っても一覧で稼働中と待機中の案件を保留し、再起動後に停止を優先する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const host = new MockGVisor();
+  try {
+    for (const id of [1, 2, 3]) enqueue(q, id);
+    const job = new Worker(q, host).start()!;
+    eq(job.issue, 1);
+    q.prepareStop(job, "saved-work", { stage: "qa", sha: "a".repeat(40) });
+    const assigned = (n: number, time: string) => ({
+      ...item(n),
+      updated_at: time,
+      assignees: [{ id: 19 }],
+    });
+    const request = reply([
+      assigned(1, later),
+      assigned(2, now),
+      assigned(3, earlier),
+      assigned(1, later),
+      item(4),
+    ]);
+    const peer = new Queue(path);
+    try {
+      const result = await importBacklogPage(peer, 1, { signal, request });
+      eq(result.added, 1);
+      eq(result.held, 2);
+    } finally {
+      peer.close();
+    }
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+    eq(q.stopPlan(job)?.ref, "saved-work");
+    eq(q.github.get(1)?.revision, 2);
+    eq(q.github.get(2)?.revision, 2);
+    eq(q.get(2)?.hold, "github-check");
+    eq(q.github.approvedVersion(3), now);
+    eq(
+      q.github.confirm(1, 2, "normal", {
+        issue: 1,
+        state: "open",
+        assigned: true,
+        updatedAt: later,
+        author: "User",
+      }),
+      "stopping",
+    );
+    q.close();
+    q = new Queue(path);
+    const worker = new Worker(q, host);
+    host.confirm = false;
+    eq(worker.recover(), false);
+    eq(q.claim(), null);
+    eq((await importBacklogPage(q, 1, { signal, request })).added, 0);
+    eq(q.github.get(1)?.revision, 2);
+    host.confirm = true;
+    eq(worker.recover(), true);
+    eq(q.get(1)?.hold, "github-check");
+    eq(q.outbox.pending().some((op) => op.event === "qa"), false);
+    eq(q.claimCandidate()?.issue, 3);
+    eq(
+      q.github.confirm(1, 2, "normal", {
+        issue: 1,
+        state: "open",
+        assigned: true,
+        updatedAt: later,
+        author: "User",
+      }),
+      "assigned",
+    );
+    eq(q.get(1)?.hold, "assigned");
+    await importBacklogPage(q, 1, {
+      signal,
+      request: reply([item(1), item(2)]),
+    });
+    eq(q.get(1)?.hold, "assigned");
+    eq(q.github.get(2)?.revision, 2);
+    eq(q.claimCandidate()?.issue, 3);
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("着手前の読取中に一覧が人間の担当を検出したら旧回答では作業を始めない", async () => {
+  const q = new Queue(), host = new MockGVisor();
+  try {
+    enqueue(q, 1);
+    enqueue(q, 2);
+    const result = await startVerified(q, new Worker(q, host), {
+      signal,
+      quotaAvailable,
+      request: async () => {
+        const page = await importBacklogPage(q, 1, {
+          signal,
+          request: reply([{ ...item(1), assignees: [{ id: 7 }] }]),
+        });
+        eq(page.held, 1);
+        return Response.json(item(1));
+      },
+    });
+    eq(result.state, "stale");
+    eq(q.get(1)?.attempt, 0);
+    eq(q.github.restricted(1), true);
+    eq(host.active, undefined);
+    eq(q.claimCandidate()?.issue, 2);
+  } finally {
+    q.close();
+  }
+});
+
 Deno.test("一覧の異常・中止・件数超過・対象外はページの一部も登録しない", async () => {
   const q = new Queue();
   try {

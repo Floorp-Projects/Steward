@@ -402,6 +402,55 @@ async function once(q: Queue, schedule: Parameters<typeof monitorServices>[1]) {
     clearTimeout(timer);
   }
 }
+Deno.test("一覧で既存案件の担当が見つかった巡回だけを処理ありとし、重複と保留中の通知を維持", async () => {
+  const q = new Queue();
+  try {
+    for (const issue of [1, 2]) {
+      const state = {
+        issue,
+        updatedAt,
+        state: "open",
+        assigned: false,
+        author: "User",
+      } as const;
+      q.github.observe({
+        ...state,
+        action: "opened",
+        delivery: "fresh-" + issue,
+      });
+      eq(q.github.confirm(issue, 1, "normal", state), "queued");
+    }
+    q.github.observe({
+      issue: 2,
+      state: "open",
+      assigned: false,
+      updatedAt,
+      action: "edited",
+      delivery: "edit",
+    });
+    const schedule = {
+      backlog: {
+        intervalMs: 1000,
+        config: {
+          request: () =>
+            Promise.resolve(
+              Response.json(
+                [1, 2].map((id) => ({ ...item(id), assignees: [{ id: 8 }] })),
+              ),
+            ),
+        },
+      },
+    };
+    eq(await once(q, schedule), "processed");
+    eq(q.github.get(1)?.action, "preflight");
+    eq(q.github.get(2)?.action, "edited");
+    eq(await once(q, schedule), "idle");
+    eq(q.github.get(1)?.revision, 2);
+    eq(q.github.get(2)?.revision, 2);
+  } finally {
+    q.close();
+  }
+});
 Deno.test("増え続ける外部一覧で前ページへ移動した案件を再起動後に拾い、後半も取り込む", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });

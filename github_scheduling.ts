@@ -36,9 +36,9 @@ export async function importBacklogPage(
   }
   const { items, nextPage } = await readOpenIssues(page, signal, request);
   if (signal.aborted) throw new IssueReadError("aborted");
-  const added = q.github.stageBacklog(items, mode);
-  if (added === null) throw new IssueReadError("aborted");
-  return { added, nextPage };
+  const result = q.github.stageBacklogPage(items, mode);
+  if (result === null) throw new IssueReadError("aborted");
+  return { ...result, nextPage };
 }
 
 // A provisional retry delay for missing issues. Never infer closure or
