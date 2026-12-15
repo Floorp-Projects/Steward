@@ -1,3 +1,4 @@
+import { control } from "./controls.ts";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
 import { Supervisor } from "./supervisor.ts";
@@ -131,6 +132,28 @@ Deno.test("契約枠復活を試行と変更 ID に結び、再起動後の再�
     q.receive(opened(1));
     eq(s.tick(ready), "started");
     eq(exhaust(), null);
+    const revision = q.revision(1);
+    for (const expected of [undefined, q.get(1)]) {
+      eq(
+        control(
+          q,
+          s.worker,
+          { id: "operator", grants: ["decision", "view"] },
+          {
+            action: "decision",
+            issue: 1,
+            changeId: restored.changeId,
+            reason: "quota ok",
+            expected,
+          },
+          undefined,
+          revision,
+        ),
+        false,
+      );
+      eq(q.get(1)?.hold, "quota");
+      eq(q.revision(1), revision);
+    }
     eq(s.tick({ ...unavailable, restored }), "quota");
     eq(
       s.tick({ ...ready, restored: { ...restored, changeId: " " } }),

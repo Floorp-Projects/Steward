@@ -465,11 +465,13 @@ export function control(
           });
         case "decision": {
           // A change ID alone cannot establish that the condition behind a
-          // repeated failure has changed. FailureReviews owns this decision.
+          // repeated failure has changed, or that the contract quota is back.
+          // FailureReviews and Supervisor verify these separately.
           if (q.mode() === "emergency") return reject("emergency");
           const hold = q.get(c.issue)?.hold;
           if (
-            hold === "limit" || hold === "unchanged" || !c.reason.trim() ||
+            hold === "limit" || hold === "unchanged" || hold === "quota" ||
+            !c.reason.trim() ||
             !c.changeId.trim()
           ) return reject("conflict");
           if (
