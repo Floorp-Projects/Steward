@@ -11,7 +11,7 @@ type Item = {
   role: keyof Measurements;
   inventory: string;
 };
-type Source = {
+export type MeasurementSource = {
   maxBytes: number;
   timeoutMs: number;
   open: (
@@ -24,7 +24,7 @@ type Source = {
 // URL or path is derived from the alias or written to the migration ledger.
 async function measure(
   item: Item,
-  open: Source["open"],
+  open: MeasurementSource["open"],
   remaining: number,
   signal: AbortSignal,
   until: number,
@@ -75,7 +75,7 @@ async function measure(
 export async function measureInventory(
   input: Copy,
   role: keyof Measurements,
-  source: Source,
+  source: MeasurementSource,
   stop: AbortSignal,
 ) {
   const { open, maxBytes, timeoutMs } = source;

@@ -1,5 +1,11 @@
-import { measureInventory } from "./discord_measure_inventory.ts";
-import { reviewMeasurements } from "./discord_measurement_review.ts";
+import {
+  measureInventory,
+  type MeasurementSource,
+} from "./discord_measure_inventory.ts";
+import {
+  reviewCandidateContent,
+  reviewMeasurements,
+} from "./discord_measurement_review.ts";
 import { prepareDiscordOwnership } from "./discord_ownership.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { discordDelivery } from "./discord_delivery.ts";
@@ -857,4 +863,70 @@ Deno.test("移管計測は不足・超過・累計上限・中断・期限切れ
     if (mode === "total") check(calls === 2);
     if (mode === "changed") check(calls === 7);
   }
+});
+Deno.test("移管後に候補から再読込した内容を初回の控えに結び付け、同じ長さの変更・照合途中の台帳差し替えを拒否", async () => {
+  using f = files();
+  let value = 42, mutate = false;
+  const source: MeasurementSource = {
+    timeoutMs: 3000,
+    maxBytes: 100,
+    open: (ref) => {
+      if (mutate) {
+        mutate = false;
+        Deno.writeTextFileSync(
+          f.legacy.path,
+          JSON.stringify(fixture.legacy) + " ",
+        );
+        f.legacy.digest = snapshotDigest(f.legacy.path);
+      }
+      return Promise.resolve({
+        ...ref,
+        size: 1,
+        stream: new Blob([Uint8Array.of(ref.id === "reply-2" ? value : 11)])
+          .stream(),
+      });
+    },
+  };
+  const signal = new AbortController().signal;
+  const records = {
+    source: f.source,
+    legacy: f.legacy,
+    candidate: f.candidate,
+  };
+  for (const role of ["source", "legacy", "candidate"] as const) {
+    const data = await measureInventory(f[role], role, source, signal);
+    check(data);
+    data.entries.reverse();
+    records[role] = f.save(role + "-data", data);
+  }
+  const result = await prepareDiscordMigration(
+    f.queue,
+    f.source,
+    f.legacy,
+    f.candidate,
+    f.dir,
+    records,
+  );
+  check(result);
+  const delivery = copy(f.dir + "/" + result.file);
+  const review = () =>
+    reviewCandidateContent(
+      f.queue,
+      delivery,
+      result.checkpoint,
+      f,
+      records,
+      source,
+      signal,
+    );
+  const verified = await review();
+  check(
+    verified?.candidateContentVerified && !verified.releaseAllowed &&
+      !JSON.stringify(verified).includes("reply-2"),
+  );
+  value++;
+  check(!await review());
+  value--;
+  mutate = true;
+  check(!await review());
 });

@@ -1,3 +1,7 @@
+import {
+  measureInventory,
+  type MeasurementSource,
+} from "./discord_measure_inventory.ts";
 import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
 import {
   measurementAnchor,
@@ -72,6 +76,52 @@ export async function reviewMeasurements(
       replies: counts.replies,
       releaseAllowed: false,
     };
+  } catch {
+    return null;
+  }
+}
+// Re-read only the original candidate references. A successful check does
+// not establish that no new attachments or replies have appeared.
+export async function reviewCandidateContent(
+  queue: Copy,
+  delivery: Copy,
+  checkpoint: string,
+  inputs: Measurements,
+  records: Measurements,
+  source: MeasurementSource,
+  signal: AbortSignal,
+) {
+  try {
+    const q = { ...queue },
+      d = { ...delivery },
+      inventories = pinCopies(inputs),
+      proof = pinCopies(records),
+      reader = { ...source };
+    const review = () =>
+      reviewMeasurements(q, d, checkpoint, inventories, proof);
+    if (signal.aborted || !await review()) return null;
+    const current = await measureInventory(
+      inventories.candidate,
+      "candidate",
+      reader,
+      signal,
+    );
+    if (!current || signal.aborted) return null;
+    // reviewMeasurements verifies the exact pinned record format and its
+    // correspondence with both other sources before and after this read.
+    const initial = readInventoryFile(proof.candidate) as typeof current;
+    const expected = new Map(initial.entries.map((e) => [e.id, e]));
+    if (
+      expected.size !== current.entries.length ||
+      !current.entries.every((e) => {
+        const prior = expected.get(e.id);
+        return prior?.issue === e.issue && prior.size === e.size &&
+          prior.digest === e.digest;
+      })
+    ) return null;
+    const result = await review();
+    if (!result || signal.aborted) return null;
+    return { ...result, candidateContentVerified: true };
   } catch {
     return null;
   }

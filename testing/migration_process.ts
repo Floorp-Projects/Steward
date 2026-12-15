@@ -1,3 +1,5 @@
+import { reviewCandidateContent } from "../discord_measurement_review.ts";
+import type { MeasurementSource } from "../discord_measure_inventory.ts";
 import { measureInventory } from "../discord_measure_inventory.ts";
 import { Queue } from "../queue.ts";
 import { inspectDiscord } from "../discord_snapshot.ts";
@@ -8,6 +10,24 @@ function check(value: unknown): asserts value {
   if (!value) throw Error("Unexpected migration candidate");
 }
 
+function content(mismatch: boolean): MeasurementSource {
+  return {
+    timeoutMs: 5000,
+    maxBytes: 4096,
+    open: (ref) => {
+      const changed = mismatch && ref.role === "candidate" &&
+        ref.id === "report-1";
+      const bytes = new TextEncoder().encode(
+        "synthetic-content-" + ref.id + (changed ? "X" : "Y"),
+      );
+      return Promise.resolve({
+        ...ref,
+        size: bytes.length,
+        stream: new Blob([bytes]).stream(),
+      });
+    },
+  };
+}
 export async function exerciseMigrationProcess() {
   const dir = Deno.makeTempDirSync({ dir: ".test" });
   try {
@@ -40,22 +60,12 @@ export async function exerciseMigrationProcess() {
           const [index, role] of (["source", "legacy", "candidate"] as const)
             .entries()
         ) {
-          const record = await measureInventory(inputs[index + 1], role, {
-            timeoutMs: 5000,
-            maxBytes: 4096,
-            open: (ref) => {
-              const changed = mismatch && role === "candidate" &&
-                ref.id === "report-1";
-              const bytes = new TextEncoder().encode(
-                "synthetic-content-" + ref.id + (changed ? "X" : "Y"),
-              );
-              return Promise.resolve({
-                ...ref,
-                size: bytes.byteLength,
-                stream: new Blob([bytes]).stream(),
-              });
-            },
-          }, new AbortController().signal);
+          const record = await measureInventory(
+            inputs[index + 1],
+            role,
+            content(mismatch),
+            new AbortController().signal,
+          );
           check(record);
           const path = dir + "/measurement-" + role;
           Deno.writeTextFileSync(path, JSON.stringify(record));
@@ -238,6 +248,26 @@ export async function exerciseMigrationProcess() {
       stdin: "null",
     }).output();
     check(review.success);
+    const set = (i: number) => ({
+      source: proof[i],
+      legacy: proof[i + 1],
+      candidate: proof[i + 2],
+    });
+    const checkContent = (mismatch: boolean) =>
+      reviewCandidateContent(
+        initial,
+        current,
+        current.checkpoint,
+        set(0),
+        set(3),
+        content(mismatch),
+        new AbortController().signal,
+      );
+    check(!await checkContent(true));
+    const confirmed = await checkContent(false);
+    check(
+      confirmed?.candidateContentVerified && confirmed.releaseAllowed === false,
+    );
     const verified = JSON.parse(new TextDecoder().decode(review.stdout));
     check(
       verified.initialMeasurementsVerified && verified.reports === 2 &&
