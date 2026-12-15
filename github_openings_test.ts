@@ -1,3 +1,4 @@
+import { reviewIntake } from "./review_intake.ts";
 import { readReviewedIssue } from "./github_reader.ts";
 import { snapshot } from "./controls.ts";
 import { receiver } from "./github.ts";
@@ -918,5 +919,111 @@ Deno.test("照合で明示された判定不能は同じ巡回で再依頼せず
     } finally {
       q.close();
     }
+  }
+});
+Deno.test("明示的な判定不能は再起動後も同じ版を再依頼せず、他の新着と手動確認は進む", async () => {
+  for (const step of [1, 2]) {
+    for (const lost of [false, true]) {
+      const file = path();
+      let q = new Queue(file);
+      try {
+        q.github.observe(notice(1));
+        const options = policy();
+        let calls = 0;
+        options.classify = (s) => {
+          calls++;
+          if (calls === step && lost) return Promise.reject(Error("lost"));
+          return Promise.resolve(
+            decide(s, calls === step ? "unknown" : "normal"),
+          );
+        };
+        check((await run(q, options)).held === 1 && calls === step);
+        if (lost) {
+          options.lookup = (s, _, ref) =>
+            Promise.resolve({
+              ...ref,
+              authority,
+              state: "decided",
+              decision: decide(s, "unknown"),
+            });
+          check((await run(q, options)).held === 1 && calls === step);
+        }
+        q.close();
+        q = new Queue(file);
+        q.github.observe(notice(2));
+        const list = await reviewIntake(q, ["list"], () => {
+          throw Error("Unexpected network");
+        });
+        check(
+          list.ok && "pending" in list &&
+            list.pending?.[0].manualReview === true &&
+            !list.pending[1].manualReview &&
+            !JSON.stringify(list).includes(authority),
+        );
+        const again = policy(), reads: number[] = [], posts: number[] = [];
+        again.request = (r) => {
+          reads.push(idOf(r));
+          return Promise.resolve(Response.json(item(idOf(r))));
+        };
+        again.classify = (s) => {
+          posts.push(s.issue);
+          return Promise.resolve(decide(s));
+        };
+        const result = await run(q, again);
+        check(
+          result.queued === 1 && result.held === 1 && reads.join() === "2,2" &&
+            posts.join() === "2,2",
+        );
+        check(!q.get(1) && !q.outbox.pending().some((row) => row.issue === 1));
+        check(q.github.confirm(1, 1, "normal", metadata(1)) === "queued");
+        check(q.audits().at(-1)?.actor === "local/intake");
+      } finally {
+        q.close();
+        Deno.removeSync(file);
+      }
+    }
+  }
+});
+Deno.test("手動確認の記録が残らなければ元の分類予約を維持し、再起動後も照合のみ行う", async () => {
+  const file = path();
+  let q = new Queue(file);
+  const db = new DatabaseSync(file);
+  try {
+    q.github.observe(notice(1));
+    db.exec(
+      "CREATE TRIGGER skip_manual BEFORE INSERT ON github_opening_manual BEGIN SELECT RAISE(IGNORE); END",
+    );
+    const options = policy();
+    let requests = 0;
+    options.classify = (s) => {
+      requests++;
+      return Promise.resolve(decide(s, "unknown"));
+    };
+    check((await run(q, options)).held === 1);
+    const prior = q.github.openingClaims.get(1);
+    check(prior?.phase === "checking");
+    check(q.github.confirm(1, 1, "normal", metadata(1)) === "stale");
+    db.exec("DROP TRIGGER skip_manual");
+    q.close();
+    q = new Queue(file);
+    let lookups = 0;
+    options.lookup = (s, _, ref) => {
+      check(ref.reservation === prior.reservation && ref.step === prior.step);
+      lookups++;
+      return Promise.resolve({
+        ...ref,
+        authority,
+        state: "decided",
+        decision: decide(s, "unknown"),
+      });
+    };
+    for (let i = 0; i < 2; i++) check((await run(q, options)).held === 1);
+    check(lookups === 1 && requests === 1 && !q.outbox.pending().length);
+    check(q.github.confirm(1, 1, "security") === "security");
+    check(!db.prepare("SELECT 1 FROM github_opening_manual").get());
+  } finally {
+    db.close();
+    q.close();
+    Deno.removeSync(file);
   }
 });

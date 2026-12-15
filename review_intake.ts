@@ -104,7 +104,7 @@ export async function reviewIntake(
   try {
     if (op.command === "list") {
       const pending = q.github.list(pageSize, op.after).slice(0, pageSize).map(
-        ({ issue, revision, action, updatedAt }) => {
+        ({ issue, revision, action, updatedAt, manualReview }) => {
           if (
             !positive(String(issue)) || !positive(String(revision)) ||
             !pendingActions.includes(action) ||
@@ -112,7 +112,13 @@ export async function reviewIntake(
           ) {
             throw Error("Invalid pending record");
           }
-          return { issue, revision, action, updatedAt };
+          return {
+            issue,
+            revision,
+            action,
+            updatedAt,
+            ...(manualReview ? { manualReview: true } : {}),
+          };
         },
       );
       return {

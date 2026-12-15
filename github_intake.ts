@@ -193,9 +193,16 @@ export class GitHubIntake {
   list(limit = 100, after = 0) {
     validatePage(limit, after);
     return this.db.prepare(
-      `SELECT issue,revision,action,updatedAt FROM github_intake
-      WHERE pending=1 AND tracked=1 AND issue>? ORDER BY issue LIMIT ?`,
-    ).all(after, limit) as unknown as Pending[];
+      `SELECT g.issue,g.revision,g.action,g.updatedAt,m.issue IS NOT NULL AS deferred
+       FROM github_intake g LEFT JOIN github_opening_manual m
+       ON m.issue=g.issue AND m.revision=g.revision
+       WHERE g.pending=1 AND g.tracked=1 AND g.issue>? ORDER BY g.issue LIMIT ?`,
+    ).all(after, limit).map((
+      { deferred, ...row },
+    ): Pending & { manualReview?: true } => ({
+      ...row as Pending,
+      ...(deferred === 1 ? { manualReview: true } : {}),
+    }));
   }
   get(issue: number) {
     return this.db.prepare(

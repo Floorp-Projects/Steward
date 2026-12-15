@@ -43,7 +43,10 @@ export class OpeningStore {
       authority TEXT NOT NULL, reservation TEXT NOT NULL UNIQUE,
       step INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL,
       phase TEXT NOT NULL CHECK(phase IN ('reading','checking','security')),
-      record INTEGER, contentDigest TEXT)`);
+      record INTEGER, contentDigest TEXT);
+      CREATE TABLE IF NOT EXISTS github_opening_manual(
+        issue INTEGER PRIMARY KEY, revision INTEGER NOT NULL,
+        reservation TEXT NOT NULL, step INTEGER NOT NULL)`);
   }
   get(issue: number): Claim | undefined {
     const row = this.db.prepare(
@@ -78,6 +81,8 @@ export class OpeningStore {
           WHERE g.issue=? AND g.revision=? AND g.updatedAt=?
             AND g.assigned=? AND g.assigned=i.assigned AND i.backlog=0
             AND NOT EXISTS (SELECT 1 FROM jobs WHERE issue=g.issue)
+            AND NOT EXISTS (SELECT 1 FROM github_opening_manual m
+              WHERE m.issue=g.issue AND m.revision=g.revision)
             AND (SELECT mode FROM settings WHERE id=1)='running'
             AND (SELECT revision FROM mode_revision WHERE id=1)=?
         ON CONFLICT(issue) DO UPDATE SET authority=excluded.authority,
@@ -126,6 +131,22 @@ export class OpeningStore {
       if (row) return Object.freeze({ reservation, step: Number(row.step) });
     });
   }
+  // A definitive unknown ends this revision's automatic review. Record
+  // the barrier and retire only the exact outstanding request atomically.
+  deferToOperator(ref: ClassificationRef) {
+    return this.tx(() => {
+      const row = this.db.prepare(`DELETE FROM github_opening_claims
+        WHERE reservation=? AND step=? AND phase='checking'
+        RETURNING issue,revision`).get(ref.reservation, ref.step);
+      if (!row) return false;
+      const saved = this.db.prepare(
+        `INSERT INTO github_opening_manual(issue,revision,reservation,step)
+        VALUES(?,?,?,?)`,
+      ).run(row.issue, row.revision, ref.reservation, ref.step);
+      if (saved.changes !== 1) throw Error("Missing manual review record");
+      return true;
+    });
+  }
   // Even after cancellation retain a valid private finding. A delayed
   // non-private response can only clear the barrier, never publish a job.
   settle(ref: ClassificationRef, evidence: Evidence | null) {
@@ -170,6 +191,9 @@ export class OpeningStore {
           row.expires > Date.now());
   }
   finish(issue: number) {
+    this.db.prepare("DELETE FROM github_opening_manual WHERE issue=?").run(
+      issue,
+    );
     const prior = this.get(issue);
     if (!prior) return;
     // When a later edit requires manual quarantine, keep the private

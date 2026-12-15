@@ -149,7 +149,7 @@ export async function reconcileOpening(
   // Match a direct undecided reply. The request is accounted for, but
   // the caller must hold this pass instead of starting another request.
   if (proof === "unknown") {
-    if (active) store.settle(ref, null);
+    if (active) store.deferToOperator(ref);
     return false;
   }
   return !!proof &&
@@ -199,7 +199,7 @@ async function inspect(
     // expiry. Only an active review may use it to queue a job. A late
     // security finding remains private across retries.
     if (proof === "unknown") {
-      store.settle(ref, null);
+      store.deferToOperator(ref);
       return null;
     }
     return store.settle(ref, proof) ? proof : null;
