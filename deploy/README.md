@@ -487,6 +487,33 @@ api.github.com への接続を許可する。本文・本人 ID は出力しな�
 
 #### Bot による開閉の受領を照合する
 
+**送信予約と実行先の受領**\
+[githubIssueWriter](../github_issue_writer.ts)
+は専用の実行先に接続するクライアント。 既定では無効。GitHub の標準 API
+とは別の契約で、実行先の提供・認証・運用は未確認。
+有効化には同じ予約を一度しか実行せず、担当者なし・課題の版・直前の開閉イベント・
+期待する状態・Bot
+の同一性を変更時に検証し、状態変更と案内を一体で実行できる保証が必要。
+別々の書き込みで代替しない。
+
+- `github.transitions.writer` に固定 HTTPS オリジン、Bot
+  ID、通信処理で作ったクライアントを渡す。 `previewTransition` と審査記録の
+  `authority` に同じオリジンを含める。
+  実行先を特定できない旧予約は新しい実行先へ振り替えない。
+- 宛先は `/v1/github/Floorp-Projects/Floorp/transitions/{issue}/{operation}`。
+  POST 本文は `intent`
+  のみ。承認済みの案内と識別情報を含み、内部の判断原文は渡さない。 POST
+  の成否、応答消失、照会時の 404 は反映や不着の証明にならない。
+- 同じ宛先への GET は毎回新しい `X-Steward-Nonce` を使う。 受領は HTTP 200、8
+  KiB 以内の JSON で
+  `nonce, key, digest, event, comment, updatedAt, botId, authority` のみ。
+  予約・承認ハッシュ・実行先・Bot が一致した場合に、GitHub
+  側でもイベントと案内の
+  対象、投稿者、時刻、内容を確認する。片方しか確認できない場合は保留し、再送しない。
+- 管理画面の「開閉の受領確認」から確認手順を参照できる。表示操作では送信しない。
+
+**署名付き通知と最新のイベント**
+
 `queue_monitor.ts transitions DB 周期ms origin authority timeoutMs botId`
 で既存の受領と署名付き通知を確認する。公開 GitHub と独立した履歴照会先に GET
 だけを行う。照会先は次の契約を満たす必要がある。実接続は未確認。
@@ -708,7 +735,13 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection snapshot
 必要な表の読み取りに失敗すると終了コード 1 を返す。成功時は作業中の件数、
 配信未完了の件数、うち送信結果が未確認の件数、別管理のブランチ照合件数と Jira
 ステータス遷移の照合件数を返す。必要な台帳のない旧版では件数をゼロとみなさず
-検査を中止する。旧版の復旧には対応する版の検査と台帳の差分確認が必要。
+検査を中止する。旧版の復旧には対応する版の検査と台帳の差分確認が必要。 GitHub
+開閉の `issueTransitions.pending` は予約済みで受領未確認、 `confirmed`
+は受領済みの件数。未試行と未送信確定は含めない。
+配送予約と送信記録の世代・試行・内容、イベントと案内の重複、再開の元になった終了記録を照合する。
+照合待ちで送信記録が欠けている場合や、イベント時刻のない旧受領も検査を保留する。
+コピーの全記録に共通する欠落や外部での反映は判別できない。
+
 ブランチの `branchChecks` は反映確認待ちの予約数、`branchConfirmed`
 は反映確認済みの予約数、 `branchRejections`
 は未反映と確定した試行の累計。管理画面の再承認待ち件数とは対象が異なる。 元の QA
