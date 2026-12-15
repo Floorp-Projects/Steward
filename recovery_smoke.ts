@@ -1,4 +1,8 @@
-import { exerciseIntake, intakeChild } from "./testing/intake_recovery.ts";
+import {
+  editedPageChild,
+  exerciseIntake,
+  intakeChild,
+} from "./testing/intake_recovery.ts";
 import { exerciseArchiveProcess } from "./testing/archive_process.ts";
 import {
   exerciseReceiver,
@@ -52,6 +56,9 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "intake-edited-page") {
+    return await editedPageChild(local + "-intake");
+  }
   if (step === "intake-committed" || step === "intake-interrupted") {
     return await intakeChild(local + "-intake", step === "intake-committed");
   }

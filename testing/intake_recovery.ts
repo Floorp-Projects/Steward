@@ -1,5 +1,28 @@
 import { Queue } from "../queue.ts";
-import { eq, issue, signedDelivery } from "./signed_case.ts";
+import { eq, issue, signal, signedDelivery, state } from "./signed_case.ts";
+import { reviewIntake } from "../review_intake.ts";
+import { importBacklogPage } from "../github_scheduling.ts";
+
+const report = {
+  ...state,
+  user: { id: 55, type: "User" },
+  title: "synthetic-intake-report",
+  body: "synthetic-intake-before",
+};
+const edited = { ...report, body: "synthetic-intake-after" };
+const original = () => Promise.resolve(Response.json(report));
+const list = () => Promise.resolve(Response.json([edited]));
+
+export async function editedPageChild(path: string) {
+  const q = new Queue(path);
+  const inspect = await reviewIntake(q, ["inspect", String(issue)], original);
+  if (!inspect.ok || !("ref" in inspect)) throw Error("No review");
+  eq((await reviewIntake(q, ["accept", inspect.ref], original)).ok, true);
+  eq(q.claimCandidate()?.issue, issue);
+  const page = await importBacklogPage(q, 1, { signal, request: list });
+  eq(page.held, 1);
+  Deno.exit(83);
+}
 
 // Lose the receiver at either side of SQLite commit, before the sender
 // can see an HTTP response. Use the normal signed handler on both runs.
@@ -46,6 +69,7 @@ export async function exerciseIntake(
   }
   await run("intake-committed", 81);
   const after = new Queue(path);
+  let previous: string;
   try {
     const restarted = after.observations.report()?.find((r) =>
       r.key === "githubReceiver"
@@ -57,7 +81,49 @@ export async function exerciseIntake(
     eq(after.github.list(2).length, 1);
     eq(after.github.get(issue)?.revision, 1);
     eq(after.claim(), null);
+    const inspect = await reviewIntake(
+      after,
+      ["inspect", String(issue)],
+      original,
+    );
+    if (!inspect.ok || !("ref" in inspect)) throw Error("No earlier review");
+    previous = inspect.ref;
   } finally {
     after.close();
+  }
+  await run("intake-edited-page", 83);
+  if (
+    new TextDecoder().decode(Deno.readFileSync(path)).includes(
+      "synthetic-intake-",
+    )
+  ) {
+    throw Error("Intake text persisted");
+  }
+  const resumed = new Queue(path);
+  try {
+    eq(resumed.claimCandidate(), null);
+    eq(resumed.github.get(issue)?.revision, 2);
+    eq(
+      (await importBacklogPage(resumed, 1, { signal, request: list })).held,
+      0,
+    );
+    eq((await reviewIntake(resumed, ["accept", previous], original)).ok, false);
+    eq(resumed.claimCandidate(), null);
+    const latest = () => Promise.resolve(Response.json(edited));
+    const inspect = await reviewIntake(
+      resumed,
+      ["inspect", String(issue)],
+      latest,
+    );
+    if (!inspect.ok || !("ref" in inspect)) throw Error("No new review");
+    eq((await reviewIntake(resumed, ["accept", inspect.ref], latest)).ok, true);
+    eq(resumed.claimCandidate()?.issue, issue);
+    eq(
+      (await importBacklogPage(resumed, 1, { signal, request: list })).held,
+      0,
+    );
+    eq(resumed.claimCandidate()?.issue, issue);
+  } finally {
+    resumed.close();
   }
 }

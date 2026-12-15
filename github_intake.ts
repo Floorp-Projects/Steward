@@ -211,6 +211,43 @@ export class GitHubIntake {
       record: Number(r.record),
     }));
   }
+  openingProof(issue: number) {
+    // Verified answers and our own lifecycle receipts can advance metadata
+    // without authorizing any change to the original report.
+    const row = this.db.prepare(`
+      SELECT g.revision,g.updatedAt,g.state,g.assigned,m.contentDigest AS manual,
+        r.id,r.authority,r.record,r.contentDigest
+      FROM github_intake g
+      LEFT JOIN github_manual_reviews m ON m.issue=g.issue AND m.revision=(
+        SELECT max(revision) FROM github_manual_reviews WHERE issue=g.issue AND revision<=g.revision)
+      LEFT JOIN github_opening_reviews r ON r.issue=g.issue AND r.revision<=g.revision AND r.verdict='normal'
+      WHERE g.issue=? AND g.pending=0 AND (m.issue IS NOT NULL OR r.issue IS NOT NULL)`)
+      .get(issue);
+    if (!row) return;
+    const common = {
+      issue,
+      revision: Number(row.revision),
+      updatedAt: String(row.updatedAt),
+      state: String(row.state),
+      assigned: row.assigned === 1,
+    };
+    if (row.manual !== null) {
+      return {
+        ...common,
+        source: "manual" as const,
+        id: "manual/" + issue + "/" + row.revision,
+        contentDigest: String(row.manual),
+      };
+    }
+    return {
+      ...common,
+      source: "automatic" as const,
+      id: "automatic/" + row.id + "/" + row.revision,
+      authority: String(row.authority),
+      record: Number(row.record),
+      contentDigest: String(row.contentDigest),
+    };
+  }
   approvedVersion(issue: number): string | null {
     const row = this.db.prepare(
       `SELECT g.updatedAt FROM github_intake g JOIN jobs j USING(issue)
@@ -271,7 +308,10 @@ export class GitHubIntake {
   stageBacklog(items: readonly IssueState[], mode?: number) {
     return this.stageBacklogPage(items, mode)?.added ?? null;
   }
-  stageBacklogPage(items: readonly IssueState[], mode?: number) {
+  stageBacklogPage(
+    items: readonly (IssueState & { manualDigest?: string | null })[],
+    mode?: number,
+  ) {
     return this.tx(() => {
       if (
         mode !== undefined &&
@@ -291,14 +331,21 @@ export class GitHubIntake {
         }
         const job = this.job(issue);
         if (job) {
-          // An assignment may arrive here before (or without) the webhook.
+          // A changed report or assignment can arrive before its webhook.
           // Only suspend. Never release, replace pending evidence or reopen.
           if (
-            assigned && job.stage !== "closed" && job.hold !== "security" &&
+            (assigned || item.manualDigest !== undefined) &&
+            job.stage !== "closed" && job.hold !== "security" &&
             job.hold !== "assigned" && !this.restricted(issue)
           ) {
             const baseline = this.approvedVersion(issue);
-            if (!baseline || updatedAt >= baseline) {
+            if (baseline && updatedAt < baseline) continue;
+            const proof = assigned ? undefined : this.openingProof(issue);
+            if (
+              assigned ||
+              (proof?.source === "manual" &&
+                proof.contentDigest !== item.manualDigest)
+            ) {
               this.deferSnapshot(job, item);
               held++;
             }

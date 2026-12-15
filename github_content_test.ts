@@ -5,7 +5,7 @@ import { KnowledgeLedger } from "./knowledge_delivery.ts";
 import { KnowledgeFixture } from "./testing/knowledge.ts";
 import { type OpeningDecision, reviewOpenings } from "./github_openings.ts";
 import { Queue, REPO } from "./queue.ts";
-import { startVerified } from "./github_scheduling.ts";
+import { importBacklogPage, startVerified } from "./github_scheduling.ts";
 import { MockGVisor, Worker } from "./worker.ts";
 import { deliverServices } from "./service_delivery.ts";
 import { TrackingFixture } from "./testing/services.ts";
@@ -253,6 +253,65 @@ const notice = {
   action: "opened",
   delivery: "new",
 } as const;
+
+Deno.test("一覧の同秒編集と照合不能を検出し、手動承認した原文だけを照合する", async () => {
+  for (
+    const patch of [
+      { body: "local-only-change" },
+      { title: "local-only-edited" },
+      { user: { id: 99, type: "User" } },
+      { user: null },
+      { body: undefined },
+    ]
+  ) {
+    const q = new Queue();
+    try {
+      q.github.observe(notice);
+      await approve(q);
+      const page = (overrides: object) =>
+        importBacklogPage(q, 1, {
+          signal,
+          request: async () =>
+            Response.json([
+              await (await manual(undefined, overrides)()).json(),
+            ]),
+        });
+      eq((await page({})).held, 0);
+      eq((await page({ updated_at: "2026-10-01T00:00:01Z" })).held, 0);
+      eq(
+        (await page({ ...patch, updated_at: "2026-09-30T23:59:59Z" })).held,
+        0,
+      );
+      eq(q.claimCandidate()?.issue, issue);
+      eq((await page(patch)).held, 1);
+      eq(q.claimCandidate(), null);
+      eq(q.github.get(issue)?.revision, 2);
+      eq(q.github.restricted(issue), true);
+      eq(q.openingProof(issue), undefined);
+      eq((await page(patch)).held, 0);
+      eq(q.github.get(issue)?.revision, 2);
+      eq(JSON.stringify(q.history()).includes("local-only"), false);
+    } finally {
+      q.close();
+    }
+  }
+});
+
+Deno.test("一覧の手動照合値を自動分類元の別形式の記録と混同しない", async () => {
+  const q = new Queue();
+  try {
+    await classify(q);
+    const result = await importBacklogPage(q, 1, {
+      signal,
+      request: async () => Response.json([await (await manual()()).json()]),
+    });
+    eq(result.held, 0);
+    eq(q.openingProof(issue)?.source, "automatic");
+    eq(q.claimCandidate()?.issue, issue);
+  } finally {
+    q.close();
+  }
+});
 
 Deno.test("手動承認の再起動後は同秒編集を保留し、再承認した版で一度だけ照合して着手", async () => {
   Deno.mkdirSync(".test", { recursive: true });

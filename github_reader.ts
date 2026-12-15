@@ -243,6 +243,11 @@ export async function readReviewedIssue(
 ) {
   const data = await readPublicGitHub(`issues/${issue}`, signal, request);
   const state = issueState(issue, data);
+  return { state, contentDigest: manualDigest(state, data) };
+}
+
+function manualDigest(state: IssueState, data: unknown) {
+  const { issue } = state;
   if (
     !record(data) || typeof data.title !== "string" || !data.title.trim() ||
     !(data.body === null || typeof data.body === "string") ||
@@ -256,7 +261,7 @@ export async function readReviewedIssue(
     new Set(ids).size !== ids.length ||
     (data.assignee != null && !ids.includes(accountId(data.assignee, state)))
   ) throw new IncompleteReport(state);
-  const contentDigest = "sha256:" + createHash("sha256").update(JSON.stringify([
+  return "sha256:" + createHash("sha256").update(JSON.stringify([
     "manual-v1",
     REPO,
     issue,
@@ -266,7 +271,6 @@ export async function readReviewedIssue(
     data.title,
     data.body,
   ])).digest("hex");
-  return { state, contentDigest };
 }
 
 const pageSize = 20;
@@ -288,7 +292,7 @@ export async function readOpenIssues(
   if (!Array.isArray(data) || data.length > pageSize) {
     throw new IssueReadError("invalid_response");
   }
-  const items: IssueState[] = [];
+  const items: (IssueState & { manualDigest: string | null })[] = [];
   for (const item of data) {
     if (
       !record(item) || typeof item.number !== "number" ||
@@ -301,7 +305,14 @@ export async function readOpenIssues(
     }
     if (Object.hasOwn(item, "pull_request")) continue;
     const state = issueState(item.number, item);
-    if (state.state === "open") items.push(state);
+    if (state.state !== "open") continue;
+    let digest: string | null = null;
+    try {
+      digest = manualDigest(state, item);
+    } catch (error) {
+      if (!(error instanceof IncompleteReport)) throw error;
+    }
+    items.push({ ...state, manualDigest: digest });
   }
   // Count PRs in pagination. Never follow URLs supplied in response headers.
   return { items, nextPage: data.length === pageSize ? page + 1 : null };

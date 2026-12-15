@@ -277,6 +277,39 @@ Deno.test("着手前の読取中に一覧が人間の担当を検出したら旧
   }
 });
 
+Deno.test("一覧保存の途中で失敗しても停止予定と受付版を一緒に戻し、同じページで復旧する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path), peer = new DatabaseSync(path);
+  try {
+    enqueue(q, 1);
+    const job = new Worker(q, new MockGVisor()).start()!;
+    const request = reply([{ ...item(1), assignees: [{ id: 19 }] }, item(2)]);
+    peer.exec(
+      "CREATE TRIGGER interrupt_page BEFORE INSERT ON inbox WHEN NEW.issue=2 BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+    );
+    const failure = await importBacklogPage(q, 1, { signal, request }).catch(
+      (e) => e,
+    );
+    eq(failure instanceof Error, true);
+    eq(q.github.approvedVersion(1), now);
+    eq(q.get(1)?.hold, null);
+    eq(!!q.stopPlan(job), false);
+    eq(q.github.get(2), undefined);
+    peer.exec("DROP TRIGGER interrupt_page");
+    const page = await importBacklogPage(q, 1, { signal, request });
+    eq(page.added, 1);
+    eq(page.held, 1);
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+    eq(q.github.get(1)?.revision, 2);
+    eq(q.github.get(2)?.revision, 1);
+  } finally {
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("一覧の異常・中止・件数超過・対象外はページの一部も登録しない", async () => {
   const q = new Queue();
   try {

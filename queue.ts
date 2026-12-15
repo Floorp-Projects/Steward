@@ -1642,41 +1642,7 @@ export class Queue {
   }
   // Use the latest human decision if present, otherwise the opening decision.
   openingProof(issue: number) {
-    // Verified answers and our own lifecycle receipts can advance metadata
-    // without authorizing any change to the original report.
-    const row = this.db.prepare(`
-      SELECT g.revision,g.updatedAt,g.state,g.assigned,m.contentDigest AS manual,
-        r.id,r.authority,r.record,r.contentDigest
-      FROM github_intake g
-      LEFT JOIN github_manual_reviews m ON m.issue=g.issue AND m.revision=(
-        SELECT max(revision) FROM github_manual_reviews WHERE issue=g.issue AND revision<=g.revision)
-      LEFT JOIN github_opening_reviews r ON r.issue=g.issue AND r.revision<=g.revision AND r.verdict='normal'
-      WHERE g.issue=? AND g.pending=0 AND (m.issue IS NOT NULL OR r.issue IS NOT NULL)`)
-      .get(issue);
-    if (!row) return;
-    const common = {
-      issue,
-      revision: Number(row.revision),
-      updatedAt: String(row.updatedAt),
-      state: String(row.state),
-      assigned: row.assigned === 1,
-    };
-    if (row.manual !== null) {
-      return {
-        ...common,
-        source: "manual" as const,
-        id: "manual/" + issue + "/" + row.revision,
-        contentDigest: String(row.manual),
-      };
-    }
-    return {
-      ...common,
-      source: "automatic" as const,
-      id: "automatic/" + row.id + "/" + row.revision,
-      authority: String(row.authority),
-      record: Number(row.record),
-      contentDigest: String(row.contentDigest),
-    };
+    return this.github.openingProof(issue);
   }
   deferClaim(expected: ClaimCandidate, snapshot: IssueState) {
     return this.tx(() => {
