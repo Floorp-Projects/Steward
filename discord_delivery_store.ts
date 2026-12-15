@@ -1,7 +1,7 @@
 import { formalExpired, type FormalWindow } from "./formal_window.ts";
 import { ReplyAudit, replyMatches } from "./discord_reply_evidence.ts";
 import type { Outbox } from "./outbox.ts";
-import { beginDispatchClaim } from "./dispatch_claim.ts";
+import { reserveDispatch } from "./dispatch_claim.ts";
 import { ThreadRegistry } from "./discord_creation.ts";
 import { currentRendering } from "./discord_guidance.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -208,8 +208,7 @@ export class DiscordDeliveryStore {
     reviewWindow?: FormalWindow,
     assertReservation?: () => void,
   ) {
-    beginDispatchClaim(this.db);
-    try {
+    return reserveDispatch(this.db, () => {
       if (
         !this.bind(t) ||
         (replyPayload !== undefined &&
@@ -244,11 +243,8 @@ export class DiscordDeliveryStore {
       );
       assertReservation?.();
       if (reviewWindow && formalExpired(reviewWindow)) return false;
-      this.db.exec("COMMIT");
       return true;
-    } finally {
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
-    }
+    });
   }
   // A missing response is not permission to resend. The operation remains
   // the only outstanding post for this issue, including across a rollback.

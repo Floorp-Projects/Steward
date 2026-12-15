@@ -29,7 +29,9 @@ Deno.test("予約前の書き込み競合だけ再試行し、投稿後の競合
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" }), local = path + ".queue";
   const peer = new DatabaseSync(path), remote = new DiscordFixture();
-  async function pass(phase: "before" | "after" | "missing" | "confirmed") {
+  async function pass(
+    phase: "commit-busy" | "before" | "after" | "missing" | "confirmed",
+  ) {
     const q = new Queue(local), db = new DatabaseSync(path);
     try {
       const store = new DiscordDeliveryStore(db);
@@ -39,6 +41,8 @@ Deno.test("予約前の書き込み競合だけ再試行し、投稿後の競合
         eq(store.threads.switchOwner(issue, "legacy", 0), true);
         q.receive(opened(issue));
         peer.exec("BEGIN IMMEDIATE");
+      } else if (phase === "commit-busy") {
+        peer.exec("BEGIN; SELECT 1 FROM discord_posts");
       }
       const send = () =>
         deliverServices(
@@ -54,8 +58,8 @@ Deno.test("予約前の書き込み競合だけ再試行し、投稿後の競合
           "discord",
         );
       await send();
-      if (phase === "before") {
-        eq(remote.calls.length, 2);
+      if (phase === "before" || phase === "commit-busy") {
+        eq(remote.calls.length, phase === "before" ? 2 : 4);
         eq(remote.posts.length, 0);
         eq(db.prepare("SELECT 1 FROM discord_posts").get(), undefined);
         const op = q.outbox.pending("discord")[0];
@@ -82,6 +86,8 @@ Deno.test("予約前の書き込み競合だけ再試行し、投稿後の競合
   }
   try {
     await pass("before");
+    peer.exec("ROLLBACK");
+    await pass("commit-busy");
     peer.exec("ROLLBACK");
     remote.duringPost = () => peer.exec("BEGIN IMMEDIATE");
     await pass("after");

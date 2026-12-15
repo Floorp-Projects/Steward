@@ -215,7 +215,7 @@ Deno.test("新規受付だけでも不足する Jira 側のリンクを一回だ
   }));
 
 for (const service of ["jira", "confluence"] as const) {
-  for (const phase of ["busy", "revoked", "receipt"]) {
+  for (const phase of ["commit-busy", "busy", "revoked", "receipt"]) {
     Deno.test(
       "片側の追跡予約・受領の競合を区別し再起動で相互参照を復元 " + service +
         " " + phase,
@@ -244,6 +244,9 @@ for (const service of ["jira", "confluence"] as const) {
               check(ledger.confirmed(other, issue)?.result);
               const begin = ledger.begin.bind(ledger);
               ledger.begin = (...args) => {
+                if (phase === "commit-busy") {
+                  peer.exec("BEGIN; SELECT 1 FROM tracking_steps");
+                }
                 if (phase === "busy") peer.exec("BEGIN IMMEDIATE");
                 if (phase === "revoked") {
                   check(q.requestMode("emergency"));

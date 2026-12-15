@@ -1,4 +1,4 @@
-import { beginDispatchClaim } from "./dispatch_claim.ts";
+import { reserveDispatch } from "./dispatch_claim.ts";
 import { DatabaseSync } from "node:sqlite";
 import type { RemoteVersion } from "./tracking_ledger.ts";
 
@@ -99,15 +99,10 @@ export class KnowledgeLedger {
   // One SQLite statement is the compare-and-swap on the feature head, even
   // across workers. A pending append or a changed prefix prevents a second PUT.
   begin(intent: KnowledgeIntent, authorize?: () => void) {
-    beginDispatchClaim(this.db);
-    try {
+    return reserveDispatch(this.db, () => {
       authorize?.();
-      const inserted = this.insert(intent);
-      this.db.exec("COMMIT");
-      return inserted;
-    } finally {
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
-    }
+      return this.insert(intent);
+    });
   }
   private insert(intent: KnowledgeIntent) {
     const { key, serial, issue, knowledgeId, featureHash, scope, prior } =

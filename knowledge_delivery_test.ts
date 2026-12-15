@@ -72,7 +72,16 @@ async function fixture(
     q.close();
   }
 }
-for (const phase of ["busy", "approval", "retention", "guard", "receipt"]) {
+for (
+  const phase of [
+    "commit-busy",
+    "busy",
+    "approval",
+    "retention",
+    "guard",
+    "receipt",
+  ]
+) {
   Deno.test(
     "機能別ページの追記予約中の競合と受領保存失敗を区別する " + phase,
     async () => {
@@ -89,6 +98,9 @@ for (const phase of ["busy", "approval", "retention", "guard", "receipt"]) {
         let changed = false;
         ledger.begin = (...args) => {
           changed = true;
+          if (phase === "commit-busy") {
+            peer.exec("BEGIN; SELECT 1 FROM knowledge_steps");
+          }
           if (phase === "busy") peer.exec("BEGIN IMMEDIATE");
           if (phase === "approval") w.approvals.delete(op.id);
           const result = begin(...args);

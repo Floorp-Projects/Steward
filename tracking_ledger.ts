@@ -1,4 +1,4 @@
-import { beginDispatchClaim } from "./dispatch_claim.ts";
+import { reserveDispatch } from "./dispatch_claim.ts";
 import type { Outbox } from "./outbox.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -247,20 +247,8 @@ export class TrackingLedger {
       ).get(service, issue),
     );
   }
-  private write<T>(kind: "claim" | "receipt", fn: () => T) {
-    if (kind === "claim") beginDispatchClaim(this.db);
-    else this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const value = fn();
-      this.db.exec("COMMIT");
-      return value;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
   begin(intent: Intent, authorize?: () => void) {
-    return this.write("claim", () => {
+    return reserveDispatch(this.db, () => {
       const { service, issue, serial, key } = intent;
       const last = this.head(service, issue);
       if (
@@ -278,26 +266,34 @@ export class TrackingLedger {
     });
   }
   confirm(intent: Intent, result: RemoteVersion) {
-    return this.write("receipt", () => {
-      const step = this.get(intent.key);
-      if (
-        (intent.investigation &&
-          (intent.service !== "confluence" || !intent.prior ||
-            result.version !== intent.prior.version + 1 ||
-            result.bodyHash !== intent.expectedBodyHash ||
-            result.receipt !== investigationReceipt(intent, result))) ||
-        !step || JSON.stringify(step.intent) !== JSON.stringify(intent) ||
-        (intent.prior && (intent.prior.id !== result.id ||
-          intent.prior.key !== result.key ||
-          intent.prior.version > result.version)) ||
-        this.db.prepare(
-          "SELECT 1 FROM tracking_steps WHERE service=? AND issue<>? AND json_extract(result,'$.id')=? LIMIT 1",
-        ).get(intent.service, intent.issue, result.id)
-      ) return false;
-      if (step.result) return sameVersion(step.result, result);
-      return !!this.db.prepare(
-        "UPDATE tracking_steps SET result=? WHERE operation=? AND result IS NULL",
-      ).run(JSON.stringify(result), intent.key).changes;
-    });
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const confirmed = this.saveReceipt(intent, result);
+      this.db.exec("COMMIT");
+      return confirmed;
+    } finally {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+  private saveReceipt(intent: Intent, result: RemoteVersion) {
+    const step = this.get(intent.key);
+    if (
+      (intent.investigation &&
+        (intent.service !== "confluence" || !intent.prior ||
+          result.version !== intent.prior.version + 1 ||
+          result.bodyHash !== intent.expectedBodyHash ||
+          result.receipt !== investigationReceipt(intent, result))) ||
+      !step || JSON.stringify(step.intent) !== JSON.stringify(intent) ||
+      (intent.prior && (intent.prior.id !== result.id ||
+        intent.prior.key !== result.key ||
+        intent.prior.version > result.version)) ||
+      this.db.prepare(
+        "SELECT 1 FROM tracking_steps WHERE service=? AND issue<>? AND json_extract(result,'$.id')=? LIMIT 1",
+      ).get(intent.service, intent.issue, result.id)
+    ) return false;
+    if (step.result) return sameVersion(step.result, result);
+    return !!this.db.prepare(
+      "UPDATE tracking_steps SET result=? WHERE operation=? AND result IS NULL",
+    ).run(JSON.stringify(result), intent.key).changes;
   }
 }
