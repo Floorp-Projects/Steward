@@ -857,6 +857,70 @@ Discord の受信・配信がある場合は
 と明記する。 現在の掲載内容は `readInvestigation`
 で別途確認する。原本のバイナリや 現在の QA 合格を復元する機能は含まない。
 
+### 正式 QA の単独巡回
+
+`queue_monitor.ts formal DB 周期ms 設定ファイル` で、受領が確認された PR の
+QA・必須
+CI・レビュー状態を巡回する。既存キューには判定結果や配信予約を記録する。 GitHub
+と独立した照会先には GET だけを使う。ワークフロー起動、マージ操作、
+通知の送信は行わない。接続承認と実際の提供元の確認は未実施。
+本番設定にテストの値を転用しない。
+
+#### 設定ファイル
+
+[formal_configuration.ts](../formal_configuration.ts) が起動時に読む UTF-8
+JSON。 通常ファイルで 1 MiB 以内とし、対象 PR のコードから独立して管理する。
+オリジンは末尾のスラッシュを含まない HTTPS オリジン。認証情報は入れない。
+キューの読み書き、設定と原本ディレクトリの読み取り、指定先と api.github.com
+への通信を使う。
+
+| 項目                          | 指定する内容                                                                                                                             |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `limit`                       | 1 巡回の最大案件数。1〜100                                                                                                               |
+| `timeoutMs, readMs, maxAgeMs` | 案件全体の期限、個別読取期限、審査記録の最大経過時間。各 1〜2147483647 ミリ秒                                                            |
+| `directory, maxBytes`         | 原本の保管ディレクトリと、1 試行で取得する合計バイト数の上限                                                                             |
+| `maxPages`                    | GitHub 一覧の最大ページ数。1〜10                                                                                                         |
+| `bindings`                    | 下記のワークフロー対応表。案件・PR・SHA・計画版ごとに QA と必須 CI をすべて定義する                                                      |
+| `sources`                     | `plan, results, index, actors, verification, review` の各項目が `{origin, authority}`                                                    |
+| `merge`                       | 任意。 `provider` は同じ形式の確認元、`targetBranch` はマージ先、`locales` は Issue 番号から ja または en への対応表。未指定時は完了保留 |
+
+対応表の行には
+`repo, issue, pr, sha, revision, authority, workflow, check,
+repositoryId, headRepositoryId, workflowId`
+を指定する。`check` は QA で null、 必須 CI で検査名。数値 ID
+は正整数。ワークフローの `authority` と、 照会先を表す応答外側の `authority`
+は別々に照合する。結果と目録に同じ
+オリジン・同じ確認元の組は指定できない。識別子の違いだけでは実際の独立性を証明できない。
+
+#### 計画・実行・原本の照会契約
+
+以下は [formal_registry.ts](../formal_registry.ts) のクライアント契約。
+次節の共通応答を使う。各パスは `/v1/qa/{issue}/` からの相対指定。
+対象版の照合に使うのは承認済みの対応表と、各取得元が独立して返した値。 Steward
+が期待する合否やダイジェストは送らない。
+
+- `plan` の `change` は `pr, sha, base, diffDigest, implementers`。 `definition`
+  は [Definition](../formal_sources.ts) のうち共通応答で確認する `repo, issue`
+  を除く全項目。受入条件と回帰ケースをキュー側の記録と照合する。 `pull` は次節の
+  PR 状態を返す。
+- 履歴・結果・目録は、対応表から `repo, issue` を除く 9 項目を `value`
+  の直下に必ず含める。履歴は `plan` の `runs/{workflowId}/{page}`。追加項目は
+  `batch, page, pages, complete, executions`。 同じ版を示す `batch`
+  と総ページ数を固定し、1 から最大 100 ページ。 各行は
+  `runId, attempt, mode, status`。正式判定では enforce と
+  passed、pending、failed のいずれかを使う。欠落や版違いでは合格を認めない。
+  片側の停止中でも確認できた新試行は、再起動後に旧合格を採用しないために保存する。
+- `results` の `results/{runId}/{attempt}` と `index` の
+  `index/{runId}/{attempt}` は実行番号・試行番号を応答にも含める。 結果の
+  `artifacts` と目録の `entries` はともに `id, digest, version, build`
+  が必要。結果行にはさらに `sha, runId, attempt, os, name, status`、目録行には
+  `cases`（各行が `os, name`）を付ける。結果の状態は passed、partial、failed。
+  結果・目録はそれぞれ共通応答の 8192
+  バイト以内で全件を返す。収まらない場合は保留。
+- 審査元の変更は計画の照合値に反映する。照会の途中で有効期限を延ばさず、
+  原本の出所を登録する時点と原本の取得前後にも目録の期限を確認する。
+  公開一覧と独立台帳は並行して読むため、片方が停止しても他方の読取は発生する。
+
 ### 正式 QA の本人対応と PR 状態
 
 `formalAuthority({origin, authority, timeoutMs, maxAgeMs})` が返す `actors` と
