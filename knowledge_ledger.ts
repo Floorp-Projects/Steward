@@ -1,3 +1,4 @@
+import { CreationHints } from "./creation_hint.ts";
 import { reserveDispatch } from "./dispatch_claim.ts";
 import { DatabaseSync } from "node:sqlite";
 import type { RemoteVersion } from "./tracking_ledger.ts";
@@ -33,6 +34,7 @@ export function knowledgeStep(row: Record<string, unknown>): Step {
 // confirmed versions here. The queue owns the original note and its status.
 export class KnowledgeLedger {
   private db: DatabaseSync;
+  readonly creations: CreationHints;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
@@ -48,6 +50,7 @@ export class KnowledgeLedger {
         ON knowledge_steps(json_extract(result,'$.id'),feature);
       CREATE INDEX IF NOT EXISTS knowledge_sources ON knowledge_steps(feature,issue);
     `);
+    this.creations = new CreationHints(this.db, "knowledge_steps");
   }
   close() {
     this.db.close();
@@ -139,6 +142,7 @@ export class KnowledgeLedger {
     return !!this.db.prepare(`
       UPDATE knowledge_steps SET result=?
         WHERE operation=? AND intent=? AND (result IS NULL OR result=?)
+        AND NOT EXISTS(SELECT 1 FROM creation_hints WHERE ledger='knowledge_steps' AND operation=? AND remote<>?)
         AND NOT EXISTS(
           SELECT 1 FROM knowledge_steps WHERE json_extract(result,'$.id')=? AND feature<>?
         )
@@ -147,6 +151,8 @@ export class KnowledgeLedger {
       intent.key,
       JSON.stringify(intent),
       remote,
+      intent.key,
+      result.id,
       result.id,
       intent.featureHash,
     ).changes;

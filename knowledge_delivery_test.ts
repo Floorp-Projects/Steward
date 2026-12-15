@@ -145,6 +145,43 @@ for (
   );
 }
 
+Deno.test("ページ作成の検索反映が遅れても応答 ID を再起動後に照合し、同名同文の別ページでは確定しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = open(path), ledger = new KnowledgeLedger(path);
+  const w = new KnowledgeFixture();
+  const pass = () =>
+    q.outbox.drainAsync(knowledgeDelivery(ledger, w.options()));
+  try {
+    const op = note(q);
+    await w.review(op);
+    w.duringWrite = () => w.hidden = true;
+    await pass();
+    check(w.writes.length === 1 && q.outbox.pending()[0]?.uncertain);
+    q.close();
+    ledger.close();
+    q = new Queue(path);
+    ledger = new KnowledgeLedger(path);
+    const original = w.pages.get("100")!;
+    w.pages.clear();
+    w.pages.set("999", { ...original, id: "999" });
+    w.hidden = false;
+    await pass();
+    check(q.outbox.pending()[0]?.uncertain && !ledger.get(key(op))?.result);
+    w.pages.clear();
+    w.pages.set("100", original);
+    await pass();
+    check(
+      !q.outbox.pending().length && ledger.get(key(op))?.result?.id === "100" &&
+        w.writes.length === 1,
+    );
+  } finally {
+    q.close();
+    ledger.close();
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("機能ごとに案件横断で版を積み、出典、区分と審査済みの文面だけを残す", () =>
   fixture(async (q, ledger, w) => {
     const states = [

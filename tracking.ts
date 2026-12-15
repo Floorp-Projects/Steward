@@ -292,7 +292,11 @@ export function trackingAdapter(
 
   async function receipt(intent: Intent, hint?: string) {
     const saved = ledger.get(intent.key)?.result;
-    const result = saved ?? await cloud.confirm(intent, hint);
+    const candidate = intent.prior
+      ? hint
+      : ledger.creations.get(intent.key, hint);
+    const result = saved ?? await cloud.confirm(intent, candidate);
+    if (!intent.prior && candidate) ensure(result.id === candidate);
     if (!saved && intent.investigation) {
       result.receipt = investigationReceipt(intent, result);
     }

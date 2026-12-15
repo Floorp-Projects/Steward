@@ -1,3 +1,4 @@
+import { CreationHints } from "./creation_hint.ts";
 import { reserveDispatch } from "./dispatch_claim.ts";
 import type { Outbox } from "./outbox.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -103,6 +104,7 @@ export function sameVersion(a: RemoteVersion, b: RemoteVersion) {
 // to either cloud service. A pending intent only allows read reconciliation.
 export class TrackingLedger {
   private db: DatabaseSync;
+  readonly creations: CreationHints;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
@@ -116,6 +118,7 @@ export class TrackingLedger {
       CREATE INDEX IF NOT EXISTS tracking_remote
         ON tracking_steps(service,json_extract(result,'$.id'),issue);
     `);
+    this.creations = new CreationHints(this.db, "tracking_steps");
   }
   close() {
     this.db.close();
@@ -277,6 +280,8 @@ export class TrackingLedger {
   }
   private saveReceipt(intent: Intent, result: RemoteVersion) {
     const step = this.get(intent.key);
+    const candidate = this.creations.get(intent.key);
+    if (candidate !== undefined && candidate !== result.id) return false;
     if (
       (intent.investigation &&
         (intent.service !== "confluence" || !intent.prior ||

@@ -488,6 +488,50 @@ Deno.test("作成・更新の応答を失っても再起動後の照合でのみ
   }
 });
 
+for (const service of ["jira", "confluence"] as const) {
+  Deno.test(
+    "作成成功の応答があっても同じ案件が複数なら受領・相互参照を確定しない " +
+      service,
+    () =>
+      withCloud(async (q, ledger, mock) => {
+        check(q.receive(opened(issue)));
+        const options = mock.options(q);
+        const rows = service === "jira" ? mock.tasks : mock.pageIds;
+        const adapter = trackingAdapter(ledger, {
+          ...options,
+          send: async (request) => {
+            const response = await mock.http(request);
+            if (
+              request.method === "POST" &&
+              new URL(request.url).pathname ===
+                (service === "jira" ? task : pages)
+            ) {
+              rows.push({ id: "333" });
+            }
+            return response;
+          },
+        });
+        const run = () =>
+          q.outbox.drainRoutes((op) =>
+            op.target === "jira" || op.target === "confluence"
+              ? adapter
+              : undefined
+          );
+        await run();
+        check(rows.length === 2);
+        check(!ledger.confirmed(service, issue));
+        check(q.outbox.pending(service)[0]?.uncertain);
+        await run();
+        check(mock.writes.length === 2 && pendingTracking(q).length === 1);
+        rows.pop();
+        await run();
+        await run();
+        check(!pendingTracking(q).length);
+        linkedOnce(mock);
+      }),
+  );
+}
+
 Deno.test("検索結果なし・複数件・本文違いでは未送信と決めず、後続も書き込まない", () =>
   withCloud(async (q, ledger, mock) => {
     const adapter = trackingAdapter(ledger, mock.options(q));

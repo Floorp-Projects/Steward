@@ -295,7 +295,7 @@ export function knowledgeDelivery(
       title,
       intent.prior,
       intent.expectedBodyHash,
-      hint,
+      intent.prior ? hint : ledger.creations.get(intent.key, hint),
     );
     ensure(ledger.confirm(intent, remote));
     return remote.receipt;

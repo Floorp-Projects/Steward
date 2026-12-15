@@ -417,8 +417,10 @@ export class CloudTracking {
   async confirm(intent: Intent, hint?: string): Promise<RemoteVersion> {
     const { service, issue, prior, expectedBodyHash } = intent;
     if (service === "jira") {
-      const id = prior?.id ?? hint ?? await this.find(service, issue);
-      ensure(numeric(id));
+      // A successful POST identifies a candidate but does not establish
+      // uniqueness. A missing search result is also inconclusive.
+      const id = prior?.id ?? await this.find(service, issue);
+      ensure(numeric(id) && (prior || !hint || hint === id));
       const task = await this.task(issue, id);
       ensure(task.bodyHash === (prior?.bodyHash ?? expectedBodyHash));
       const ref = prior ? await this.comment(id, expectedBodyHash, hint) : id;
@@ -436,7 +438,7 @@ export class CloudTracking {
     expectedBodyHash: string,
     hint?: string,
   ): Promise<RemoteVersion> {
-    const id = prior?.id ?? hint ?? await this.find("confluence", pageTitle);
+    const id = prior?.id ?? await this.find("confluence", pageTitle);
     ensure(numeric(id));
     const page = await this.page(pageTitle, id);
     ensure(
