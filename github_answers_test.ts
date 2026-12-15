@@ -1557,3 +1557,97 @@ disk(
     }
   },
 );
+
+disk(
+  "独立再評価は追記の照合値・版・判定形を限定し、機密判定で外部の原文を取得しない",
+  async (q, path) => {
+    const { post } = await closedFixture(q);
+    eq(await post("closed-reply"), 202);
+    const target = q.closedTarget(1)!;
+    const normal = {
+      ...target,
+      event: 18,
+      actor: 41,
+      reason: "additional-info",
+    };
+    const security = { ...target, reason: "security", comment: 51 };
+    const followup = {
+      digest: "sha256:" + "0".repeat(64),
+      comment: 51,
+      updatedAt: edited,
+    };
+    let publicReads = 0;
+    const variants = [
+      { ...normal, followup: { ...followup, extra: 1 } },
+      { ...normal, followup: { ...followup, digest: "unknown" } },
+      { ...normal, followup: { ...followup, comment: -1 } },
+      { ...normal, reason: "invalid", followup },
+      { ...security, event: 18 },
+      { ...security, modeRevision: target.modeRevision + 1 },
+      { ...security, comment: 52 },
+      security,
+    ];
+    for (const review of variants) {
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), 3000);
+      const states: string[] = [];
+      try {
+        await watchQueue(
+          [
+            "reassessments",
+            path,
+            "5",
+            "https://review.invalid",
+            "registry",
+            "1000",
+            "88",
+          ],
+          stop.signal,
+          (state) => {
+            states.push(state);
+            if (
+              q.progress.read("reassessments")?.position === 13 ||
+              states.length > 2
+            ) stop.abort();
+          },
+          () => {
+            publicReads++;
+            return Promise.reject(Error("unexpected public request"));
+          },
+          (req) => {
+            const key = req.url.split("/").slice(-2).join("/");
+            const nonce = req.headers.get("X-Steward-Nonce");
+            const reply = (value: object) =>
+              Promise.resolve(
+                Response.json({
+                  nonce,
+                  repo: REPO,
+                  authority: "registry",
+                  botId: 88,
+                  ...value,
+                }),
+              );
+            if (key === "after/0") {
+              return reply({ after: 0, entry: { issue: 1, record: 13 } });
+            }
+            if (key === "after/13") {
+              return reply({ after: 13, entry: null });
+            }
+            if (key === "records/13") return reply({ record: 13, review });
+            return Promise.reject(Error("unexpected request"));
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+      eq(publicReads, 0);
+      eq(states.at(-1), review === security ? "processed" : "waiting");
+      eq(q.github.referrals.pending().length, review === security ? 1 : 0);
+      // A pending follow-up makes the wrap observation waiting too.
+      if (
+        review !== security && q.progress.read("reassessments")?.position === 0
+      ) throw Error("missing record");
+    }
+    eq(q.get(1)?.hold, "security");
+  },
+);
