@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { tryObservation } from "./service_observations.ts";
-import { readHandoff, registrationSchema } from "./legacy_store.ts";
+import { registeredHandoffs } from "./legacy_store.ts";
 
 type Binding = { account: string; channel: string; thread: string };
 export type DashboardHandoffs = {
@@ -43,13 +43,14 @@ export function handoffSummaries(
   const observed = tryObservation(db, () => {
     db.exec("BEGIN");
     try {
-      if (!registrationSchema(db)) return false;
       const created = db.prepare(
         "SELECT 1 FROM discord_creations WHERE issue=?",
       );
-      for (const [issue, expected] of allowed) {
-        if (created.get(issue)) continue;
-        const row = readHandoff(db, issue);
+      const inherited = Array.from(allowed.keys()).filter((issue) =>
+        !created.get(issue)
+      );
+      for (const [issue, row] of registeredHandoffs(db, inherited)) {
+        const expected = allowed.get(issue)!;
         if (
           !row || row.account !== expected.account ||
           row.channel !== expected.channel || row.thread !== expected.thread

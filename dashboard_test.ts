@@ -1,3 +1,4 @@
+import { handoffSummaries } from "./dashboard_handoffs.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { exerciseHistory } from "./dashboard_scale.ts";
@@ -440,5 +441,61 @@ Deno.test("配信の排他処理中も管理画面は緊急停止を受理し、
     reader.close();
     q.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("引継ぎ集計の照会準備数は案件数に依存せず、次回の集計には完了と権限の変更を反映", () => {
+  class Tracked extends DatabaseSync {
+    prepared = 0;
+    override prepare(sql: string) {
+      this.prepared++;
+      return super.prepare(sql);
+    }
+  }
+  const db = new Tracked(":memory:");
+  try {
+    const store = new DiscordInbox(db).delivery.threads;
+    const threads = Array.from(
+      { length: 64 },
+      (_, i) => ({
+        issue: i + 1,
+        channel: "channel-1",
+        thread: "thread-" + (i + 1),
+        owner: "legacy",
+        reports: ["report-" + (i + 1)],
+        requests: [],
+        replies: [{ id: "reply-" + (i + 1), state: "pending" }],
+      }),
+    );
+    const inventory = { ...fixture.legacy, threads };
+    eq(store.import(inventory, structuredClone(inventory)).ok, true);
+    let revoked = 0;
+    const source = {
+      database: db,
+      visibleThread: (_: string, issue: number) =>
+        issue === revoked ? undefined : {
+          account: inventory.account,
+          channel: "channel-1",
+          thread: "thread-" + issue,
+        },
+    };
+    db.prepared = 0;
+    eq(
+      handoffSummaries(source, "operator", threads.slice(0, 1)).get(1)?.replies,
+      1,
+    );
+    const single = db.prepared;
+    db.prepared = 0;
+    const all = handoffSummaries(source, "operator", threads);
+    eq(db.prepared, single);
+    eq(all.size, threads.length);
+    for (const row of all.values()) eq(row?.replies, 1);
+    revoked = 1;
+    eq(store.complete(2, "legacy", 0, "reply-2"), true);
+    const after = handoffSummaries(source, "operator", threads);
+    eq(after.has(1), false);
+    eq(after.get(2)?.replies, 0);
+    eq(after.get(3)?.replies, 1);
+  } finally {
+    db.close();
   }
 });

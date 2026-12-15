@@ -275,21 +275,52 @@ export function readHandoff(db: DatabaseSync, issue: number) {
   const own = !db.isTransaction;
   if (own) db.exec("BEGIN");
   try {
-    return checkedThread(db, issue);
+    return checkedThread(threadQueries(db), issue);
   } finally {
     if (own) db.exec("ROLLBACK");
   }
 }
-function checkedThread(db: DatabaseSync, issue: number) {
-  const row = db.prepare(
-    `SELECT account,original,generation,owner,thread,completed
-    FROM handoffs JOIN legacy USING(issue) WHERE issue=?`,
-  ).get(issue);
-  if (!row) return null;
+// Keep prepared statements local to the caller's snapshot. No rows are
+// cached across refreshes, ownership transfers or changes of visibility.
+function threadQueries(db: DatabaseSync) {
+  return {
+    row: db.prepare(`SELECT account,original,generation,owner,thread,completed
+    FROM handoffs JOIN legacy USING(issue) WHERE issue=?`),
+    registered: registrationSchema(db)
+      ? db.prepare(
+        "SELECT 1 FROM handoff_registrations WHERE issue=? AND thread=? AND account=? AND original=?",
+      )
+      : undefined,
+    receipts: db.prepare(
+      "SELECT ref,generation FROM inherited_completions WHERE issue=?",
+    ),
+    items: db.prepare(
+      "SELECT ref,kind,position,pending FROM inherited WHERE issue=?",
+    ),
+  };
+}
+
+export function* registeredHandoffs(
+  db: DatabaseSync,
+  issues: Iterable<number>,
+) {
+  if (!db.isTransaction) throw Error("Snapshot required");
+  const queries = threadQueries(db);
+  if (!queries.registered) throw Error("Missing registration ledger");
+  for (const issue of issues) {
+    yield [issue, checkedThread(queries, issue)] as const;
+  }
+}
+
+function checkedThread(
+  queries: ReturnType<typeof threadQueries>,
+  issue: number,
+) {
+  const row = queries.row.get(issue);
   if (
-    registrationSchema(db) && !db.prepare(
-      "SELECT 1 FROM handoff_registrations WHERE issue=? AND thread=? AND account=? AND original=?",
-    ).get(issue, row.thread, row.account, row.original)
+    !row ||
+    (queries.registered &&
+      !queries.registered.get(issue, row.thread, row.account, row.original))
   ) return null;
   const generation = Number(row.generation);
   const thread = restoredThread(issue, row.account, row.original);
@@ -299,14 +330,11 @@ function checkedThread(db: DatabaseSync, issue: number) {
     row.owner !== (generation % 2 ? "steward" : "legacy")
   ) return null;
   const receipts = new Map(
-    db.prepare(
-      "SELECT ref,generation FROM inherited_completions WHERE issue=?",
-    ).all(issue).map((r) => [r.ref, r.generation]),
+    queries.receipts.all(issue).map((r) => [r.ref, r.generation]),
   );
   if (receipts.size !== row.completed) return null;
   const items = new Map(
-    db.prepare("SELECT ref,kind,position,pending FROM inherited WHERE issue=?")
-      .all(issue).map((r) => [r.ref, r]),
+    queries.items.all(issue).map((r) => [r.ref, r]),
   );
   if (
     items.size !==
