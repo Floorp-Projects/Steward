@@ -1,3 +1,4 @@
+import { transitionAuthority } from "./github_observation.ts";
 import { answerAuthority } from "./answer_authority.ts";
 import { validateAging } from "./aging_alerts.ts";
 import { openingAuthority } from "./opening_authority.ts";
@@ -22,16 +23,20 @@ function schedule(
   const [service, path, ms] = args;
   const intervalMs = positive(ms);
   if (!path || intervalMs > 0x7fffffff) throw Error("Invalid queue schedule");
-  if (service === "answers" && args.length === 7) {
-    const config = answerAuthority({
+  if (
+    (service === "answers" || service === "transitions") && args.length === 7
+  ) {
+    const options = {
       origin: args[3],
       authority: args[4],
       timeoutMs: positive(args[5]),
       botId: positive(args[6]),
       github: request,
       request: review,
-    });
-    return { answers: { intervalMs, config } };
+    };
+    return service === "answers"
+      ? { answers: { intervalMs, config: answerAuthority(options) } }
+      : { transitions: { intervalMs, config: transitionAuthority(options) } };
   }
   if (service === "aging" && args.length === 5) {
     const thresholdSeconds = positive(args[3]), limit = positive(args[4]);

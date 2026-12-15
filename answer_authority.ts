@@ -1,54 +1,28 @@
 import { createHash } from "node:crypto";
-import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
+import {
+  githubObservation,
+  type ObservationOptions,
+} from "./github_observation.ts";
 import type { AnswerPolicy } from "./github_answers.ts";
 import { REPO } from "./queue.ts";
 
 // A separate reviewer reads the public sources independently. Never forward
 // user text, reporter identity or the expected digest to the reviewer.
-export function answerAuthority(options: {
-  origin: string;
-  authority: string;
-  timeoutMs: number;
-  botId: number;
-  github: AuthorityRequest;
-  request: AuthorityRequest;
-}): AnswerPolicy {
-  const { origin, authority, timeoutMs, botId, github, request } = options;
-  if (
-    typeof authority !== "string" || !/^[\w.:-]{1,100}$/.test(authority) ||
-    !Number.isSafeInteger(botId) || botId < 1 || typeof github !== "function"
-  ) throw Error("Invalid answer authority");
-  const get = authorityJson(origin, timeoutMs, request);
+export function answerAuthority(options: ObservationOptions): AnswerPolicy {
+  const { botId, github } = options;
+  const observe = githubObservation(options);
   return {
     botId,
     request: github,
     async classify(input, signal) {
       const { issue, attempt, question, comment } = input;
-      const nonce = crypto.randomUUID();
-      const result = await get(
+      const row = await observe(
         `/v1/answers/${issue}/${attempt}/${question}/${comment}`,
         signal,
-        { nonce },
+        { issue, attempt, question, comment },
+        ["classification", "contentDigest"],
       );
-      if (
-        !result || typeof result !== "object" || Array.isArray(result) ||
-        signal.aborted
-      ) return null;
-      const row = result as Record<string, unknown>;
-      const fields = {
-        nonce,
-        authority,
-        repo: REPO,
-        issue,
-        attempt,
-        question,
-        comment,
-        botId,
-      };
-      if (
-        Object.keys(row).length !== Object.keys(fields).length + 2 ||
-        Object.entries(fields).some(([key, value]) => row[key] !== value)
-      ) return null;
+      if (!row) return null;
       const source = [
         "answer-v1",
         REPO,

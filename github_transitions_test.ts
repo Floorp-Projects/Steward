@@ -1,3 +1,4 @@
+import { watchQueue } from "./queue_monitor.ts";
 import { followupProof } from "./github_reassessment.ts";
 import { monitorServices } from "./service_monitor.ts";
 import {
@@ -69,6 +70,7 @@ function setup(file: string) {
   const events = new Map<string, object>();
   const writes: Parameters<IssueWriter["change"]>[0][] = [];
   const fixture = {
+    file,
     q,
     approvals,
     writes,
@@ -1297,5 +1299,71 @@ scenario(
     }
     eq(await certify(s, 31), true);
     eq(s.writes.length, 1);
+  },
+);
+
+scenario(
+  "開閉巡回は最新の本人イベントだけを受理し、欠落や旧照会では再投稿しない",
+  async (s) => {
+    await s.approve();
+    await s.pass();
+    await echo(s);
+    const seen = new Set<string>();
+    for (
+      const patch of [
+        { nonce: "old" },
+        { authority: "different" },
+        { botId: 42 },
+        { event: 30 },
+        { issue: 2 },
+        { action: "reopened" },
+        { updatedAt: first },
+        { extra: 1 },
+        {},
+      ]
+    ) {
+      s.restart();
+      const stop = new AbortController();
+      let count = 0, valid = false;
+      const states: string[] = [];
+      const base = confirmation(s, 31);
+      await watchQueue(
+        [
+          "transitions",
+          s.file,
+          "5",
+          "https://review.invalid",
+          "observer",
+          "1000",
+          "7",
+        ],
+        stop.signal,
+        (state) => {
+          states.push(state);
+          if (state !== "idle" || states.length > 2) stop.abort();
+        },
+        (req, i) => base.request(new Request(req, i)),
+        async (req) => {
+          count++;
+          const nonce = req.headers.get("X-Steward-Nonce");
+          valid = !!nonce && !seen.has(nonce) && req.method === "GET" &&
+            !req.body &&
+            req.url === "https://review.invalid/v1/transitions/latest/1";
+          if (nonce) seen.add(nonce);
+          return Response.json({
+            ...await base.latest(1, req.signal),
+            nonce,
+            authority: "observer",
+            ...patch,
+          });
+        },
+      );
+      eq(count, 1);
+      eq(valid, true);
+      const ok = !Object.keys(patch).length;
+      eq(states.at(-1), ok ? "processed" : "waiting");
+      eq(s.q.closedTarget(1)?.ownedEvent === 31, ok);
+      eq(s.writes.length, 1);
+    }
   },
 );
