@@ -1,3 +1,4 @@
+import { contention } from "../sqlite_contention.ts";
 import { initializeReceiver, openReceiver } from "../receiver_store.ts";
 import { exerciseRoles } from "./managed_roles.ts";
 import { monitorVerified } from "../loop.ts";
@@ -54,6 +55,7 @@ const phases = {
   held: 0,
 } as const;
 const rolePhases = { roles: 0 } as const;
+const interruptedPhases = { interruptedList: 86, replayHold: 0 } as const;
 const busyPhases = { busy: 85, replayHold: 0 } as const;
 const duplicatePhases = { duplicate: 84, recheck: 0 } as const;
 export async function managerChild(id: string, phase: string, lineage: string) {
@@ -89,13 +91,25 @@ export async function managerChild(id: string, phase: string, lineage: string) {
     const duplicate = () =>
       phase === "duplicate" &&
       !!db.prepare("SELECT 1 FROM synthetic WHERE duplicate=1").get();
+    const blockers: DatabaseSync[] = [];
     const runtime: WorkspaceRuntime = {
       list: () => {
         if (duplicate()) {
           const entry = { generation: "1/1", profile, accessRevoked: false };
           return { complete: true, workspaces: [entry, { ...entry }] };
         }
-        if (phase === "untracked" || phase === "busy") {
+        if (phase === "interruptedList") {
+          // Both writers become unavailable only after inspection has begun.
+          blockers.push(
+            new DatabaseSync(hostPath),
+            new DatabaseSync(channelPath),
+          );
+          for (const peer of blockers) peer.exec("BEGIN IMMEDIATE");
+        }
+        if (
+          phase === "untracked" || phase === "busy" ||
+          phase === "interruptedList"
+        ) {
           return {
             complete: false,
             workspaces: [{ generation: "91/1", profile, accessRevoked: false }],
@@ -165,6 +179,31 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       },
     };
     const manager = new WorkspaceManager(db, runtime, { profile, lineage });
+    if (phase === "interruptedList") {
+      const poll = channelReceiver(transport, manager);
+      db.exec("PRAGMA busy_timeout=0");
+      while (!stop.signal.aborted) {
+        try {
+          if (poll()) throw Error("Expected both stores busy");
+        } catch (error) {
+          if (!contention(error) || !manager.inventoryHoldPending) throw error;
+          check(
+            blockers.length === 2 &&
+              blockers.every((peer) => peer.isTransaction),
+          );
+          check(
+            db.prepare("SELECT untracked FROM manager_identity").get()
+                  ?.untracked === 0 &&
+              transport.prepare(
+                  "SELECT lineage FROM channel_inventory_hold WHERE id=1",
+                ).get()?.lineage === lineage,
+          );
+          Deno.exit(interruptedPhases.interruptedList);
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw Error("Missing interrupted inventory");
+    }
     if (phase === "busy") {
       const poll = channelReceiver(transport, manager);
       const peer = new DatabaseSync(hostPath);
@@ -267,6 +306,7 @@ export async function exerciseManager() {
   await runManager(phases);
   await runManager(duplicatePhases);
   await runManager(busyPhases);
+  await runManager(interruptedPhases);
 }
 async function runManager(sequence: Record<string, number>) {
   Deno.mkdirSync(".test", { recursive: true });
@@ -322,7 +362,7 @@ async function runManager(sequence: Record<string, number>) {
             channelPath,
             binding,
           });
-        } else if (phase === "busy") {
+        } else if (phase === "busy" || phase === "interruptedList") {
           check(client.inventory().state === "unknown");
           check(
             transport.prepare("SELECT lineage FROM channel_inventory_hold")
@@ -546,7 +586,10 @@ async function runManager(sequence: Record<string, number>) {
       }
     }
     if (roles) return;
-    if (sequence === busyPhases || sequence === duplicatePhases) {
+    if (
+      sequence === busyPhases || sequence === duplicatePhases ||
+      sequence === interruptedPhases
+    ) {
       verifyCopies(queuePath, hostPath, "held");
       return;
     }
