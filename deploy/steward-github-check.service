@@ -1,0 +1,22 @@
+[Unit]
+Description=Check Floorp Steward GitHub App identity and repository scope
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+UMask=0077
+LoadCredential=app.pem:/etc/floorp-steward/github-app.pem
+ExecStart=/usr/bin/python3 -I /opt/floorp-steward/github-check/github_app_check.py
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitCORE=0
+TimeoutStartSec=60
+MemoryMax=256M
+TasksMax=16
