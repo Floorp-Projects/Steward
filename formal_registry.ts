@@ -246,23 +246,30 @@ export function formalRegistry(
           requireObservation(
             value.page === page && positive(value.pages) &&
               value.pages <= 100 && text(value.batch) &&
-              value.complete === true && Array.isArray(value.executions) &&
+              typeof value.complete === "boolean" &&
+              Array.isArray(value.executions) &&
               value.executions.length,
           );
           if (page === 1) {
             pages = value.pages;
             batch = value.batch;
           }
-          requireObservation(pages === value.pages && batch === value.batch);
+          let consistent = pages === value.pages && batch === value.batch &&
+            value.complete;
           validUntil = Math.min(validUntil, obs.validUntil);
           for (const item of value.executions) {
-            requireObservation(
-              shape(item, ["runId", "attempt", "mode", "status"]) &&
-                positive(item.runId) && positive(item.attempt) &&
-                item.mode === "enforce" &&
-                (item.status === "passed" || item.status === "pending" ||
-                  item.status === "failed"),
-            );
+            if (
+              !shape(item, ["runId", "attempt", "mode", "status"]) ||
+              !positive(item.runId) || !positive(item.attempt) ||
+              (item.mode !== "enforce" && item.mode !== "trial" &&
+                item.mode !== "shadow") ||
+              (item.status !== "passed" && item.status !== "pending" &&
+                item.status !== "failed")
+            ) {
+              consistent = false;
+              continue;
+            }
+            if (item.mode !== "enforce") consistent = false;
             executions.push({
               ...selector,
               runId: item.runId,
@@ -271,6 +278,7 @@ export function formalRegistry(
               status: item.status,
             });
           }
+          if (!consistent) return { complete: false, executions };
         }
         return { complete: true, executions, validUntil };
       } catch {
