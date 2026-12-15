@@ -307,6 +307,27 @@ Discord
 は資料の審査元。 実運用の審査元、採点設定、実データでの順位の妥当性は未確認。
 [合成試験用の値](../testing/ranking.ts) は実運用に転用しない。
 
+単独巡回は
+`queue_monitor.ts ranking DB 周期ms origin authority timeoutMs limit 設定ファイル policy`。
+申請時に共有した規則を JSON ファイル（通常ファイル、1 MiB 以内）に用意する。
+`priority_authority.ts 設定ファイル` で通信せずに正規化後の `policy`
+を確認できる。
+運用時の照合値は承認された値を指定する。起動ごとに入力から再生成して渡すと変更を検出できない。
+未知の設定項目、重複キー、照合値の不一致を検出した場合は起動しない。
+
+- 起動時にファイルを読み、確認済みの定義をそのプロセス内で使用する。 最上位は
+  `points, aging, minimum` のみ。項目の詳細は以下を参照。
+- 審査台帳には候補ごとに `GET /v1/priorities/{issue}` を行う。 `X-Steward-Nonce`
+  に毎回新しい UUID を指定し、期待する判定・設定値は渡さない。 応答は HTTP
+  200、非圧縮の JSON で 8192 バイト以内。
+  `authority, nonce, repo, issue, assessment` のみを返す。 `assessment` は
+  `revision, intakeRevision, modeRevision, policy, record, expires, factors`
+  のみ。経過時間はキュー側で算出する。資料なしは明示的な null。
+- 資料の取得に失敗しても後続案件を処理する。巡回エラーの場合でも案件ごとに
+  判定記録と予約を確認すること。確定前に期限が過ぎた場合、その案件に対する
+  今回の変更と配信予約を一緒に取り消す。実際の Jira
+  への反映は別の配信処理で行う。
+
 1. `config.rules.points` に重大度 `severity`、影響範囲 `impact`、頻度
    `frequency`、回避策 `workaround`、リリース影響 `release`
    の分類と点数を設定する。
@@ -417,6 +438,52 @@ GitHub と判定元への通信を使う。 判定元との実接続や実際の
 どちらも外部への案件の投稿、作業環境の新規作成、非公開案件の転送は行わない。
 審査後のキューを他プロセスが参照している場合は、別途着手や配信が進むため
 試験用のキューを稼働用の接続先と共有しない。
+
+#### 終了案件の審査資料を確認する
+
+審査担当者向けの [review_closed.ts](../review_closed.ts) は初期化済みの
+キューを指定して使う。キュー起動時のスキーマ更新に備えて、対象 DB の
+読み書き権限が必要。いずれの操作でも審査の承認や再開要求は作成しない。
+出力には非公開の照合情報が含まれるため、公開ログには記録しない。
+
+| 引数                                | 動作                                                                                   |
+| ----------------------------------- | -------------------------------------------------------------------------------------- |
+| `DB list [after]`                   | 追記の候補をコメント番号順に最大 100 件返す。次の呼出しには `next` を使う。null で終了 |
+| `DB target Issue番号`               | 現在の対象版を返す。人間による終了への提案済み案件は対象外                             |
+| `DB compare Issue番号 コメント番号` | 公開 GitHub の Issue とコメントを GET し、対象版と追記の比較値を返す                   |
+
+`list` と `target` は通信不要。原文の読取が承認された場合のみ `compare` に
+api.github.com への接続を許可する。本文・本人 ID は出力しない。 `unconfirmed`
+の場合は対象の版、停止状態、取得元を確認する。機密の疑いが
+ある場合は比較のための外部取得を避け、非公開の審査に回す。
+
+#### 終了案件を再評価する
+
+`queue_monitor.ts reassessments DB 周期ms origin authority timeoutMs botId`
+で信頼済みの審査台帳を巡回する。台帳と公開 GitHub の読取だけを行い、
+再開要求や提案はキューに登録する。実際の台帳・権限・連携は未確認。
+台帳は対象版と審査内容を審査時点で固定する。以下はクライアントの通信契約。
+
+- 各パスは `/v1/reassessments/` からの相対指定。すべて GET で `X-Steward-Nonce`
+  に毎回新しい UUID を付ける。応答は HTTP 200 の非圧縮 JSON（8192
+  バイト以内）。共通項目は `nonce, authority, repo, botId`。 `botId` は設定した
+  Steward の ID。終了操作の実行者は別に照合する。
+- `after/{after}` は共通項目に `after, entry` を加える。初回位置は 0。 `entry`
+  は次の有効な `{record, issue}`。明示的な null で末尾となる。
+  一覧取得の失敗では処理位置を先頭に戻さない。
+- `records/{record}` は共通項目に `record, review` を加える。失効時は `review`
+  を null にする。審査内容は `target` の全項目に `reason, actor, event`
+  を追加し、追記があれば `followup` を付ける。 理由は
+  `recurrence, regression, additional-info, misclassification, unrelated`
+  のいずれか。無関係と判定する場合は対象の追記が必須。 機密の場合に限り対象版に
+  `reason`（`security`）と `comment` のみを追加する。
+- `latest/{issue}` は共通項目に `issue, action, actor, event, updatedAt`
+  を加える。 独立した履歴で最新の開閉を特定し、終了者
+  ID・イベント番号・終了時刻を返す。
+  最新の操作が終了であることを確認できなければ保留する。
+- 通常は一覧 1 回、審査記録 2 回、履歴 1 回と、公開 GitHub の原文を 2
+  回（追記ありなら合計 4 回）取得する。最初に機密判定があれば原文を
+  取得しない。最終照会で同じ対象版に機密の疑いが判明した場合も隔離する。
 
 #### Bot による開閉の受領を照合する
 
