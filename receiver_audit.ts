@@ -1,3 +1,4 @@
+import { requireOpeningInventory } from "./opening_inventory.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { exactFields, parseUniqueJson } from "./unique_json.ts";
 import { REPO } from "./queue.ts";
@@ -115,8 +116,9 @@ export function requireInventory(
   db: DatabaseSync,
   id: number,
   chunks: Iterable<Uint8Array>,
+  reviewed = false,
 ) {
-  compareInventory(db, id, chunks, true);
+  compareInventory(db, id, chunks, reviewed ? "reviewed" : "deliveries");
 }
 
 // Merge two ordered streams. Positions count records from one, excluding
@@ -125,10 +127,12 @@ export function compareInventory(
   db: DatabaseSync,
   id: number,
   chunks: Iterable<Uint8Array>,
-  strict = false,
+  mode: "diagnose" | "reviewed" | "deliveries" = "diagnose",
 ) {
   try {
     const input = lines(chunks);
+    const strict = mode !== "diagnose";
+    if (mode === "reviewed") requireOpeningInventory(db, REPO, id, input);
     const header: unknown = input.next().value;
     const stored = db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n;
     if (

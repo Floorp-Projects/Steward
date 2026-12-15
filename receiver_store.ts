@@ -68,12 +68,14 @@ export function receiverCheckpoint(
   id: number,
   expected?: string,
   inventory?: Iterable<Uint8Array>,
+  reviewed = false,
 ) {
+  if (reviewed && !inventory) throw Error("Missing reviewed inventory");
   if (inventory !== undefined && expected === undefined) {
     throw Error("Missing receiver checkpoint");
   }
   return inspectReceiver(path, id, expected, (db, digest) => {
-    if (inventory !== undefined) requireInventory(db, id, inventory);
+    if (inventory !== undefined) requireInventory(db, id, inventory, reviewed);
     return digest;
   });
 }
@@ -118,9 +120,11 @@ export function openReceiver(
   id: number,
   expected?: string,
   inventory?: Iterable<Uint8Array>,
+  reviewed = false,
 ) {
+  if (reviewed && !inventory) throw Error("Missing reviewed inventory");
   if (expected !== undefined || inventory !== undefined) {
-    receiverCheckpoint(path, id, expected, inventory);
+    receiverCheckpoint(path, id, expected, inventory, reviewed);
   }
   const db = existing(path);
   try {
@@ -178,14 +182,22 @@ if (import.meta.main) {
       if (report.conflict || report.senderOnly || report.receiverOnly) {
         Deno.exitCode = 2;
       }
-    } else if (Deno.args.length === 2 && Deno.args[0] === "verify-inventory") {
+    } else if (
+      Deno.args.length === 2 &&
+      ["verify-inventory", "verify-reviewed"].includes(Deno.args[0])
+    ) {
       receiverCheckpoint(
         "steward.sqlite",
         installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
         Deno.args[1],
         readInventory(),
+        Deno.args[0] === "verify-reviewed",
       );
-      console.log("Receiver inventory verified");
+      console.log(
+        Deno.args[0] === "verify-reviewed"
+          ? "Receiver deliveries and opening holds verified"
+          : "Receiver inventory verified",
+      );
     } else if (Deno.args.length === 1 && Deno.args[0] === "checkpoint") {
       console.log(
         receiverCheckpoint(

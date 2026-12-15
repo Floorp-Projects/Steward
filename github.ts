@@ -269,7 +269,8 @@ if (import.meta.main) {
   const args = [...Deno.args];
   const ephemeral = args.at(-1) === "--ephemeral-port";
   if (ephemeral) args.pop();
-  const inventory = args[0] === "--restore-inventory";
+  const reviewed = args[0] === "--restore-reviewed";
+  const inventory = reviewed || args[0] === "--restore-inventory";
   if (
     args.length &&
     (args.length !== 2 || (!inventory && args[0] !== "--restore") ||
@@ -280,6 +281,7 @@ if (import.meta.main) {
     installation,
     args[1],
     inventory ? readInventory() : undefined,
+    reviewed,
   );
   try {
     const listener = monitoredListener(
