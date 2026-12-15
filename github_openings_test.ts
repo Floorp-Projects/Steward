@@ -1,3 +1,4 @@
+import { readReviewedIssue } from "./github_reader.ts";
 import { snapshot } from "./controls.ts";
 import { receiver } from "./github.ts";
 import {
@@ -773,5 +774,46 @@ Deno.test("一覧が先着しても同一の新着だけを初回と確定前に
   } finally {
     q.close();
     Deno.removeSync(file);
+  }
+});
+Deno.test("共通形式では各読取元が個別に安定しても原文違いと本文なしを承認せず、機密判定は残す", async () => {
+  const read = (body: string): typeof fetch => () =>
+    Promise.resolve(
+      Response.json({
+        ...item(1),
+        title: "synthetic",
+        body,
+        user: { type: "User", id: 42 },
+      }),
+    );
+  const { contentDigest } = await readReviewedIssue(
+    1,
+    new AbortController().signal,
+    read("A"),
+  );
+  for (const kind of ["same", "different", "metadata", "security"]) {
+    const q = new Queue();
+    try {
+      q.github.observe(notice(1));
+      const options = { ...policy(), reportFormat: "manual-v1" as const };
+      if (kind !== "metadata") {
+        options.request = read(kind === "same" ? "A" : "B");
+      }
+      options.classify = (s) =>
+        Promise.resolve({
+          ...decide(s, kind === "security" ? "security" : "normal"),
+          contentDigest,
+        });
+      const counts = await run(q, options);
+      check(
+        kind === "same"
+          ? counts.queued === 1
+          : kind === "security"
+          ? counts.isolated === 1
+          : counts.held === 1 && !q.get(1) && !q.outbox.pending().length,
+      );
+    } finally {
+      q.close();
+    }
   }
 });

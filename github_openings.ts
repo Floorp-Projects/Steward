@@ -18,6 +18,8 @@ export type OpeningDecision = OpeningSubject & {
 export type OpeningOptions = {
   request: typeof fetch;
   authority: string;
+  // Require cross-source agreement when the authority implements our digest.
+  reportFormat?: "manual-v1";
   // Use an approved classifier independent of the Issue and webhook. On
   // EVERY call it must independently re-read the latest complete content,
   // including any changes made within the same timestamp second, and bind
@@ -210,6 +212,8 @@ async function inspect(
   if (
     final.verdict === "normal" &&
     (firstDigest === null || firstDigest !== latestDigest ||
+      (options.reportFormat === "manual-v1" &&
+        final.contentDigest !== latestDigest) ||
       final.record !== initial.record ||
       final.contentDigest !== initial.contentDigest)
   ) return null;
@@ -323,6 +327,8 @@ export async function reviewOpenings(
   if (
     typeof options.request !== "function" ||
     typeof options.classify !== "function" ||
+    (options.reportFormat !== undefined &&
+      options.reportFormat !== "manual-v1") ||
     typeof options.authority !== "string" ||
     !/^[\w.:-]{1,100}$/.test(options.authority) ||
     !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 ||
