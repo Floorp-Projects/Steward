@@ -1,3 +1,4 @@
+import { quotaHold } from "./stop_policy.ts";
 import { type ContractPolicy, ContractQuota } from "./contract_quota.ts";
 import type { Job, Queue } from "./queue.ts";
 import { startVerified } from "./github_scheduling.ts";
@@ -16,10 +17,6 @@ export type Tick = {
 };
 
 type ObservationContext = { generation?: string; modeRevision: number };
-const quotaHold = {
-  hold: "quota",
-  reason: "contract quota exhausted",
-} as const;
 
 // A single local observation. Reuse this worker for ACP and control commands.
 export class Supervisor {
@@ -131,6 +128,14 @@ export class Supervisor {
     if (restored) {
       const { issue, attempt, changeId } = restored;
       if (!changeId.trim()) return "ignored";
+      if (
+        this.q.confirmInterruptedQuota(
+          issue,
+          attempt,
+          changeId,
+          context?.modeRevision,
+        )
+      ) return "quota-confirmed";
       // A restoration only requeues. A later tick applies normal scheduling priority.
       const resumed = this.q.resume(
         issue,

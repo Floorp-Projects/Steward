@@ -1,3 +1,4 @@
+import { preserveHold, quotaHold } from "./stop_policy.ts";
 import { resultOriginDigest } from "./artifact_origins.ts";
 import { managedPublication } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
@@ -218,6 +219,8 @@ export class Queue {
     INSERT OR IGNORE INTO mode_revision VALUES(1,0);
     CREATE TRIGGER IF NOT EXISTS advance_mode AFTER UPDATE OF mode ON settings
     BEGIN UPDATE mode_revision SET revision=revision+1 WHERE id=1; END;
+    CREATE TABLE IF NOT EXISTS interrupted_quota(
+      issue INTEGER PRIMARY KEY,attempt INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS failure_signals(issue INTEGER,condition TEXT,PRIMARY KEY(issue,condition));
     CREATE TABLE IF NOT EXISTS plans(issue INTEGER,run TEXT,plan TEXT,PRIMARY KEY(issue,run));
     CREATE TABLE IF NOT EXISTS qa_schedule_waits(
@@ -1115,6 +1118,7 @@ export class Queue {
          FROM (${visibleEarlyFollowups}) WHERE ? GROUP BY issue)
        SELECT j.issue,coalesce(r.revision,0) AS revision,j.stage,j.reason,w.reason AS observation,
          early.awaiting,early.unmatched,rw.step AS retirementWait,
+         EXISTS(SELECT 1 FROM interrupted_quota iq WHERE iq.issue=j.issue AND iq.attempt=j.attempt) AS quotaPending,
          EXISTS(SELECT 1 FROM (${unconfirmedClosures}) u WHERE u.issue=j.issue) AS closurePending,
          CASE WHEN ? AND j.stage='closed' THEN EXISTS(SELECT 1 FROM followups f WHERE f.issue=j.issue) END AS followup,
          CASE WHEN j.stage='working' AND json_valid(stop.plan) THEN
@@ -1158,6 +1162,7 @@ export class Queue {
       qaWait: row.stage === "qa"
         ? qaWait(row.observation, row.reason)
         : undefined,
+      quotaPending: row.quotaPending === 1 ? true : undefined,
       closurePending: row.closurePending === 1,
       earlyFollowups: row.awaiting === null ? undefined : {
         awaitingClosure: Number(row.awaiting),
@@ -1800,10 +1805,16 @@ export class Queue {
       const saved = this.stopPlan(job);
       if (saved) {
         if (!interrupt) throw Error("Already stopping");
+        if (preserveHold(saved.next)) return;
+        // The emergency owns the visible stop reason, but cannot clear
+        // a previously recorded quota stop for the same attempt.
         if (
-          saved.next.stage === "blocked" &&
-          (saved.next.hold === "spec" || saved.next.hold === "interrupted")
-        ) return;
+          saved.next.stage === "blocked" && saved.next.hold === quotaHold.hold
+        ) {
+          this.db.prepare(
+            "INSERT OR REPLACE INTO interrupted_quota VALUES(?,?)",
+          ).run(job.issue, job.attempt);
+        }
         ref = saved.ref;
       } else {
         // The supervisor may stop the job between publishing a checkpoint
@@ -1920,7 +1931,7 @@ export class Queue {
       if (
         this.mode() === "emergency" &&
         !(next.stage === "blocked" && (next.hold === "interrupted" ||
-          (saved && next.hold === "spec")))
+          (saved && preserveHold(next))))
       ) throw Error("Emergency stop");
       if (lineage !== undefined) {
         if (!saved || (outcome !== "exited" && outcome !== "never-started")) {
@@ -1992,6 +2003,45 @@ export class Queue {
       this.log(job.issue, next.stage, JSON.stringify({ checkpoint, ...next }));
     });
   }
+  private pendingQuota(issue: number, attempt: number) {
+    return !!this.db.prepare(
+      "SELECT 1 FROM interrupted_quota WHERE issue=? AND attempt=?",
+    ).get(issue, attempt);
+  }
+  // Called only after the supervisor has independently verified availability.
+  // Confirming quota does not release an interruption or authorize a start.
+  confirmInterruptedQuota(
+    issue: number,
+    attempt: number,
+    changeId: string,
+    modeRevision?: number,
+  ) {
+    return this.tx(() => {
+      const j = this.get(issue);
+      if (
+        !changeId.trim() || this.mode() !== "running" ||
+        (modeRevision !== undefined && modeRevision !== this.modeRevision()) ||
+        j?.stage !== "blocked" || j.hold !== "interrupted" ||
+        j.attempt !== attempt ||
+        this.github.restricted(issue) || !this.pendingQuota(issue, attempt) ||
+        !this.db.prepare("INSERT OR IGNORE INTO signals VALUES(?,?)").run(
+          issue,
+          changeId.trim(),
+        ).changes
+      ) return false;
+      if (
+        this.db.prepare(
+          "DELETE FROM interrupted_quota WHERE issue=? AND attempt=?",
+        ).run(issue, attempt).changes !== 1
+      ) throw Error("Quota hold changed");
+      this.recordHistory(
+        issue,
+        "quota-restored",
+        JSON.stringify({ attempt, changeId: changeId.trim() }),
+      );
+      return true;
+    });
+  }
   resume(
     issue: number,
     changeId: string,
@@ -2049,6 +2099,7 @@ export class Queue {
       const j = this.get(issue);
       if (
         j?.stage !== from || j.hold === "security" ||
+        (from === "blocked" && this.pendingQuota(issue, j.attempt)) ||
         (j.hold === "human-closed"
           ? this.github.get(issue)
           : this.github.restricted(issue) &&

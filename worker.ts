@@ -1,3 +1,4 @@
+import { preserveHold, quotaHold } from "./stop_policy.ts";
 import type { Job, Queue } from "./queue.ts";
 import { runACP, type Transport } from "./acp.ts";
 
@@ -318,8 +319,7 @@ export class Worker {
     if (available) return true;
     this.stop(job, job.checkpoint ?? key(job), {
       stage: "blocked",
-      hold: "quota",
-      reason: "contract quota exhausted",
+      ...quotaHold,
     });
     return false;
   }
@@ -481,11 +481,6 @@ export class Worker {
       reason: "emergency",
     });
   }
-}
-
-function preserveHold(next?: Next) {
-  return next?.stage === "blocked" &&
-    (next.hold === "spec" || next.hold === "interrupted");
 }
 
 type Role = Parameters<Queue["saveSession"]>[1];

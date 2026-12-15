@@ -1,3 +1,4 @@
+import { quotaHold } from "./stop_policy.ts";
 import { type ContractPolicy } from "./contract_quota.ts";
 import { monitorVerified } from "./loop.ts";
 import type { Job, Queue } from "./queue.ts";
@@ -74,7 +75,7 @@ export async function monitorRoles(
         const ms = contract.remainingMs();
         if (ms > 0) {
           expiry = setTimeout(enforceExpiry, Math.min(250, Math.ceil(ms)));
-        } else hold("contract quota exhausted", "quota");
+        } else hold(quotaHold.reason, quotaHold.hold);
       } catch {
         timeout.abort();
         console.warn("Quota stop unconfirmed");
@@ -99,7 +100,7 @@ export async function monitorRoles(
       const available = quota();
       checkPreparation();
       if (!current()) return;
-      if (!available) return hold("contract quota exhausted", "quota");
+      if (!available) return hold(quotaHold.reason, quotaHold.hold);
       refreshDeadline = enforceExpiry;
       enforceExpiry();
       checkPreparation();

@@ -43,6 +43,7 @@ function resultOf(state: Outcome) {
       return "unavailable";
     case "started":
     case "stopped":
+    case "quota-confirmed":
     case "resumed":
     case "working":
       return "processed";

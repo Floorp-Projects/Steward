@@ -1,3 +1,4 @@
+import { quotaHold } from "./stop_policy.ts";
 import { reuseFor, type ReusePolicy } from "./knowledge_reuse.ts";
 import type { Transport } from "./acp.ts";
 import {
@@ -232,7 +233,7 @@ export async function runRoleFlow(
           available = driver.quotaAvailable(assignment) === true;
         } catch { /* Missing quota evidence cannot authorize another call. */ }
         if (!available) {
-          hold("contract quota exhausted", "quota");
+          hold(quotaHold.reason, quotaHold.hold);
           throw Error("Quota unavailable");
         }
         if (

@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { control } from "./controls.ts";
 import { opened } from "./demo.ts";
 import { decideConflict, holdForConflict, knowledgeFor } from "./knowledge.ts";
 import { Queue } from "./queue.ts";
@@ -579,3 +581,100 @@ disk(
     }
   },
 );
+for (const entry of ["command", "peer", "race"] as const) {
+  disk(
+    "契約枠切れの終了待ち中に緊急停止しても復活確認を省略できない " + entry,
+    (q, restart, path) => {
+      const host = new MockGVisor(), owner = new Supervisor(q, host);
+      eq(owner.tick(ready), "started");
+      const job = q.get(1)!;
+      host.confirm = false;
+      eq(owner.tick({ quotaAvailable: false }), "stopping");
+      const plan = q.stopPlan(job)!;
+      eq(plan.next.stage === "blocked" && plan.next.hold, "quota");
+      eq(q.requestMode("emergency"), true);
+      if (entry === "command") eq(owner.worker.interrupt(key(job)), false);
+      if (entry === "race") {
+        q.prepareStop(job, "other", {
+          stage: "blocked",
+          hold: "interrupted",
+          reason: "emergency",
+        });
+      }
+      q = restart();
+      const next = new Supervisor(q, host);
+      eq(next.tick(ready), "stopping");
+      const interrupted = q.stopPlan(job)!;
+      eq(interrupted.ref, plan.ref);
+      eq(
+        interrupted.next.stage === "blocked" && interrupted.next.hold,
+        "interrupted",
+      );
+      eq(q.requestMode("running"), false);
+      host.confirm = true;
+      eq(next.tick(ready), "stopped");
+      eq(q.get(1)?.hold, "interrupted");
+      eq(q.get(1)?.reason, "emergency");
+      eq(q.dashboardJobs().find((j) => j.issue === 1)?.quotaPending, true);
+      eq(q.get(1)?.checkpoint, plan.ref);
+      const restored = { issue: 1, attempt: 1, changeId: "quota-recovered" };
+      eq(next.tick({ ...ready, restored }), "emergency");
+      eq(q.requestMode("running"), true);
+      eq(
+        control(q, next.worker, {
+          id: "operator",
+          grants: ["decision", "view"],
+        }, {
+          action: "decision",
+          issue: 1,
+          changeId: restored.changeId,
+          reason: "reviewed",
+        }),
+        false,
+      );
+      eq(next.tick({ quotaAvailable: false, restored }), "quota");
+      eq(
+        next.tick({ ...ready, restored: { ...restored, attempt: 2 } }),
+        "ignored",
+      );
+      eq(
+        q.confirmInterruptedQuota(
+          1,
+          1,
+          restored.changeId,
+          q.modeRevision() - 1,
+        ),
+        false,
+      );
+      if (entry === "peer") {
+        const peer = new DatabaseSync(path);
+        try {
+          peer.exec(
+            "CREATE TRIGGER fail_quota BEFORE INSERT ON history WHEN NEW.event='quota-restored' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END",
+          );
+          let failed = false;
+          try {
+            next.tick({ ...ready, restored });
+          } catch {
+            failed = true;
+          }
+          eq(failed, true);
+          eq(q.dashboardJobs().find((j) => j.issue === 1)?.quotaPending, true);
+          peer.exec("DROP TRIGGER fail_quota");
+        } finally {
+          peer.close();
+        }
+      }
+      eq(next.tick({ ...ready, restored }), "quota-confirmed");
+      eq(next.tick({ ...ready, restored }), "ignored");
+      q = restart();
+      eq(q.dashboardJobs().find((j) => j.issue === 1)?.quotaPending, undefined);
+      eq(q.get(1)?.hold, "interrupted");
+      eq(q.resume(1, restored.changeId, "duplicate"), false);
+      eq(q.resume(1, "independent-decision", "reviewed"), true);
+      eq(q.history().filter((h) => h.event === "quota-restored").length, 1);
+      eq(q.get(1)?.stage, "queued");
+      eq(q.get(2)?.attempt, 0);
+    },
+  );
+}
