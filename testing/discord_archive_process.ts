@@ -131,11 +131,32 @@ export async function exerciseArchivedTransfer() {
     await run("review", plan);
     await run("review", { ...plan, extra: true }, true);
     await run("review", { ...plan, maxBytes: plan.maxBytes - 1 }, true);
+    // Initial legacy ownership is not a rollback, even with a matching inventory.
+    const untransferred = {
+      checkpoint: plan.checkpoint,
+      owner: "steward",
+      inventory: fixture.legacy,
+    };
+    await run("confirm", {
+      ...plan,
+      from: "steward",
+      progress: {
+        exported: save("early-export", untransferred),
+        reviewed: save("early-review", untransferred),
+      },
+    }, true);
     let count = 3;
     for (const from of ["legacy", "steward", "legacy"]) {
+      const inventory = structuredClone(fixture.legacy);
+      const resumed = count === 5;
+      if (resumed) {
+        inventory.threads[0].requests[0].state = "done";
+        inventory.threads[0].replies[1].state = "handled";
+      }
+      const pendingReplies = resumed ? 1 : 2, pendingRequests = resumed ? 0 : 1;
       const progress = {
         checkpoint: plan.checkpoint,
-        inventory: fixture.legacy,
+        inventory,
         ...(from === "steward" ? { owner: from } : {}),
       };
       const evidence = {
@@ -152,7 +173,9 @@ export async function exerciseArchivedTransfer() {
       const result = await run(from, { ...plan, progress: evidence });
       check(
         result.owner === (from === "legacy" ? "steward" : "legacy") &&
-          result.pendingReplies === 2 && result.pendingRequests === 1 &&
+          result.pendingReplies === pendingReplies &&
+          result.pendingRequests === pendingRequests &&
+          result.completedOnLegacy === (resumed ? 2 : 0) &&
           result.confirmed === 0 &&
           /^ownership-[a-f0-9-]+\.sqlite$/.test(result.file),
       );
@@ -176,12 +199,14 @@ export async function exerciseArchivedTransfer() {
         };
         return await run("confirm", { ...plan, from, progress }, fail);
       };
-      const verified = await confirm(fixture.legacy, false);
+      if (resumed) await confirm(fixture.legacy, true);
+      const verified = await confirm(inventory, false);
       check(
         verified.stoppedProgressVerified && verified.owner === result.owner &&
-          verified.pendingReplies === 2 && verified.pendingRequests === 1,
+          verified.pendingReplies === pendingReplies &&
+          verified.pendingRequests === pendingRequests,
       );
-      const late = structuredClone(fixture.legacy);
+      const late = structuredClone(inventory);
       late.threads[1].replies.push({ id: "reply-4", state: "pending" });
       await confirm(late, true);
       if (count === 4) {
