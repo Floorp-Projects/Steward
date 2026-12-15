@@ -728,7 +728,9 @@ function App() {
               </div>
             </section>
             {!error && grants.includes("decision") &&
-              jobs.some((j) => j.question || j.change || j.emergencyReview) &&
+              jobs.some((j) =>
+                j.question || j.change || j.workspaceReview || j.emergencyReview
+              ) &&
               (
                 <Suspense fallback={<p>判断フォームを読み込んでいます…</p>}>
                   <Decisions

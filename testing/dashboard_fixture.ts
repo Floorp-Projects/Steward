@@ -379,6 +379,13 @@ if (retirement) {
       })
     ) throw Error("Missing branch rejection");
   }
+  Object.assign(host, { lineage: crypto.randomUUID() });
+  queue.receive(opened(21));
+  if (worker.start()?.issue !== 21) throw Error("Missing orphan");
+  host.loseOwner("21/1");
+  if (!new Worker(queue, host).reconcileOrphan("21/1")) {
+    throw Error("Missing retirement");
+  }
   for (
     const [issue, reason] of [[16, "role preparation timed out"], [
       17,

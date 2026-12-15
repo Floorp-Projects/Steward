@@ -1,4 +1,8 @@
-import { type PendingChange, RestartReview } from "./FailureReview.tsx";
+import {
+  type PendingChange,
+  RestartReview,
+  type WorkspaceReview,
+} from "./FailureReview.tsx";
 import { type PendingChoice, SpecChoice } from "./SpecChoice.tsx";
 export type DecisionJob = {
   issue: number;
@@ -7,6 +11,7 @@ export type DecisionJob = {
   revision: number;
   question?: PendingChoice;
   change?: PendingChange;
+  workspaceReview?: WorkspaceReview;
   emergencyReview?: boolean;
 };
 export default function Decisions({ jobs, mode, modeRevision, locked, load }: {
@@ -31,11 +36,17 @@ export default function Decisions({ jobs, mode, modeRevision, locked, load }: {
         )
       )}
       {jobs.map((j) =>
-        (j.change || j.emergencyReview) && (
+        (j.change || j.workspaceReview || j.emergencyReview) && (
           <RestartReview
-            key={j.issue + "/" + (j.change?.source ?? modeRevision) + "/" +
+            key={j.issue + "/" +
+              (j.change?.source ?? j.workspaceReview?.source ?? modeRevision) +
+              "/" +
               j.revision}
-            review={j.change ? { change: j.change } : { modeRevision }}
+            review={j.change
+              ? { change: j.change }
+              : j.workspaceReview
+              ? { workspace: j.workspaceReview }
+              : { modeRevision }}
             issue={j.issue}
             revision={j.revision}
             hold={j.hold}

@@ -1,3 +1,4 @@
+import { workspaceStopLabels } from "./workspace_stop.ts";
 import { reasonProblem } from "./decision_input.ts";
 import { useState } from "react";
 import { Button } from "@chakra-ui/react";
@@ -13,9 +14,16 @@ export type PendingChange = {
   kind: keyof typeof kinds;
   summary: string;
 };
+export type WorkspaceReview = {
+  source: string;
+  outcome: "exited" | "never-started";
+  kind: "lost" | "start";
+};
 export function RestartReview(
   { review, issue, revision, hold, attempt, disabled, send }: {
-    review: { change: PendingChange } | { modeRevision: number };
+    review: { workspace: WorkspaceReview } | { change: PendingChange } | {
+      modeRevision: number;
+    };
     issue: number;
     revision: number;
     hold: string | null;
@@ -27,11 +35,18 @@ export function RestartReview(
   const [reason, explain] = useState("");
   const [confirmed, confirm] = useState(false);
   const change = "change" in review ? review.change : undefined;
+  const workspace = "workspace" in review ? review.workspace : undefined;
   const title = "#" + issue +
-    (change ? " 再試行の判断" : " 緊急停止後の再開判断");
+    (change
+      ? " 再試行の判断"
+      : workspace
+      ? " 作業環境の復旧判断"
+      : " 緊急停止後の再開判断");
   const command =
     ("change" in review
       ? "/retry #" + issue + " " + review.change.source
+      : "workspace" in review
+      ? "/restore #" + issue + " " + review.workspace.source
       : "/recover #" + issue + " " + attempt + " " + review.modeRevision) +
     " " + reason.trim();
   const problem = reasonProblem(command, reason);
@@ -47,7 +62,9 @@ export function RestartReview(
       >
         <fieldset disabled={disabled}>
           <legend>
-            {attempt} 回目で保留（{!change
+            {attempt} 回目で保留（{workspace
+              ? "作業環境の異常"
+              : !change
               ? "緊急停止"
               : hold === "limit"
               ? "試行上限"
@@ -60,6 +77,17 @@ export function RestartReview(
                   {kinds[change.kind]}の変更（記録 {change.record}）
                 </strong>
                 <p>{change.summary}</p>
+              </>
+            )
+            : workspace
+            ? (
+              <>
+                <strong>{workspaceStopLabels[workspace.kind]}</strong>
+                <p>
+                  {workspace.outcome === "exited"
+                    ? "前の作業環境は終了・削除済みです。"
+                    : "前の作業環境が起動しなかったことを確認済みです。"}次回は新しい作業環境を使い、失敗回数と履歴を引き継ぎます。
+                </p>
               </>
             )
             : (
