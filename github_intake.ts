@@ -28,6 +28,7 @@ export const pendingActions = [
   "preflight",
   "unavailable",
   "active-check",
+  "closure-check",
   "answer",
 ] as const;
 type Notice = Pick<IssueState, "issue" | "state" | "assigned" | "updatedAt"> & {
@@ -270,8 +271,62 @@ export class GitHubIntake {
       contentDigest: String(row.contentDigest),
     };
   }
-  // A separate single-Issue read also covers a close missed by the open list.
-  // Neither the worker nor a read transaction is held during network I/O.
+  // Only repair a missing close when all signed notices agree on the
+  // preceding intake revision and the closure instant. Never resume here.
+  earlyClosureTarget(issue: number) {
+    const row = this.db.prepare(
+      `SELECT g.revision,g.updatedAt,j.attempt,r.revision AS modeRevision,min(e.closed_at) AS closedAt
+      FROM github_intake g JOIN jobs j USING(issue)
+      JOIN github_early_followups e USING(issue)
+      JOIN settings s ON s.id=1 JOIN mode_revision r ON r.id=s.id
+      WHERE g.issue=? AND g.tracked=1 AND g.pending=0 AND g.state='open'
+      AND ((j.stage='queued' AND j.hold IS NULL) OR (j.stage='blocked' AND j.hold='github-check'))
+      AND s.mode='running'
+      GROUP BY g.issue HAVING min(e.prior)=g.revision AND max(e.prior)=g.revision
+      AND min(e.closed_at)=max(e.closed_at)`,
+    ).get(issue);
+    if (
+      !row || !timestamp(row.closedAt) || !timestamp(row.updatedAt) ||
+      row.closedAt < row.updatedAt
+    ) return;
+    return {
+      issue,
+      revision: Number(row.revision),
+      modeRevision: Number(row.modeRevision),
+      attempt: Number(row.attempt),
+      closedAt: row.closedAt,
+    };
+  }
+  stageClosure(
+    target: NonNullable<ReturnType<GitHubIntake["earlyClosureTarget"]>>,
+    state: IssueState,
+    closedAt: string | undefined,
+  ) {
+    return this.tx(() => {
+      const latest = this.earlyClosureTarget(target.issue);
+      if (
+        !latest || latest.revision !== target.revision ||
+        latest.modeRevision !== target.modeRevision ||
+        latest.attempt !== target.attempt ||
+        latest.closedAt !== target.closedAt || closedAt !== target.closedAt ||
+        state.issue !== target.issue || state.state !== "closed" ||
+        !timestamp(state.updatedAt) || state.updatedAt < closedAt
+      ) return false;
+      this.deferSnapshot(this.job(target.issue)!, state, "closure-check");
+      this.followups.bindClosure(target.issue, target.revision + 1, closedAt);
+      return true;
+    });
+  }
+  matchesClosure(
+    issue: number,
+    revision: number,
+    closedAt: string | undefined,
+  ) {
+    return timestamp(closedAt) &&
+      !!this.db.prepare(
+        "SELECT 1 FROM github_followup_closures WHERE issue=? AND intake=? AND closed_at=?",
+      ).get(issue, revision, closedAt);
+  }
   activeReviewPending() {
     return !!this.db.prepare(
       `SELECT 1 FROM github_intake g JOIN jobs j USING(issue)
@@ -490,7 +545,7 @@ export class GitHubIntake {
   private deferSnapshot(
     job: Job,
     snapshot: IssueState,
-    action: "preflight" | "active-check" = "preflight",
+    action: "preflight" | "active-check" | "closure-check" = "preflight",
   ) {
     const { issue, assigned, state, updatedAt } = snapshot;
     if (state === "closed") this.transition(issue, "closed", updatedAt);
@@ -701,7 +756,7 @@ export class GitHubIntake {
     issue: number,
     revision: number,
     decision: "normal" | "security",
-    snapshot?: IssueState,
+    snapshot?: IssueState & { closedAt?: string },
     opening?: OpeningProof,
     manualDigest?: string,
   ): Result {
@@ -722,6 +777,11 @@ export class GitHubIntake {
       let cancelledClose: number | undefined;
       if (current?.stage === "working" && !confidential) return "stopping";
       if (!confidential) {
+        if (
+          row.action === "closure-check" &&
+          (!manualDigest ||
+            !this.matchesClosure(issue, revision, snapshot?.closedAt))
+        ) return "stale";
         const transition = this.db.prepare(
           "SELECT state FROM github_transitions WHERE issue=?",
         ).get(issue);

@@ -8,7 +8,15 @@ import type { Queue } from "./queue.ts";
 import { openExistingIntake } from "./existing_queue.ts";
 
 type ReviewQueue = {
-  github: Pick<Queue["github"], "list" | "get" | "confirm">;
+  github: Pick<
+    Queue["github"],
+    | "list"
+    | "get"
+    | "confirm"
+    | "earlyClosureTarget"
+    | "stageClosure"
+    | "matchesClosure"
+  >;
 };
 const pageSize = 100;
 const invalid = { ok: false, error: "usage" } as const;
@@ -45,7 +53,7 @@ function parse(args: readonly string[]) {
     return { command, issue: Number(arg), revision: Number(version) } as const;
   }
   if (args.length !== 2) return null;
-  if (command === "inspect" && positive(arg)) {
+  if ((command === "inspect" || command === "check-closure") && positive(arg)) {
     return { command, issue: Number(arg) } as const;
   }
   if (command !== "accept" || arg.length > 180) return null;
@@ -102,6 +110,23 @@ export async function reviewIntake(
       } as const;
     }
     const { issue } = op;
+    if (op.command === "check-closure") {
+      const target = q.github.earlyClosureTarget(issue);
+      if (!target || signal.aborted) return stale;
+      const { state, closedAt } = await readReviewedIssue(
+        issue,
+        signal,
+        request,
+      );
+      if (signal.aborted || !q.github.stageClosure(target, state, closedAt)) {
+        return stale;
+      }
+      return {
+        ok: true,
+        result: "pending-review",
+        revision: target.revision + 1,
+      } as const;
+    }
     const pending = q.github.get(issue);
     if (
       !pending || pending.issue !== issue ||
@@ -112,7 +137,7 @@ export async function reviewIntake(
     if (op.command === "quarantine") {
       return confirmed(q.github.confirm(issue, revision, "security"));
     }
-    const { state, contentDigest } = await readReviewedIssue(
+    const { state, contentDigest, closedAt } = await readReviewedIssue(
       issue,
       signal,
       request,
@@ -120,6 +145,8 @@ export async function reviewIntake(
     // A new webhook can arrive while the GET is pending.
     const latest = q.github.get(issue);
     if (
+      (pending.action === "closure-check" &&
+        !q.github.matchesClosure(issue, revision, closedAt)) ||
       !latest || latest.issue !== issue || latest.revision !== revision ||
       (latest.updatedAt !== null &&
         (!timestamp(latest.updatedAt) || state.updatedAt < latest.updatedAt))
@@ -137,7 +164,7 @@ export async function reviewIntake(
         issue,
         revision,
         "normal",
-        state,
+        { ...state, closedAt },
         undefined,
         contentDigest,
       ),

@@ -427,3 +427,130 @@ Deno.test("単独監視は起動時の緊急停止中に照会せず、再開後
     Deno.removeSync(path);
   }
 });
+const closeTime = "2026-12-10T12:00:01Z", laterTime = "2026-12-10T12:00:03Z";
+const earlyNotice = {
+  issue,
+  comment: 33,
+  reporter: 55,
+  created: laterTime,
+  updated: laterTime,
+  seen: laterTime,
+  delivery: "early-only",
+  action: "created",
+  eligible: true,
+} as const;
+const closedReport = {
+  state: "closed",
+  updated_at: laterTime,
+  closed_at: closeTime,
+};
+const recoverClose = ["check-closure", String(issue)];
+
+Deno.test("終了通知が欠落しても早着した追記と公開時刻を照合し、削除確認と手動承認を経て再評価へ回す", async () => {
+  const q = new Queue();
+  try {
+    const { worker } = await setup(q);
+    let requests = 0;
+    const exact: typeof fetch = (url, init) => {
+      requests++;
+      return reply(closedReport)(url, init);
+    };
+    eq(q.github.followups.observe(earlyNotice, true, closeTime), true);
+    eq((await reviewIntake(q, recoverClose, exact)).ok, false);
+    eq(requests, 0);
+    eq(worker.recover(), true);
+    for (
+      const patch of [{ state: "open" }, { closed_at: null }, {
+        closed_at: laterTime,
+      }, { updated_at: updatedAt }]
+    ) {
+      eq(
+        (await reviewIntake(
+          q,
+          recoverClose,
+          reply({ ...closedReport, ...patch }),
+        )).ok,
+        false,
+      );
+      eq(q.github.get(issue), undefined);
+    }
+    const result = await reviewIntake(q, recoverClose, exact);
+    eq(result.ok, true);
+    eq(q.github.get(issue)?.action, "closure-check");
+    eq(
+      q.github.confirm(issue, 2, "normal", {
+        issue,
+        assigned: false,
+        state: "closed",
+        updatedAt: laterTime,
+        author: "User",
+      }),
+      "stale",
+    );
+    eq(q.github.followups.list().length, 0);
+    eq((await reviewIntake(q, recoverClose, exact)).ok, false);
+    eq(requests, 1);
+    const inspect = await reviewIntake(q, ["inspect", String(issue)], exact);
+    if (!inspect.ok || !("ref" in inspect)) {
+      throw Error("Expected manual review");
+    }
+    const accept = ["accept", inspect.ref];
+    eq(
+      (await reviewIntake(
+        q,
+        accept,
+        reply({ ...closedReport, closed_at: laterTime }),
+      )).ok,
+      false,
+    );
+    eq(q.github.followups.list().length, 0);
+    eq((await reviewIntake(q, accept, exact)).ok, true);
+    eq(q.github.followups.list()[0]?.comment, 33);
+    eq(q.claimCandidate(), null);
+  } finally {
+    q.close();
+  }
+});
+
+Deno.test("追記の照合中の運転切替、別の終了時刻や正式通知を遅れた取得結果で上書きしない", async () => {
+  for (const change of ["mode", "different", "webhook"]) {
+    const q = new Queue();
+    try {
+      const { worker } = await setup(q);
+      eq(q.github.followups.observe(earlyNotice, true, closeTime), true);
+      eq(worker.recover(), true);
+      let calls = 0;
+      const result = await reviewIntake(q, recoverClose, (url, init) => {
+        if (change === "mode") {
+          q.requestMode("paused");
+          q.requestMode("running");
+        } else if (change === "different") {
+          q.github.followups.observe(
+            { ...earlyNotice, delivery: "other", comment: 34 },
+            true,
+            laterTime,
+          );
+        } else {q.github.observe({
+            issue,
+            action: "closed",
+            state: "closed",
+            assigned: false,
+            delivery: "late-close",
+            updatedAt: laterTime,
+            closedAt: closeTime,
+          });}
+        calls++;
+        return reply(closedReport)(url, init);
+      });
+      eq(calls, 1);
+      eq(result.ok, false);
+      eq(
+        q.github.get(issue)?.action,
+        change === "webhook" ? "closed" : undefined,
+      );
+      eq(q.github.followups.list().length, 0);
+    } finally {
+      q.close();
+    }
+  }
+});

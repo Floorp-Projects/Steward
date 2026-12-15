@@ -241,10 +241,14 @@ export async function readReviewedIssue(
   issue: number,
   signal: AbortSignal,
   request: typeof fetch,
-) {
+): Promise<{ state: IssueState; contentDigest: string; closedAt?: string }> {
   const data = await readPublicGitHub(`issues/${issue}`, signal, request);
   const state = issueState(issue, data);
-  return { state, contentDigest: manualDigest(state, data) };
+  return {
+    state,
+    contentDigest: manualDigest(state, data),
+    closedAt: closureTime(state, data),
+  };
 }
 
 // Keep the independent classifier's record distinct from our own observation.
@@ -260,12 +264,15 @@ export async function readOpeningReport(
       !Object.hasOwn(data, "title")
     ? undefined
     : observedDigest(state, data);
-  const closedAt =
-    state.state === "closed" && record(data) && timestamp(data.closed_at) &&
+  return { state, digest, closedAt: closureTime(state, data) };
+}
+
+function closureTime(state: IssueState, data: unknown) {
+  return state.state === "closed" && record(data) &&
+      timestamp(data.closed_at) &&
       data.closed_at <= state.updatedAt
-      ? data.closed_at
-      : undefined;
-  return { state, digest, closedAt };
+    ? data.closed_at
+    : undefined;
 }
 
 function observedDigest(state: IssueState, data: unknown) {
