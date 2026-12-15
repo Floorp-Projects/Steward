@@ -1860,6 +1860,9 @@ for (const early of [true, false]) {
       const peer = new Queue(path);
       try {
         eq(peer.github.followups.list().length, 0);
+        eq(peer.dashboardJobs()[0].earlyFollowups, undefined);
+        eq(peer.dashboardJobs(true)[0].earlyFollowups?.unmatched, 1);
+        eq(peer.github.followups.needsAttention(), true);
         eq(await f.send(peer, "edit", edit), 204);
         const newer = "2026-12-01T00:00:06Z";
         const { closed_at: _missing, ...withoutClosure } = issue;
@@ -1880,6 +1883,11 @@ for (const early of [true, false]) {
           204,
         );
         eq(peer.get(1)?.stage, "closed");
+        eq(
+          await f.send(peer, "delete-conflict", { ...edit, action: "deleted" }),
+          202,
+        );
+        eq(peer.dashboardJobs(true)[0].earlyFollowups, undefined);
       } finally {
         peer.close();
       }

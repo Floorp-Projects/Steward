@@ -30,7 +30,12 @@ export const visibleEarlyFollowups = `SELECT e.issue,
   FROM github_early_followups e JOIN github_followups f USING(issue,comment)
   JOIN github_intake g USING(issue) JOIN jobs j USING(issue)
   WHERE f.intake=0 AND f.eligible=1 AND f.deleted=0 AND j.hold IS NOT 'security'
-    AND g.tracked=1 AND g.pending=0`;
+    AND g.tracked=1 AND g.pending=0
+  UNION ALL
+  SELECT f.issue,0 AS awaiting FROM github_followup_conflicts x
+  JOIN github_followups f USING(comment) JOIN github_intake g USING(issue) JOIN jobs j USING(issue)
+  WHERE f.deleted=0 AND f.eligible=0 AND (f.intake=0 OR f.intake=g.revision)
+    AND j.hold IS NOT 'security' AND g.tracked=1 AND g.pending=0`;
 
 export type Followup =
   & Pick<
@@ -257,7 +262,15 @@ export function inspectEarlyFollowups(db: DatabaseSync) {
   // comment cannot establish that its Issue has since reopened.
   const counts = {
     awaitingClosure: 0,
-    unmatched: 0,
+    unmatched: conflicts
+      ? Number(
+        db.prepare(
+          `SELECT count(*) AS n FROM github_followup_conflicts x
+       JOIN github_followups f USING(comment) JOIN github_intake g USING(issue)
+       WHERE f.deleted=0 AND (f.intake=0 OR f.intake=g.revision)`,
+        ).get()!.n,
+      )
+      : 0,
     unconfirmedIssues: Number(
       db.prepare(
         `SELECT count(DISTINCT issue) AS n FROM (${unconfirmedClosures})`,

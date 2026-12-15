@@ -504,7 +504,14 @@ Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付け
       ) === null,
     );
     check(
-      change("DELETE FROM github_followup_conflicts")?.earlyFollowups
+      change(
+        "DELETE FROM github_followup_conflicts; UPDATE github_followups SET eligible=0 WHERE issue=1; INSERT INTO github_followup_conflicts VALUES(456790)",
+      )?.earlyFollowups?.unmatched === 2,
+    );
+    check(
+      change(
+        "DELETE FROM github_followup_conflicts; UPDATE github_followups SET eligible=1 WHERE issue=1",
+      )?.earlyFollowups
         ?.awaitingClosure === 1,
     );
     const added = change(`
