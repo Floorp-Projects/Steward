@@ -1811,3 +1811,78 @@ disk(
     eq(proof?.updatedAt, approved);
   },
 );
+
+for (const early of [true, false]) {
+  disk(
+    "異なる終了時刻の編集で以前の追記を再審査しない " +
+      (early ? "終了通知前" : "終了確定後"),
+    async (q, path) => {
+      const f = await fixture(q);
+      const issue = {
+        ...f.issue,
+        state: "closed",
+        closed_at: replied,
+        updated_at: edited,
+      };
+      const comment = { ...f.comment, created_at: edited, updated_at: edited };
+      const close = async () => {
+        eq(
+          await f.send(q, "close", {
+            action: "closed",
+            issue: { ...issue, updated_at: replied },
+          }, "issues"),
+          202,
+        );
+        eq(
+          q.github.confirm(1, q.github.get(1)!.revision, "normal", {
+            ...current,
+            state: "closed",
+            updatedAt: replied,
+          }),
+          "closed",
+        );
+      };
+      if (!early) await close();
+      eq(await f.send(q, "first", { issue, comment }), 202);
+      if (!early) eq(q.github.followups.list().length, 1);
+      const later = "2026-12-01T00:00:05Z";
+      const edit = {
+        action: "edited",
+        issue: {
+          ...issue,
+          closed_at: "2026-12-01T00:00:04Z",
+          updated_at: later,
+        },
+        comment: { ...comment, updated_at: later },
+      };
+      eq(await f.send(q, "edit", edit), 202);
+      if (early) await close();
+      const peer = new Queue(path);
+      try {
+        eq(peer.github.followups.list().length, 0);
+        eq(await f.send(peer, "edit", edit), 204);
+        const newer = "2026-12-01T00:00:06Z";
+        const { closed_at: _missing, ...withoutClosure } = issue;
+        eq(
+          await f.send(peer, "missing-time", {
+            action: "edited",
+            issue: { ...withoutClosure, updated_at: newer },
+            comment: { ...comment, updated_at: newer },
+          }),
+          202,
+        );
+        eq(peer.github.followups.list().length, 0);
+        eq(
+          await f.send(peer, "delayed", {
+            ...edit,
+            issue: { ...issue, updated_at: later },
+          }),
+          204,
+        );
+        eq(peer.get(1)?.stage, "closed");
+      } finally {
+        peer.close();
+      }
+    },
+  );
+}

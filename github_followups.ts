@@ -51,6 +51,8 @@ export class Followups {
        comment INTEGER PRIMARY KEY,issue INTEGER NOT NULL,intake INTEGER NOT NULL,
        reporter INTEGER NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL,seen TEXT NOT NULL,
        version INTEGER NOT NULL,eligible INTEGER NOT NULL,deleted INTEGER NOT NULL);
+       CREATE TABLE IF NOT EXISTS github_followup_conflicts(
+          comment INTEGER PRIMARY KEY);
        CREATE TABLE IF NOT EXISTS github_followup_closures(
           issue INTEGER PRIMARY KEY,intake INTEGER NOT NULL,closed_at TEXT NOT NULL);
        CREATE TABLE IF NOT EXISTS github_early_followups(
@@ -106,7 +108,10 @@ export class Followups {
        WHERE g.issue=? AND g.tracked=1 AND j.hold IS NOT 'security'`,
       ).get(n.issue);
       const earlier = this.db.prepare(
-        "SELECT intake FROM github_followups WHERE comment=? AND issue=?",
+        `SELECT f.intake,e.closed_at,x.comment AS conflict FROM github_followups f
+         LEFT JOIN github_followup_conflicts x USING(comment)
+         LEFT JOIN github_early_followups e USING(issue,comment)
+         WHERE f.comment=? AND f.issue=?`,
       ).get(n.comment, n.issue);
       const early = row?.state === "open";
       const boundary = early ? closedAt : row?.closed_at ?? row?.updatedAt;
@@ -125,6 +130,11 @@ export class Followups {
           n.issue,
         ).changes
       ) return false;
+      // An edit must invalidate the old review even if its Issue has since
+      // closed again. Never transfer a comment to that later closure.
+      const original = earlier?.intake === 0 ? earlier.closed_at : boundary;
+      const sameClosure = closedAt === undefined ||
+        (closedAt === original && n.created >= closedAt);
       const changed = !!this.db.prepare(`INSERT INTO github_followups
        (comment,issue,intake,reporter,created,updated,seen,version,eligible,deleted)
        VALUES(?,?,?,?,?,?,?,1,?,?)
@@ -140,10 +150,17 @@ export class Followups {
           n.created,
           n.updated,
           n.seen,
-          Number(closed && n.eligible),
+          Number(closed && sameClosure && !earlier?.conflict && n.eligible),
           Number(n.action === "deleted"),
           Number(n.action === "edited"),
         ).changes;
+      // Keep the mismatch across restart. A later edit without a time
+      // cannot prove that the original association was correct.
+      if (changed && earlier && closed && !sameClosure) {
+        this.db.prepare(
+          "INSERT OR IGNORE INTO github_followup_conflicts VALUES(?)",
+        ).run(n.comment);
+      }
       if (changed && !earlier && early) {
         this.db.prepare("INSERT INTO github_early_followups VALUES(?,?,?,?)")
           .run(n.comment, n.issue, row!.revision, closedAt!);
@@ -210,10 +227,19 @@ export function inspectEarlyFollowups(db: DatabaseSync) {
   const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
  AND name IN ('github_early_followups','github_followup_closures','github_followups')`)
     .all();
-  if (!tables.length) return null;
+  const conflicts = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_followup_conflicts'",
+  ).get();
+  if (!tables.length && !conflicts) return null;
   const invalid = () => {
     throw Error("Incomplete followup ledger");
   };
+  if (
+    conflicts && (tables.length !== 3 || db.prepare(
+      `SELECT 1 FROM github_followup_conflicts x LEFT JOIN github_followups f USING(comment)
+     WHERE f.comment IS NULL OR f.eligible IS NOT 0 LIMIT 1`,
+    ).get())
+  ) invalid();
   if (tables.length === 1 && tables[0].name === "github_followups") {
     if (
       db.prepare("SELECT 1 FROM github_followups WHERE intake<=0 LIMIT 1").get()

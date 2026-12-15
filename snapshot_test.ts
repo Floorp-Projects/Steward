@@ -495,6 +495,18 @@ Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付け
       }
       return inspectSnapshot(path, snapshotDigest(path));
     };
+    check(
+      change("INSERT INTO github_followup_conflicts VALUES(456790)") === null,
+    );
+    check(
+      change(
+        "DELETE FROM github_followup_conflicts; INSERT INTO github_followup_conflicts VALUES(999)",
+      ) === null,
+    );
+    check(
+      change("DELETE FROM github_followup_conflicts")?.earlyFollowups
+        ?.awaitingClosure === 1,
+    );
     const added = change(`
       INSERT INTO github_followups SELECT 999,issue,intake,reporter,created,updated,seen,version,eligible,deleted
         FROM github_followups WHERE issue=1;
@@ -519,9 +531,10 @@ Deno.test("隔離コピーで終了待ちと別の終了を区別し、紐付け
     check(change("DELETE FROM github_early_followups WHERE issue=1") === null);
     check(change("DROP TABLE github_early_followups") === null);
     check(change("DROP TABLE github_followup_closures") === null);
+    check(change("DELETE FROM github_followups WHERE intake=0") === null);
+    // A genuine old schema does not have the conflict ledger either.
     check(
-      change("DELETE FROM github_followups WHERE intake=0")?.earlyFollowups ===
-        null,
+      change("DROP TABLE github_followup_conflicts")?.earlyFollowups === null,
     );
   } finally {
     Deno.removeSync(path);
