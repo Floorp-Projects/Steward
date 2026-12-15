@@ -1,3 +1,5 @@
+import { initializeReceiver, openReceiver } from "../receiver_store.ts";
+import { exerciseRoles } from "./managed_roles.ts";
 import { monitorVerified } from "../loop.ts";
 import { inspectSnapshot, snapshotDigest } from "../snapshot.ts";
 import { Supervisor } from "../supervisor.ts";
@@ -51,6 +53,7 @@ const phases = {
   untracked: 83,
   held: 0,
 } as const;
+const rolePhases = { roles: 0 } as const;
 const busyPhases = { busy: 85, replayHold: 0 } as const;
 const duplicatePhases = { duplicate: 84, recheck: 0 } as const;
 export async function managerChild(id: string, phase: string, lineage: string) {
@@ -66,7 +69,7 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       ? 0
       : phase === "recheck"
       ? 1
-      : phase === "recover"
+      : phase === "recover" || phase === "roles"
       ? 2
       : phase === "cleanup"
       ? 3
@@ -260,6 +263,7 @@ function verifyCopies(queue: string, manager: string, phase: string) {
 }
 
 export async function exerciseManager() {
+  await runManager(rolePhases);
   await runManager(phases);
   await runManager(duplicatePhases);
   await runManager(busyPhases);
@@ -268,9 +272,13 @@ async function runManager(sequence: Record<string, number>) {
   Deno.mkdirSync(".test", { recursive: true });
   const id = crypto.randomUUID(), [channelPath, hostPath] = files(id);
   const queuePath = channelPath + "-queue";
-  let q = new Queue(queuePath);
-  q.receive(opened(1));
-  q.receive(opened(2));
+  const roles = sequence === rolePhases;
+  if (roles) initializeReceiver(queuePath, 7);
+  let q = roles ? openReceiver(queuePath, 7) : new Queue(queuePath);
+  if (!roles) {
+    q.receive(opened(1));
+    q.receive(opened(2));
+  }
   const db = new DatabaseSync(hostPath),
     transport = new DatabaseSync(channelPath);
   try {
@@ -307,7 +315,14 @@ async function runManager(sequence: Record<string, number>) {
       const failures: unknown[] = [];
       try {
         const worker = new Worker(q, client);
-        if (phase === "busy") {
+        if (phase === "roles") {
+          await exerciseRoles(q, {
+            queuePath,
+            installation: 7,
+            channelPath,
+            binding,
+          });
+        } else if (phase === "busy") {
           check(client.inventory().state === "unknown");
           check(
             transport.prepare("SELECT lineage FROM channel_inventory_hold")
@@ -530,6 +545,7 @@ async function runManager(sequence: Record<string, number>) {
         verifyCopies(queuePath, hostPath, phase);
       }
     }
+    if (roles) return;
     if (sequence === busyPhases || sequence === duplicatePhases) {
       verifyCopies(queuePath, hostPath, "held");
       return;
