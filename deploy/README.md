@@ -1461,6 +1461,50 @@ Discord の既存スレッドを引き継ぐ場合、`dashboardServer` の `hand
 
 デモ用サーバーとブラウザ試験用の模擬ログインは運用に使わない。
 
+## GitHub publication
+
+以下は専用実行先との契約。クライアントに固定の HTTPS オリジンと通信処理を渡す。
+実行先の実装・配備、認証、リポジトリ上での排他、実配送は未確認。 通常の GitHub
+API をこの宛先に指定しない。通信処理側で POST を再送しない。
+実行先は書き込みと同時に最新の承認、対象、権限を確認し、条件が成立しなければ変更しない。
+どちらも合成試験では通信処理を差し替えている。
+
+### ブランチ
+
+- `github.drafts.branches` に [githubBranchClient](../github_branch_client.ts)
+  を指定する。初回のパスは `/v1/github/branches/{issue}/{operation}`、
+  再試行時は末尾に `/{uuid}` を加える。POST は `intent` のみを含む JSON。
+  [BranchIntent](../github_branch.ts)
+  の全項目を永続化し、同じ送信キーで再実行しない。
+  作成時は未作成を、更新時は前回の下書き受領と先端を照合する。
+  基点、変更内容、履歴のつながり、Issue
+  と承認を変更と一体で確認し、強制更新は行わない。
+- POST の応答では確定しない。GET の `X-Steward-Nonce` に対し 200 JSON で 同じ
+  `nonce`、元の `intent`、`state` を返す。 `published` は現在の先端 `tip`
+  が承認した SHA と一致する場合だけ採用する。 `fenced-absent`
+  は未反映かつ遅延実行も恒久的に禁止した場合だけ証明 ID `fence` を返す。
+  そのほかは照合待ち。別オリジンでの照合や再試行、旧形式の予約の自動移管は行わない。
+- 再試行の承認には直前の送信キーと証明 ID が必要。PR
+  公開時にも同じ根拠を照合する。
+  保留時に予約を消さず、元の実行先で履歴を確認する。
+
+### 既存の下書き PR
+
+- `github.drafts.updates` に [githubDraftClient](../github_draft_client.ts)
+  を指定する。 `/v1/github/drafts/{number}` に POST する JSON は
+  `nonce`、`intent`、承認済みの 新本文
+  `replacement`。元の本文は送らない。実行先ではリポジトリ、番号、Bot、
+  未マージで開いている下書きであること、両ブランチ、先端、タイトルを再確認する。
+  現本文と新本文の UTF-8 バイト列から SHA-256 の小文字 16 進表記を計算し、
+  `bodyDigest`、`replacementDigest`
+  とそれぞれ照合する。条件が揃った場合だけ本文を変更する。
+- 応答は 200 JSON で元の `nonce`、`intent` と `state`。 `updated` の後も GitHub
+  から同じ番号を読み戻し、本文と対象が一致して初めて受領を保存する。
+  `fenced-conflict`
+  は当該要求が未実行かつ今後も実行されない保証がある時だけ使用する。
+  単なる競合、応答消失や不一致では照合待ちを維持する。通常の PATCH
+  に切り替えない。 新規 PR 作成は別経路で、実環境での一意性確認が必要。
+
 ## Jira workflow
 
 KAN-159 の状態変更用 [jiraWorkflowClient](../jira_workflow_client.ts)
