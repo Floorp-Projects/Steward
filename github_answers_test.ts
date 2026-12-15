@@ -278,7 +278,12 @@ Deno.test("署名、App、宛先、発言者、発言 ID、本人、PR、配信 
     eq(await send(q, "tampered", {}, "issue_comment", true), 401);
     eq(await send(q, "other", { installation: { id: 8 } }), 403);
     eq(await send(q, "missing", { comment: null }), 400);
-    eq(await send(q, "opened"), 204);
+    // The fixture recorded "opened" for the Issue, not this comment.
+    eq(await send(q, "opened"), 409);
+    eq(q.github.answers.list().length, 0);
+    eq(await send(q, "opened", {}, "issues"), 409);
+    const original = { ...issue, updated_at: at };
+    eq(await send(q, "opened", { issue: original }, "issues"), 204);
     eq(await send(q, "wrong", { comment, action: "edited" }, "issues"), 400);
     for (
       const part of [
