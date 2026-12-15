@@ -817,3 +817,68 @@ Deno.test("共通形式では各読取元が個別に安定しても原文違い
     }
   }
 });
+
+Deno.test("巡回再起動後は編集前の消失応答だけを照合し、新版を自動受付しない", async () => {
+  for (const verdict of ["normal", "security"] as const) {
+    const file = path(), options = policy();
+    let q = new Queue(file);
+    try {
+      q.github.observe(notice(1));
+      options.classify = () => Promise.reject(Error("lost"));
+      check((await run(q, options)).held === 1);
+      const prior = q.github.openingClaims.get(1)!;
+      q.github.observe({ ...notice(1), action: "edited", delivery: "edit" });
+      q.github.observe(notice(2));
+      q.close();
+      q = new Queue(file);
+      let posts = 0, reads = 0;
+      options.limit = 1;
+      options.request = () => {
+        reads++;
+        return Promise.reject(Error("unexpected"));
+      };
+      options.classify = () => {
+        posts++;
+        return Promise.reject(Error("unexpected"));
+      };
+      options.lookup = () => Promise.resolve(null);
+      const missing = await run(q, options);
+      check(
+        missing.held === 1 && missing.next === 1 &&
+          q.github.openingClaims.get(1)?.phase === "checking",
+      );
+      check(
+        (await run(q, { ...policy(), limit: 1, after: missing.next }))
+              .queued === 1 && q.get(2),
+      );
+      check(q.github.confirm(1, 2, "normal", metadata(1)) === "stale");
+      const seen: string[] = [];
+      options.lookup = (s, _, ref) => {
+        seen.push([s.issue, s.revision, ref.reservation, ref.step].join("/"));
+        return Promise.resolve({
+          ...ref,
+          authority,
+          state: "decided",
+          decision: decide(s, verdict),
+        });
+      };
+      check((await run(q, { ...options, authority: "different" })).held === 0);
+      check((await run(q, options)).held === 1);
+      check(
+        seen.join() === [1, 1, prior.reservation, prior.step].join("/") &&
+          reads === 0 && posts === 0 && !q.get(1),
+      );
+      check((await run(q, options)).held === 0);
+      if (verdict === "security") {
+        check(q.github.confirm(1, 2, "normal", metadata(1)) === "stale");
+        check(
+          q.github.confirm(1, 2, "security") === "security" &&
+            q.github.privateHandoffs()[0].revision === 1,
+        );
+      } else check(q.github.confirm(1, 2, "normal", metadata(1)) === "queued");
+    } finally {
+      q.close();
+      Deno.removeSync(file);
+    }
+  }
+});

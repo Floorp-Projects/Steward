@@ -98,12 +98,16 @@ export async function reconcileOpening(
   options: Pick<OpeningOptions, "authority" | "lookup">,
   signal: AbortSignal,
   deadline = performance.now() + 10000,
+  expected?: ClassificationRef,
 ) {
   const mode = q.modeRevision();
   const store = q.github.openingClaims, prior = store.get(issue);
   if (
     !prior || prior.phase !== "checking" || prior.expires > Date.now() ||
     prior.authority !== options.authority || !options.lookup ||
+    (expected &&
+      (expected.reservation !== prior.reservation ||
+        expected.step !== prior.step)) ||
     signal.aborted ||
     q.mode() !== "running"
   ) return false;
@@ -315,7 +319,7 @@ async function review(
   }
 }
 
-// One bounded sweep over first deliveries only. Pass next as after on the
+// One bounded sweep over first deliveries and read-only receipt checks. Pass next as after on the
 // next call until null, then restart at zero. The cursor is internal to the
 // intake worker. Neither review references nor classification data are public.
 export async function reviewOpenings(
@@ -337,9 +341,32 @@ export async function reviewOpenings(
   const mode = q.modeRevision();
   const counts = { queued: 0, assigned: 0, isolated: 0, held: 0 };
   let cursor = options.after ?? 0;
-  const candidates = q.github.openings(options.limit, cursor);
+  const fresh = q.github.openings(options.limit, cursor);
+  const receipts = options.lookup
+    ? q.github.openingClaims.superseded(
+      options.authority,
+      cursor,
+      options.limit,
+    )
+    : [];
+  const candidates = [...fresh, ...receipts].sort((a, b) => a.issue - b.issue)
+    .slice(0, options.limit);
   for (const opening of candidates) {
     if (!current(q, mode, signal)) break;
+    if ("reservation" in opening) {
+      // The newer revision still needs a private operator decision.
+      await reconcileOpening(
+        q,
+        opening.issue,
+        options,
+        signal,
+        performance.now() + options.timeoutMs,
+        opening,
+      );
+      cursor = opening.issue;
+      counts.held++;
+      continue;
+    }
     const result = await review(q, opening, mode, options, signal);
     cursor = opening.issue;
     if (result === "queued" || result === "assigned") counts[result]++;

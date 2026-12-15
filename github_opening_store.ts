@@ -51,6 +51,20 @@ export class OpeningStore {
     ).get(issue);
     return row && { ...row, assigned: row.assigned === 1 } as Claim;
   }
+  superseded(authority: string, after: number, limit: number) {
+    return this.db.prepare(`
+      SELECT c.issue,c.reservation,c.step FROM github_opening_claims c
+      JOIN github_intake g USING(issue)
+      WHERE c.issue>? AND c.phase='checking' AND c.authority=? AND c.expires<=?
+        AND g.revision>c.revision AND g.tracked=1 AND g.pending=1
+      ORDER BY c.issue LIMIT ?`).all(after, authority, Date.now(), limit).map(
+      (row) => ({
+        issue: Number(row.issue),
+        reservation: String(row.reservation),
+        step: Number(row.step),
+      }),
+    );
+  }
   reserve(opening: Opening, authority: string, mode: number, expires: number) {
     return this.tx(() => {
       const now = Date.now();
