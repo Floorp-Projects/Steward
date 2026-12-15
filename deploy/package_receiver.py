@@ -57,7 +57,7 @@ def package(destination):
     with TemporaryDirectory(dir=ROOT / ".test") as tmp:
         with ZipFile(BytesIO(data)) as bundle:
             bundle.extractall(tmp)
-        run("deno", "check", "--cached-only", "github.ts", "receiver_smoke.ts", cwd=tmp)
+        run("deno", "check", "--no-remote", "--no-npm", "github.ts", "receiver_smoke.ts", cwd=tmp)
         result = run("deno", "task", "receiver-smoke", cwd=tmp)
         if b"Receiver entry point OK:" not in result:
             raise ValueError("No receiver smoke completion")
@@ -68,7 +68,14 @@ def package(destination):
             f.write(data)
     if name.read_bytes() != data:
         raise ValueError("Existing file differs")
-    print(sha256(data).hexdigest(), name.name)
+    checksum = f"{sha256(data).hexdigest()}  {name.name}\n".encode()
+    receipt = name.with_suffix(".zip.sha256")
+    if not receipt.exists():
+        with receipt.open("xb") as f:
+            f.write(checksum)
+    if receipt.read_bytes() != checksum:
+        raise ValueError("Existing checksum differs")
+    print(checksum.decode().strip())
 
 
 if __name__ == "__main__":
