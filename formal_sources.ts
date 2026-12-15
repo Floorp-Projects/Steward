@@ -61,6 +61,15 @@ type PullState =
   });
 export type CaseFileRef = Readonly<Subject & { path: string }>;
 export interface SchedulingInputs {
+  // The deployed GitHub reader resolves numeric IDs from operator bindings.
+  // Labels and policy revisions alone do not establish the execution source.
+  workflowIdentity?(
+    selector: Readonly<Selector>,
+  ):
+    | Readonly<
+      { repositoryId: number; headRepositoryId: number; workflowId: number }
+    >
+    | undefined;
   caseFile(
     file: CaseFileRef,
     signal: AbortSignal,
@@ -172,7 +181,13 @@ function eligible(q: Queue, issue: number) {
     ? job
     : null;
 }
-function policy(q: Queue, issue: number, change: Change, d: Definition | null) {
+function policy(
+  q: Queue,
+  issue: number,
+  change: Change,
+  d: Definition | null,
+  source: SchedulingInputs,
+) {
   const job = eligible(q, issue);
   ensure(job);
   const baseline = q.caseRecord(job, "baseline"),
@@ -239,6 +254,16 @@ function policy(q: Queue, issue: number, change: Change, d: Definition | null) {
   const cases = d.cases.map(({ os, name }) => ({ os, name }));
   // Pin the normalized definition even when the visible plan is identical.
   // Keep the source paths and the decision text outside the shared history.
+  const identities = source.workflowIdentity
+    ? [qa, ...checks].map((selector) => {
+      const ids = source.workflowIdentity!(selector);
+      ensure(
+        ids && positive(ids.repositoryId) && positive(ids.headRepositoryId) &&
+          positive(ids.workflowId),
+      );
+      return [ids.repositoryId, ids.headRepositoryId, ids.workflowId];
+    })
+    : undefined;
   const commitment = JSON.stringify([
     d.base,
     d.diffDigest,
@@ -252,6 +277,7 @@ function policy(q: Queue, issue: number, change: Change, d: Definition | null) {
     d.criteria.map((c) => [c.criterion, c.caseIndex]),
     d.regression.reference,
     d.regression.caseIndex,
+    ...(identities ? [identities] : []),
   ]);
   return { d, qa, checks, cases, excluded, commitment };
 }
@@ -416,7 +442,7 @@ async function readPlan(
     target = bindPullWindow(target, pull);
     bound();
   }
-  const input = policy(q, issue, change, definition);
+  const input = policy(q, issue, change, definition, source);
   const { d, cases, excluded } = input;
   await verifyCases(source, d, signal);
   bound();

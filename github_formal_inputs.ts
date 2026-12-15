@@ -1,4 +1,4 @@
-import type { FormalInputs } from "./formal_sources.ts";
+import type { FormalInputs, Selector } from "./formal_sources.ts";
 import { githubArtifacts } from "./github_artifacts.ts";
 import { githubCaseFiles } from "./github_case_file.ts";
 import {
@@ -9,7 +9,10 @@ import type { GitHubTransport } from "./github_http.ts";
 import type { Queue } from "./queue.ts";
 
 type Authority =
-  & Omit<FormalInputs, "caseFile" | "original" | "pullState">
+  & Omit<
+    FormalInputs,
+    "caseFile" | "original" | "pullState" | "workflowIdentity"
+  >
   & Required<Pick<FormalInputs, "pullState">>;
 
 // Bind all three readers to the same approved policy snapshot and queue.
@@ -25,14 +28,18 @@ export function githubFormalInputs(options: {
 }): FormalInputs {
   const { queue, request, authority, maxPages, directory, maxBytes } = options;
   const bindings = structuredClone(options.bindings);
-  const selectors = new Set<string>();
+  const subjectKey = (b: Selector) =>
+    JSON.stringify([b.repo, b.issue, b.pr, b.sha, b.revision]);
+  const selectorKey = (b: Selector) =>
+    JSON.stringify([subjectKey(b), b.authority, b.workflow, b.check]);
+  const selectors = new Map<string, Readonly<WorkflowBinding>>();
   const subjects = new Map<
     string,
     { repository: number; head: number; workflows: Set<number> }
   >();
   for (const b of bindings) {
-    const key = JSON.stringify([b.repo, b.issue, b.pr, b.sha, b.revision]);
-    const selector = JSON.stringify([key, b.authority, b.workflow, b.check]);
+    const key = subjectKey(b);
+    const selector = selectorKey(b);
     const subject = subjects.get(key) ??
       {
         repository: b.repositoryId,
@@ -46,10 +53,11 @@ export function githubFormalInputs(options: {
       throw Error("Ambiguous QA workflow bindings");
     }
     subject.workflows.add(b.workflowId);
-    selectors.add(selector);
+    selectors.set(selector, Object.freeze(b));
     subjects.set(key, subject);
   }
   return {
+    workflowIdentity: (selector) => selectors.get(selectorKey(selector)),
     timeoutMs: authority.timeoutMs,
     actors: authority.actors?.bind(authority),
     change: authority.change.bind(authority),

@@ -3063,3 +3063,72 @@ Deno.test("必須 CI の2件目の履歴保存に失敗したら計画・承認�
     Deno.removeSync(path);
   }
 });
+
+for (const change of ["repository", "head", "qa", "ci", "legacy", "removed"]) {
+  Deno.test(
+    "表示名が同じ GitHub の取得元変更でも承認を再利用しない " + change,
+    async () => {
+      const f = setup();
+      const bindings = [f.definition.qa, ...f.definition.checks].map((
+        origin,
+        i,
+      ) => ({
+        ...origin,
+        repo: REPO,
+        issue,
+        pr: target.pr,
+        sha,
+        revision: f.definition.revision,
+        check: i ? f.definition.checks[i - 1].name : null,
+        repositoryId: 7,
+        workflowId: 101 + i,
+        headRepositoryId: 9,
+      }));
+      const configure = (rows: typeof bindings) => {
+        const inputs = githubFormalInputs({
+          queue: f.q,
+          request: () => {
+            throw Error("unexpected network");
+          },
+          directory: ".test",
+          maxBytes: 10,
+          authority: { ...f.source, pullState: f.source.pullState! },
+          bindings: rows,
+        });
+        // Only change the approved GitHub binding. Keep all synthetic evidence identical.
+        f.source.workflowIdentity = inputs.workflowIdentity;
+      };
+      try {
+        if (change !== "legacy") configure(bindings);
+        eq(await f.sync(), "scheduled");
+        await f.decide();
+        eq(await f.assess(), "review");
+        if (change !== "legacy") configure(bindings.toReversed());
+        eq(await f.sync(), "current");
+        eq(await sameFormalReview(f.q, issue, f.sources), true);
+        configure(
+          bindings.map((b, i) => ({
+            ...b,
+            repositoryId: change === "repository" ? 10 : b.repositoryId,
+            headRepositoryId: change === "head" ? 11 : b.headRepositoryId,
+            workflowId:
+              (change === "qa" && i === 0 || change === "ci" && i === 2)
+                ? 301
+                : b.workflowId,
+          })),
+        );
+        if (change === "removed") delete f.source.workflowIdentity;
+        eq(await f.sync(), "unavailable");
+        eq(f.q.reviewProof(issue), undefined);
+        eq(f.q.get(issue)?.stage, "qa");
+        f.qa.attempt++;
+        eq(await f.sync(), "scheduled");
+        eq(await f.assess(), "qa");
+        await f.decide();
+        eq(await f.assess(), "review");
+      } finally {
+        f.q.close();
+      }
+    },
+  );
+}
