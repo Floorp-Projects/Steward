@@ -148,6 +148,8 @@ export function channelReceiver(
       flush(retry);
       return true;
     }
+    // Persist a busy inventory hold even if no supervisor reconnects.
+    manager.flushInventoryHold();
     const row = next.get(clock());
     if (!row) return false;
     const start = performance.now(), claimedAt = clock();

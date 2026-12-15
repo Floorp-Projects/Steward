@@ -255,18 +255,39 @@ export class WorkspaceManager {
       Number(mismatch),
     );
   }
+  private unrecordedHold = false;
   hasUntrackedWorkspace() {
-    return this.db.prepare("SELECT untracked FROM manager_identity WHERE id=1")
-      .get()?.untracked === 1;
+    return this.unrecordedHold ||
+      this.db.prepare("SELECT untracked FROM manager_identity WHERE id=1")
+          .get()?.untracked === 1;
   }
   private holdUntracked() {
     // Never store an unverified runtime label or fabricate a slot for it.
-    this.db.exec(
-      "UPDATE manager_identity SET untracked=1 WHERE id=1 AND untracked=0",
-    );
+    this.unrecordedHold = true;
+    this.flushInventoryHold();
     return unknown;
   }
+  // A busy writer may outlive the observation. Retry just the durable
+  // hold, never the runtime operation that detected it.
+  flushInventoryHold() {
+    if (!this.unrecordedHold) return;
+    if (this.db.isTransaction) {
+      throw Error("Inventory hold requires independent commit");
+    }
+    this.db.prepare(
+      "UPDATE manager_identity SET untracked=1 WHERE id=1 AND lineage=? AND untracked=0",
+    ).run(this.binding.lineage);
+    if (
+      !this.db.prepare(
+        "SELECT 1 FROM manager_identity WHERE id=1 AND lineage=? AND untracked=1",
+      ).get(this.binding.lineage)
+    ) {
+      throw Error("Inventory hold not recorded");
+    }
+    this.unrecordedHold = false;
+  }
   private inspect(cleanup = false): Inventory {
+    this.flushInventoryHold();
     const list = this.runtime.list();
     if (!list || !("workspaces" in list) || !Array.isArray(list.workspaces)) {
       return unknown;
@@ -277,23 +298,27 @@ export class WorkspaceManager {
       // Only one workspace can be accounted for by each slot. A duplicate
       // may be a repeated observation or an extra instance. A later single
       // listing cannot distinguish them, even after a manager restart.
-      const seen = new Set<string>();
+      const known = new Set<string>();
       for (const item of list.workspaces) {
-        if (seen.has(item?.generation)) {
-          this.holdUntracked();
-          break;
+        if (
+          validGeneration(item?.generation) && !known.has(item.generation) &&
+          this.row(item.generation)
+        ) {
+          known.add(item.generation);
         }
-        seen.add(item?.generation);
       }
+      // Record the aggregate hold first: a busy observation of a known slot
+      // must not prevent detection of an extra entry later in the list.
+      if (known.size !== list.workspaces.length) this.holdUntracked();
       for (const item of list.workspaces) {
-        if (validGeneration(item?.generation) && this.row(item.generation)) {
+        if (known.has(item?.generation)) {
           this.observed(
             item.generation,
             true,
             item.accessRevoked === true,
             !sameProfile(item.profile, this.binding.profile),
           );
-        } else this.holdUntracked();
+        }
       }
       return unknown;
     }

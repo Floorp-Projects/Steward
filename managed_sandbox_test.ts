@@ -1969,3 +1969,69 @@ for (const complete of [false, true]) {
     },
   );
 }
+Deno.test("未登録環境の記録が競合した後も、次の作業を始める前に保留を書き直す", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { db, binding, runtime, calls, active, client, time } = setup(path);
+  const peer = new DatabaseSync(path);
+  try {
+    const manager = new WorkspaceManager(db, runtime, binding);
+    const host = client(managementHandler(manager, time));
+    db.exec("PRAGMA busy_timeout=0");
+    peer.exec("BEGIN IMMEDIATE");
+    active.set("9/1", profile);
+    eq(host.inventory().state, "unknown");
+    active.clear();
+    peer.exec("ROLLBACK");
+    eq(host.start("2/1", defaults).state, "unknown");
+    eq(calls.creates, 0);
+    eq(host.untrackedWorkspace, true);
+    const fresh = new WorkspaceManager(peer, runtime, binding);
+    eq(fresh.hasUntrackedWorkspace(), true);
+    eq(fresh.start("2/1").state, "unknown");
+    eq(calls.creates, 0);
+  } finally {
+    peer.close();
+    db.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("管理側だけの巡回でも複数環境の保留を競合解消後に永続化し、処理を再実行しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { db, binding, runtime, calls, active } = setup(path);
+  const peer = new DatabaseSync(path), channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const manager = new WorkspaceManager(db, runtime, binding);
+    const poll = channelReceiver(channel, manager);
+    eq(manager.start("1/1").state, "started");
+    db.exec("PRAGMA busy_timeout=0");
+    peer.exec("BEGIN IMMEDIATE");
+    active.set("9/1", profile);
+    throws(() => manager.inventory());
+    eq(manager.hasUntrackedWorkspace(), true);
+    throws(poll);
+    peer.exec("ROLLBACK");
+    active.delete("9/1");
+    let reads = 0;
+    const list = runtime.list;
+    runtime.list = () => {
+      reads++;
+      return list();
+    };
+    eq(poll(), false);
+    eq(reads, 0);
+    const fresh = new WorkspaceManager(peer, runtime, binding);
+    eq(fresh.hasUntrackedWorkspace(), true);
+    eq(fresh.inventory().state, "unknown");
+    eq(calls.creates, 1);
+    eq(calls.retires, 0);
+    eq(calls.revocations, 0);
+  } finally {
+    channel.close();
+    peer.close();
+    db.close();
+    Deno.removeSync(path);
+  }
+});
