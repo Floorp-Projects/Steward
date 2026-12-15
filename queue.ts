@@ -1,4 +1,4 @@
-import { preserveHold, quotaHold } from "./stop_policy.ts";
+import { preserveHold, quotaHold, savedStopPlan } from "./stop_policy.ts";
 import { resultOriginDigest } from "./artifact_origins.ts";
 import { managedPublication } from "./github_branch_evidence.ts";
 import { currentManagedClaim, startEvidence } from "./workspace_evidence.ts";
@@ -1835,10 +1835,12 @@ export class Queue {
           ref = change.ref;
         }
       }
+      const encoded = JSON.stringify({ ref, next });
+      if (!savedStopPlan(encoded)) throw Error("Invalid stop");
       this.db.prepare("INSERT OR REPLACE INTO stops VALUES(?,?,?)").run(
         job.issue,
         job.attempt,
-        JSON.stringify({ ref, next }),
+        encoded,
       );
     });
   }
@@ -1864,12 +1866,10 @@ export class Queue {
     const r = this.db.prepare(
       "SELECT plan FROM stops WHERE issue=? AND attempt=?",
     ).get(job.issue, job.attempt);
-    return r
-      ? JSON.parse(String(r.plan)) as {
-        ref: string;
-        next: Parameters<Queue["release"]>[2];
-      }
-      : null;
+    if (!r) return null;
+    const plan = savedStopPlan(r.plan);
+    if (!plan) throw Error("Invalid saved stop");
+    return plan;
   }
   // Retain positive evidence independently of stop plans, which an emergency
   // can replace. Ignore inventory observations for unrelated generations.

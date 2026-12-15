@@ -26,7 +26,7 @@ export class Supervisor {
   }
 
   private pending(current: Job) {
-    if (this.q.mode() === "emergency" || this.q.stopPlan(current)) {
+    if (this.q.mode() === "emergency" || this.worker.stopPlan(current)) {
       return this.worker.recover(key(current)) ? "stopped" : "stopping";
     }
     // A suspended observation must not extend this process's own lease.

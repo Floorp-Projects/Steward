@@ -291,7 +291,7 @@ export class Worker {
     const current = this.q.get(j.issue);
     if (
       current?.stage === "working" && current.attempt === j.attempt &&
-      !this.q.stopPlan(j)
+      !this.stopPlan(j)
     ) {
       if (this.q.mode() === "emergency") this.prepareInterrupt(j);
       else if (!failure && performance.now() < expiresAt) {
@@ -374,6 +374,16 @@ export class Worker {
     if (!this.checkQuota(job, quotaAvailable)) return null;
     return connect(this.q, job, role, acp, input);
   }
+  // A missing plan allows normal operation. An unreadable one does not.
+  // Abort only our own generation; retain the slot and the original record.
+  stopPlan(job: Job) {
+    try {
+      return this.q.stopPlan(job);
+    } catch (error) {
+      if (this.owner?.generation === key(job)) this.owner.end.abort();
+      throw error;
+    }
+  }
   stop(j: Job, ref: string, next: Next) {
     if (this.owner?.generation !== key(j)) {
       throw Error("Unconfirmed workspace owner");
@@ -386,7 +396,7 @@ export class Worker {
   reconcileOrphan(generation: string) {
     const j = this.q.workingJob();
     if (!j || key(j) !== generation) return false;
-    if (this.q.stopPlan(j) || this.q.mode() === "emergency") {
+    if (this.stopPlan(j) || this.q.mode() === "emergency") {
       return this.recover(generation);
     }
     if (!this.matchesInventory(generation)) return false;
@@ -398,7 +408,7 @@ export class Worker {
     if (current?.stage !== "working" || key(current) !== generation) {
       return false;
     }
-    if (!this.q.stopPlan(j) && this.q.mode() !== "emergency") {
+    if (!this.stopPlan(j) && this.q.mode() !== "emergency") {
       this.q.prepareStop(j, current.checkpoint ?? generation, {
         stage: "blocked",
         reason: "workspace owner lost",
@@ -426,14 +436,14 @@ export class Worker {
     const j = this.q.workingJob();
     if (!j || (expected !== undefined && key(j) !== expected)) return false;
     const generation = key(j);
-    let plan = this.q.stopPlan(j);
+    let plan = this.stopPlan(j);
     // A restart can separate the durable emergency flag from the stop request.
     if (
       this.q.mode() === "emergency" &&
       !preserveHold(plan?.next)
     ) {
       this.prepareInterrupt(j);
-      plan = this.q.stopPlan(j);
+      plan = this.stopPlan(j);
     }
     if (!plan) return false;
     if (this.owner?.generation === generation) this.owner.end.abort();
@@ -455,7 +465,7 @@ export class Worker {
       return this.q.noteRetirementWait(j, plan, "empty");
     }
     if (
-      JSON.stringify(this.q.stopPlan(j)) !== JSON.stringify(plan) ||
+      JSON.stringify(this.stopPlan(j)) !== JSON.stringify(plan) ||
       (this.q.mode() === "emergency" && !preserveHold(plan.next))
     ) return false;
     if (
@@ -480,7 +490,7 @@ export class Worker {
     return this.recover(key(j));
   }
   private prepareInterrupt(j: Job) {
-    const plan = this.q.stopPlan(j);
+    const plan = this.stopPlan(j);
     if (preserveHold(plan?.next)) return;
     this.q.prepareStop(j, plan?.ref ?? j.checkpoint ?? key(j), {
       stage: "blocked",

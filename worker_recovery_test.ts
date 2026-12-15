@@ -678,3 +678,41 @@ for (const entry of ["command", "peer", "race"] as const) {
     },
   );
 }
+for (const source of ["monitor", "interrupt", "recovery"]) {
+  disk(
+    "停止予約の破損時は実行を中断し、削除・解放・次の処理を保留 " + source,
+    (q, _restart, path) => {
+      const host = new MockGVisor(),
+        owner = new Supervisor(q, host),
+        job = owner.worker.start()!;
+      const signal = owner.worker.lifetime(key(job));
+      const peer = new DatabaseSync(path);
+      try {
+        peer.prepare("INSERT INTO stops VALUES(?,?,?)").run(
+          1,
+          1,
+          JSON.stringify({
+            ref: "stored",
+            next: { stage: "other", reason: "unknown" },
+          }),
+        );
+        if (source !== "monitor") eq(q.requestMode("emergency"), true);
+        rejects(
+          () =>
+            source === "monitor"
+              ? owner.recoverPending()
+              : source === "interrupt"
+              ? owner.worker.interrupt(key(job))
+              : owner.worker.recover(key(job)),
+          "Invalid saved stop",
+        );
+        eq(signal.aborted, true);
+        eq(host.active?.id, key(job));
+        eq(q.occupied(), true);
+        eq(q.get(2)?.attempt, 0);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+}
