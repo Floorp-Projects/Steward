@@ -51,7 +51,7 @@ async function prepare(
 }
 async function readOnlyReport(
   dir: string,
-  mode: "audit" | "verify-inventory",
+  mode: "audit" | "verify-inventory" | "compare-inventory",
   text: string,
   checkpoint?: string,
 ) {
@@ -265,7 +265,7 @@ async function smoke() {
         },
       }),
     );
-    if (status === 202) {
+    if (status === 202 || status === 503) {
       const prefix = new TextEncoder().encode("issues\0");
       expectedDigest = new Uint8Array(
         await crypto.subtle.digest(
@@ -273,11 +273,13 @@ async function smoke() {
           new Uint8Array([...prefix, ...body]),
         ),
       ).toHex();
-      receipts.push({
-        delivery: "synthetic-" + second,
-        issue,
-        digest: expectedDigest,
-      });
+      const prior = receipts.find((r) => r.delivery === "synthetic-" + second);
+      if (prior) check(prior.digest === expectedDigest);
+      else {receipts.push({
+          delivery: "synthetic-" + second,
+          issue,
+          digest: expectedDigest,
+        });}
     }
     const signature = new Uint8Array(
       await crypto.subtle.sign("HMAC", key, body),
@@ -330,20 +332,70 @@ async function smoke() {
         peer.close();
       }
       await send("/readyz", 204);
-      await post("edited", 2, 202);
-      await post("edited", 2, 204);
     });
+    inspect(path, 1);
+    const inventory = (items: typeof receipts) =>
+      [{ repo: REPO, installation: 7, count: items.length }, ...items].map(
+        (x) => JSON.stringify(x),
+      ).join("\n");
+    const incomplete = await prepare(dir, "checkpoint", true);
+    check(incomplete);
+    const outstanding = inventory(receipts);
+    const backup = Deno.makeTempDirSync({ dir: ".test" });
+    const copy = backup + "/steward.sqlite";
+    try {
+      Deno.copyFileSync(path, copy);
+      const gap = await readOnlyReport(
+        backup,
+        "compare-inventory",
+        outstanding,
+        incomplete,
+      );
+      check(
+        gap.code === 2 &&
+          new TextDecoder().decode(gap.stdout).trim() === JSON.stringify({
+              matched: 1,
+              senderOnly: 1,
+              receiverOnly: 0,
+              conflict: 0,
+              firstSenderOnly: 2,
+              firstReceiverOnly: null,
+              firstConflict: null,
+            }),
+      );
+      await launch(backup, secret, null, "7", incomplete, outstanding);
+      check(await prepare(dir, "checkpoint", true) === incomplete);
+      // Simulate independent sender redelivery after confirming the 503.
+      // The failed restore and offline comparison must never trigger delivery.
+      await launch(dir, secret, async () => {
+        await send("/readyz", 204);
+        await post("edited", 2, 202);
+        await post("edited", 2, 204);
+      });
+      await launch(backup, secret, null, "7", incomplete, outstanding);
+      check(await prepare(backup, "checkpoint", true) === incomplete);
+      inspect(copy, 1);
+    } finally {
+      cleanup(copy, backup);
+    }
     inspect(path, 2);
     const current = await prepare(dir, "checkpoint", true);
     check(current && stale !== current);
     for (const bad of ["", "bad", stale]) {
       await launch(dir, secret, null, "7", bad);
     }
-    const inventory = (items: typeof receipts) =>
-      [{ repo: REPO, installation: 7, count: items.length }, ...items].map(
-        (x) => JSON.stringify(x),
-      ).join("\n");
     const valid = inventory(receipts);
+    check(valid === outstanding);
+    const complete = await readOnlyReport(
+      dir,
+      "compare-inventory",
+      valid,
+      current,
+    );
+    check(
+      complete.success &&
+        JSON.parse(new TextDecoder().decode(complete.stdout)).matched === 2,
+    );
     const verified = await readOnlyReport(
       dir,
       "verify-inventory",
@@ -408,7 +460,7 @@ async function smoke() {
       await audit(dir, expectedDigest, code);
     }
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, offline gap detection, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);
