@@ -111,10 +111,14 @@ export function channelExchange(
 
 // Claim before calling the runtime. A crash after claim is never replayed.
 // The next supervisor pass must use inventory/cleanup and the manager ledger.
-export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
+export function channelReceiver(
+  db: DatabaseSync,
+  manager: WorkspaceManager,
+  clock = Date.now,
+) {
   attach(db, manager.binding);
   const pending = db.prepare(
-    "SELECT 1 FROM channel_frame WHERE slot=1 AND id=? AND phase='claimed' AND deadline=? AND deadline>?",
+    "SELECT 1 FROM channel_frame WHERE slot=1 AND id=? AND phase='claimed' AND deadline=? AND deadline>? AND request=?",
   );
   const next = db.prepare(
     "SELECT id FROM channel_frame WHERE slot=1 AND phase='waiting' AND deadline>?",
@@ -144,10 +148,14 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
       flush(retry);
       return true;
     }
-    const row = next.get(Date.now());
+    const row = next.get(clock());
     if (!row) return false;
-    const item = claim.get(row.id, Date.now());
+    const start = performance.now(), claimedAt = clock();
+    const item = claim.get(row.id, claimedAt);
     if (!item) return false;
+    const until = start + (Number(item.deadline) - claimedAt);
+    const timely = () =>
+      performance.now() < until && clock() < Number(item.deadline);
     let reply: Uint8Array | undefined;
     try {
       const request = item.request as Uint8Array;
@@ -155,17 +163,16 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
         new TextDecoder("utf-8", { fatal: true }).decode(request),
       );
       if (
-        Date.now() < Number(item.deadline) && Number(item.deadline) <= expires
+        timely() && Number(item.deadline) <= expires
       ) {
         // The channel may time out before the management frame. The
         // original claimant must still be waiting before creation and
         // before granting execution or accepting a positive sample.
         const handle = managementHandler(
           manager,
-          Date.now,
+          clock,
           () =>
-            !!pending.get(row.id, item.deadline, Date.now()) &&
-            Date.now() < Number(item.deadline),
+            !!pending.get(row.id, item.deadline, clock(), request) && timely(),
         );
         reply = handle(request, expires);
       }
@@ -173,9 +180,8 @@ export function channelReceiver(db: DatabaseSync, manager: WorkspaceManager) {
       /* Invalid or interrupted management frames never count as receipts. */
     }
     flush(() => {
-      const now = Date.now();
-      if (now < Number(item.deadline)) {
-        answer.run(reply ?? null, row.id, item.request, item.deadline, now);
+      if (timely()) {
+        answer.run(reply ?? null, row.id, item.request, item.deadline, clock());
       }
     });
     return true;

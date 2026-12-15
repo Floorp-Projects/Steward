@@ -1731,3 +1731,47 @@ for (const fault of ["expired", "withdrawn", "created", "saving"]) {
     },
   );
 }
+
+for (const phase of ["time", "replacement"]) {
+  Deno.test(
+    "作成前の一覧確認中に待ち時間を超過、または要求内容が変わったら起動しない " +
+      phase,
+    () => {
+      const { db, binding, runtime, calls, client, time } = setup();
+      const channel = new DatabaseSync(":memory:");
+      try {
+        initializeChannel(channel, binding);
+        const manager = new WorkspaceManager(db, runtime, binding);
+        const poll = channelReceiver(channel, manager, time);
+        const old = runtime.list;
+        runtime.list = () => {
+          if (phase === "replacement") {
+            channel.exec("UPDATE channel_frame SET request=X'01'");
+          } else {Atomics.wait(
+              new Int32Array(new SharedArrayBuffer(4)),
+              0,
+              0,
+              70,
+            );}
+          return old();
+        };
+        client((frame) => {
+          channel.prepare(
+            "INSERT INTO channel_frame VALUES(1,'fixture',?,?,'waiting',NULL)",
+          ).run(time() + (phase === "time" ? 30 : 5000), frame);
+          return undefined;
+        }).start("22/1", defaults);
+        eq(poll(), true);
+        eq(calls.creates, 0);
+        eq(
+          channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+          "claimed",
+        );
+        eq(poll(), false);
+      } finally {
+        db.close();
+        channel.close();
+      }
+    },
+  );
+}
