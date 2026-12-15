@@ -1,0 +1,177 @@
+import config from "./deno.json" with { type: "json" };
+import { DatabaseSync } from "node:sqlite";
+import { REPO } from "./queue.ts";
+
+// Exercise the release entry point in a fresh directory. Never inherit live
+// settings or issue HTTP requests before this child confirms its own bind.
+let url = "";
+const issue = 900001;
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Unexpected receiver state");
+}
+async function launch(
+  dir: string,
+  secret: string,
+  exercise: () => Promise<void>,
+) {
+  const args = config.tasks.receive.split(" ");
+  check(args.shift() === "deno" && args.pop() === "github.ts");
+  const index = args.indexOf("--allow-net=127.0.0.1:8788");
+  check(index >= 0);
+  args[index] = "--allow-net=127.0.0.1:0";
+  const child = new Deno.Command("deno", {
+    args: [...args, import.meta.resolve("./github.ts"), "--ephemeral-port"],
+    cwd: dir,
+    clearEnv: true,
+    env: {
+      // Windows needs the system directory for the loopback provider.
+      ...(Deno.build.os === "windows"
+        ? { SystemRoot: Deno.env.get("SystemRoot")! }
+        : {}),
+      DENO_NO_UPDATE_CHECK: "1",
+      STEWARD_INSTALLATION_ID: "7",
+      STEWARD_WEBHOOK_SECRET: secret,
+    },
+    stdin: "null",
+    stdout: "piped",
+  }).spawn();
+  const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  let exited = false;
+  const finished = child.status.then(() => {
+    exited = true;
+  });
+  function stop() {
+    if (!exited) {
+      try {
+        child.kill("SIGKILL");
+      } catch { /* already stopped */ }
+    }
+  }
+  const timer = setTimeout(stop, 15000);
+  try {
+    let text = "";
+    while (!text.includes("\n")) {
+      const r = await reader.read();
+      if (r.done) {
+        throw Error("Receiver did not start; check local port availability");
+      }
+      text += r.value;
+    }
+    const port =
+      /^Steward receiver listening on 127[.]0[.]0[.]1:([1-9][0-9]{0,4})$/.exec(
+        text.trim(),
+      )?.[1];
+    check(port && Number(port) <= 65535);
+    url = "http://127.0.0.1:" + port;
+    await exercise();
+    check(!exited);
+  } finally {
+    clearTimeout(timer);
+    stop();
+    await finished;
+    await reader.cancel();
+  }
+}
+async function send(path: string, status: number, init?: RequestInit) {
+  const r = await fetch(url + path, {
+    ...init,
+    redirect: "error",
+    credentials: "omit",
+    signal: AbortSignal.timeout(6000),
+  });
+  await r.body?.cancel();
+  if (r.status !== status) {
+    throw Error("Expected " + status + " got " + r.status);
+  }
+}
+function inspect(path: string, revision: number) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    check(db.prepare("PRAGMA integrity_check").get()?.integrity_check === "ok");
+    const rows = db.prepare("SELECT issue,revision,pending FROM github_intake")
+      .all();
+    check(
+      rows.length === 1 && rows[0].issue === issue &&
+        rows[0].revision === revision && rows[0].pending === 1,
+    );
+    check(
+      !db.prepare(
+        "SELECT 1 FROM jobs UNION ALL SELECT 1 FROM operations LIMIT 1",
+      ).get(),
+    );
+  } finally {
+    db.close();
+  }
+}
+async function smoke() {
+  Deno.mkdirSync(".test", { recursive: true });
+  const dir = Deno.makeTempDirSync({ dir: ".test" }),
+    path = dir + "/steward.sqlite";
+  const secret = crypto.randomUUID();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const post = async (action: string, second: number, status: number) => {
+    const body = new TextEncoder().encode(
+      JSON.stringify({
+        action,
+        installation: { id: 7 },
+        repository: { full_name: REPO },
+        issue: {
+          number: issue,
+          state: "open",
+          updated_at: "2026-12-10T12:00:0" + second + "Z",
+          assignees: [],
+        },
+      }),
+    );
+    const signature = new Uint8Array(
+      await crypto.subtle.sign("HMAC", key, body),
+    ).toHex();
+    await send("/hooks/github", status, {
+      method: "POST",
+      body,
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issues",
+        "x-github-delivery": "synthetic-" + second,
+        "x-hub-signature-256": "sha256=" + signature,
+      },
+    });
+  };
+  try {
+    await launch(dir, secret, async () => {
+      await send("/healthz", 204);
+      await send("/readyz", 204);
+      await post("opened", 1, 202);
+    });
+    inspect(path, 1);
+    await launch(dir, secret, async () => {
+      await send("/readyz", 204);
+      await post("opened", 1, 204);
+      await post("edited", 2, 202);
+      await post("edited", 2, 204);
+    });
+    inspect(path, 2);
+    console.log(
+      "Receiver entry point OK: signed intake, crash restart, deduplication, edits, pending only",
+    );
+  } finally {
+    cleanup(path, dir);
+  }
+}
+function cleanup(path: string, dir: string) {
+  for (const suffix of ["-wal", "-shm", "-journal", ""]) {
+    try {
+      Deno.removeSync(path + suffix);
+    } catch (e) {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    }
+  }
+  Deno.removeSync(dir);
+}
+if (import.meta.main) await smoke();

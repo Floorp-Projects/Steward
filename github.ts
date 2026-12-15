@@ -264,7 +264,11 @@ if (import.meta.main) {
     const server = Deno.serve(
       {
         hostname: "127.0.0.1",
-        port: 8788,
+        port: Deno.args.length === 1 && Deno.args[0] === "--ephemeral-port"
+          ? 0
+          : 8788,
+        onListen: ({ port }) =>
+          console.log("Steward receiver listening on 127.0.0.1:" + port),
         onError: () => new Response(null, { status: 503 }),
       },
       listener.handle,
