@@ -1,3 +1,4 @@
+import { exerciseQueueMonitor } from "./testing/queue_monitor_process.ts";
 import { exerciseFormalLock } from "./testing/formal_lock.ts";
 import {
   privateRecovery,
@@ -613,6 +614,10 @@ async function exercise() {
     "Discord migration OK: read-only inputs, first import, ownership round trip, restart, common omission refused",
   );
   await exerciseArchiveInspection();
+  await exerciseQueueMonitor();
+  console.log(
+    "Queue monitor OK: emergency suspension, interrupted aging cursor, restart without duplicate reservations",
+  );
   await exerciseArchiveProcess();
   console.log(
     "Artifact recovery OK: separate capacity monitor restart, capacity hold, read-only usage, interrupted import, retry, read-only match and replacement rejection",
