@@ -14,17 +14,19 @@ import {
   verified,
 } from "./snapshot.ts";
 
-type Target = {
+export type Target = {
   repository: number;
   run: number;
   attempt: number;
   maxBytes: number;
   capacity?: ArchiveCapacity;
+  timeoutMs?: number;
 };
 type Entry = { id: number; bytes: number; digest: string };
 type Source = (
   id: number,
   signal: AbortSignal,
+  bytes: number,
 ) => Promise<ReadableStream<Uint8Array> | null>;
 const positive = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;
@@ -137,13 +139,13 @@ async function stage(
 
 // A provider may ignore cancellation before returning its first byte. Do
 // not retain the writer lock or expose the temporary file to a late result.
-async function openSource(read: Source, id: number, signal: AbortSignal) {
+async function openSource(read: Source, entry: Entry, signal: AbortSignal) {
   signal.throwIfAborted();
   const stopped = Promise.withResolvers<null>();
   const abort = () => stopped.resolve(null);
   signal.addEventListener("abort", abort, { once: true });
   try {
-    const pending = read(id, signal).then((stream) => {
+    const pending = read(entry.id, signal, entry.bytes).then((stream) => {
       if (!signal.aborted) return stream;
       if (stream) void stream.cancel().catch(() => {});
       return null;
@@ -180,7 +182,7 @@ async function collectOne(
       });
       created = true;
       signal.throwIfAborted();
-      const stream = await openSource(read, entry.id, signal);
+      const stream = await openSource(read, entry, signal);
       if (!stream) return "unavailable";
       const result = await stage(stream, output, entry, signal, (left) => {
         if (!capacity) return true;
@@ -232,6 +234,11 @@ export async function collectArtifacts(
       ? undefined
       : { ...target.capacity };
     if (capacity && !validCapacity(capacity)) return null;
+    const { timeoutMs } = target;
+    if (
+      timeoutMs !== undefined &&
+      (!positive(timeoutMs) || timeoutMs > 2147483647)
+    ) return null;
     const entries = selected(copy, target);
     if (!entries) return null;
     // A dedicated directory has exactly one writer. Process death releases
@@ -260,12 +267,18 @@ export async function collectArtifacts(
     };
     for (const entry of entries) {
       if (signal.aborted) return null;
+      const controller = new AbortController();
+      const timer = timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => controller.abort(), timeoutMs);
       try {
         const state = await collectOne(
           directory,
           entry,
           read,
-          signal,
+          timer === undefined
+            ? signal
+            : AbortSignal.any([signal, controller.signal]),
           capacity,
           measure,
         );
@@ -273,6 +286,8 @@ export async function collectArtifacts(
         counts[state]++;
       } catch {
         counts.unavailable++;
+      } finally {
+        clearTimeout(timer);
       }
     }
     return signal.aborted ? null : counts;
@@ -281,8 +296,8 @@ export async function collectArtifacts(
   }
 }
 
-export function incomingFiles(directory: string): Source {
-  return async (id, signal) => {
+export function incomingFiles(directory: string) {
+  return async (id: number, signal: AbortSignal) => {
     if (
       !directory.trim() || !positive(id) ||
       !(await Deno.lstat(directory)).isDirectory

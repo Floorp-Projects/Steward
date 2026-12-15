@@ -1,3 +1,4 @@
+import { collectMirror } from "./artifact_mirror.ts";
 import { inspectCapacity } from "./artifact_capacity.ts";
 import { Queue } from "./queue.ts";
 import { collectArtifacts, incomingFiles } from "./artifact_import.ts";
@@ -453,4 +454,179 @@ Deno.test("単一チャンクでも64KiB経過後と正式名の確定前に残�
       );
       check(observed.join() === (stopAt === 3 ? "0,65536" : "0,65536,70000"));
     }
+  }));
+const mirror = "https://qa.example.invalid";
+const options = {
+  ...target,
+  capacity: { maxStoredBytes: 70003, minFreeBytes: 100 },
+  timeoutMs: 3000,
+};
+const free = () => 70103n;
+const zip = { "content-type": "application/zip" };
+Deno.test("独立保管元の試行別取得は未保存分に限定し、同じ長さの別内容を再取得する", () =>
+  fixture(async ({ copy, output }) => {
+    const calls: string[] = [];
+    let retry = false;
+    const collect = () =>
+      collectMirror(copy, options, output, mirror, signal, (req) => {
+        calls.push(req.url);
+        check(
+          req.method === "GET" && req.redirect === "error" &&
+            req.credentials === "omit" && req.cache === "no-store" &&
+            req.headers.get("accept-encoding") === "identity",
+        );
+        const bytes = req.url.endsWith("/5.zip")
+          ? first
+          : retry
+          ? second
+          : Uint8Array.of(3, 2, 1);
+        return Promise.resolve(
+          new Response(bytes, {
+            headers: { ...zip, "content-length": String(bytes.length) },
+          }),
+        );
+      }, free);
+    const partial = await collect();
+    check(
+      partial?.stored === 1 && partial.unavailable === 1 &&
+        !partial.releaseAllowed,
+    );
+    retry = true;
+    const done = await collect();
+    check(
+      done?.existing === 1 && done.stored === 1 && done.unavailable === 0 &&
+        !done.releaseAllowed,
+    );
+    check(
+      calls.join() ===
+        [5, 6, 6].map((id) => mirror + "/artifacts/1/8/2/" + id + ".zip")
+          .join(),
+    );
+  }));
+Deno.test("取得元や上限の不備では通信せず、転送・範囲応答・変換・長さ違いは本文を破棄", () =>
+  fixture(async ({ copy, output }) => {
+    let calls = 0, cancelled = 0;
+    let init: ResponseInit = {};
+    const request = () => {
+      calls++;
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled++;
+            },
+          }, { highWaterMark: 0 }),
+          init,
+        ),
+      );
+    };
+    for (
+      const origin of [
+        "http://qa.example.invalid",
+        mirror + "/other",
+        mirror + "?x",
+        mirror + "#x",
+        "invalid",
+      ]
+    ) {
+      check(
+        !await collectMirror(
+          copy,
+          options,
+          output,
+          origin,
+          signal,
+          request,
+          free,
+        ),
+      );
+    }
+    for (const timeoutMs of [0, 1.5, NaN, 2147483648]) {
+      check(
+        !await collectMirror(
+          copy,
+          { ...options, timeoutMs },
+          output,
+          mirror,
+          signal,
+          request,
+          free,
+        ),
+      );
+    }
+    check(calls === 0);
+    for (
+      init of [
+        { status: 302, headers: { ...zip, location: mirror } },
+        { status: 206, headers: zip },
+        { headers: { ...zip, "content-range": "bytes 0-2/3" } },
+        { headers: { ...zip, "content-encoding": "gzip" } },
+        { headers: { ...zip, "content-length": "4" } },
+        { headers: { "content-type": "text/html" } },
+      ]
+    ) {
+      const r = await collectMirror(
+        copy,
+        options,
+        output,
+        mirror,
+        signal,
+        request,
+        free,
+      );
+      check(r?.unavailable === 2 && !r.stored && staged(output).length === 0);
+    }
+    check(Number(calls) === 12 && cancelled === 12);
+  }));
+Deno.test("応答前と本文途中の停止を原本ごとに打ち切り、遅着した本文も破棄し排他を解放", () =>
+  fixture(async ({ copy, output }) => {
+    const late = Promise.withResolvers<Response>();
+    let cancelled = 0;
+    const body = () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(Uint8Array.of(1));
+          },
+          cancel() {
+            cancelled++;
+          },
+        }),
+        { headers: zip },
+      );
+    const stops: AbortSignal[] = [];
+    const r = await collectMirror(
+      copy,
+      { ...options, timeoutMs: 150 },
+      output,
+      mirror,
+      signal,
+      (req) => {
+        stops.push(req.signal);
+        return stops.length === 1 ? late.promise : Promise.resolve(body());
+      },
+      free,
+    );
+    check(
+      r?.unavailable === 2 && staged(output).length === 0 &&
+        stops.length === 2 && stops.every((s) => s.aborted),
+    );
+    late.resolve(body());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check(cancelled === 2);
+    const retry = await collectMirror(
+      copy,
+      options,
+      output,
+      mirror,
+      signal,
+      (req) =>
+        Promise.resolve(
+          new Response(req.url.endsWith("5.zip") ? first : second, {
+            headers: zip,
+          }),
+        ),
+      free,
+    );
+    check(retry?.stored === 2);
   }));
