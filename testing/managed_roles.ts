@@ -153,5 +153,47 @@ export async function exerciseRoles(
   await run(target, "restart");
   eq(q.get(8)?.attempt, 1);
   eq(prepared, 2);
+  // The separate queue connection must still be able to request an emergency
+  // while the owner holds both locks and neither provider responds.
+  receiveRole(q, 9);
+  receiveRole(q, 10);
+  const emergency = new AbortController();
+  let requested = false, interrupted = false, stopped = false;
+  const timeout = setTimeout(() => emergency.abort(), 5000);
+  try {
+    const options = roleOptions(9, emergency.signal, () => observed++);
+    await runManagedRoles(target, {
+      ...options,
+      observationMs: 15000,
+      preparationMs: 15000,
+      observe() {
+        if (!q.occupied()) return options.observe();
+        requested = q.requestMode("emergency");
+        return new Promise(() => {});
+      },
+      prepare(_, signal) {
+        signal.addEventListener("abort", () => interrupted = true, {
+          once: true,
+        });
+        return new Promise(() => {});
+      },
+      record(state) {
+        if (state === "stopped") {
+          stopped = true;
+          emergency.abort();
+        }
+      },
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+  eq(requested, true);
+  eq(stopped, true);
+  eq(interrupted, true);
+  eq(q.mode(), "emergency");
+  eq(q.occupied(), false);
+  eq(q.get(9)?.hold, "interrupted");
+  await run(target, "restart");
+  eq(q.get(10)?.attempt, 0);
   eq(openedRoles.join(), sequence.join());
 }

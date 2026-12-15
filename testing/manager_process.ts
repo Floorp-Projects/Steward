@@ -69,9 +69,9 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       ? 0
       : phase === "recheck"
       ? 1
-      : phase === "recover" || phase === "roles"
+      : phase === "recover"
       ? 2
-      : phase === "cleanup"
+      : phase === "cleanup" || phase === "roles"
       ? 3
       : phase === "release" || phase === "held"
       ? 4
