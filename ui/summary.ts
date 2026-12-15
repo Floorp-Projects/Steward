@@ -1,4 +1,4 @@
-import { serviceNames } from "./delivery_types.ts";
+import { serviceNames } from "./service_names.ts";
 type Bucket = {
   open: number;
   oldestSeconds: number | null;

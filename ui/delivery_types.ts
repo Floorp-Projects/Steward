@@ -1,9 +1,5 @@
-export const serviceNames = {
-  github: "GitHub",
-  jira: "Jira",
-  confluence: "Confluence",
-  discord: "Discord",
-};
+import { serviceNames } from "./service_names.ts";
+export { serviceNames };
 export const deliveryEvents = {
   backlog: "既存案件の受付",
   opened: "受付",
