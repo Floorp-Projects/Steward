@@ -168,7 +168,13 @@ a {
 a:hover {
   text-decoration: underline;
 }
+.discord-handoff p {
+  margin-top: 4px;
+  text-wrap: balance;
+}
 .discord-handoff {
+  max-width: 21rem;
+  white-space: normal;
   display: grid;
   gap: 2px;
   margin: 6px 0;

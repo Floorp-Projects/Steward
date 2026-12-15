@@ -942,6 +942,7 @@ def exercise_backlog(browser, root, command, screenshots=None):
         for issue in (91, 92, 93, 94):
             expect(link(issue)).to_be_visible()
         inherited = page.locator(".jobs tr").filter(has=page.get_by_text("#93", exact=True)).locator(".discord-handoff")
+        expect(inherited).to_contain_text("Discord 引継ぎ台帳")
         expect(inherited).to_contain_text("旧Bot 担当")
         expect(inherited).to_contain_text("返信 2 件")
         for visible in (False, True):
@@ -966,7 +967,18 @@ def exercise_backlog(browser, root, command, screenshots=None):
                 expect(inherited).to_contain_text("Steward 担当")
                 expect(inherited).to_contain_text("世代 1")
                 expect(inherited).to_contain_text("添付 2 件")
-                expect(inherited).to_contain_text("返信 1 件")
+                expect(inherited).to_contain_text("未処理の返信 1 件")
+                expect(inherited).to_contain_text("参照数")
+                guide = inherited.locator("summary")
+                guide.focus()
+                page.keyboard.press("Enter")
+                expect(inherited.locator("p")).to_be_visible()
+                expect(inherited.locator("p")).to_contain_text("送信結果がすべて確定")
+                assert inherited.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+                if visible and screenshots:
+                    inherited.screenshot(path=screenshots / f"Steward-Handoff-Guide-{width}.png")
+                guide.click()
+                expect(inherited.locator("p")).to_be_hidden()
                 expect(inherited).to_contain_text("未処理の依頼 " + ("0" if visible else "1") + " 件")
                 assert inherited.evaluate("(e) => e.scrollWidth <= e.clientWidth")
                 if visible and screenshots:
@@ -985,6 +997,8 @@ def exercise_backlog(browser, root, command, screenshots=None):
         toggle = monitors.locator("summary")
         expect(inherited).to_contain_text("引継ぎ記録を確認できません")
         expect(inherited).not_to_contain_text("返信 1 件")
+        expect(inherited).to_contain_text("再送や担当変更を保留")
+        expect(inherited.locator("summary")).to_have_count(0)
         expect(toggle).to_contain_text("作業中の Issue · 停止・再確認待ち")
         toggle.click()
         active = monitors.get_by_role("listitem").filter(has_text="作業中の Issue 照合")
