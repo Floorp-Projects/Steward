@@ -118,6 +118,28 @@ function bounded<T>(
 ) {
   return beforeDeadline(expiresAt, fn, signal);
 }
+// Recovery may concern an older stage. Check the acknowledged operation
+// and its own history, independently of the current job and latest comment.
+function progressFor(q: Queue, ledger: TrackingLedger, intent: JiraIntent) {
+  const { issue, operation, scope } = intent;
+  const key = "Floorp/jira/" + issue + "/" + operation;
+  const step = ledger.get(key);
+  if (
+    !validTransition(intent) ||
+    intent.dispatch !== "Floorp/jira-transition/" + issue + "/" + operation ||
+    !step?.result || step.intent.scope !== scope || step.intent.key !== key ||
+    step.intent.service !== "jira" ||
+    step.intent.issue !== issue || step.intent.serial !== operation ||
+    step.result.id !== intent.task || step.result.key !== intent.key ||
+    step.result.receipt !== intent.receipt
+  ) return null;
+  const op = q.jira.progress(intent);
+  return op &&
+      step.intent.reservation ===
+        reservationDigest(step.intent, op.event, op.payload)
+    ? op
+    : null;
+}
 export async function reconcileWorkflow(
   q: Queue,
   ledger: TrackingLedger,
@@ -138,13 +160,15 @@ export async function reconcileWorkflow(
     if (stopped()) return;
     if (intent.authority !== p.authority) continue;
     try {
+      if (intent.scope !== scope || !progressFor(q, ledger, intent)) continue;
       const r = await bounded(
         signal,
         (s) => p.lookup(intent.dispatch, s),
         performance.now() + budget,
       );
       if (
-        !stopped() && r && matches(intent, r.intent) && validOutcome(intent, r)
+        !stopped() && r && matches(intent, r.intent) &&
+        validOutcome(intent, r) && progressFor(q, ledger, intent)
       ) q.jira.confirm(intent, r);
     } catch { /* No authoritative receipt. Remain read-only. */ }
   }
@@ -158,22 +182,9 @@ export async function reconcileWorkflow(
         intent.revision !== row.revision || intent.scope !== scope ||
         intent.stage !== row.stage || intent.receipt !== row.receipt
       ) continue;
-      const { task, key, operation } = intent;
-      const step = ledger.get("Floorp/jira/" + issue + "/" + operation);
-      if (
-        !step?.result || step.intent.scope !== scope ||
-        step.intent.service !== "jira" ||
-        step.intent.issue !== issue || step.intent.serial !== operation ||
-        step.result.id !== task ||
-        step.result.key !== key || step.result.receipt !== intent.receipt
-      ) continue;
-      const op = q.jira.progress(issue, operation);
-      if (
-        !op ||
-        step.intent.reservation !==
-          reservationDigest(step.intent, op.event, op.payload) ||
-        canWrite({ ...op }, false) !== true
-      ) continue;
+      const { task, key } = intent;
+      const op = progressFor(q, ledger, intent);
+      if (!op || canWrite({ ...op }, false) !== true) continue;
       const deadline = performance.now() + budget;
       const current = await bounded(
         signal,
@@ -205,7 +216,7 @@ export async function reconcileWorkflow(
       if (
         !latest || !matches(intent, latest) ||
         canWrite({ ...op }, false) !== true || stopped() ||
-        performance.now() >= deadline
+        !progressFor(q, ledger, intent) || performance.now() >= deadline
       ) continue;
       if (q.jira.claim(intent, mode, op)) {
         await bounded(shutdown, (s) => p.transitionIfUnchanged(intent, s));

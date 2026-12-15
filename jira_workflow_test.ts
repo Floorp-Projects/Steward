@@ -617,3 +617,56 @@ for (const kind of ["transitioned", "fenced-absent"] as const) {
     },
   );
 }
+
+Deno.test("Jira 遷移の照合は進捗台帳の取り違えと照会中の進捗喪失を区別して保留", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const file = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, ledger, run, writes, state, workflow } = await setup(file);
+  const other = new TrackingLedger(":memory:");
+  const db = new DatabaseSync(file);
+  try {
+    await run();
+    state.result = {
+      kind: "transitioned",
+      intent: writes[0],
+      event: "done",
+      version: "v2",
+    };
+    let reads = 0;
+    const probe = {
+      ...workflow,
+      lookup: () => {
+        reads++;
+        return Promise.resolve(state.result);
+      },
+    };
+    await run(q, other, probe);
+    check(q.jira.waiting() === 1 && reads === 0);
+    const id = writes[0].operation;
+    const saved = db.prepare("SELECT payload FROM operations WHERE id=?").get(
+      id,
+    )!;
+    await run(q, ledger, {
+      ...probe,
+      lookup: () => {
+        db.prepare(
+          "UPDATE operations SET payload=json_set(payload,'$.detail','changed') WHERE id=?",
+        ).run(id);
+        return probe.lookup();
+      },
+    });
+    check(q.jira.waiting() === 1 && Number(reads) === 1);
+    db.prepare("UPDATE operations SET payload=? WHERE id=?").run(
+      saved.payload,
+      id,
+    );
+    await run(q, ledger, probe);
+    check(!q.jira.waiting() && Number(reads) === 2 && writes.length === 1);
+  } finally {
+    q.close();
+    ledger.close();
+    other.close();
+    db.close();
+    Deno.removeSync(file);
+  }
+});

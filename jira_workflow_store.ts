@@ -46,10 +46,19 @@ export class JiraWorkflowStore {
       AND NOT EXISTS(SELECT 1 FROM jira_workflow_writes w WHERE w.operation=o.id OR (w.issue=o.issue AND w.receipt IS NULL))
       ORDER BY o.id`).all();
   }
-  progress(issue: number, id: number) {
+  progress(intent: JiraIntent) {
     const row = this.db.prepare(
-      "SELECT id,issue,target,event,payload,tries,generation FROM operations WHERE issue=? AND id=? AND target='jira' AND receipt IS NOT NULL AND withdrawn=0",
-    ).get(issue, id);
+      `SELECT id,issue,target,event,payload,tries,generation FROM operations
+       WHERE issue=? AND id=? AND target='jira' AND event!='tracking-link'
+       AND withdrawn=0 AND receipt=? AND json_extract(payload,'$.job.stage')=?
+       AND EXISTS(SELECT 1 FROM history WHERE id=? AND issue=operations.issue)`,
+    ).get(
+      intent.issue,
+      intent.operation,
+      intent.receipt,
+      intent.stage,
+      intent.revision,
+    );
     return row ? { ...row, uncertain: false } as unknown as Operation : null;
   }
   claim(intent: JiraIntent, mode: number, progress: Readonly<Operation>) {
