@@ -134,10 +134,12 @@ export class ServiceObservations {
             (!instant(stopped) || stopped > now ||
               stopped < Number(finished ?? started)))
         ) return { key, phase: "unknown" as const };
+        // Advisory only. No inference of failure, retry or ownership change.
+        const prolonged = now - started > Math.max(300000, 3 * interval);
         const phase = stopped !== null
           ? "stopped" as const
           : finished === null
-          ? "unfinished" as const
+          ? prolonged ? "prolonged" as const : "unfinished" as const
           : now > Number(finished) + interval
           ? "overdue" as const
           : "scheduled" as const;

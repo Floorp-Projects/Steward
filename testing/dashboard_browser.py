@@ -21,6 +21,7 @@ def exercise(browser, base, width, screenshots=None):
     missing_classify = width == 1366
     capacity = None
     post_state = "dispatching"
+    jira_state = "recent"
 
     def dispatch(route):
         nonlocal missing_month, missing_decisions, missing_classify
@@ -40,7 +41,8 @@ def exercise(browser, base, width, screenshots=None):
             return faults.pop(0)(route)
         if capacity and req.url == base + "/api" and req.method == "GET":
             return route.continue_(headers={**req.headers, "X-Fixture-Archive": capacity,
-                                            "X-Fixture-Post": post_state})
+                                            "X-Fixture-Post": post_state,
+                                            "X-Fixture-Jira": jira_state})
         return route.continue_()
 
     context.route("**/*", dispatch)
@@ -159,6 +161,25 @@ def exercise(browser, base, width, screenshots=None):
         expect(storage).not_to_contain_text("保留分を再取得")
         expect(toggle).not_to_contain_text("QA 保管先")
         expect(toggle).to_contain_text("要確認 4 件")
+        jira = monitors.get_by_role("listitem").filter(has_text="Jira 配信")
+        expect(jira).to_contain_text("前回の結果")
+        jira_state = "late"
+        refresh.click()
+        expect(toggle).to_contain_text("要確認 5 件")
+        expect(toggle).to_contain_text("うち長時間 1 件")
+        expect(jira).to_contain_text("長時間の終了未確認")
+        expect(jira).to_contain_text("再実行の前に")
+        assert jira.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            jira.screenshot(path=screenshots / f"Steward-Prolonged-{width}.png")
+        jira_state = "finished"
+        refresh.click()
+        expect(jira).to_contain_text("次回待ち")
+        expect(jira).to_contain_text("処理あり")
+        expect(toggle).to_contain_text("要確認 4 件")
+        expect(toggle).not_to_contain_text("うち長時間")
+        expect(jira).not_to_contain_text("再実行の前に")
+        jira_state = "recent"
         expect(posts).to_contain_text("未確定の予約なし")
         expect(posts.locator("p.attention")).to_have_count(0)
         expect(toggle).not_to_contain_text("Discord 投稿 ·")

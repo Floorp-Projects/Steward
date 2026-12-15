@@ -142,6 +142,9 @@ export async function exerciseSweep(path: string, crash: boolean) {
     } else if (
       q.observations.report()?.find((r) => r.key === "backlog")?.phase !==
         "unfinished" ||
+      q.observations.report(Date.now() + 300001)?.find((r) =>
+          r.key === "backlog"
+        )?.phase !== "prolonged" ||
       q.progress.read("backlog")?.position !== 2 ||
       q.github.list().length !== 40
     ) {

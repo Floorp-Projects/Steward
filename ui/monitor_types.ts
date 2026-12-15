@@ -36,7 +36,7 @@ export type MonitorRow =
   & (
     | { phase: "unobserved" | "unknown" }
     | {
-      phase: "unfinished" | "overdue" | "scheduled" | "stopped";
+      phase: "unfinished" | "prolonged" | "overdue" | "scheduled" | "stopped";
       started: number;
       stopped: number | null;
       intervalMs: number;

@@ -846,6 +846,9 @@ Deno.test("監視記録は別接続の遅い完了・停止で上書きせず、
     eq(row.lastAt, 40);
     eq(row.result, "waiting");
     eq(row.started, 180);
+    eq(current(300180).phase, "unfinished");
+    eq(current(300181).phase, "prolonged");
+    eq(observed(current(300181)).result, "waiting");
     eq(JSON.stringify(row).includes(last.id), false);
     eq(q.observations.stop(last, 510), true);
     eq(current(600).phase, "stopped");
@@ -855,6 +858,20 @@ Deno.test("監視記録は別接続の遅い完了・停止で上書きせず、
     q.close();
     peer.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("長い巡回周期の終了未確認は3周期を超えてから警告し、遅れた完了で復帰する", () => {
+  const q = new Queue();
+  try {
+    const cycle = q.observations.begin("formal", 600000, 10);
+    const phase = (now: number) =>
+      q.observations.report(now)?.find((r) => r.key === "formal")?.phase;
+    eq(phase(1800010), "unfinished");
+    eq(phase(1800011), "prolonged");
+    eq(q.observations.finish(cycle, "idle", 1800050), true);
+    eq(phase(1800051), "scheduled");
+  } finally {
+    q.close();
   }
 });
 Deno.test("巡回例外や一時停止を記録するが記録先の障害でも受信と次の巡回は維持", async () => {

@@ -485,6 +485,24 @@ Deno.serve({
       postState,
     );
   }
+  const delay = headers.get("X-Fixture-Jira");
+  if (
+    req.method === "GET" && u.pathname === "/api" &&
+    (delay === "late" || delay === "recent" || delay === "finished")
+  ) {
+    const at = Date.now();
+    const prior = queue.observations.begin("jira", 60000, at - 430000);
+    queue.observations.finish(prior, "waiting", at - 420000);
+    const current = queue.observations.begin(
+      "jira",
+      60000,
+      at - (delay === "recent" ? 10000 : 400000),
+    );
+    if (delay === "finished") {
+      queue.observations.finish(current, "processed", at);
+    }
+  }
+  headers.delete("X-Fixture-Jira");
   headers.delete("X-Fixture-Archive");
   headers.delete("X-Fixture-Post");
   if (req.method === "POST") {

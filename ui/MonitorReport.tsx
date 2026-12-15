@@ -36,6 +36,7 @@ const phases: Record<MonitorRow["phase"], string> = {
   unknown: "判定不能",
   stopped: "監視終了",
   unfinished: "終了未確認",
+  prolonged: "長時間の終了未確認",
   overdue: "次回予定超過",
   scheduled: "次回待ち",
 };
@@ -46,7 +47,7 @@ function stamp(ms: number) {
 }
 function phaseProblem(row: MonitorRow) {
   return row.phase === "overdue" || row.phase === "unknown" ||
-    row.phase === "stopped";
+    row.phase === "stopped" || row.phase === "prolonged";
 }
 function resultProblem(row: MonitorRow) {
   return "result" in row &&
@@ -83,7 +84,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   const archive = rows.find((r) => r.key === "archive" && resultProblem(r));
   const posts = rows.find((r) => r.key === "discordPosts" && resultProblem(r));
   const missing = rows.filter((r) => r.phase === "unobserved").length;
-  const unfinished = rows.filter((r) => r.phase === "unfinished").length;
+  const prolonged = rows.filter((r) => r.phase === "prolonged").length;
+  const unfinished = rows.filter((r) => r.phase === "unfinished").length +
+    prolonged;
   return (
     <details className="monitor-report">
       <summary>
@@ -109,6 +112,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
             </span>
           )}
           <span>終了未確認 {unfinished} 件</span>
+          {prolonged > 0 && (
+            <span className="attention">うち長時間 {prolonged} 件</span>
+          )}
           <span>記録なし {missing} 件</span>
         </span>
       </summary>
@@ -131,11 +137,21 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
             {"started" in r && (
               <>
                 <div>
-                  <span>最終結果</span>
+                  <span>
+                    {r.phase === "prolonged" || r.phase === "unfinished"
+                      ? "前回の結果"
+                      : "最終結果"}
+                  </span>
                   <span className={resultProblem(r) ? "attention" : ""}>
                     {resultLabel(r.key, r.result)}
                   </span>
                 </div>
+                {r.phase === "prolonged" && (
+                  <p className="attention">
+                    5 分と巡回間隔の 3
+                    倍をともに超えました。再実行の前に、処理が続いているか確認してください。
+                  </p>
+                )}
                 {r.key === "archive" && r.result && guidance[r.result] && (
                   <p className="attention">
                     <span>{guidance[r.result]}</span>
@@ -180,7 +196,7 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                       {stamp(r.stopped)}
                     </div>
                   )
-                  : r.phase === "unfinished"
+                  : r.phase === "unfinished" || r.phase === "prolonged"
                   ? (
                     <div>
                       <span>巡回開始</span>
