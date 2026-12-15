@@ -399,6 +399,9 @@ export function githubPullRequests(
           // Leave failed reservations uncertain rather than authorizing replay.
           dispatched = true;
           requireMatch(publications.save(op, intent));
+          // Waiting for the SQLite writer may outlive approval or a running mode.
+          // Keep this durable claim lookup-only if either changed.
+          allow();
           recorded = intent;
           return intent;
         };

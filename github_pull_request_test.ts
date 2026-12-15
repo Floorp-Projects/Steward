@@ -1276,3 +1276,38 @@ Deno.test("ブランチ実行先の応答消失・未反映・再承認と再起
     eq(unexpected, false);
     eq(detachedSnapshot(db, path)?.branchRejections, 1);
   }));
+
+for (const change of ["approval", "stop"] as const) {
+  for (const route of ["create", "update"] as const) {
+    Deno.test(
+      "PR 予約の保存中に承認撤回または停止なら送信しない " + route + "/" +
+        change,
+      async () => {
+        const { remote, next, id } = route === "update"
+          ? await revision()
+          : { remote: new GitHubFixture(), next: op, id: key };
+        remote.atomic = true;
+        const original = remote.approved, prior = remote.writes.length;
+        const save = remote.publications.save;
+        remote.publications.save = (operation, draft) => {
+          const saved = save(operation, draft);
+          if (change === "approval") remote.approved = null;
+          else remote.active = false;
+          return saved;
+        };
+        const attempt = async () => {
+          const result = await Promise.resolve(remote.adapter().apply(id, next))
+            .catch((e: unknown) => e);
+          eq(result instanceof Error && !(result instanceof NotSent), true);
+          eq(remote.writes.length, prior);
+          eq(remote.replacements, 0);
+        };
+        await attempt();
+        remote.approved = original;
+        remote.active = true;
+        eq((await remote.adapter().lookup(id, next)).kind, "unknown");
+        await attempt();
+      },
+    );
+  }
+}
