@@ -1,3 +1,4 @@
+import { githubIssueWriter } from "./github_issue_writer.ts";
 import { watchQueue } from "./queue_monitor.ts";
 import { followupProof } from "./github_reassessment.ts";
 import { monitorServices } from "./service_monitor.ts";
@@ -100,9 +101,10 @@ function setup(file: string) {
     pending() {
       return this.q.outbox.pending().filter((o) => o.target === "github");
     },
-    async approve() {
+    async approve(authority?: string) {
       const [op] = this.pending();
       const review = {
+        authority,
         botId: bot.id,
         predecessor: op.event === "closed" ? null : 31,
         issueUpdatedAt: this.at,
@@ -115,7 +117,10 @@ function setup(file: string) {
       approvals.set(op.id, { ...review, approvedDigest: draft.digest });
       return draft;
     },
-    pass(discord?: Services["discord"]) {
+    pass(
+      discord?: Services["discord"],
+      client?: (mock: IssueWriter) => IssueWriter,
+    ) {
       const w: IssueWriter = {
         guarantee: "conditional-once",
         change: (intent) => {
@@ -156,7 +161,7 @@ function setup(file: string) {
         github: {
           botId: bot.id,
           transitions: {
-            writer: w,
+            writer: client ? client(w) : w,
             reviewed: (id) => approvals.get(id) ?? null,
           },
           request: (req) => {
@@ -1592,6 +1597,112 @@ scenario(
       eq(s.writes.length, 1);
     } finally {
       db.close();
+    }
+  },
+);
+
+scenario(
+  "条件付き開閉クライアントは同じ実行先の照会と GitHub の両記録だけで応答消失から復旧",
+  async (s) => {
+    const origin = "https://state.invalid";
+    const seen = new Set<string>();
+    let state = "missing", calls = 0;
+    const client = (host = origin) => (mock: IssueWriter) =>
+      githubIssueWriter(host, bot.id, async (req) => {
+        calls++;
+        eq(req.redirect, "error");
+        eq(req.credentials, "omit");
+        eq(req.cache, "no-store");
+        const op = s.pending()[0];
+        eq(req.url, origin + "/v1/github/" + REPO + "/transitions/1/" + op.id);
+        if (req.method === "POST") {
+          const { intent } = await req.json();
+          eq(intent.authority, origin);
+          eq(intent.body.includes("internal"), false);
+          eq(Object.hasOwn(intent, "payload"), false);
+          await mock.change(intent, req.signal);
+          throw Error("lost");
+        }
+        eq(req.method, "GET");
+        const nonce = req.headers.get("x-steward-nonce")!;
+        eq(!!nonce && !seen.has(nonce), true);
+        seen.add(nonce);
+        const proof = s.saved.get("Floorp/github/1/" + op.id)!;
+        const result = { ...proof, nonce, authority: origin, botId: bot.id };
+        if (state === "missing") return new Response(null, { status: 404 });
+        if (state === "stale") {
+          return Response.json({ ...result, nonce: "previous" });
+        }
+        if (state === "partial") {
+          return Response.json({ ...result, comment: null });
+        }
+        if (state === "other") {
+          return Response.json({
+            ...result,
+            authority: "https://other.invalid",
+          });
+        }
+        if (state === "changed") {
+          return Response.json({
+            ...result,
+            digest: "sha256:" + "0".repeat(64),
+          });
+        }
+        if (state === "duplicate") {
+          return new Response('{"event":1,' + JSON.stringify(result).slice(1), {
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return Response.json(result);
+      });
+    for (const round of [1, 2]) {
+      if (round === 2) eq(s.q.reopen(1, "new-report", "internal"), true);
+      state = "missing";
+      const draft = await s.approve(origin);
+      const before = calls;
+      await s.pass(
+        undefined,
+        () =>
+          githubIssueWriter(origin, bot.id + 1, () => {
+            calls++;
+            throw Error("unexpected");
+          }),
+      );
+      eq(s.pending()[0].tries, 0);
+      await s.pass(undefined, client("https://other.invalid"));
+      eq(calls, before);
+      await s.pass(undefined, client());
+      eq(s.writes.length, round);
+      eq(s.pending()[0].uncertain, true);
+      s.restart();
+      s.approvals.clear();
+      const sent = calls;
+      await s.pass(undefined, client("https://other.invalid"));
+      eq(calls, sent);
+      for (
+        state of [
+          "missing",
+          "stale",
+          "partial",
+          "other",
+          "changed",
+          "duplicate",
+        ]
+      ) {
+        await s.pass(undefined, client());
+        eq(s.pending()[0]?.uncertain, true);
+      }
+      state = "valid";
+      const path = "/issues/comments/" + s.saved.get(draft.key)!.comment;
+      const original = s.events.get(path)!;
+      s.events.set(path, { ...original, body: "different" });
+      await s.pass(undefined, client());
+      eq(s.pending()[0]?.uncertain, true);
+      s.events.set(path, original);
+      await s.pass(undefined, client());
+      eq(s.pending().length, 0);
+      eq(s.writes.length, round);
+      eq(calls, sent + 8);
     }
   },
 );

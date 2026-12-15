@@ -15,6 +15,7 @@ import {
 import { type Queue, REPO } from "./queue.ts";
 
 type Target = {
+  authority?: string;
   botId: number;
   issueUpdatedAt: string;
   // The last state event on this issue, including changes in the same second.
@@ -24,6 +25,7 @@ type Target = {
 };
 export type StateApproval = Target & { approvedDigest: string };
 export type TransitionIntent = Readonly<{
+  authority?: string;
   key: string;
   repo: typeof REPO;
   issue: number;
@@ -46,6 +48,8 @@ type Evidence = {
 // trusted writer with a durable operation key, exact predecessor, no assignee,
 // matching issue version, and atomic state + notice. Never retry partial effects.
 export interface IssueWriter {
+  readonly authority?: string;
+  readonly botId?: number;
   guarantee: "conditional-once";
   change(
     intent: Intent,
@@ -205,6 +209,7 @@ function render(op: Readonly<Operation>, target: Target) {
     predecessor,
     from: op.event === "closed" ? "open" : "closed",
     to: op.event === "closed" ? "closed" : "open",
+    ...(target.authority === undefined ? {} : { authority: target.authority }),
     body: message + "\n\n<!-- " + key + " -->",
   } as const;
 }
@@ -229,7 +234,11 @@ export function previewTransition(
   op: Readonly<Operation>,
   target: Target,
 ): Promise<Intent> {
-  return Promise.resolve().then(() => buildTransition(op, target));
+  try {
+    return Promise.resolve(buildTransition(op, target));
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 export function transitionReady(
   q: Queue,
@@ -239,8 +248,11 @@ export function transitionReady(
 ) {
   const doc = policy.reviewed(op.id), job = q.get(op.issue);
   if (
-    !doc || doc.botId !== botId || !job || job.hold ||
-    policy.writer.guarantee !== "conditional-once"
+    !doc || doc.botId !== botId ||
+    (policy.writer.botId !== undefined && policy.writer.botId !== botId) ||
+    !job || job.hold ||
+    policy.writer.guarantee !== "conditional-once" ||
+    policy.writer.authority !== doc.authority
   ) return false;
   const intent = render(op, doc);
   const current = q.github.approvedVersion(op.issue);
@@ -282,9 +294,14 @@ export function githubTransitions(
   stop?: AbortSignal,
 ): AsyncAdapter {
   const { writer, reviewed } = policy;
+  const revision = q.modeRevision();
+  const sameBot = () => writer.botId === undefined || writer.botId === botId;
   function intent(key: string, op: Readonly<Operation>) {
     const approval = structuredClone(reviewed(op.id));
-    check(approval && approval.botId === botId);
+    check(
+      approval && approval.botId === botId &&
+        approval.authority === writer.authority,
+    );
     const draft = buildTransition(op, approval);
     check(key === draft.key && draft.digest === approval.approvedDigest);
     return draft;
@@ -356,7 +373,8 @@ export function githubTransitions(
       try {
         const stored = q.github.stateWrites.saved(op);
         check(
-          stored && stored.key === key && stored.botId === botId &&
+          stored && sameBot() && stored.authority === writer.authority &&
+            stored.key === key && stored.botId === botId &&
             stored.issue === op.issue,
         );
         const { digest, ...draft } = stored;
@@ -376,7 +394,7 @@ export function githubTransitions(
         const d = intent(key, op);
         const guard = () =>
           check(
-            writer.guarantee === "conditional-once" &&
+            sameBot() && writer.guarantee === "conditional-once" &&
               canPublish(op) && intent(key, op).digest === d.digest,
           );
         guard();
@@ -393,7 +411,13 @@ export function githubTransitions(
         if (recheck) await recheck();
         const result = await bounded((signal) => {
           guard();
-          check(q.github.stateWrites.save(op, d));
+          check(
+            q.github.stateWrites.save(
+              op,
+              d,
+              () => !stop?.aborted && q.outbox.canDispatch(op, revision),
+            ),
+          );
           submitted = true;
           return writer.change(d, signal);
         });

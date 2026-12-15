@@ -26,20 +26,26 @@ export class TransitionStore {
       CREATE TABLE IF NOT EXISTS github_own_events(
       issue INTEGER PRIMARY KEY, revision INTEGER, bot INTEGER, event INTEGER);`);
   }
-  save(op: Readonly<Operation>, intent: TransitionIntent) {
-    return !!this.db.prepare(`INSERT OR REPLACE INTO github_state_writes
+  save(
+    op: Readonly<Operation>,
+    intent: TransitionIntent,
+    current: () => boolean,
+  ) {
+    return this.tx(() =>
+      current() && !!this.db.prepare(`INSERT OR REPLACE INTO github_state_writes
       SELECT id,generation,tries,? FROM operations WHERE id=? AND generation=? AND tries=?
       AND target='github' AND event=? AND issue=? AND payload=? AND withdrawn=0
       AND receipt IS NULL AND error='delivery uncertain'`)
-      .run(
-        JSON.stringify(intent),
-        op.id,
-        op.generation,
-        op.tries,
-        op.event,
-        op.issue,
-        op.payload,
-      ).changes;
+        .run(
+          JSON.stringify(intent),
+          op.id,
+          op.generation,
+          op.tries,
+          op.event,
+          op.issue,
+          op.payload,
+        ).changes
+    );
   }
   saved(op: Readonly<Operation>): TransitionIntent | undefined {
     const row = this.db.prepare(
