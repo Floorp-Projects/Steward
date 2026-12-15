@@ -46,3 +46,25 @@ directory present. It starts the local Deno binary as a deliberately non-ACP
 child and requires two stop calls to complete after stdout closes.
 
     deno run --cached-only --allow-read --allow-write=./.test --allow-run=deno deploy/acp_exit_check.ts
+
+## Operator-triggered receipt check for a synthetic public issue
+
+Run check-test-issue.sh from the sandbox directory as the deployment operator
+with three arguments: installation ID, the approved test issue number and the
+GitHub creation timestamp in UTC (seconds, ending in Z). Install the two probe
+modules under rootfs/opt/steward/deploy. Keep shell line endings LF. The script
+uses the pinned receiver version and runs only on demand.
+
+On 2026-12-15,
+[Floorp #3320](https://github.com/Floorp-Projects/Floorp/issues/3320) arrived at
+revision 1 with one matching receipt. The read-only check confirmed the
+installation, issue number and creation timestamp before and after the run. Only
+the number entered an isolated memory queue. The real Devin CLI created a triage
+session for that number. The pre-prompt guard stopped execution. The issue was
+closed. Revision 2 had two receipts and the next check refused the closed issue.
+The runtime directory disappeared. The production ledger retained both test
+issues pending classification with zero jobs and operations.
+
+This is a diagnostic mirror. It never grants work, acknowledges an intake,
+forwards text or proves autonomous classification. Do not schedule the script.
+An active opening can be checked again. It must not be used to launch inference.

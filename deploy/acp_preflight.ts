@@ -5,16 +5,20 @@ import { Queue, REPO } from "../queue.ts";
 if (Deno.uid() !== 10001) throw Error("Unexpected worker identity");
 const cwd = "/workspace";
 await Deno.writeTextFile(cwd + "/prior", "probe", { createNew: true });
+const issue = Deno.args.length === 0 ? 900001 : Number(Deno.args[0]);
+if (Deno.args.length > 1 || !Number.isSafeInteger(issue) || issue < 1) {
+  throw Error("Invalid issue");
+}
 const q = new Queue();
 const boundary = new Error("Intentional stop before inference");
 try {
   q.receive({
     action: "opened",
     repository: { full_name: REPO },
-    issue: { number: 900001, state: "open" },
+    issue: { number: issue, state: "open" },
   });
   const job = q.claim();
-  if (job?.issue !== 900001) throw Error("Synthetic job not claimed");
+  if (job?.issue !== issue) throw Error("Synthetic job not claimed");
   try {
     await runACP(
       q,
@@ -41,8 +45,9 @@ try {
   if (!q.sessionPointer(job.issue, "triage")) {
     throw Error("No triage session recorded");
   }
+  console.log("issue", job.issue);
   console.log(
-    "Synthetic triage claimed; ACP v1 session recorded; stopped before prompt.",
+    "Test triage claimed; ACP v1 session recorded; stopped before prompt.",
   );
 } finally {
   q.close();
