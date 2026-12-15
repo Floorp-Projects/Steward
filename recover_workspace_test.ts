@@ -59,6 +59,19 @@ Deno.test("復旧前の照合では運転・試行・管理先と停止予定を
       ),
     );
     Deno.writeTextFileSync(file, JSON.stringify(binding));
+    db.exec(
+      "CREATE TABLE channel_inventory_hold(id INTEGER PRIMARY KEY,lineage TEXT NOT NULL)",
+    );
+    db.prepare("INSERT INTO channel_inventory_hold VALUES(1,?)").run(
+      binding.lineage,
+    );
+    const held = snapshotDigest(channel);
+    check(inspect() === "inventory-held" && snapshotDigest(channel) === held);
+    db.prepare("UPDATE channel_inventory_hold SET lineage=?").run(
+      crypto.randomUUID(),
+    );
+    check(inspect() === "mismatch");
+    db.exec("DELETE FROM channel_inventory_hold");
     check(q.requestMode("emergency"));
     check(inspect() === "pending" && inspect("--orphan") === "mismatch");
     check(q.occupied() && !q.stopPlan(q.get(8)!));

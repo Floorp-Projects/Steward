@@ -1,3 +1,4 @@
+import { channelReceiver, initializeChannel } from "./manager_channel.ts";
 import { dashboardApi } from "./dashboard.ts";
 import { DatabaseSync } from "node:sqlite";
 import { initializeManager, WorkspaceManager } from "./workspace_manager.ts";
@@ -136,6 +137,47 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
     const a = w.start()!;
     const live = copy(qp, "1"), before = copy(mp, "1");
     check(!inspectSnapshot(live.path, live.digest, empty));
+    const channel = dir + "/channel";
+    const wire = new DatabaseSync(channel);
+    try {
+      initializeChannel(wire, binding);
+      const verify = () =>
+        inspectSnapshot(
+          live.path,
+          live.digest,
+          before,
+          copy(channel, crypto.randomUUID()),
+        );
+      check(!verify());
+      channelReceiver(wire, runtime);
+      const clear = verify();
+      check(clear?.workspaces?.channelChecked && !clear.releaseAllowed);
+      const prior = copy(channel, "-original");
+      check(!inspectSnapshot(live.path, live.digest, undefined, prior));
+      wire.prepare("INSERT INTO channel_inventory_hold VALUES(1,?)").run(
+        binding.lineage,
+      );
+      check(!verify());
+      wire.exec(
+        "DELETE FROM channel_inventory_hold; INSERT INTO channel_frame VALUES(1,'old',1,x'00','claimed',NULL)",
+      );
+      check(!verify());
+      wire.exec("UPDATE channel_frame SET phase='answered',response=x'00'");
+      check(!verify());
+      wire.exec("DELETE FROM channel_frame");
+      wire.prepare("UPDATE channel_identity SET lineage=?").run(
+        crypto.randomUUID(),
+      );
+      check(!verify());
+      check(
+        !inspectSnapshot(live.path, live.digest, before, {
+          path: channel,
+          digest: prior.digest,
+        }),
+      );
+    } finally {
+      wire.close();
+    }
     const state = inspectSnapshot(live.path, live.digest, before);
     check(
       state?.workspaces?.pending === 1 && !state.releaseAllowed &&

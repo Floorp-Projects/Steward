@@ -53,10 +53,35 @@ export async function inspectPair<T>(
   }
 }
 
+// A transport copy can carry a hold even when the manager ledger was
+// still locked at shutdown. Never replay its frames in a restored service.
+function clearChannel(copy: Copy, lineage: string) {
+  if (
+    !/^sha256:[a-f0-9]{64}$/.test(copy.digest) ||
+    snapshotDigest(copy.path) !== copy.digest
+  ) return false;
+  const channel = new DatabaseSync(copy.path, { readOnly: true });
+  try {
+    if (!verified(channel)) return false;
+    const identity = channel.prepare("SELECT id,lineage FROM channel_identity")
+      .all();
+    return identity.length === 1 && identity[0].id === 1 &&
+      identity[0].lineage === lineage &&
+      !channel.prepare("SELECT id,lineage FROM channel_inventory_hold LIMIT 1")
+        .get() &&
+      !channel.prepare(
+        "SELECT slot,id,phase,deadline,length(request),length(response) FROM channel_frame LIMIT 1",
+      ).get() &&
+      snapshotDigest(copy.path) === copy.digest;
+  } finally {
+    channel.close();
+  }
+}
+
 // Compare every managed generation in both directions without attaching
 // either database to a running Queue. Matching records cannot prove that
 // storage and runtime still agree, or that the two copies are recent.
-function managerSummary(q: DatabaseSync, copy: Copy) {
+function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
   if (
     !/^sha256:[a-f0-9]{64}$/.test(copy.digest) ||
     snapshotDigest(copy.path) !== copy.digest
@@ -163,9 +188,17 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       pending !== active.length ||
       m.prepare("SELECT count(*) AS n FROM manager_slots").get()?.n !==
         retired + pending ||
+      (channel && !clearChannel(channel, lineage)) ||
       snapshotDigest(copy.path) !== copy.digest
     ) return null;
-    return { retired, pending, unapplied, retiring, restricted };
+    return {
+      retired,
+      pending,
+      unapplied,
+      retiring,
+      restricted,
+      ...(channel ? { channelChecked: true } : {}),
+    };
   } finally {
     m.close();
   }
@@ -216,8 +249,10 @@ export function inspectSnapshot(
   path: string,
   expected: string,
   manager?: Copy,
+  channel?: Copy,
 ) {
   try {
+    if (channel && !manager) return null;
     if (
       !/^sha256:[a-f0-9]{64}$/.test(expected) ||
       snapshotDigest(path) !== expected
@@ -235,7 +270,9 @@ export function inspectSnapshot(
       const jiraTransitions = waitingTransitions(db);
       const retirements = inspectRetirements(db);
       const earlyFollowups = inspectEarlyFollowups(db);
-      const workspaces = manager ? managerSummary(db, manager) : undefined;
+      const workspaces = manager
+        ? managerSummary(db, manager, channel)
+        : undefined;
       if (workspaces === null) return null;
       const row = db.prepare(`SELECT
         (SELECT COUNT(*) FROM jobs WHERE stage='working') AS working,
@@ -272,9 +309,14 @@ export function inspectSnapshot(
 }
 
 if (import.meta.main) {
-  const [path, digest, manager, managerHash] = Deno.args;
+  const [path, digest, manager, managerHash, channel, channelHash] = Deno.args;
   const result = Deno.args.length === 2
     ? inspectSnapshot(path, digest)
+    : Deno.args.length === 6
+    ? inspectSnapshot(path, digest, { path: manager, digest: managerHash }, {
+      path: channel,
+      digest: channelHash,
+    })
     : Deno.args.length === 4
     ? inspectSnapshot(path, digest, { path: manager, digest: managerHash })
     : null;

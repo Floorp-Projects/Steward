@@ -61,6 +61,7 @@ export function recoverWorkspace(
       // Only inspect existing ledgers. This says nothing about owner loss.
       const channel = new DatabaseSync(channelPath, { readOnly: true });
       try {
+        channel.exec("BEGIN");
         if (
           channel.prepare("SELECT lineage FROM channel_identity WHERE id=1")
             .get()?.lineage !== binding.lineage
@@ -68,6 +69,21 @@ export function recoverWorkspace(
         channel.prepare(
           "SELECT slot,id,phase,deadline,request,response FROM channel_frame LIMIT 0",
         ).all();
+        if (
+          channel.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_inventory_hold'",
+          ).get()
+        ) {
+          const hold = channel.prepare(
+            "SELECT id,lineage FROM channel_inventory_hold",
+          ).all();
+          if (hold.length) {
+            return hold.length === 1 && hold[0].id === 1 &&
+                hold[0].lineage === binding.lineage
+              ? "inventory-held"
+              : "mismatch";
+          }
+        }
         return pending ? "pending" : "owner-unconfirmed";
       } finally {
         channel.close();
@@ -114,7 +130,10 @@ if (import.meta.main) {
   try {
     const state = recoverWorkspace(Deno.args, configuredInstallation());
     console.log(JSON.stringify({ state }));
-    if (state === "mismatch" || state === "unconfirmed") Deno.exitCode = 2;
+    if (
+      state === "mismatch" || state === "unconfirmed" ||
+      state === "inventory-held"
+    ) Deno.exitCode = 2;
   } catch {
     console.error("Workspace recovery unconfirmed.");
     Deno.exitCode = 1;
