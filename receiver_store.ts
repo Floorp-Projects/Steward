@@ -1,5 +1,6 @@
 import {
   auditDeliveries,
+  compareInventory,
   readAuditBatch,
   readInventory,
   requireInventory,
@@ -71,20 +72,46 @@ export function receiverCheckpoint(
   if (inventory !== undefined && expected === undefined) {
     throw Error("Missing receiver checkpoint");
   }
+  return inspectReceiver(path, id, expected, (db, digest) => {
+    if (inventory !== undefined) requireInventory(db, id, inventory);
+    return digest;
+  });
+}
+export function receiverDifferences(
+  path: string,
+  id: number,
+  expected: string,
+  inventory: Iterable<Uint8Array>,
+) {
+  if (!expected) throw Error("Missing receiver checkpoint");
+  return inspectReceiver(
+    path,
+    id,
+    expected,
+    (db) => compareInventory(db, id, inventory),
+  );
+}
+function inspectReceiver<T>(
+  path: string,
+  id: number,
+  expected: string | undefined,
+  inspect: (db: DatabaseSync, digest: string) => T,
+) {
   const digest = snapshotDigest(path);
   if (expected !== undefined && digest !== expected) {
     throw Error("Receiver copy mismatch");
   }
   const db = existing(path, true);
+  let result: T;
   try {
     requireBinding(db, id);
     requireIntegrity(db);
-    if (inventory !== undefined) requireInventory(db, id, inventory);
+    result = inspect(db, digest);
   } finally {
     db.close();
   }
   if (snapshotDigest(path) !== digest) throw Error("Receiver copy changed");
-  return digest;
+  return result;
 }
 export function openReceiver(
   path: string,
@@ -140,6 +167,17 @@ if (import.meta.main) {
       if (
         result.idOnly.length || result.missing.length || result.conflict.length
       ) Deno.exitCode = 2;
+    } else if (Deno.args.length === 2 && Deno.args[0] === "compare-inventory") {
+      const report = receiverDifferences(
+        "steward.sqlite",
+        installationId(Deno.env.get("STEWARD_INSTALLATION_ID")),
+        Deno.args[1],
+        readInventory(),
+      );
+      console.log(JSON.stringify(report));
+      if (report.conflict || report.senderOnly || report.receiverOnly) {
+        Deno.exitCode = 2;
+      }
     } else if (Deno.args.length === 2 && Deno.args[0] === "verify-inventory") {
       receiverCheckpoint(
         "steward.sqlite",

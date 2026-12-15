@@ -6,6 +6,7 @@ import {
   openReceiver,
   receiverAudit,
   receiverCheckpoint,
+  receiverDifferences,
   receiverStatus,
 } from "./receiver_store.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -256,6 +257,44 @@ Deno.test("受信専用の復元は独立した全件一覧と双方一致した
     }
     const open = (input: string) =>
       openReceiver(path, 7, current, chunks(input)).close();
+    const compare = (text: string) =>
+      receiverDifferences(path, 7, current, chunks(text, 17));
+    const changed = structuredClone(rows);
+    changed[0].delivery = "early";
+    changed[2].issue++;
+    changed[3].digest = "b".repeat(64);
+    changed[1099].delivery = "late";
+    const comparison = compare(encode(changed));
+    check(
+      comparison.matched === 1096 && comparison.senderOnly === 2 &&
+        comparison.receiverOnly === 2 && comparison.conflict === 2 &&
+        comparison.firstSenderOnly === 1 &&
+        comparison.firstReceiverOnly === 1 &&
+        comparison.firstConflict === 3,
+    );
+    refused(() => open(encode(changed)));
+    refused(() => compare(encode(changed.slice(0, -1))));
+    refused(() => compare(encode([...changed, changed[0]])));
+    refused(() => compare(encode(changed.reverse())));
+    refused(() => receiverDifferences(path, 7, "wrong", chunks(encode(rows))));
+    check(compare(encode(rows)).matched === count);
+    const shorter = compare(
+      encode(rows.slice(2), { ...header, count: count - 2 }),
+    );
+    check(
+      shorter.receiverOnly === 2 && shorter.senderOnly === 0 &&
+        shorter.matched === count - 2,
+    );
+    const longer = compare(
+      encode([...rows, { ...rows[0], delivery: "tail" }], {
+        ...header,
+        count: count + 1,
+      }),
+    );
+    check(
+      longer.senderOnly === 1 && longer.firstSenderOnly === count + 1 &&
+        longer.receiverOnly === 0,
+    );
     const rest = rows.slice(1);
     for (
       const invalid of [
@@ -290,5 +329,6 @@ Deno.test("受信専用の復元は独立した全件一覧と双方一致した
     }
     const damaged = receiverCheckpoint(path, 7);
     refused(() => openReceiver(path, 7, damaged, chunks(encode(rows))).close());
+    refused(() => receiverDifferences(path, 7, damaged, chunks(encode(rows))));
     check(snapshotDigest(path) === damaged);
   }));

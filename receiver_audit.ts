@@ -116,39 +116,89 @@ export function requireInventory(
   id: number,
   chunks: Iterable<Uint8Array>,
 ) {
+  compareInventory(db, id, chunks, true);
+}
+
+// Merge two ordered streams. Positions count records from one, excluding
+// the header. Never return partial counts if the tail of either side is invalid.
+export function compareInventory(
+  db: DatabaseSync,
+  id: number,
+  chunks: Iterable<Uint8Array>,
+  strict = false,
+) {
   try {
     const input = lines(chunks);
     const header: unknown = input.next().value;
+    const stored = db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n;
     if (
       !exactFields(header, ["repo", "installation", "count"]) ||
       header.repo !== REPO || header.installation !== id ||
       typeof header.count !== "number" || !Number.isSafeInteger(header.count) ||
-      header.count < 1 ||
-      header.count !==
-        db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n ||
-      header.count !==
+      header.count < 1 || (strict && header.count !== stored) ||
+      stored !==
         db.prepare("SELECT count(*) AS n FROM webhook_receipts").get()?.n
     ) throw Error();
-    let previous = "";
-    let matched = 0;
-    for (
-      const saved of db.prepare(`SELECT d.id,d.issue,r.digest FROM deliveries d
-      LEFT JOIN webhook_receipts r ON r.delivery=d.id ORDER BY d.id COLLATE BINARY`)
-        .iterate()
-    ) {
-      const row: unknown = input.next().value;
+    const count = header.count;
+    const result = {
+      matched: 0,
+      senderOnly: 0,
+      receiverOnly: 0,
+      conflict: 0,
+      firstSenderOnly: null as number | null,
+      firstReceiverOnly: null as number | null,
+      firstConflict: null as number | null,
+    };
+    let sent = 0, received = 0, previous = "", lastStored = "";
+    const next = () => {
+      const item = input.next();
+      if (item.done) {
+        if (sent !== count) throw Error();
+        return;
+      }
+      const row = item.value;
       validateRow(row);
-      if (
-        row.delivery <= previous || row.delivery !== saved.id ||
-        row.issue !== saved.issue ||
-        row.digest === null || row.digest !== saved.digest
-      ) throw Error();
+      if (++sent > count || row.delivery <= previous || row.digest === null) {
+        throw Error();
+      }
       previous = row.delivery;
-      matched++;
+      return row;
+    };
+    let row = next();
+    const senderOnly = () => {
+      if (strict) throw Error();
+      result.firstSenderOnly ??= sent;
+      result.senderOnly++;
+      row = next();
+    };
+    for (
+      const saved of db.prepare(
+        `SELECT d.id AS delivery,d.issue,r.digest FROM deliveries d
+      LEFT JOIN webhook_receipts r ON r.delivery=d.id ORDER BY d.id COLLATE BINARY`,
+      ).iterate()
+    ) {
+      validateRow(saved);
+      if (saved.digest === null || saved.delivery <= lastStored) throw Error();
+      lastStored = saved.delivery;
+      received++;
+      while (row && row.delivery < saved.delivery) senderOnly();
+      if (!row || row.delivery > saved.delivery) {
+        if (strict) throw Error();
+        result.firstReceiverOnly ??= received;
+        result.receiverOnly++;
+        continue;
+      }
+      if (row.issue !== saved.issue || row.digest !== saved.digest) {
+        if (strict) throw Error();
+        result.firstConflict ??= sent;
+        result.conflict++;
+      } else result.matched++;
+      row = next();
     }
-    if (matched !== header.count || !input.next().done) throw Error();
+    while (row) senderOnly();
+    if (received !== stored) throw Error();
+    return result;
   } catch {
-    // JSON syntax errors may quote the input. Never propagate them to stderr.
     throw Error("Receiver inventory check failed");
   }
 }

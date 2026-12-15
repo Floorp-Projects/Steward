@@ -75,6 +75,16 @@ def verify_inventory(directory):
                 valid + b"\n{}"):
         if task("verify-inventory", checkpoint, data=bad, code=1):
             raise ValueError("Unexpected inventory error output")
+    changed = [*rows[1:], dict(rows[0], delivery="synthetic-3200")]
+    changed[3000] = dict(changed[3000], issue=1)
+    report = json.loads(task("compare-inventory", checkpoint, data=encode(changed), code=2))
+    if report != dict(matched=3198, senderOnly=1, receiverOnly=1, conflict=1,
+                      firstSenderOnly=3200, firstReceiverOnly=1, firstConflict=3001):
+        raise ValueError("Incorrect receiver inventory differences")
+    if task("compare-inventory", checkpoint, data=encode(changed)[:-20], code=1):
+        raise ValueError("Partial inventory report")
+    if json.loads(task("compare-inventory", checkpoint, data=valid))["matched"] != len(rows):
+        raise ValueError("Incorrect complete comparison")
     if task("checkpoint") != checkpoint:
         raise ValueError("Inventory checks changed the receiver copy")
     print("Receiver inventory task OK: 3200 synthetic deliveries, 4 refusals, unchanged copy")
@@ -92,7 +102,7 @@ def package(destination):
     with ZipFile(BytesIO(raw)) as source:
         payload = {name: source.read(name) for name in names}
     config = json.loads(payload["deno.json"])
-    tasks = {key: config["tasks"][key] for key in ("receive", "receiver-init", "receiver-status", "receiver-audit", "receiver-checkpoint", "receiver-verify-inventory", "receiver-restore", "receiver-restore-inventory", "receiver-smoke")}
+    tasks = {key: config["tasks"][key] for key in ("receive", "receiver-init", "receiver-status", "receiver-audit", "receiver-checkpoint", "receiver-verify-inventory", "receiver-compare-inventory", "receiver-restore", "receiver-restore-inventory", "receiver-smoke")}
     payload["deno.json"] = (json.dumps({"tasks": tasks}, indent=2) + "\n").encode()
     payload["REVISION"] = (commit + "\n").encode()
     payload["SHA256SUMS"] = "".join(
