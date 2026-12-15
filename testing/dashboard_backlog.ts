@@ -7,7 +7,18 @@ import { eq, signal, state } from "./signed_case.ts";
 
 // Keep private review outside the dashboard. Only synthetic fixture stdin
 // can advance the simulated missing-webhook and subsequent approval.
-export async function dashboardBacklog(q: Queue, worker: Worker) {
+export async function dashboardBacklog(
+  q: Queue,
+  worker: Worker,
+  early: {
+    number: number;
+    closed_at: string;
+    updated_at: string;
+    state: string;
+    user: { type: string; id: number };
+    assignees: { id: number }[];
+  },
+) {
   const reports = [91, 92, 93].map((number) => ({
     ...state,
     number,
@@ -15,7 +26,7 @@ export async function dashboardBacklog(q: Queue, worker: Worker) {
     title: "fixture-title",
     body: "fixture-content",
   }));
-  const approve = async (report: typeof reports[number]) => {
+  const approve = async (report: { number: number }) => {
     const request = () => Promise.resolve(Response.json(report));
     const ref = await reviewIntake(
       q,
@@ -97,6 +108,23 @@ export async function dashboardBacklog(q: Queue, worker: Worker) {
     eq(status, "unconfirmed");
     eq(finish(status), true);
     console.log("closed");
+    eq(await Deno.stdin.read(new Uint8Array(1)), 1);
+    const recovered = { ...reports[0], ...early };
+    const check = await reviewIntake(
+      q,
+      ["check-closure", String(early.number)],
+      () => Promise.resolve(Response.json(recovered)),
+    );
+    eq(check.ok, true);
+    eq(q.github.get(early.number)?.action, "closure-check");
+    console.log("checking");
+    eq(await Deno.stdin.read(new Uint8Array(1)), 1);
+    await approve(recovered);
+    eq(
+      q.github.followups.list().filter((f) => f.issue === early.number).length,
+      2,
+    );
+    console.log("reviewed");
   };
   void advance();
 }

@@ -563,7 +563,29 @@ def exercise_backlog(browser, root, command, screenshots=None):
             assert toggle.evaluate("(e) => e.scrollWidth <= e.clientWidth")
             if screenshots:
                 active.screenshot(path=screenshots / f"Steward-Active-Issue-{width}.png")
-        print(browser.version, "Backlog reapproval and active Issue stop after missed closure OK")
+        early_row = page.locator(".jobs tr").filter(has=page.get_by_text("#13", exact=True))
+        expect(early_row).to_contain_text("追記 2 件の終了通知待ち")
+        for pending in (True, False):
+            process.stdin.write("1")
+            process.stdin.flush()
+            for _ in range(12):
+                refresh.click()
+                if bool(early_row.count()) != pending:
+                    break
+                page.wait_for_timeout(100)
+            if pending:
+                expect(early_row).to_have_count(0)
+            else:
+                expect(early_row).to_contain_text("終了後の追記を確認してください")
+                expect(early_row).not_to_contain_text("終了通知待ち")
+                for width in (320, 390, 1366):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    assert early_row.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+                    if screenshots:
+                        early_row.screenshot(path=screenshots / f"Steward-Closure-Review-{width}.png")
+            expect(link(93)).to_be_visible()
+            expect(page.locator("body")).not_to_contain_text("fixture-content")
+        print(browser.version, "Backlog reapproval, active Issue stop and early comment recovery OK")
     finally:
         context.close()
         if process.poll() is None:
