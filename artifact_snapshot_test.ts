@@ -137,7 +137,25 @@ Deno.test("一括検査は共用ZIPを一度だけ数え、別案件の欠落・
     );
     set("'$.evidence.artifacts[0].id',10");
     check(!audit());
+    for (const mode of ["trial", "shadow"]) {
+      set("'$.mode','" + mode + "'");
+      const skipped = audit();
+      check(
+        skipped?.decisions === 1 && skipped.measuredCases === 1 &&
+          skipped.withoutArtifacts === 0,
+      );
+    }
+    set("'$.mode','unknown'");
+    check(!audit());
+    set("'$.mode','enforce'");
     Deno.writeTextFileSync(file(10), "abc");
+    set("'$.evidence.artifacts[0].status','failed'");
+    check(!audit());
+    set("'$.qa','failed','$.stage','queued'");
+    check(audit()?.decisions === 2);
+    set("'$.evidence.artifacts[0].status','passed'");
+    check(!audit());
+    set("'$.qa','passed','$.stage','review'");
     check(audit()?.files === 2);
     // Simulate loss of the first file as soon as the second is opened.
     const stat = Deno.lstatSync;
