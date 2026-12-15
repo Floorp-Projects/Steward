@@ -254,7 +254,7 @@ export async function exerciseReassessment(path: string, crash: boolean) {
           row.key === "reassessments"
         )?.phase !== "unfinished"
     ) throw Error("Unexpected persisted proposal");
-    const positions: number[] = [], reads: number[] = [], states: string[] = [];
+    const positions: number[] = [], reads: string[] = [], states: string[] = [];
     // Replay the identical external decisions, including the already proposed
     // issue which is no longer eligible for a new review after restart.
     const file = path + "-reviews";
@@ -293,7 +293,10 @@ export async function exerciseReassessment(path: string, crash: boolean) {
             reviewed: (record) => reviews[record - 1] ?? null,
             request: (req) => {
               const issue = Number(new URL(req.url).pathname.split("/").pop());
-              reads.push(issue);
+              if (req.method !== "GET") {
+                throw Error("Unexpected reassessment write");
+              }
+              reads.push("issue-" + issue);
               return Promise.resolve(
                 Response.json({
                   repository_url: "https://api.github.com/repos/" + REPO,
@@ -305,8 +308,13 @@ export async function exerciseReassessment(path: string, crash: boolean) {
                 }),
               );
             },
-            latest: (issue) =>
-              Promise.resolve({ ...reviews[issue - 1], action: "closed" }),
+            latest: (issue) => {
+              reads.push("history-" + issue);
+              return Promise.resolve({
+                ...reviews[issue - 1],
+                action: "closed",
+              });
+            },
           },
         },
       },
@@ -317,7 +325,8 @@ export async function exerciseReassessment(path: string, crash: boolean) {
       },
     );
     if (
-      crash || positions.join() !== "0,1,2" || reads.join() !== "2" ||
+      crash || positions.join() !== "0,1,2" ||
+      reads.join() !== "issue-2,history-2,issue-2" ||
       states.join() !== "waiting,processed,idle" ||
       proposals().map((op) => op.issue).sort().join() !== "1,2" ||
       q.history().filter((row) => row.event === "reopen-proposed").length !==
