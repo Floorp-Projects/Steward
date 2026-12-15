@@ -1,3 +1,5 @@
+import { initializeReceiver, openReceiver } from "../receiver_store.ts";
+import { reviewIntake } from "../review_intake.ts";
 import { watchQueue } from "../queue_monitor.ts";
 import { Queue } from "../queue.ts";
 import { openingAuthority } from "../opening_authority.ts";
@@ -24,8 +26,13 @@ const config = {
 
 // The authority persists its second decision but the queue never sees the
 // response. A new process must use the original immutable lookup only.
-export async function openingRecovery(path: string, child: boolean) {
-  const q = new Queue(path);
+export async function openingRecovery(
+  path: string,
+  child: boolean,
+  uncertain = false,
+) {
+  if (uncertain && child) initializeReceiver(path, 7);
+  const q = uncertain ? openReceiver(path, 7) : new Queue(path);
   const file = path + "-receipt";
   let posts = 0, gets = 0;
   try {
@@ -57,7 +64,11 @@ export async function openingRecovery(path: string, child: boolean) {
             ...await req.json(),
             record: posts,
             contentDigest,
-            verdict: posts === 1 ? "normal" : "security",
+            verdict: posts === 1
+              ? "normal"
+              : uncertain
+              ? "unknown"
+              : "security",
           },
         };
         if (posts === 2) {
@@ -94,6 +105,7 @@ export async function openingRecovery(path: string, child: boolean) {
           () => stop.abort(),
           manual,
           request,
+          uncertain ? 7 : undefined,
         );
         throw Error("Expected interruption after approval");
       } finally {
@@ -101,6 +113,43 @@ export async function openingRecovery(path: string, child: boolean) {
       }
     }
     const { openings } = openingAuthority({ ...config, request });
+    if (uncertain) {
+      eq((await reviewOpenings(q, openings, signal)).held, 1);
+      const peer = openReceiver(path, 7);
+      try {
+        eq((await reviewOpenings(peer, openings, signal)).held, 1);
+        eq(gets, 1);
+        eq(posts, 0);
+        eq(peer.claimCandidate(), null);
+        eq(peer.outbox.pending().length, 0);
+        const list = await reviewIntake(peer, ["list"], manual);
+        if (
+          !list.ok || !("pending" in list) || !list.pending?.[0].manualReview
+        ) throw Error("Missing manual review");
+        const inspected = await reviewIntake(
+          peer,
+          ["inspect", String(issue)],
+          manual,
+        );
+        if (!inspected.ok || !("ref" in inspected) || !inspected.ref) {
+          throw Error("Missing manual reference");
+        }
+        const confirmed = await reviewIntake(
+          peer,
+          ["accept", inspected.ref],
+          manual,
+        );
+        if (
+          !confirmed.ok || !("result" in confirmed) ||
+          confirmed.result !== "queued"
+        ) throw Error("Missing manual acceptance");
+        eq(q.claimCandidate()?.issue, issue);
+        eq(q.audits().at(-1)?.actor, "local/intake");
+      } finally {
+        peer.close();
+      }
+      return;
+    }
     eq((await reviewOpenings(q, openings, signal)).isolated, 1);
     eq((await reviewOpenings(q, openings, signal)).isolated, 0);
     eq(posts, 0);

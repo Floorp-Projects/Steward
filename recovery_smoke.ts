@@ -96,6 +96,9 @@ async function child(step: string, id: string) {
     return await quotaInterruption(local + "-quota");
   }
   if (step === "quota-lost") return await quotaRecovery(local + "-quota", true);
+  if (step === "unknown-lost") {
+    return await openingRecovery(local + "-unknown", true, true);
+  }
   if (step === "opening-lost") {
     return await openingRecovery(local + "-opening", true);
   }
@@ -706,6 +709,11 @@ async function exercise() {
     );
     await run("opening-lost", 89);
     await openingRecovery(local + "-opening", false);
+    await run("unknown-lost", 89);
+    await openingRecovery(local + "-unknown", false, true);
+    console.log(
+      "Opening recovery OK: registered receiver, unknown classification recovered by lookup, manual review only",
+    );
     await run("automatic-receipt", autoLost);
     await automaticRecovery(local + "-automatic", false);
     await exerciseReceiver(local + "-receiver", run);
@@ -903,6 +911,8 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-unknown-receipt");
+    removeExercise(local + "-unknown");
     removeExercise(local + "-opening-receipt");
     removeExercise(local + "-sweep-private");
     removeExercise(local + "-private-receipt");
