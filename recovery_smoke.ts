@@ -5,7 +5,7 @@ import {
   privateRecovery,
   privateSweepRecovery,
 } from "./testing/private_recovery.ts";
-import { quotaRecovery } from "./testing/quota_recovery.ts";
+import { quotaInterruption, quotaRecovery } from "./testing/quota_recovery.ts";
 import { openingRecovery } from "./testing/opening_recovery.ts";
 import { exerciseMigrationProcess } from "./testing/migration_process.ts";
 import { autoLost, automaticRecovery } from "./testing/automatic_recovery.ts";
@@ -76,6 +76,9 @@ async function child(step: string, id: string) {
   }
   if (step === "private-lost") {
     return await privateRecovery(local + "-private", true);
+  }
+  if (step === "quota-interruption") {
+    return await quotaInterruption(local + "-quota");
   }
   if (step === "quota-lost") return await quotaRecovery(local + "-quota", true);
   if (step === "opening-lost") {
@@ -661,6 +664,10 @@ async function exercise() {
     await privateRecovery(local + "-private", false);
     await run("quota-lost", 90);
     await quotaRecovery(local + "-quota", false);
+    await quotaInterruption(local + "-quota", run);
+    console.log(
+      "Quota recovery OK: provider failure followed by same-time recovery in a child cannot revive an older grant",
+    );
     await run("opening-lost", 89);
     await openingRecovery(local + "-opening", false);
     await run("automatic-receipt", autoLost);

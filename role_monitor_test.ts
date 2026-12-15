@@ -813,7 +813,12 @@ Deno.test("古い試行の上限超過では現担当を停止せず、照会待
     q.close();
   }
 });
-Deno.test("担当の応答・終了通知と契約元が同時に停止しても、枠を維持して再起動後に同じ試行だけを片付ける", async () => {
+Deno.test("担当の応答・終了通知と契約元が同時に停止しても、枠を維持して再起動後に同じ試行だけを片付ける", () =>
+  stalledQuotaFlow(false));
+Deno.test("担当が応答せず監視が次の周期を待つ間に別接続で契約照会が失敗したら、保存・停止して再起動後も枠を維持する", () =>
+  stalledQuotaFlow(true));
+
+async function stalledQuotaFlow(peerFailure: boolean) {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
   const { q, host, options, supervisor, driver, stop } = setup(path);
@@ -850,6 +855,7 @@ Deno.test("担当の応答・終了通知と契約元が同時に停止しても
           }),
           async stop() {
             stops++;
+            if (peerFailure) stop.abort();
             await finish.promise;
             writer.releaseLock();
             await transport.stop();
@@ -864,12 +870,31 @@ Deno.test("担当の応答・終了通知と契約元が同時に停止しても
         if (++waits === 1) {
           await sent.promise;
           host.confirm = false;
+          if (peerFailure) {
+            const other = new Queue(path);
+            try {
+              const gate = new ContractQuota({
+                ...options.contract,
+                read: () => Promise.resolve(null),
+              }, other.contracts);
+              eq(await gate.refresh(options.signal), false);
+            } finally {
+              other.close();
+            }
+            if (!options.signal.aborted) {
+              await new Promise<void>((resolve) =>
+                options.signal.addEventListener("abort", () => resolve(), {
+                  once: true,
+                })
+              );
+            }
+          }
         } else stop.abort();
       });
-      eq(waits, 2);
+      eq(waits, peerFailure ? 1 : 2);
       eq(opened, 1);
       eq(stops, 1);
-      eq(reads, 2);
+      eq(reads, peerFailure ? 1 : 2);
       eq(q.occupied(), true);
       eq(q.stopPlan(q.workingJob()!)?.ref, "1/1");
       eq(q.sessionPointer(1, "triage")?.session, "synthetic-session");
@@ -897,7 +922,7 @@ Deno.test("担当の応答・終了通知と契約元が同時に停止しても
   } finally {
     Deno.removeSync(path);
   }
-});
+}
 
 for (const fault of ["abort", "emergency", "revoked", "foreign"]) {
   Deno.test(
