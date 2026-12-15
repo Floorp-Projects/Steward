@@ -1,3 +1,4 @@
+import { exerciseIntake, intakeChild } from "./testing/intake_recovery.ts";
 import { exerciseArchiveProcess } from "./testing/archive_process.ts";
 import {
   exerciseReceiver,
@@ -51,6 +52,9 @@ function paths(id: string) {
 }
 async function child(step: string, id: string) {
   const [local, remote] = paths(id);
+  if (step === "intake-committed" || step === "intake-interrupted") {
+    return await intakeChild(local + "-intake", step === "intake-committed");
+  }
   if (step === "receiver-compete" || step === "receiver-crash") {
     return await receiverChild(
       local + "-receiver",
@@ -563,6 +567,7 @@ async function exercise() {
     );
   };
   try {
+    await exerciseIntake(local + "-intake", run);
     await exerciseReceiver(local + "-receiver", run);
     await run("creation", creationLost);
     const inspectCreation = () => {
@@ -737,6 +742,8 @@ async function exercise() {
       q.close();
     }
   } finally {
+    removeExercise(local + "-intake-journal");
+    removeExercise(local + "-intake");
     removeExercise(local + "-receiver.receiver.sqlite");
     removeExercise(local + "-receiver");
     removeExercise(local + "-creation");
@@ -760,7 +767,7 @@ async function exercise() {
     removeExercise(remote);
   }
   console.log(
-    "Process recovery OK: exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
+    "Process recovery OK: signed webhook loss around commit, exclusive receiver and post-crash held reconnect, early signed comment before closure, reassessment and backlog replay after cursor loss, aging wrap with new arrivals, shifted backlog replay after process exit, manager crash after creation, during measurement, after deletion and after recording retirement, live cross-process stop during stalled observation, thread created once across process exit, interrupted status read without replay or takeover lock, Discord command across two databases with independent legacy inventory, reply and committed delivery reconciled once, emergency held until retirement",
   );
 }
 if (import.meta.main) {

@@ -1,0 +1,50 @@
+import { Queue } from "../queue.ts";
+import { eq, issue, signedDelivery } from "./signed_case.ts";
+
+// Lose the receiver at either side of SQLite commit, before the sender
+// can see an HTTP response. Use the normal signed handler on both runs.
+export async function intakeChild(path: string, committed: boolean) {
+  const deliver = await signedDelivery();
+  const q = new Queue(path);
+  const record = q.intakeWriter.record.bind(q.intakeWriter);
+  q.intakeWriter.record = async (write) => {
+    const applied = await record(() => {
+      const result = write();
+      eq(result, true);
+      eq(q.github.get(issue)?.revision, 1);
+      if (!committed) Deno.exit(80);
+      return result;
+    });
+    eq(applied, true);
+    Deno.exit(81);
+  };
+  await deliver(q);
+  throw Error("Expected receiver interruption");
+}
+
+export async function exerciseIntake(
+  path: string,
+  run: (step: string, code: number) => Promise<void>,
+) {
+  const deliver = await signedDelivery();
+  await run("intake-interrupted", 80);
+  const before = new Queue(path);
+  try {
+    eq(before.github.get(issue), undefined);
+    eq(before.github.list(1).length, 0);
+    eq(before.claim(), null);
+  } finally {
+    before.close();
+  }
+  await run("intake-committed", 81);
+  const after = new Queue(path);
+  try {
+    eq(after.github.get(issue)?.revision, 1);
+    eq((await deliver(after)).status, 204);
+    eq(after.github.list(2).length, 1);
+    eq(after.github.get(issue)?.revision, 1);
+    eq(after.claim(), null);
+  } finally {
+    after.close();
+  }
+}
