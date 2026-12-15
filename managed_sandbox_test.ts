@@ -1931,3 +1931,41 @@ Deno.test("未登録環境の保留を監視記録に残し、別の接続にも
     q.close();
   }
 });
+for (const complete of [false, true]) {
+  Deno.test(
+    "同じ作業世代が一覧に二重に現れたら、管理側再起動後も実行を再許可しない complete=" +
+      complete,
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { db, binding, runtime, calls } = setup(path);
+      let connection = db;
+      try {
+        const manager = new WorkspaceManager(db, runtime, binding);
+        eq(manager.start("1/1").state, "started");
+        const list = runtime.list;
+        const item = { generation: "1/1", profile, accessRevoked: false };
+        runtime.list = () => ({ complete, workspaces: [item, { ...item }] });
+        eq(manager.inventory().state, "unknown");
+        eq(manager.fenceOrphan("1/1").state, "unknown");
+        eq(manager.retire("1/1").state, "unknown");
+        eq(calls.retires, 0);
+        eq(calls.revocations, 0);
+        runtime.list = list;
+        db.close();
+        connection = new DatabaseSync(path);
+        const reopened = new WorkspaceManager(connection, runtime, binding);
+        eq(reopened.inventory().state, "unknown");
+        eq(reopened.hasUntrackedWorkspace(), true);
+        eq(reopened.sample("1/1", "fixture"), null);
+        eq(reopened.retire("1/1").state, "retired");
+        eq(reopened.start("2/1").state, "unknown");
+        eq(calls.creates, 1);
+        eq(calls.retires, 1);
+      } finally {
+        connection.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

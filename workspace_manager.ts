@@ -274,6 +274,17 @@ export class WorkspaceManager {
     // Partial and multi-workspace observations never grant permission or
     // establish absence. Positive evidence must still survive a restart.
     if (list.complete !== true || list.workspaces.length > 1) {
+      // Only one workspace can be accounted for by each slot. A duplicate
+      // may be a repeated observation or an extra instance. A later single
+      // listing cannot distinguish them, even after a manager restart.
+      const seen = new Set<string>();
+      for (const item of list.workspaces) {
+        if (seen.has(item?.generation)) {
+          this.holdUntracked();
+          break;
+        }
+        seen.add(item?.generation);
+      }
       for (const item of list.workspaces) {
         if (validGeneration(item?.generation) && this.row(item.generation)) {
           this.observed(

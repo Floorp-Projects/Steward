@@ -50,6 +50,7 @@ const phases = {
   untracked: 83,
   held: 0,
 } as const;
+const duplicatePhases = { duplicate: 84, recheck: 0 } as const;
 export async function managerChild(id: string, phase: string, lineage: string) {
   const [channelPath, hostPath] = files(id);
   const db = new DatabaseSync(hostPath),
@@ -59,7 +60,9 @@ export async function managerChild(id: string, phase: string, lineage: string) {
   const unknown = { state: "unknown" } as const;
   try {
     let samples = 0;
-    const expected = phase === "recover"
+    const expected = phase === "recheck"
+      ? 1
+      : phase === "recover"
       ? 2
       : phase === "cleanup"
       ? 3
@@ -76,8 +79,15 @@ export async function managerChild(id: string, phase: string, lineage: string) {
       });
     }
     let hideProof = phase === "recorded";
+    const duplicate = () =>
+      phase === "duplicate" &&
+      !!db.prepare("SELECT 1 FROM synthetic WHERE duplicate=1").get();
     const runtime: WorkspaceRuntime = {
       list: () => {
+        if (duplicate()) {
+          const entry = { generation: "1/1", profile, accessRevoked: false };
+          return { complete: true, workspaces: [entry, { ...entry }] };
+        }
         if (phase === "untracked") {
           return {
             complete: false,
@@ -155,6 +165,19 @@ export async function managerChild(id: string, phase: string, lineage: string) {
         Deno.exit(phases.untracked);
       };
     }
+    if (phase === "duplicate") {
+      const status = manager.inventory.bind(manager);
+      manager.inventory = () => {
+        const inventory = status();
+        if (duplicate()) {
+          check(
+            inventory.state === "unknown" && manager.hasUntrackedWorkspace(),
+          );
+          Deno.exit(duplicatePhases.duplicate);
+        }
+        return inventory;
+      };
+    }
     if (phase === "recorded") {
       const retire = manager.retire.bind(manager);
       manager.retire = (generation) => {
@@ -217,6 +240,10 @@ function verifyCopies(queue: string, manager: string, phase: string) {
 }
 
 export async function exerciseManager() {
+  await runManager(phases);
+  await runManager(duplicatePhases);
+}
+async function runManager(sequence: Record<string, number>) {
   Deno.mkdirSync(".test", { recursive: true });
   const id = crypto.randomUUID(), [channelPath, hostPath] = files(id);
   const queuePath = channelPath + "-queue";
@@ -228,7 +255,7 @@ export async function exerciseManager() {
   try {
     const binding = initializeManager(db, profile);
     db.exec(
-      "CREATE TABLE synthetic(gen TEXT PRIMARY KEY,active INTEGER NOT NULL,deletions INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE synthetic(gen TEXT PRIMARY KEY,active INTEGER NOT NULL,duplicate INTEGER NOT NULL DEFAULT 0,deletions INTEGER NOT NULL DEFAULT 0)",
     );
     initializeChannel(transport, binding);
     const connect = () =>
@@ -238,7 +265,7 @@ export async function exerciseManager() {
       );
     let client = connect();
     let owner: Supervisor | undefined;
-    for (const [phase, expected] of Object.entries(phases)) {
+    for (const [phase, expected] of Object.entries(sequence)) {
       const child = new Deno.Command("deno", {
         args: [
           "run",
@@ -259,7 +286,35 @@ export async function exerciseManager() {
       const failures: unknown[] = [];
       try {
         const worker = new Worker(q, client);
-        if (phase === "untracked") {
+        if (phase === "duplicate") {
+          const job = worker.start();
+          check(job?.issue === 1 && client.sample("1/1").generation === "1/1");
+          db.exec("UPDATE synthetic SET duplicate=1 WHERE gen='1/1'");
+          check(client.inventory().state === "unknown");
+        } else if (phase === "recheck") {
+          const fresh = connect();
+          check(
+            fresh.inventory().state === "unknown" && fresh.untrackedWorkspace,
+          );
+          q.prepareStop(q.get(1)!, "1/1", {
+            stage: "blocked",
+            reason: "inventory unconfirmed",
+          });
+          // The known instance can be retired, but a single receipt does
+          // not prove that every instance has gone. Retain the queue slot.
+          for (let i = 0; i < 2; i++) {
+            check(!new Worker(q, fresh).recover("1/1") && q.occupied());
+            check(q.claim() === null && q.get(2)?.attempt === 0);
+            check(
+              db.prepare("SELECT deletions FROM synthetic WHERE gen='1/1'")
+                .get()?.deletions === 1,
+            );
+          }
+          const idle = fresh.inventory();
+          check(idle.state === "idle" && idle.ready === false);
+          check(fresh.start("2/1", defaults).state === "unknown");
+          check(!db.prepare("SELECT 1 FROM synthetic WHERE gen='2/1'").get());
+        } else if (phase === "untracked") {
           check(client.inventory().state === "unknown");
         } else if (phase === "held") {
           const status = client.inventory();
@@ -433,6 +488,10 @@ export async function exerciseManager() {
       if (["deleted", "recorded", "release", "held"].includes(phase)) {
         verifyCopies(queuePath, hostPath, phase);
       }
+    }
+    if (sequence === duplicatePhases) {
+      verifyCopies(queuePath, hostPath, "held");
+      return;
     }
     check(
       db.prepare(
