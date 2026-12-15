@@ -159,6 +159,39 @@ export function channelReceiver(
     `DELETE FROM channel_inventory_hold WHERE id=1 AND lineage=? AND ${registered}`,
   );
   let restore = true;
+  // Arm before reading the runtime. The supervisor can discard or replace
+  // the frame at any time, so the marker must outlive the request slot.
+  const arm = db.prepare(`INSERT INTO channel_inventory_hold(id,lineage)
+    SELECT id,lineage FROM channel_identity WHERE id=1 AND lineage=?`);
+  // Only this live handler knows a listing finished without losing
+  // observations. A new process treats every remaining marker as a hold.
+  let completed = false;
+  const clearCompleted = () => {
+    if (!completed || manager.inventoryHoldPending) return;
+    if (db.isTransaction || ackHold.run(lineage, lineage).changes !== 1) {
+      throw Error("Inventory guard not cleared");
+    }
+    completed = false;
+    restore = false;
+  };
+  const beginInventory = () => {
+    if (db.isTransaction || arm.run(lineage).changes !== 1) {
+      throw Error("Inventory guard unavailable");
+    }
+    restore = true;
+    completed = false;
+    return () => {
+      completed = true;
+      try {
+        clearCompleted();
+      } catch (error) {
+        // Only retry the same acknowledgement after transient contention.
+        // A changed registration leaves the marker for reconciliation.
+        if (!contention(error)) completed = false;
+        throw error;
+      }
+    };
+  };
   const reconcile = () => {
     if (restore) {
       const row = held.get();
@@ -168,7 +201,9 @@ export function channelReceiver(
         }
         // Idempotent after a crash between the manager commit and this acknowledgement.
         manager.holdUntracked();
-        ackHold.run(lineage, lineage);
+        if (ackHold.run(lineage, lineage).changes !== 1) {
+          throw Error("Inventory acknowledgement failed");
+        }
       }
       restore = false;
     }
@@ -241,16 +276,20 @@ export function channelReceiver(
             !!pending.get(row.id, item.deadline, clock(), request, lineage) &&
             timely(),
         );
-        reply = handle(request, expires);
+        reply = manager.withInventoryGuard(
+          beginInventory,
+          () => handle(request, expires),
+        );
       }
     } catch {
       /* Invalid or interrupted management frames never count as receipts. */
     }
     flush(() => {
       if (manager.inventoryHoldPending) {
+        completed = false;
         restore = true;
         saveChannelHold(db, lineage);
-      }
+      } else clearCompleted();
       if (timely()) {
         answer.run(
           reply ?? null,

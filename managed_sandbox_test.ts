@@ -1542,6 +1542,11 @@ Deno.test("管理応答保存の実SQLite競合を解消後、作成をやり直
       ).get()?.phase,
       "answered",
     );
+    const response = channel.prepare("SELECT response FROM channel_frame").get()
+      ?.response;
+    if (!(response instanceof Uint8Array)) throw Error("Missing receipt");
+    eq(JSON.parse(new TextDecoder().decode(response)).receipt.state, "unknown");
+    eq(db.prepare("SELECT phase FROM manager_slots").get()?.phase, "creating");
     eq(poll(), false);
     eq(calls.creates, 1);
   } finally {
@@ -2362,3 +2367,74 @@ Deno.test("同じ項目を複数指定した管理要求から作業環境を作
     db.close();
   }
 });
+for (const failure of ["before", "provider", "ack"] as const) {
+  Deno.test(
+    "通信経由の一覧の保留は記録拒否で照会せず、一時エラー後は再利用できる " +
+      failure,
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { db, binding, runtime, calls, client, time } = setup();
+      const channel = new DatabaseSync(path), peer = new DatabaseSync(path);
+      try {
+        initializeChannel(channel, binding);
+        const manager = new WorkspaceManager(db, runtime, binding);
+        const poll = channelReceiver(channel, manager, time);
+        const list = runtime.list;
+        let reads = 0;
+        runtime.list = () => {
+          reads++;
+          eq(
+            peer.prepare("SELECT lineage FROM channel_inventory_hold").get()
+              ?.lineage,
+            binding.lineage,
+          );
+          if (reads === 1 && failure === "provider") {
+            throw Error("Provider unavailable");
+          }
+          if (reads === 1 && failure === "ack") peer.exec("BEGIN IMMEDIATE");
+          return list();
+        };
+        const submit = () =>
+          client((frame, deadline) => {
+            channel.prepare(
+              "INSERT OR REPLACE INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+            ).run(crypto.randomUUID(), deadline, frame);
+            return;
+          }).inventory();
+        if (failure === "before") {
+          channel.exec(
+            "CREATE TRIGGER deny BEFORE INSERT ON channel_inventory_hold BEGIN SELECT RAISE(IGNORE); END",
+          );
+        }
+        submit();
+        if (failure === "ack") {
+          throws(poll);
+          peer.exec("ROLLBACK");
+          eq(poll(), true);
+        } else eq(poll(), true);
+        eq(reads, failure === "before" ? 0 : 1);
+        channel.exec("DROP TRIGGER IF EXISTS deny");
+        submit();
+        eq(poll(), true);
+        eq(manager.hasUntrackedWorkspace(), false);
+        eq(
+          peer.prepare("SELECT 1 FROM channel_inventory_hold").get(),
+          undefined,
+        );
+        const result = channel.prepare("SELECT response FROM channel_frame")
+          .get()?.response;
+        if (!(result instanceof Uint8Array)) {
+          throw Error("Expected idle confirmation");
+        }
+        eq(JSON.parse(new TextDecoder().decode(result)).receipt.ready, true);
+        eq(calls.creates + calls.retires + calls.revocations, 0);
+      } finally {
+        peer.close();
+        channel.close();
+        db.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}

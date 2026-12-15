@@ -289,9 +289,47 @@ export class WorkspaceManager {
     }
     this.unrecordedHold = false;
   }
+  // Channel dispatch is synchronous. Cover each list separately so an
+  // interrupted create/retire still follows its own durable slot protocol.
+  private beforeList?: () => () => void;
+  withInventoryGuard<T>(begin: () => () => void, dispatch: () => T): T {
+    if (this.beforeList) throw Error("Nested inventory guard");
+    this.beforeList = begin;
+    try {
+      return dispatch();
+    } finally {
+      this.beforeList = undefined;
+    }
+  }
   private inspect(cleanup = false): Inventory {
     this.flushInventoryHold();
-    const list = this.runtime.list();
+    let finish: (() => void) | undefined;
+    try {
+      finish = this.beforeList?.();
+    } catch {
+      // An unguarded listing could lose evidence. A prior side effect
+      // (such as create) still needs an explicit unknown receipt.
+      return unknown;
+    }
+    let list: ReturnType<WorkspaceRuntime["list"]>;
+    try {
+      list = this.runtime.list();
+    } catch (error) {
+      // No observations returned. A transient provider failure must not
+      // become evidence of an extra workspace.
+      finish?.();
+      throw error;
+    }
+    const result = this.inspectRuntime(list, cleanup);
+    // If classification or persistence threw, leave the independent
+    // hold in place. A restart cannot reconstruct a lost observation.
+    finish?.();
+    return result;
+  }
+  private inspectRuntime(
+    list: ReturnType<WorkspaceRuntime["list"]>,
+    cleanup: boolean,
+  ): Inventory {
     if (!list || !("workspaces" in list) || !Array.isArray(list.workspaces)) {
       return unknown;
     }
