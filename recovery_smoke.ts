@@ -459,7 +459,7 @@ async function exerciseArchiveInspection() {
       q.close();
     }
     const digest = snapshotDigest(path);
-    const run = () =>
+    const run = (all = false) =>
       new Deno.Command("deno", {
         args: [
           "run",
@@ -470,8 +470,7 @@ async function exerciseArchiveInspection() {
           "artifact_snapshot.ts",
           path,
           digest,
-          "91",
-          event,
+          ...(all ? ["--all"] : ["91", event]),
           output,
         ],
         clearEnv: true,
@@ -594,6 +593,12 @@ async function exerciseArchiveInspection() {
         Deno.readTextFileSync(output + "/8.zip") === "abc",
       "Archive retry lost prior file",
     );
+    const batch = await run(true);
+    check(
+      batch.code === 0 &&
+        JSON.parse(new TextDecoder().decode(batch.stdout)).decisions === 1,
+      "Archive batch failed",
+    );
     const ok = await run();
     check(ok.code === 0, "Historical archive unavailable");
     const summary = JSON.parse(new TextDecoder().decode(ok.stdout));
@@ -605,6 +610,11 @@ async function exerciseArchiveInspection() {
     );
     Deno.writeTextFileSync(archive, "abd");
     const denied = await run();
+    const broken = await run(true);
+    check(
+      broken.code === 1 && !broken.stdout.length,
+      "Batch accepted changed archive",
+    );
     check(
       denied.code === 1 && !denied.stdout.length &&
         new TextDecoder().decode(denied.stderr).trim() ===
