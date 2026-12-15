@@ -160,6 +160,72 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_
 この関数は担当を変更せず、投稿許可も発行しない。
 合成試験では旧側だけで同じ長さの返信が変わった場合も切り戻し前と再移管後に検出する。
 
+### 保存コピーを使った計測と切り戻しの通し試験
+
+[合成試験](testing/discord_archive_process.ts) は入力を `.test`
+に新規作成し、外部通信を禁止した子プロセスで計測、初回登録後の再確認、移管、切り戻し、再移管を行う。実データは使用しない。
+
+```sh
+deno run --no-prompt --cached-only --deny-net --allow-read=./.test --allow-write=./.test --allow-run=deno testing/discord_archive_process.ts
+```
+
+[読取処理](discord_archive.ts) が扱うのはこのリポジトリで定義した SQLite
+形式。Node-RED や Discord
+の保存形式との互換性は未確認。各側の初回の全参照を独立した 1
+ファイルに格納し、取得時の SHA-256 を別に保管する。台帳や進捗 JSON
+に添付本文や取得先を書かない。
+
+| テーブル         | 列と照合条件                                                                                                                       |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `archive_meta`   | `version` は整数 1、`role` は側の名称、`inventory` はその側の台帳の照合値。1 行だけ                                                |
+| `archive_items`  | `issue` は案件番号、`ref` は全体で一意の別名、`size` は非負のバイト数。処理済みを含めて台帳と同じ集合                              |
+| `archive_chunks` | `ref` と 0 からの連番 `position` を主キーとし、`body` は 1〜65,536 バイトの BLOB。合計は項目の `size` に一致。空の項目は分割行なし |
+
+分割位置は側ごとに異なってもよい。連番順のバイト列を比較する。
+空の添付と添付自体の欠落は別扱い。台帳にない余分な項目、同じ長さの内容変更、
+項目のない分割行、別案件や別の側への差し替えでも保留する。 3
+つの保存コピーと台帳・計測記録は別ファイルにする。
+同じ取得元からすべてを作成した場合の共通欠落、取得後の新着や実際の投稿停止は検出できない。
+
+#### 個別の確認を実行する場合
+
+[コマンド](discord_archive_cli.ts)
+は静止した合成入力と、別に用意した出力先を使う。 入力指定は UTF-8 の
+JSON。ファイルを指定する項目は `path` と `digest` だけのオブジェクトで、
+相対パスは実行ディレクトリ基準。照合値はすべて `sha256:` と小文字 16 進 64 桁。
+各モードで表の項目以外を含めない。
+
+| モード              | 入力指定の項目                                                                               |
+| ------------------- | -------------------------------------------------------------------------------------------- |
+| `measure`           | `version, role, inventory, archive, maxBytes, timeoutMs`。1 側分の台帳と保存コピーを指定する |
+| `review`            | `version, queue, delivery, checkpoint, inventories, records, archives, maxBytes, timeoutMs`  |
+| `legacy`、`steward` | `review` の全項目に加え、`progress` に進捗の `exported`、`reviewed` の両ファイルを指定する   |
+
+`version` は整数 1。`role` は `source`、`legacy`、`candidate` のいずれか。
+`inventories`、`records`、`archives` はそれぞれこの 3
+名をキーとするファイル指定。 `queue`、`delivery` は停止コピー、`checkpoint`
+はその時点の照合値。 `maxBytes` は 1 側分の合計バイト数の上限、`timeoutMs` は 1
+側分のストリーム計測の期限。 ファイル全体のハッシュ確認や SQLite
+の整合性確認は期限の対象外。
+
+```sh
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection --allow-write=./inspection/out discord_archive_cli.ts measure ./inspection/one.json "sha256:<入力指定の照合値>" ./inspection/out
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection discord_archive_cli.ts review ./inspection/review.json "sha256:<入力指定の照合値>"
+deno run --cached-only --no-prompt --deny-net --allow-read=./inspection --allow-write=./inspection/out discord_archive_cli.ts legacy ./inspection/transfer.json "sha256:<入力指定の照合値>" ./inspection/out
+```
+
+1. `measure`
+   は新規の計測記録を出力する。別名や個別の照合値を含むファイルは外部に投稿しない。
+   3
+   側の記録を上記の初回登録で指定する。再計測した結果で初回記録を差し替えない。
+2. `review` は初回記録と 3 側の保存コピーを再照合する。出力先は取らない。
+3. `legacy` は旧側からの移管、`steward` は Steward
+   からの切り戻し。指定するのは移管元。
+   両方の進捗の一致と全件の再計測を確認後、新しい配信 DB 候補だけを作る。
+   次の確認には新しいファイルと照合値、チェックポイントを使う。
+4. 失敗時は終了コード 1。成功時も `releaseAllowed` は false。 実際の Bot
+   の担当変更・再送・新規投稿は行わない。
+
 ## 2. 模擬 DB に登録し、未処理分から再開する
 
 [MockServices](outbox.ts) の `threads` は [LegacyStore](legacy_store.ts)
