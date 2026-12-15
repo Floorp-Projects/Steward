@@ -200,6 +200,50 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
   }
 }
 
+// A valid truncated listing can leave a known total above the number of
+// identified runs. Report this hold separately from broken ledger references.
+function workflowSummary(db: DatabaseSync) {
+  const hasFailures = !!db.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_nonpassing'",
+  ).get();
+  const invalid = (column: string) =>
+    `(typeof(${column})<>'integer' OR ${column} NOT BETWEEN 1 AND 9007199254740991)`;
+  const invalidRun = ["repository", "workflow", "pr", "run", "attempt"].map(
+    invalid,
+  ).join(" OR ");
+  if (
+    db.prepare(`SELECT 1 FROM workflow_attempts a WHERE ${invalidRun}
+    OR typeof(sha)<>'text' OR length(sha)<>40 OR sha GLOB '*[^0-9a-f]*'
+    OR NOT EXISTS(SELECT 1 FROM workflow_run_counts c WHERE c.repository=a.repository
+      AND c.workflow=a.workflow AND c.pr=a.pr AND c.sha=a.sha) LIMIT 1`).get()
+  ) {
+    throw Error("Incomplete workflow identity");
+  }
+  const totals = db.prepare(`SELECT SUM(n) AS runs,
+      COUNT(*) FILTER(WHERE n<total) AS partial,
+      COUNT(*) FILTER(WHERE n=0 OR ${invalid("total")}) AS broken
+    FROM (SELECT c.total,count(a.run) AS n FROM workflow_run_counts c
+      LEFT JOIN workflow_attempts a USING(repository,workflow,pr,sha)
+      GROUP BY c.repository,c.workflow,c.pr,c.sha)`).get()!;
+  if (totals.broken) throw Error("Orphaned workflow totals");
+  const failures = hasFailures
+    ? db.prepare(`SELECT count(*) AS recorded,
+    count(*) FILTER(WHERE a.attempt=f.attempt) AS current,
+    count(*) FILTER(WHERE a.attempt IS NULL OR f.attempt>a.attempt OR ${
+      invalid("f.attempt")
+    }) AS broken
+    FROM workflow_nonpassing f LEFT JOIN workflow_attempts a USING(repository,workflow,pr,sha,run)`)
+      .get()
+    : null;
+  if (failures?.broken) throw Error("Orphaned workflow outcome");
+  return {
+    runs: Number(totals.runs ?? 0),
+    partialListings: Number(totals.partial),
+    nonpassing: failures ? Number(failures.current) : null,
+    recordedNonpassing: failures ? Number(failures.recorded) : null,
+  };
+}
+
 // Never start Queue, run schema migrations, consume a command, expose case
 // contents or infer non-delivery from a point-in-time backup.
 export function inspectSnapshot(
@@ -215,6 +259,7 @@ export function inspectSnapshot(
     const db = new DatabaseSync(path, { readOnly: true });
     try {
       if (!verified(db) || !privateHandoffsIntact(db)) return null;
+      const workflows = workflowSummary(db);
       const branches = inspectBranches(db);
       const issueTransitions = inspectIssueTransitions(db);
       const partialSweeps = inspectProgress(db);
@@ -235,6 +280,7 @@ export function inspectSnapshot(
       if (snapshotDigest(path) !== expected) return null;
       return {
         releaseAllowed: false as const,
+        workflows,
         priorityReviews,
         weeklyTotals,
         deliveryRetries,

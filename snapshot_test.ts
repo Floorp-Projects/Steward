@@ -649,3 +649,71 @@ Deno.test("復旧判断用の終了記録を過去の停止時点まで照合し
     Deno.removeSync(path);
   }
 });
+
+Deno.test("QA 復元検査は未完の一覧、既知の不合格と再試行を区別し、矛盾した試行を拒否", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const target = {
+    repositoryId: 7,
+    workflowId: 11,
+    pr: 1,
+    sha: "a".repeat(40),
+  };
+  const read = () => {
+    const digest = snapshotDigest(path);
+    const result = inspectSnapshot(path, digest);
+    check(snapshotDigest(path) === digest);
+    return result;
+  };
+  const mutate = (sql: string) => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    let q = new Queue(path);
+    try {
+      check(
+        !q.observeWorkflowAttempts(
+          target,
+          new Map([[22, 2]]),
+          2,
+          new Set([22]),
+        ),
+      );
+    } finally {
+      q.close();
+    }
+    const partial = read();
+    check(
+      partial?.workflows.partialListings === 1 &&
+        partial.workflows.runs === 1 && partial.workflows.nonpassing === 1 &&
+        !partial.releaseAllowed,
+    );
+    check(!JSON.stringify(partial).includes(target.sha));
+    q = new Queue(path);
+    try {
+      check(q.observeWorkflowAttempts(target, new Map([[22, 3], [21, 1]])));
+    } finally {
+      q.close();
+    }
+    const resumed = read()?.workflows;
+    check(
+      resumed?.nonpassing === 0 && resumed.recordedNonpassing === 1 &&
+        resumed.partialListings === 0 && resumed.runs === 2,
+    );
+    mutate("UPDATE workflow_nonpassing SET attempt=4");
+    check(!read());
+    mutate("UPDATE workflow_nonpassing SET attempt=2,run=99");
+    check(!read());
+    mutate("DROP TABLE workflow_nonpassing");
+    check(read()?.workflows.nonpassing === null);
+    mutate("DELETE FROM workflow_run_counts");
+    check(!read());
+  } finally {
+    Deno.removeSync(path);
+  }
+});
