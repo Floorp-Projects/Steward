@@ -56,6 +56,15 @@ export function priorMatches(db: DatabaseSync, intent: BranchIntent) {
   return true;
 }
 
+export function validBranchKey(i: BranchIntent, retry?: boolean) {
+  const prefix = "Floorp/branch/" + i.issue + "/" + i.operation;
+  if (i.key === prefix) return retry !== true;
+  return retry !== false && typeof i.key === "string" &&
+    i.key.startsWith(prefix + "/") &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
+      .test(i.key.slice(prefix.length + 1));
+}
+
 export function validFence(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(value);
 }
@@ -69,13 +78,12 @@ function readHistory(db: DatabaseSync, operation: number) {
     throw Error("Missing branch operation");
   }
   const issue = Number(op.issue);
-  const prefix = "Floorp/branch/" + issue + "/" + operation;
   const sha = JSON.parse(String(op.payload)).job.sha;
   const hash = createHash("sha256").update(
     JSON.stringify([operation, issue, op.payload]),
   );
   const seen = new Set<string>();
-  let bot: number | undefined;
+  let bot: number | undefined, origin: string | undefined;
   function decode(row: Record<string, unknown>) {
     const i: BranchIntent = JSON.parse(String(row.intent));
     if (
@@ -87,18 +95,20 @@ function readHistory(db: DatabaseSync, operation: number) {
       i.base === i.head ||
       !timestamp(i.issueUpdatedAt) || !Number.isSafeInteger(i.botId) ||
       i.botId <= 0 ||
-      (bot !== undefined && bot !== i.botId) ||
+      (bot !== undefined && (bot !== i.botId || origin !== i.authority)) ||
+      (i.authority !== undefined &&
+        (!i.authority.startsWith("https://") ||
+          new URL(i.authority).origin !== i.authority)) ||
       typeof i.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(i.digest) ||
       typeof i.sha !== "string" || !/^[a-f0-9]{40}$/.test(i.sha) ||
       i.sha !== sha ||
       typeof i.baseSha !== "string" || !/^[a-f0-9]{40}$/.test(i.baseSha) ||
       i.sha === i.baseSha ||
-      !priorMatches(db, i) || typeof i.key !== "string" || seen.has(i.key) ||
-      (seen.size === 0 ? i.key !== prefix : !i.key.startsWith(prefix + "/") ||
-        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
-          .test(i.key.slice(prefix.length + 1)))
+      !priorMatches(db, i) || seen.has(i.key) ||
+      !validBranchKey(i, seen.size > 0)
     ) throw Error("Conflicting branch reservation");
     bot = i.botId;
+    origin = i.authority;
     return i;
   }
   for (

@@ -14,7 +14,7 @@ import type {
 import type { Publication } from "./github_pull_request.ts";
 import type { Operation } from "./outbox.ts";
 function matches(intent: BranchIntent, received: BranchIntent | null) {
-  return !!received &&
+  return !!received && received.authority === intent.authority &&
     Object.entries(intent).every(([k, v]) =>
       received[k as keyof BranchIntent] === v
     );
@@ -77,7 +77,12 @@ export class BranchStore {
     }
     return true;
   }
-  authorized(op: Readonly<Operation>, botId: number, retry?: BranchRetry) {
+  authorized(
+    op: Readonly<Operation>,
+    botId: number,
+    retry?: BranchRetry,
+    authority?: string,
+  ) {
     const prior = this.db.prepare(
       "SELECT dispatch,fence,intent FROM github_branch_rejections WHERE operation=? ORDER BY seq DESC LIMIT 1",
     ).get(op.id);
@@ -86,7 +91,8 @@ export class BranchStore {
     }
     return prior
       ? prior.dispatch === retry?.key && prior.fence === retry?.fence &&
-        JSON.parse(String(prior.intent)).botId === botId
+        JSON.parse(String(prior.intent)).botId === botId &&
+        JSON.parse(String(prior.intent)).authority === authority
       : retry === undefined;
   }
   dashboardCounts() {
@@ -160,7 +166,8 @@ export class BranchStore {
     const history = this.checkedHistory(op.id);
     const intent = history?.intent;
     if (
-      !intent || !history.confirmed || intent.issue !== op.issue ||
+      !intent || intent.authority !== policy.authority || !history.confirmed ||
+      intent.issue !== op.issue ||
       doc.issue !== op.issue || doc.repo !== intent.repo ||
       doc.base !== intent.base ||
       doc.previousReceipt !== intent.previousReceipt ||

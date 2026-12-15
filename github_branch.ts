@@ -15,6 +15,7 @@ export type BranchRejection = Readonly<
 >;
 export type BranchIntent = Readonly<
   Approval & {
+    authority?: string;
     key: string;
     repo: typeof REPO;
     issue: number;
@@ -31,6 +32,7 @@ export type BranchIntent = Readonly<
 // null expected means create only. No force, no fallback to GET then PATCH.
 // Lookup must independently attest the exact committed intent and live tip.
 export type BranchPolicy = {
+  readonly authority?: string;
   guarantee: "atomic-fast-forward";
   approval: (id: number) => (Approval & { retry?: BranchRetry }) | null;
   publishIfUnchanged: (
@@ -40,6 +42,7 @@ export type BranchPolicy = {
   lookup: (
     key: string,
     signal: AbortSignal,
+    intent: BranchIntent,
   ) => Promise<BranchIntent | BranchRejection | null>;
 };
 
@@ -55,7 +58,9 @@ export async function prepareBranches(
   shutdown = signal,
 ) {
   const store = q.github.branches, mode = q.modeRevision();
+  const origin = policy.authority;
   const stopped = () =>
+    origin !== policy.authority ||
     signal.aborted || mode !== q.modeRevision() || q.mode() === "emergency";
   if (
     stopped() || policy.guarantee !== "atomic-fast-forward" ||
@@ -63,10 +68,10 @@ export async function prepareBranches(
   ) return;
   for (const intent of store.pending()) {
     if (stopped()) return;
-    if (intent.botId !== botId) continue;
+    if (intent.botId !== botId || intent.authority !== origin) continue;
     try {
       const receipt = await bounded(
-        (s) => policy.lookup(intent.key, s),
+        (s) => policy.lookup(intent.key, s, intent),
         signal,
       );
       if (stopped() || !receipt) continue;
@@ -88,7 +93,7 @@ export async function prepareBranches(
         a.digest !== doc.approvedDigest ||
         typeof a.baseSha !== "string" || !/^[a-f0-9]{40}$/.test(a.baseSha) ||
         a.baseSha === doc.sha ||
-        store.reserved(op) || !store.authorized(op, botId, a.retry)
+        store.reserved(op) || !store.authorized(op, botId, a.retry, origin)
       ) continue;
       const expected = previous(doc, op.id);
       if (
@@ -124,6 +129,7 @@ export async function prepareBranches(
       };
       if (stopped() || !ready(op) || !approved()) continue;
       const intent: BranchIntent = Object.freeze({
+        ...(origin === undefined ? {} : { authority: origin }),
         key: "Floorp/branch/" + op.issue + "/" + op.id +
           (a.retry ? "/" + crypto.randomUUID() : ""),
         repo: REPO,

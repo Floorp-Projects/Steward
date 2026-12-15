@@ -1,3 +1,4 @@
+import { githubBranchClient } from "./github_branch_client.ts";
 import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -1127,11 +1128,13 @@ async function branchCase(
     run: (policy: BranchPolicy) => Promise<void>,
     db: DatabaseSync,
     path: string,
+    restart: () => Queue,
   ) => Promise<void>,
 ) {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
-  const q = new Queue(path), db = new DatabaseSync(path);
+  let q = new Queue(path);
+  const db = new DatabaseSync(path);
   try {
     db.prepare("INSERT INTO jobs(issue,stage,backlog,sha) VALUES(1,'qa',0,?)")
       .run(sha);
@@ -1158,7 +1161,11 @@ async function branchCase(
         undefined,
         new AbortController().signal,
       );
-    await test(q, doc, run, db, path);
+    await test(q, doc, run, db, path, () => {
+      q.close();
+      q = new Queue(path);
+      return q;
+    });
   } finally {
     db.close();
     q.close();
@@ -1208,3 +1215,123 @@ for (const when of ["before", "after"] as const) {
       }),
   );
 }
+
+Deno.test("ブランチ実行先の応答消失・未反映・再承認と再起動をまたぎ同一の実行先だけで確定", () =>
+  branchCase(async (_q, doc, run, db, path, restart) => {
+    const origin = "https://branch.invalid";
+    const posts: BranchIntent[] = [], nonces = new Set<string>();
+    let variant = "missing", unexpected = false, otherRequests = 0;
+    const review: { retry?: { key: string; fence: string } } = {};
+    const approval = () => ({
+      botId: 8,
+      digest: doc.approvedDigest,
+      sha,
+      baseSha: "c".repeat(40),
+      retry: review.retry,
+    });
+    const other = githubBranchClient("https://other.invalid", approval, () => {
+      otherRequests++;
+      throw Error("unexpected");
+    });
+    const policy = githubBranchClient(origin, approval, async (req) => {
+      const nonce = req.headers.get("X-Steward-Nonce");
+      if (
+        req.redirect !== "error" || req.cache !== "no-store" ||
+        req.credentials !== "omit" || req.headers.has("authorization")
+      ) unexpected = true;
+      if (req.method === "POST") {
+        const body = await req.json();
+        if (
+          nonce || Object.keys(body).join() !== "intent" ||
+          body.intent.authority !== origin ||
+          req.url !==
+            origin + "/v1/github/branches/" +
+              body.intent.key.slice("Floorp/branch/".length)
+        ) unexpected = true;
+        posts.push(body.intent);
+        if (posts.length === 1) throw Error("lost");
+        return Response.json({
+          state: "published",
+          intent: body.intent,
+          tip: sha,
+        });
+      }
+      const intent = posts.at(-1)!;
+      if (
+        req.method !== "GET" || !nonce || nonces.has(nonce) || req.body ||
+        req.url !==
+          origin + "/v1/github/branches/" +
+            intent.key.slice("Floorp/branch/".length)
+      ) unexpected = true;
+      nonces.add(nonce!);
+      const proof = { nonce, intent, state: "published", tip: sha };
+      switch (variant) {
+        case "missing":
+          return new Response(null, { status: 404 });
+        case "old":
+          return Response.json({ ...proof, intent: posts[0] });
+        case "stale":
+          return Response.json({ ...proof, nonce: "previous" });
+        case "changed":
+          return Response.json({ ...proof, intent: { ...intent, botId: 9 } });
+        case "tip":
+          return Response.json({ ...proof, tip: "b".repeat(40) });
+        case "extra":
+          return Response.json({ ...proof, fence: "conflict" });
+        case "duplicate":
+          return new Response(
+            '{"state":"unknown",' + JSON.stringify(proof).slice(1),
+            { headers: { "content-type": "application/json" } },
+          );
+        case "fence":
+          return Response.json({
+            nonce,
+            intent,
+            state: "fenced-absent",
+            fence: "proof-1",
+          });
+        default:
+          return Response.json(proof);
+      }
+    });
+    await run(policy);
+    eq(posts.length, 1);
+    eq(posts[0].key, "Floorp/branch/1/10");
+    eq(detachedSnapshot(db, path)?.branchChecks, 1);
+    const peer = restart();
+    const store = peer.github.branches;
+    await run(other);
+    eq(otherRequests, 0);
+    for (
+      const v of ["missing", "stale", "changed", "tip", "extra", "duplicate"]
+    ) {
+      variant = v;
+      await run(policy);
+      eq(store.waiting(), 1);
+      eq(posts.length, 1);
+    }
+    variant = "fence";
+    await run(policy);
+    eq(store.waiting(), 0);
+    eq(posts.length, 1);
+    review.retry = { key: posts[0].key, fence: "proof-1" };
+    await run(other);
+    eq(otherRequests, 0);
+    await run(policy);
+    eq(posts.length, 2);
+    eq(store.waiting(), 1);
+    eq(posts[1].key.startsWith(posts[0].key + "/"), true);
+    variant = "old";
+    await run(policy);
+    eq(store.waiting(), 1);
+    variant = "current";
+    await run(policy);
+    eq(store.waiting(), 0);
+    const pending = peer.outbox.pending("github")[0];
+    eq(store.ready(pending, doc, 8, other), false);
+    eq(store.ready(pending, doc, 8, policy), true);
+    eq(posts.length, 2);
+    eq(nonces.size, 9);
+    eq(unexpected, false);
+    eq(detachedSnapshot(db, path)?.branchRejections, 1);
+  }));
