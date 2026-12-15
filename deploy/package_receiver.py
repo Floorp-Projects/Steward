@@ -10,6 +10,8 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
+from verify_receiver import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {**os.environ, "DENO_NO_UPDATE_CHECK": "1", "NO_COLOR": "1"}
 
@@ -105,6 +107,31 @@ def package(destination):
     with TemporaryDirectory(dir=ROOT / ".test") as tmp:
         with ZipFile(BytesIO(data)) as bundle:
             bundle.extractall(tmp)
+        directory = Path(tmp)
+        digest = sha256(data).hexdigest()
+        verify(data, digest, commit, directory)
+        marker = directory / "REVISION"
+
+        def refuse(checksum=digest, revision=commit):
+            try:
+                verify(data, checksum, revision, directory)
+            except ValueError:
+                return
+            raise ValueError("Incorrect receiver extraction accepted")
+
+        refuse(checksum="0" * 64)
+        refuse(revision="0" * 40)
+        marker.write_bytes(b"changed")
+        refuse()
+        marker.unlink()
+        refuse()
+        marker.write_bytes(payload["REVISION"])
+        extra = directory / "unexpected"
+        extra.touch()
+        refuse()
+        extra.unlink()
+        verify(data, digest, commit, directory)
+        print("Receiver extraction OK: archive, revision, manifest, 5 refusals")
         run("deno", "check", "--no-remote", "--no-npm", "github.ts", "receiver_smoke.ts", cwd=tmp)
         result = run("deno", "task", "receiver-smoke", cwd=tmp)
         if b"Receiver entry point OK:" not in result:
