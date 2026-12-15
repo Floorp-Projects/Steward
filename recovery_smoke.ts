@@ -1,3 +1,4 @@
+import { exerciseChangeCrash } from "./testing/change_crash.ts";
 import {
   interruptedWorkflow,
   workflowRecovery,
@@ -651,6 +652,10 @@ async function exercise() {
     "Discord migration OK: read-only inputs, first import, ownership round trip, restart, archived bytes rechecked, common omission refused",
   );
   await exerciseArchiveInspection();
+  await exerciseChangeCrash();
+  console.log(
+    "Change recovery OK: exit after storage, repeated read-only hold, corrupted unlinked object refused",
+  );
   await exerciseQueueMonitor();
   console.log(
     "Queue monitor OK: emergency suspension, interrupted aging cursor, restart without duplicate reservations",
