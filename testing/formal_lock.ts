@@ -1,7 +1,9 @@
 import { setupJira } from "./jira_fixture.ts";
 import { reconcileWorkflow } from "../jira_workflow.ts";
 import { DiscordDeliveryStore } from "../discord_delivery_store.ts";
-import { target } from "./services.ts";
+import { DiscordFixture, target } from "./services.ts";
+import { deliverServices } from "../service_delivery.ts";
+import data from "../legacy.synthetic.json" with { type: "json" };
 import { issue, start, updatedAt } from "./signed_case.ts";
 import { ContractQuota } from "../contract_quota.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -32,7 +34,27 @@ if (import.meta.main) {
         "UPDATE contract_observations SET available=0;UPDATE contract_reports SET outcome='exhausted'",
       );
     }
-    await Deno.stdout.write(Uint8Array.of(1));
+    if (action === "restart") {
+      const path = copy(Deno.args[0]);
+      const peer = new Queue(path + ".queue");
+      try {
+        const gate = new DatabaseSync(path + ".queue", { readOnly: true });
+        try {
+          await Deno.stdout.write(Uint8Array.of(1));
+          const until = performance.now() + 5000;
+          while (!gate.prepare("SELECT 1 FROM synthetic_ready").get()) {
+            if (performance.now() > until) throw Error("No delivery attempt");
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        } finally {
+          gate.close();
+        }
+        eq(peer.requestMode("emergency"), true);
+        eq(peer.requestMode("running"), true);
+      } finally {
+        peer.close();
+      }
+    } else await Deno.stdout.write(Uint8Array.of(1));
     await new Promise((resolve) => setTimeout(resolve, 450));
     db.exec(
       action === "revoke" || action === "supersede" ? "COMMIT" : "ROLLBACK",
@@ -44,7 +66,7 @@ if (import.meta.main) {
 async function delayed(
   write: () => void | Promise<void>,
   id: string,
-  action: "rollback" | "revoke" | "supersede" = "rollback",
+  action: "rollback" | "revoke" | "supersede" | "restart" = "rollback",
 ) {
   const child = new Deno.Command("deno", {
     args: [
@@ -279,6 +301,65 @@ export async function exerciseDeliveryLock() {
     Deno.removeSync(path);
   }
   await exerciseThreadLock();
+  await exerciseMessageLock();
+}
+
+// The child owns the Discord writer before the parent checks the destination.
+// Only change the queue mode once the parent enters the reservation path.
+async function exerciseMessageLock() {
+  const id = crypto.randomUUID(), path = copy(id), queuePath = path + ".queue";
+  let db = new DatabaseSync(path), q = new Queue(queuePath);
+  const gate = new DatabaseSync(queuePath), remote = new DiscordFixture();
+  try {
+    gate.exec("CREATE TABLE synthetic_ready(id INTEGER PRIMARY KEY)");
+    db.exec("PRAGMA busy_timeout=8000");
+    let store = new DiscordDeliveryStore(db);
+    eq(store.threads.import(data.legacy, data.candidate).ok, true);
+    eq(store.threads.switchOwner(target.issue, "legacy", 0), true);
+    q.receive(opened(target.issue));
+    const mode = q.modeRevision();
+    const send = () =>
+      deliverServices(
+        q,
+        {
+          discord: {
+            store,
+            reviewed: () => target,
+            request: (r) => remote.request(r),
+          },
+        },
+        new AbortController().signal,
+        "discord",
+      );
+    const begin = store.begin.bind(store);
+    store.begin = (...args) => {
+      gate.exec("INSERT INTO synthetic_ready VALUES(1)");
+      return begin(...args);
+    };
+    await delayed(send, id, "restart");
+    eq(remote.calls.length, 2);
+    eq(q.modeRevision(), mode + 2);
+    eq(q.mode(), "running");
+    eq(remote.posts.length, 0);
+    eq(q.outbox.pending("discord")[0]?.tries, 0);
+    eq(db.prepare("SELECT 1 FROM discord_posts").get(), undefined);
+    gate.close();
+    q.close();
+    db.close();
+    db = new DatabaseSync(path);
+    q = new Queue(queuePath);
+    store = new DiscordDeliveryStore(db);
+    await send();
+    await send();
+    eq(remote.posts.length, 1);
+    eq(q.outbox.pending("discord").length, 0);
+  } finally {
+    if (gate.isOpen) gate.close();
+    q.close();
+    db.close();
+    Deno.removeSync(queuePath);
+    Deno.removeSync(path);
+  }
 }
 async function exerciseThreadLock() {
   const id = crypto.randomUUID(), path = copy(id);

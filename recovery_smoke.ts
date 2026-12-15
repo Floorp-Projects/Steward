@@ -640,7 +640,7 @@ async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   await exerciseDeliveryLock();
   console.log(
-    "Separate SQLite writer OK: Discord and Jira claims expired before commit, fresh approvals succeeded",
+    "Separate SQLite writer OK: Discord and Jira claims expired before commit, emergency round trip during Discord lock, fresh approvals succeeded",
   );
   await exerciseFormalLock();
   console.log(
