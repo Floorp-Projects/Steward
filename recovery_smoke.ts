@@ -34,6 +34,7 @@ import { snapshotDigest } from "./snapshot.ts";
 import { mergeRepair } from "./testing/outcome.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
 import { exerciseOrphan } from "./testing/orphan_process.ts";
+import { exerciseStartDeadline } from "./testing/manager_start.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
 import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
@@ -735,6 +736,10 @@ async function exercise() {
       stop.abort();
       live.close();
     }
+    await exerciseStartDeadline();
+    console.log(
+      "Start deadline OK: supervisor left during inventory or creation, no live grant, retirement verified after manager reopen",
+    );
     await exerciseManager();
     await exerciseOrphan();
     console.log(
