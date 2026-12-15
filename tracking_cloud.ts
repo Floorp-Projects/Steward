@@ -1,3 +1,4 @@
+import { exactFields, parseUniqueJson } from "./unique_json.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { REPO } from "./queue.ts";
 import type { Intent, RemoteVersion, Service } from "./tracking_ledger.ts";
@@ -73,17 +74,25 @@ function adfText(value: unknown): string {
   const paragraph = doc?.content?.[0];
   const node = paragraph?.content?.[0];
   ensure(
-    doc?.type === "doc" && doc.version === 1 && doc.content.length === 1 &&
-      paragraph?.type === "paragraph" &&
+    exactFields(doc, ["type", "version", "content"]) &&
+      Array.isArray(doc.content) && doc.type === "doc" && doc.version === 1 &&
+      doc.content.length === 1 &&
+      exactFields(paragraph, ["type", "content"]) &&
+      Array.isArray(paragraph.content) && paragraph.type === "paragraph" &&
       [1, 2].includes(paragraph.content.length) &&
-      node?.type === "text" && typeof node.text === "string",
+      exactFields(node, ["type", "text"]) && node.type === "text" &&
+      typeof node.text === "string",
   );
   if (paragraph.content.length === 1) return node.text;
   const link = paragraph.content[1];
-  ensure(link?.type === "text" && link.marks?.length === 1);
+  ensure(
+    exactFields(link, ["type", "text", "marks"]) && link.type === "text" &&
+      Array.isArray(link.marks) && link.marks.length === 1,
+  );
   const mark = link.marks[0];
   ensure(
-    mark.type === "link" && typeof mark.attrs?.href === "string" &&
+    exactFields(mark, ["type", "attrs"]) && exactFields(mark.attrs, ["href"]) &&
+      mark.type === "link" && typeof mark.attrs?.href === "string" &&
       link.text === " · " + mark.attrs.href,
   );
   return expectedText(node.text, mark.attrs.href);
@@ -135,6 +144,7 @@ export class CloudTracking {
     const res = await this.send(request);
     if (
       signal.aborted || res.redirected ||
+      (path.startsWith(wiki + "?") && res.headers.has("link")) ||
       (res.url && res.url !== request.url) ||
       !(res.status === 200 || (method === "POST" && res.status === 201)) ||
       !/^application\/json(?:;|$)/i.test(
@@ -156,7 +166,9 @@ export class CloudTracking {
       }),
       { signal: request.signal },
     );
-    const value = await new Response(stream).json();
+    const value = parseUniqueJson(
+      new Uint8Array(await new Response(stream).arrayBuffer()),
+    );
     ensure(value && typeof value === "object" && !Array.isArray(value));
     return value;
   }
@@ -178,7 +190,10 @@ export class CloudTracking {
       });
       const r = await this.json("/rest/api/3/search/jql?" + query);
       ensure(
-        r.isLast === true && !r.nextPageToken && !r.warningMessages?.length,
+        r.isLast === true && r.nextPageToken == null &&
+          (r.warningMessages === undefined ||
+            (Array.isArray(r.warningMessages) &&
+              r.warningMessages.length === 0)),
       );
       rows = r.issues;
     } else {
@@ -189,7 +204,11 @@ export class CloudTracking {
         limit: "2",
       });
       const r = await this.json(wiki + "?" + query);
-      ensure(!r._links?.next);
+      ensure(
+        r._links === undefined ||
+          (r._links && typeof r._links === "object" &&
+            !Array.isArray(r._links) && r._links.next == null),
+      );
       rows = r.results;
     }
     ensure(Array.isArray(rows) && rows.length <= 1);

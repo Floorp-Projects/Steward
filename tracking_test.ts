@@ -632,3 +632,88 @@ Deno.test("旧版が投稿済みの失敗コメントは旧本文の一致だけ
         mock.writes.length === 2,
     );
   }));
+
+for (
+  const [name, service, raw, link] of [
+    [
+      "Jira 重複キー",
+      "jira",
+      '{"isLast":false,"isL\\u0061st":true,"issues":[]}',
+      "",
+    ],
+    [
+      "Jira 警告の型違い",
+      "jira",
+      '{"isLast":true,"issues":[],"warningMessages":{}}',
+      "",
+    ],
+    [
+      "Confluence 次ページ",
+      "confluence",
+      '{"results":[]}',
+      '</wiki/api/v2/pages?cursor=2>; rel="next"',
+    ],
+    ["Confluence 不正なリンク", "confluence", '{"results":[],"_links":[]}', ""],
+  ] as const
+) {
+  Deno.test(
+    "同期検索の不確かな空結果では作成しない " + name,
+    () =>
+      withCloud(async (q, ledger, mock) => {
+        reserve(q, "opened", [service]);
+        const options = mock.options(q);
+        options.send = (req) =>
+          req.method === "GET"
+            ? Promise.resolve(
+              new Response(raw, {
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(link ? { link } : {}),
+                },
+              }),
+            )
+            : mock.http(req);
+        await q.outbox.drainAsync(trackingAdapter(ledger, options));
+        check(
+          !mock.writes.length && q.outbox.pending().length === 1 &&
+            !q.outbox.pending()[0].uncertain,
+        );
+        await q.outbox.drainAsync(trackingAdapter(ledger, mock.options(q)));
+        check(Number(mock.writes.length) === 1 && !q.outbox.pending().length);
+      }),
+  );
+}
+
+Deno.test("同期検索後のJira本文に別リンクがあれば再起動後も受領を保留", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const mock = new Services();
+  let q = new Queue(path), ledger = new TrackingLedger(path);
+  try {
+    mock.lose = true;
+    reserve(q, "opened", ["jira"]);
+    await q.outbox.drainAsync(trackingAdapter(ledger, mock.options(q)));
+    q.close();
+    ledger.close();
+    q = new Queue(path);
+    ledger = new TrackingLedger(path);
+    const original = mock.description;
+    const altered = structuredClone(original) as {
+      content: { content: object[] }[];
+    };
+    Object.assign(altered.content[0].content[0], {
+      marks: [{ type: "link", attrs: { href: "https://other.invalid/" } }],
+    });
+    mock.description = altered;
+    const adapter = trackingAdapter(ledger, mock.options(q));
+    await q.outbox.drainAsync(adapter);
+    check(q.outbox.pending()[0]?.uncertain && mock.writes.length === 1);
+    mock.description = original;
+    await q.outbox.drainAsync(adapter);
+    check(!q.outbox.pending().length && mock.writes.length === 1);
+  } finally {
+    q.close();
+    ledger.close();
+    Deno.removeSync(path);
+  }
+});
