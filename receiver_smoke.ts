@@ -53,7 +53,7 @@ async function prepare(
 }
 async function readOnlyReport(
   dir: string,
-  mode: "audit" | "verify-inventory" | "compare-inventory",
+  mode: "audit" | "verify-inventory" | "compare-inventory" | "verify-reviewed",
   text: string,
   checkpoint?: string,
 ) {
@@ -118,8 +118,11 @@ async function launch(
   installation = "7",
   restore?: string,
   inventory?: string,
+  reviewed = false,
 ) {
-  const task = inventory !== undefined
+  const task = reviewed
+    ? "receiver-restore-reviewed"
+    : inventory !== undefined
     ? "receiver-restore-inventory"
     : restore === undefined
     ? "receive"
@@ -127,7 +130,11 @@ async function launch(
   const args = config.tasks[task].split(" ");
   const extra = restore ? [restore] : [];
   if (restore !== undefined) {
-    const flag = inventory === undefined ? "--restore" : "--restore-inventory";
+    const flag = reviewed
+      ? "--restore-reviewed"
+      : inventory === undefined
+      ? "--restore"
+      : "--restore-inventory";
     check(args.pop() === flag);
     extra.unshift(flag);
   }
@@ -241,11 +248,13 @@ function inspect(path: string, revision: number) {
 }
 // The signed delivery is intact but its outstanding classification is
 // gone. Even a matching copy digest must not start a second receiver.
-async function missingOpening(path: string, secret: string) {
+async function missingOpening(path: string, secret: string, delivery: string) {
   const dir = Deno.makeTempDirSync({ dir: ".test" });
   const copy = dir + "/steward.sqlite";
   try {
     Deno.copyFileSync(path, copy);
+    const earlier = snapshotDigest(copy);
+    let evidence = "";
     const q = openReceiver(copy, 7);
     try {
       const opening = q.github.openings(1)[0];
@@ -257,11 +266,62 @@ async function missingOpening(path: string, secret: string) {
         mode,
         Date.now() + 60000,
       );
-      check(id && claims.begin({ ...opening, author: "User" }, id, mode));
+      check(id);
+      const ref = claims.begin({ ...opening, author: "User" }, id, mode);
+      check(ref);
+      evidence = [
+        JSON.stringify({ repo: REPO, installation: 7, holds: 1 }),
+        JSON.stringify({
+          issue,
+          revision: opening.revision,
+          author: "User",
+          updatedAt: opening.updatedAt,
+          assigned: opening.assigned,
+          ...ref,
+          phase: "checking",
+          authority: "synthetic-review",
+        }),
+        delivery,
+      ].join("\n");
     } finally {
       q.close();
     }
     await prepare(dir, "status", true, 1);
+    // The original receiver is stopped at the same delivery, before the
+    // classification. This is a genuine older image, not a damaged one.
+    const older = Deno.makeTempDirSync({ dir: ".test" });
+    const prior = older + "/steward.sqlite";
+    try {
+      Deno.copyFileSync(path, prior);
+      check(snapshotDigest(prior) === earlier);
+      const empty = JSON.stringify({ repo: REPO, installation: 7, holds: 0 }) +
+        "\n" + delivery;
+      check(
+        (await readOnlyReport(older, "verify-reviewed", empty, earlier))
+          .success,
+      );
+      await launch(older, secret, null, "7", earlier, evidence, true);
+      check(snapshotDigest(prior) === earlier);
+    } finally {
+      cleanup(prior, older);
+    }
+    const saved = snapshotDigest(copy);
+    const ok = await readOnlyReport(dir, "verify-reviewed", evidence, saved);
+    check(
+      ok.success &&
+        new TextDecoder().decode(ok.stdout).trim() ===
+          "Receiver deliveries and opening holds verified",
+    );
+    await launch(dir, secret, null, "7", saved, delivery, true);
+    await launch(
+      dir,
+      secret,
+      async () => await send("/readyz", 204),
+      "7",
+      saved,
+      evidence,
+      true,
+    );
     const db = new DatabaseSync(copy);
     try {
       check(
@@ -275,6 +335,30 @@ async function missingOpening(path: string, secret: string) {
     await launch(dir, secret, null);
     await launch(dir, secret, null, "7", hash);
     check(snapshotDigest(copy) === hash);
+    const damage = new DatabaseSync(copy);
+    try {
+      check(
+        damage.prepare("DELETE FROM github_opening_guards").run().changes === 1,
+      );
+    } finally {
+      damage.close();
+    }
+    const stale = snapshotDigest(copy);
+    check(
+      (await readOnlyReport(dir, "verify-inventory", delivery, stale)).success,
+    );
+    const denied = await readOnlyReport(
+      dir,
+      "verify-reviewed",
+      evidence,
+      stale,
+    );
+    check(
+      denied.code === 1 && !denied.stdout.length &&
+        !new TextDecoder().decode(denied.stderr).includes("synthetic"),
+    );
+    await launch(dir, secret, null, "7", stale, evidence, true);
+    check(snapshotDigest(copy) === stale);
   } finally {
     cleanup(copy, dir);
   }
@@ -351,7 +435,13 @@ async function smoke() {
       await post("opened", 1, 202);
     });
     inspect(path, 1);
-    await missingOpening(path, secret);
+    await missingOpening(
+      path,
+      secret,
+      [{ repo: REPO, installation: 7, count: 1 }, receipts[0]].map((r) =>
+        JSON.stringify(r)
+      ).join("\n"),
+    );
     await prepare(dir, "new", false);
     await prepare(dir, "adopt", false);
     inspect(path, 1);
@@ -503,7 +593,7 @@ async function smoke() {
       await audit(dir, expectedDigest, code);
     }
     console.log(
-      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, offline gap detection, missing classification refused, redelivery, pending only",
+      "Receiver entry point OK: signed intake, crash restart, verified restore with complete inventory, delivery conflict, receipt audit, deduplication, writer timeout, offline gap detection, stale or missing classification refused, redelivery, pending only",
     );
   } finally {
     cleanup(path, dir);

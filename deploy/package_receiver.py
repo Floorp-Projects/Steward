@@ -71,6 +71,11 @@ def verify_inventory(directory):
     valid = encode(rows)
     if task("verify-inventory", checkpoint, data=valid) != "Receiver inventory verified":
         raise ValueError("Missing full receiver inventory verification")
+    no_holds = json.dumps(dict(repo="Floorp-Projects/Floorp", installation=7, holds=0)).encode()
+    if task("verify-reviewed", checkpoint, data=no_holds + b"\n" + valid) != "Receiver deliveries and opening holds verified":
+        raise ValueError("Missing reviewed inventory verification")
+    if task("verify-reviewed", checkpoint, data=valid, code=1):
+        raise ValueError("Missing hold inventory accepted")
     for bad in (valid[:-20], encode(rows[:-1]), valid.replace(b"synthetic-3000", b"synthetic-300X"),
                 valid + b"\n{}"):
         if task("verify-inventory", checkpoint, data=bad, code=1):
@@ -102,7 +107,7 @@ def package(destination):
     with ZipFile(BytesIO(raw)) as source:
         payload = {name: source.read(name) for name in names}
     config = json.loads(payload["deno.json"])
-    tasks = {key: config["tasks"][key] for key in ("receive", "receiver-init", "receiver-status", "receiver-audit", "receiver-checkpoint", "receiver-verify-inventory", "receiver-compare-inventory", "receiver-restore", "receiver-restore-inventory", "receiver-smoke")}
+    tasks = {key: config["tasks"][key] for key in ("receive", "receiver-init", "receiver-status", "receiver-audit", "receiver-checkpoint", "receiver-verify-inventory", "receiver-compare-inventory", "receiver-restore", "receiver-restore-inventory", "receiver-verify-reviewed", "receiver-restore-reviewed", "receiver-smoke")}
     payload["deno.json"] = (json.dumps({"tasks": tasks}, indent=2) + "\n").encode()
     payload["REVISION"] = (commit + "\n").encode()
     payload["SHA256SUMS"] = "".join(
