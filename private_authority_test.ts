@@ -348,3 +348,154 @@ Deno.test("旧版の予約を初回移行で固定し、現行版の再起動で
     Deno.removeSync(path);
   }
 });
+Deno.test("非公開受領の専用監視は再起動後に次の未確認分から照合し、失敗分を次の巡回で再確認する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q: Queue | undefined = new Queue(path);
+  try {
+    for (const id of [1, 2, 3, 4]) {
+      check(q.receive(opened(id), true, undefined, "security"));
+    }
+    const refs = q.github.referrals.pending();
+    let fail = true;
+    const calls: string[] = [];
+    const api = privateAuthority({
+      ...settings,
+      request: (req) => {
+        const ref = refs.find((r) => req.url.endsWith("/" + r.reference))!;
+        calls.push(req.method + "-" + ref.issue);
+        if (req.method === "POST" || fail && ref.issue === 1) {
+          return Promise.resolve(new Response(null, { status: 202 }));
+        }
+        return Promise.resolve(
+          Response.json({
+            ...ref,
+            authority: settings.authority,
+            outcome: "accepted",
+            recipient: 10,
+            record: ref.issue,
+          }),
+        );
+      },
+    });
+    for (const ref of refs.slice(0, 3)) {
+      check(await api.submit(q, ref, signal) === "unconfirmed");
+    }
+    const states: string[] = [];
+    const once = async (queue: Queue) => {
+      const stop = new AbortController();
+      await api.monitor(queue, {
+        limit: 1,
+        intervalMs: 10,
+        record: (state) => {
+          states.push(state);
+          stop.abort();
+        },
+      }, stop.signal);
+    };
+    await once(q);
+    q.close();
+    q = undefined;
+    q = new Queue(path);
+    q.setMode("paused");
+    await once(q);
+    q.setMode("running");
+    await once(q);
+    fail = false;
+    await once(q);
+    await once(q);
+    await once(q);
+    check(
+      states.join() === "waiting,suspended,processed,processed,processed,idle",
+    );
+    check(calls.join() === "POST-1,POST-2,POST-3,GET-1,GET-2,GET-3,GET-1");
+    check(q.github.referrals.pending().map((r) => r.issue).join() === "4");
+  } finally {
+    q?.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("非公開照会の遅着と停止・再開で別監視の保存位置を巻き戻さず、報告障害後も続ける", async () => {
+  const q = new Queue();
+  const slow = Promise.withResolvers<void>();
+  let calls = 0;
+  const lookup = async (r: Request) => {
+    if (r.method === "GET" && ++calls === 1) await slow.promise;
+    return new Response(null, { status: 202 });
+  };
+  const api = privateAuthority({ ...settings, request: lookup });
+  const one = new AbortController(), two = new AbortController();
+  try {
+    for (const id of [1, 2, 3]) {
+      check(q.receive(opened(id), true, undefined, "security"));
+    }
+    const ledger = q.github.referrals;
+    for (const ref of ledger.pending()) {
+      check(await api.submit(q, ref, signal) === "unconfirmed");
+    }
+    const position = () => ledger.cursor(settings.authority, settings.origin);
+    const late = api.monitor(q, {
+      intervalMs: 2,
+      limit: 1,
+      record: () => one.abort(),
+    }, one.signal);
+    let reports = 0;
+    await api.monitor(q, {
+      intervalMs: 2,
+      limit: 1,
+      record: () => {
+        if (++reports === 1) throw Error("fixture sink unavailable");
+        two.abort();
+      },
+    }, two.signal);
+    check(position().position?.after === 2 && position().revision === 2);
+    slow.resolve();
+    await late;
+    check(position().revision === 2 && position().position?.after === 2);
+    const mode = q.modeRevision();
+    q.setMode("emergency");
+    q.setMode("running");
+    check(!ledger.advance(settings.authority, settings.origin, mode, 2, null));
+    check(position().revision === 2 && position().position?.after === 2);
+  } finally {
+    slow.resolve();
+    one.abort();
+    two.abort();
+    q.close();
+  }
+});
+Deno.test("非公開の巡回位置取得中に停止と再開が重なれば同じ巡回から照会しない", async () => {
+  const q = new Queue();
+  const stop = new AbortController();
+  const methods: string[] = [];
+  try {
+    const ref = prepare(q);
+    const api = privateAuthority({
+      ...settings,
+      request: (req) => {
+        methods.push(req.method);
+        return Promise.resolve(new Response(null, { status: 202 }));
+      },
+    });
+    await api.submit(q, ref, signal);
+    const ledger = q.github.referrals, read = ledger.cursor.bind(ledger);
+    ledger.cursor = (...args) => {
+      const result = read(...args);
+      q.setMode("emergency");
+      q.setMode("running");
+      return result;
+    };
+    let outcome = "";
+    await api.monitor(q, {
+      intervalMs: 10,
+      limit: 1,
+      record: (s) => {
+        outcome = s;
+        stop.abort();
+      },
+    }, stop.signal);
+    check(outcome === "suspended" && methods.join() === "POST");
+  } finally {
+    q.close();
+  }
+});

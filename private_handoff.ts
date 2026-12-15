@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
+export type PrivatePosition = { after: number; through: number };
 export type Referral = { id: number; issue: number; reference: string };
 export type Acceptance = Referral & {
   authority: string;
@@ -25,6 +26,9 @@ export class PrivateHandoffs {
  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  authority TEXT,record INTEGER,recipient INTEGER,confirmed TEXT,
  UNIQUE(authority,record));
+ CREATE TABLE IF NOT EXISTS private_sweeps(
+ authority TEXT NOT NULL, origin TEXT NOT NULL, revision INTEGER NOT NULL,
+ position INTEGER NOT NULL, through INTEGER,PRIMARY KEY(authority,origin));
  CREATE TABLE IF NOT EXISTS private_dispatches(
  reference TEXT PRIMARY KEY, id INTEGER UNIQUE NOT NULL, issue INTEGER UNIQUE NOT NULL,
  authority TEXT NOT NULL, origin TEXT NOT NULL, started TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -91,6 +95,52 @@ export class PrivateHandoffs {
       !Number.isInteger(limit) || limit < 1 || limit > 100 ||
       !Number.isSafeInteger(after) || after < 0
     ) throw Error("Invalid page");
+  }
+  // Private positions must never appear in general service reports.
+  cursor(authority: string, origin: string) {
+    const row = this.db.prepare(
+      "SELECT position,through,revision FROM private_sweeps WHERE authority=? AND origin=?",
+    ).get(authority, origin);
+    if (!row) return { revision: 0, position: undefined };
+    const { position: after, through, revision } = row;
+    if (
+      typeof revision !== "number" || !positive(revision) ||
+      revision >= Number.MAX_SAFE_INTEGER || typeof after !== "number" ||
+      !Number.isSafeInteger(after) || after < 0
+    ) throw Error("Invalid private sweep");
+    if (through === null && after === 0) {
+      return { revision, position: undefined };
+    }
+    if (typeof through !== "number" || !positive(through) || through <= after) {
+      throw Error("Invalid private position");
+    }
+    return { revision, position: { after, through } };
+  }
+  advance(
+    authority: string,
+    origin: string,
+    mode: number,
+    revision: number,
+    next: PrivatePosition | null,
+  ) {
+    return this.db.prepare(
+      `INSERT INTO private_sweeps(authority,origin,revision,position,through)
+    SELECT ?,?,?,?,? WHERE (SELECT mode FROM settings)='running'
+      AND (SELECT revision FROM mode_revision WHERE id=1)=?
+      AND coalesce((SELECT revision FROM private_sweeps WHERE authority=? AND origin=?),0)=?
+    ON CONFLICT(authority,origin) DO UPDATE SET revision=excluded.revision,position=excluded.position,through=excluded.through`,
+    )
+      .run(
+        authority,
+        origin,
+        revision + 1,
+        next?.after ?? 0,
+        next?.through ?? null,
+        mode,
+        authority,
+        origin,
+        revision,
+      ).changes === 1;
   }
   awaiting(
     authority: string,

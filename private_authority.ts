@@ -1,7 +1,18 @@
+import { repeat } from "./loop.ts";
 import { authorityJson, type AuthorityRequest } from "./authority_json.ts";
 import type { Queue } from "./queue.ts";
-import type { Acceptance, Referral } from "./private_handoff.ts";
+import type {
+  Acceptance,
+  PrivatePosition,
+  Referral,
+} from "./private_handoff.ts";
 
+type PrivateStatus =
+  | "suspended"
+  | "processed"
+  | "waiting"
+  | "idle"
+  | "unavailable";
 // Explicitly selected private referral only. No report content, account,
 // attachment, or public URL leaves the queue. The trusted destination
 // independently verifies the receiving human before returning a receipt.
@@ -59,43 +70,79 @@ export function privateAuthority(
       ? "accepted"
       : "unconfirmed";
   }
+  // Only replay reads. The cursor is private and advances past unavailable
+  // receipts, but never past an interrupted lookup.
+  async function review(
+    q: Queue,
+    signal: AbortSignal,
+    limit: number,
+    position?: PrivatePosition,
+    mode = q.modeRevision(),
+  ) {
+    const running = () => active(q, signal, mode);
+    const after = position?.after ?? 0;
+    const { page, through } = q.github.referrals.awaiting(
+      authority,
+      origin,
+      limit,
+      after,
+      position?.through,
+    );
+    let accepted = 0, unconfirmed = 0, cursor = after;
+    for (const ref of page) {
+      if (!running()) break;
+      const result = await deliver(q, ref, signal, false, mode);
+      if (result === "accepted") accepted++;
+      else if (!running()) break;
+      else unconfirmed++;
+      cursor = ref.id;
+    }
+    const stopped = !running();
+    return {
+      accepted,
+      unconfirmed,
+      stopped,
+      next: stopped || (page.length === limit && cursor < through)
+        ? { after: cursor, through }
+        : null,
+    };
+  }
   return {
-    // Only replay reads. The cursor is private and advances past unavailable
-    // receipts, but never past an interrupted lookup.
-    async review(
+    review,
+    async monitor(
       q: Queue,
+      config: {
+        limit: number;
+        intervalMs: number;
+        record: (state: PrivateStatus) => void;
+      },
       signal: AbortSignal,
-      limit: number,
-      position?: { after: number; through: number },
     ) {
-      const mode = q.modeRevision();
-      const running = () => active(q, signal, mode);
-      const after = position?.after ?? 0;
-      const { page, through } = q.github.referrals.awaiting(
-        authority,
-        origin,
-        limit,
-        after,
-        position?.through,
-      );
-      let accepted = 0, unconfirmed = 0, cursor = after;
-      for (const ref of page) {
-        if (!running()) break;
-        const result = await deliver(q, ref, signal, false, mode);
-        if (result === "accepted") accepted++;
-        else if (!running()) break;
-        else unconfirmed++;
-        cursor = ref.id;
+      const { limit, intervalMs, record } = config;
+      if (
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+        typeof record !== "function"
+      ) throw Error("Invalid private review schedule");
+      const ledger = q.github.referrals;
+      async function page(): Promise<PrivateStatus> {
+        const mode = q.modeRevision();
+        if (!active(q, signal, mode)) return "suspended";
+        const { position, revision } = ledger.cursor(authority, origin);
+        const result = await review(q, signal, limit, position, mode);
+        if (result.stopped || !active(q, signal, mode)) return "suspended";
+        if (
+          (position || result.next) &&
+          !ledger.advance(authority, origin, mode, revision, result.next)
+        ) return "waiting";
+        if (result.unconfirmed) return "waiting";
+        return result.accepted ? "processed" : "idle";
       }
-      const stopped = !running();
-      return {
-        accepted,
-        unconfirmed,
-        stopped,
-        next: stopped || (page.length === limit && cursor < through)
-          ? { after: cursor, through }
-          : null,
-      };
+      await repeat(intervalMs, signal, undefined, async () => {
+        const state = await page().catch(() => "unavailable" as const);
+        if (!signal.aborted) {
+          void Promise.resolve().then(() => record(state)).catch(() => {});
+        }
+      });
     },
     submit: (q: Queue, ref: Referral, signal: AbortSignal) =>
       deliver(q, ref, signal, true),
