@@ -1,3 +1,4 @@
+import { channelState, validManagerSlot } from "./manager_records.ts";
 import { waitingTransitions } from "./jira_workflow_store.ts";
 import { inspectIssueTransitions } from "./github_transition_snapshot.ts";
 import { privateHandoffsIntact } from "./private_handoff.ts";
@@ -7,7 +8,7 @@ import { inspectRetirements } from "./retirement_snapshot.ts";
 import { inspectHours } from "./dashboard_hours.ts";
 import { inspectBranches } from "./github_branch_evidence.ts";
 import { startEvidence } from "./workspace_evidence.ts";
-import { validProfile } from "./workspace_manager.ts";
+import { storedProfile } from "./workspace_manager.ts";
 import { inspectEarlyFollowups } from "./github_followups.ts";
 import { inspectProgress } from "./service_progress.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -63,15 +64,7 @@ function clearChannel(copy: Copy, lineage: string) {
   const channel = new DatabaseSync(copy.path, { readOnly: true });
   try {
     if (!verified(channel)) return false;
-    const identity = channel.prepare("SELECT id,lineage FROM channel_identity")
-      .all();
-    return identity.length === 1 && identity[0].id === 1 &&
-      identity[0].lineage === lineage &&
-      !channel.prepare("SELECT id,lineage FROM channel_inventory_hold LIMIT 1")
-        .get() &&
-      !channel.prepare(
-        "SELECT slot,id,phase,deadline,length(request),length(response) FROM channel_frame LIMIT 1",
-      ).get() &&
+    return channelState(channel, lineage) === "empty" &&
       snapshotDigest(copy.path) === copy.digest;
   } finally {
     channel.close();
@@ -99,8 +92,7 @@ function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
       typeof lineage !== "string" || !/^[a-f0-9-]{36}$/.test(lineage) ||
       manager?.lineage !== lineage ||
       ("untracked" in manager && manager.untracked !== 0) ||
-      typeof manager.profile !== "string" ||
-      !validProfile(JSON.parse(manager.profile))
+      !storedProfile(manager.profile)
     ) return null;
     const active = q.prepare(
       "SELECT issue||'/'||attempt AS generation FROM jobs WHERE stage='working'",
@@ -131,40 +123,9 @@ function managerSummary(q: DatabaseSync, copy: Copy, channel?: Copy) {
       ) return null;
       const slot = lookup.get(gen);
       if (
-        !slot || slot.contradiction !== 0 ||
-        typeof slot.revision !== "number" ||
-        !Number.isSafeInteger(slot.revision) || slot.revision < 0 ||
-        (slot.revision > 0 &&
-          (slot.observed !== 1 ||
-            (slot.phase !== "retiring" && slot.phase !== "retired"))) ||
-        (slot.observed !== 0 && slot.observed !== 1) ||
-        (slot.revoked !== 0 && slot.revoked !== 1) ||
-        (slot.phase === "fenced" && slot.revoked !== 1) ||
-        (slot.observed === 0 &&
-          (slot.phase === "live" || seen(issue, attempt))) ||
-        (slot.profile_mismatch !== 0 && slot.profile_mismatch !== 1) ||
-        (slot.measurement_pending !== 0 && slot.measurement_pending !== 1) ||
-        ((slot.profile_mismatch === 1 || slot.measurement_pending === 1) &&
-          slot.observed !== 1) ||
-        typeof slot.elapsed !== "number" || !Number.isFinite(slot.elapsed) ||
-        slot.elapsed < 0 ||
-        (slot.restriction !== null &&
-          !["legacy", "network", "resource", "clock"].includes(
-            String(slot.restriction),
-          )) ||
-        (slot.observed !== 1 &&
-          (slot.elapsed > 0 ||
-            (slot.restriction !== null && slot.restriction !== "legacy"))) ||
-        !["creating", "live", "fenced", "retiring", "retired"].includes(
-          String(slot.phase),
-        )
+        !slot || !validManagerSlot(slot) ||
+        (slot.observed === 0 && seen(issue, attempt))
       ) return null;
-      if (slot.phase === "retired") {
-        if (
-          (slot.outcome !== "exited" && slot.outcome !== "never-started") ||
-          slot.observed !== Number(slot.outcome === "exited")
-        ) return null;
-      } else if (slot.outcome !== null) return null;
       if (claim.outcome === null) {
         if (active[0]?.generation !== gen) return null;
         if (slot.phase === "retiring") retiring++;

@@ -187,7 +187,13 @@ async function exerciseQueue(
     ]);
     check(
       result.code ===
-          (["mismatch", "unconfirmed", "supervisor-busy"].includes(expected)
+          ([
+              "mismatch",
+              "unconfirmed",
+              "supervisor-busy",
+              "channel-pending",
+              "inventory-held",
+            ].includes(expected)
             ? 2
             : 0) &&
         !result.stderr.length &&
@@ -248,6 +254,16 @@ async function exerciseQueue(
         await recover("--orphan", "supervisor-busy");
       }
       await recover("--check", "owner-unconfirmed");
+      transport.exec(
+        "INSERT INTO channel_frame VALUES(1,'synthetic',1,x'00','claimed',NULL)",
+      );
+      await recover("--check", "channel-pending");
+      check(
+        transport.prepare("SELECT phase FROM channel_frame").get()?.phase ===
+          "claimed",
+        "check retained old claim",
+      );
+      transport.exec("DELETE FROM channel_frame");
       await recover("--pending", "mismatch");
       await recover("--orphan", "mismatch", "1/2");
       check(checks === 0, "wrong generation");

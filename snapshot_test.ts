@@ -201,6 +201,12 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
         ),
       );
       check(
+        !inspectChange(
+          `UPDATE manager_identity SET profile='{"uid":9999,'||substr(profile,2)`,
+          "repeated-uid",
+        ),
+      );
+      check(
         !inspectChange("UPDATE manager_identity SET untracked=1", "untracked"),
       );
       check(

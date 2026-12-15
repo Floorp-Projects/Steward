@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   defaults,
@@ -86,6 +87,17 @@ export function validProfile(p: Profile) {
     measured(p.limits) &&
     quantities.every((k) => p.limits[k] > 0 && p.limits[k] <= defaults[k]);
 }
+// Persisted profiles must have a single interpretation during startup,
+// manual inspection, and review of a detached copy.
+export function storedProfile(value: unknown): Profile | null {
+  if (typeof value !== "string") return null;
+  try {
+    const profile = parseUniqueJson(new TextEncoder().encode(value));
+    return validProfile(profile) ? profile : null;
+  } catch {
+    return null;
+  }
+}
 export function sameProfile(p: Profile, expected: Profile) {
   return validProfile(p) && p.uid === expected.uid && p.gid === expected.gid &&
     sameLimits(p.limits, expected.limits);
@@ -157,9 +169,10 @@ export class WorkspaceManager {
     const record = db.prepare(
       "SELECT lineage,profile FROM manager_identity WHERE id=1",
     ).get();
+    const profile = storedProfile(record?.profile);
     if (
-      record?.lineage !== binding.lineage ||
-      !sameProfile(JSON.parse(String(record.profile)), binding.profile)
+      record?.lineage !== this.binding.lineage ||
+      !profile || !sameProfile(profile, this.binding.profile)
     ) {
       throw Error("Unexpected manager identity");
     }

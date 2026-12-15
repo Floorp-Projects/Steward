@@ -1,4 +1,4 @@
-import { parseUniqueJson } from "./unique_json.ts";
+import { channelState, readRegistration } from "./manager_records.ts";
 import { reserveSupervisor } from "./supervisor_lock.ts";
 import { savedStopPlan } from "./stop_policy.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -10,7 +10,7 @@ import {
 import { ManagedSandbox } from "./managed_sandbox.ts";
 import { channelExchange } from "./manager_channel.ts";
 import { currentManagedClaim } from "./workspace_evidence.ts";
-import { pin, validGeneration } from "./workspace_manager.ts";
+import { validGeneration } from "./workspace_manager.ts";
 import { key, Worker } from "./worker.ts";
 
 // Explicit, one-shot recovery on the supervisor host. Never choose a
@@ -25,17 +25,13 @@ export function recoverWorkspace(
     !["--pending", "--orphan", "--check"].includes(action) ||
     !validGeneration(generation)
   ) throw Error("Invalid recovery request");
-  for (const path of [queuePath, channelPath, registration]) {
+  for (const path of [queuePath, channelPath]) {
     const file = Deno.lstatSync(path);
-    if (
-      !file.isFile || !file.size || (path === registration && file.size > 8192)
-    ) throw Error("Expected existing recovery inputs");
+    if (!file.isFile || !file.size) {
+      throw Error("Expected existing recovery inputs");
+    }
   }
-  const input = parseUniqueJson(Deno.readFileSync(registration));
-  if (typeof input?.lineage !== "string" || Object.keys(input).length !== 2) {
-    throw Error("Invalid registration");
-  }
-  const binding = pin(input);
+  const binding = readRegistration(registration);
   const check = new DatabaseSync(queuePath, { readOnly: true });
   try {
     check.exec("BEGIN");
@@ -60,28 +56,8 @@ export function recoverWorkspace(
       const channel = new DatabaseSync(channelPath, { readOnly: true });
       try {
         channel.exec("BEGIN");
-        if (
-          channel.prepare("SELECT lineage FROM channel_identity WHERE id=1")
-            .get()?.lineage !== binding.lineage
-        ) return "mismatch";
-        channel.prepare(
-          "SELECT slot,id,phase,deadline,request,response FROM channel_frame LIMIT 0",
-        ).all();
-        if (
-          channel.prepare(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='channel_inventory_hold'",
-          ).get()
-        ) {
-          const hold = channel.prepare(
-            "SELECT id,lineage FROM channel_inventory_hold",
-          ).all();
-          if (hold.length) {
-            return hold.length === 1 && hold[0].id === 1 &&
-                hold[0].lineage === binding.lineage
-              ? "inventory-held"
-              : "mismatch";
-          }
-        }
+        const state = channelState(channel, binding.lineage);
+        if (state !== "empty" && state !== "legacy") return state;
         return pending ? "pending" : "owner-unconfirmed";
       } finally {
         channel.close();
@@ -132,7 +108,8 @@ if (import.meta.main) {
     console.log(JSON.stringify({ state }));
     if (
       state === "mismatch" || state === "unconfirmed" ||
-      state === "inventory-held" || state === "supervisor-busy"
+      state === "inventory-held" || state === "channel-pending" ||
+      state === "supervisor-busy"
     ) Deno.exitCode = 2;
   } catch {
     console.error("Workspace recovery unconfirmed.");

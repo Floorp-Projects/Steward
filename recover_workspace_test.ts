@@ -83,6 +83,9 @@ Deno.test("復旧前の照合では運転・試行・管理先と停止予定を
     db.prepare("INSERT INTO channel_inventory_hold VALUES(1,?)").run(
       binding.lineage,
     );
+    db.exec(
+      "INSERT INTO channel_frame VALUES(1,'synthetic',1,x'00','claimed',NULL)",
+    );
     const held = snapshotDigest(channel);
     check(inspect() === "inventory-held" && snapshotDigest(channel) === held);
     db.prepare("UPDATE channel_inventory_hold SET lineage=?").run(
@@ -90,6 +93,14 @@ Deno.test("復旧前の照合では運転・試行・管理先と停止予定を
     );
     check(inspect() === "mismatch");
     db.exec("DELETE FROM channel_inventory_hold");
+    for (const phase of ["waiting", "claimed", "answered"]) {
+      db.prepare("UPDATE channel_frame SET phase=?").run(phase);
+      const busy = snapshotDigest(channel);
+      check(
+        inspect() === "channel-pending" && snapshotDigest(channel) === busy,
+      );
+    }
+    db.exec("DELETE FROM channel_frame");
     check(q.requestMode("emergency"));
     check(inspect() === "pending" && inspect("--orphan") === "mismatch");
     check(q.occupied() && !q.stopPlan(q.get(8)!));
