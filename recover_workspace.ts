@@ -1,6 +1,10 @@
 import { savedStopPlan } from "./stop_policy.ts";
 import { DatabaseSync } from "node:sqlite";
-import { openExistingIntake } from "./existing_queue.ts";
+import {
+  checkInstallation,
+  configuredInstallation,
+  openExistingIntake,
+} from "./existing_queue.ts";
 import { ManagedSandbox } from "./managed_sandbox.ts";
 import { channelExchange } from "./manager_channel.ts";
 import { currentManagedClaim } from "./workspace_evidence.ts";
@@ -9,7 +13,10 @@ import { key, Worker } from "./worker.ts";
 
 // Explicit, one-shot recovery on the supervisor host. Never choose a
 // generation from the queue for the operator or infer a missing profile.
-export function recoverWorkspace(args: readonly string[]) {
+export function recoverWorkspace(
+  args: readonly string[],
+  installation?: number,
+) {
   const [action, generation, queuePath, channelPath, registration] = args;
   if (
     args.length !== 5 ||
@@ -34,6 +41,7 @@ export function recoverWorkspace(args: readonly string[]) {
   const check = new DatabaseSync(queuePath, { readOnly: true });
   try {
     check.exec("BEGIN");
+    checkInstallation(check, installation);
     if (!currentManagedClaim(check, binding.lineage, generation)) {
       return "mismatch";
     }
@@ -76,7 +84,7 @@ export function recoverWorkspace(args: readonly string[]) {
       binding,
       channelExchange(transport, binding),
     );
-    const q = openExistingIntake(queuePath);
+    const q = openExistingIntake(queuePath, installation);
     try {
       const state = q.readView(() => {
         const j = q.workingJob();
@@ -104,7 +112,7 @@ export function recoverWorkspace(args: readonly string[]) {
 
 if (import.meta.main) {
   try {
-    const state = recoverWorkspace(Deno.args);
+    const state = recoverWorkspace(Deno.args, configuredInstallation());
     console.log(JSON.stringify({ state }));
     if (state === "mismatch" || state === "unconfirmed") Deno.exitCode = 2;
   } catch {

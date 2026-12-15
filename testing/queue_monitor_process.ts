@@ -1,5 +1,5 @@
+import { initializeReceiver, openReceiver } from "../receiver_store.ts";
 import { DatabaseSync } from "node:sqlite";
-import { Queue } from "../queue.ts";
 import { opened } from "../demo.ts";
 import { interruptMonitor } from "./monitor_child.ts";
 
@@ -10,7 +10,8 @@ export async function exerciseQueueMonitor() {
   Deno.mkdirSync(".test", { recursive: true });
   const dir = Deno.makeTempDirSync({ dir: ".test" }),
     path = dir + "/monitor.sqlite";
-  const q = new Queue(path);
+  initializeReceiver(path, 17);
+  const q = openReceiver(path, 17);
   const observe = (service: "backlog" | "aging", state: string) =>
     interruptMonitor(
       [
@@ -20,6 +21,7 @@ export async function exerciseQueueMonitor() {
         "--deny-net",
         "--allow-read=" + path,
         "--allow-write=" + path,
+        "--allow-env=STEWARD_INSTALLATION_ID",
         "queue_monitor.ts",
         service,
         path,
@@ -35,6 +37,7 @@ export async function exerciseQueueMonitor() {
             row.result === (expected === "waiting" ? "suspended" : expected),
         );
       },
+      { STEWARD_INSTALLATION_ID: "17" },
     );
   try {
     q.receive(opened(7));
@@ -46,6 +49,35 @@ export async function exerciseQueueMonitor() {
       );
     } finally {
       db.close();
+    }
+    for (const raw of ["", "18", "017"]) {
+      const command = new Deno.Command("deno", {
+        args: [
+          "run",
+          "--cached-only",
+          "--no-prompt",
+          "--deny-net",
+          "--allow-read=" + path,
+          "--allow-write=" + path,
+          "--allow-env=STEWARD_INSTALLATION_ID",
+          "queue_monitor.ts",
+          "aging",
+          path,
+          "60000",
+          "600",
+          "1",
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1", STEWARD_INSTALLATION_ID: raw },
+        signal: AbortSignal.timeout(7000),
+      });
+      const rejected = await command.output();
+      check(
+        rejected.code === 1 && !rejected.stdout.length &&
+          new TextDecoder().decode(rejected.stderr).trim() ===
+            "Queue monitor unavailable.",
+      );
+      check(!q.progress.read("aging")?.position);
     }
     check(q.requestMode("emergency"));
     await observe("backlog", "waiting");

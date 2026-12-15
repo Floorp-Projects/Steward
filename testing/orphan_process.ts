@@ -1,3 +1,4 @@
+import { initializeReceiver } from "../receiver_store.ts";
 import { dashboardApi } from "../dashboard.ts";
 import { snapshotDigest } from "../snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -70,6 +71,7 @@ async function exerciseQueue(
   file: string,
   manager: string,
 ) {
+  initializeReceiver(queue, 17);
   const q = new Queue(queue),
     transport = new DatabaseSync(channel),
     db = new DatabaseSync(manager);
@@ -133,6 +135,7 @@ async function exerciseQueue(
         "--no-prompt",
         "--cached-only",
         "--deny-net",
+        "--allow-env=STEWARD_INSTALLATION_ID",
         "--allow-read=" + [queue, channel, file].join(","),
         ...(args.includes("--check")
           ? ["--deny-write"]
@@ -140,7 +143,7 @@ async function exerciseQueue(
         ...args,
       ],
       clearEnv: true,
-      env: { DENO_NO_UPDATE_CHECK: "1" },
+      env: { STEWARD_INSTALLATION_ID: "17", DENO_NO_UPDATE_CHECK: "1" },
     }).output();
   async function recover(action: string, expected: string, gen = generation) {
     const result = await run([

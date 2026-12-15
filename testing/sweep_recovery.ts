@@ -1,3 +1,4 @@
+import { initializeReceiver, openReceiver } from "../receiver_store.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened } from "../demo.ts";
 import { Queue, REPO } from "../queue.ts";
@@ -215,13 +216,14 @@ export async function verifyReviewTargets(path: string) {
         "--deny-net",
         "--allow-read=" + path,
         "--allow-write=" + path,
+        "--allow-env=STEWARD_INSTALLATION_ID",
         "review_closed.ts",
         path,
         "target",
         String(issue),
       ],
       clearEnv: true,
-      env: { DENO_NO_UPDATE_CHECK: "1" },
+      env: { STEWARD_INSTALLATION_ID: "17", DENO_NO_UPDATE_CHECK: "1" },
       stdin: "null",
       signal: AbortSignal.timeout(7000),
     }).output();
@@ -247,7 +249,8 @@ export const proposalLost = 77;
 // Interrupt just after the proposal and Discord intent commit. The next
 // process must revisit the first record without repeating it, then reach #2.
 export async function exerciseReassessment(path: string, crash: boolean) {
-  const q = new Queue(path);
+  if (crash) initializeReceiver(path, 17);
+  const q = openReceiver(path, 17);
   const stop = new AbortController(),
     timer = setTimeout(() => stop.abort(), 4000);
   try {

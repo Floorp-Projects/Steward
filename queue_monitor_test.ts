@@ -1,3 +1,7 @@
+import { initializeReceiver } from "./receiver_store.ts";
+import { runReview } from "./review_intake.ts";
+import { reviewClosed } from "./review_closed.ts";
+import { snapshotDigest } from "./snapshot_digest.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue, REPO } from "./queue.ts";
 import { opened } from "./demo.ts";
@@ -245,4 +249,65 @@ Deno.test("巡回を終了した後に届く一覧は台帳に反映せず同じ
   } finally {
     q.close();
   }
+});
+Deno.test("登録済み台帳の巡回と手動確認は受信先が一致した場合だけ起動する", async () => {
+  using f = temporary();
+  new Queue(f.path).close();
+  const path = f.path;
+  eq((await runReview(["list"], path, () => 17)).ok, false);
+  initializeReceiver(path, 17, true);
+  const digest = snapshotDigest(path);
+  let calls = 0;
+  const request = () => {
+    calls++;
+    throw Error("Unexpected lookup");
+  };
+  for (const installation of [undefined, 18]) {
+    const id = installation === undefined ? undefined : () => installation;
+    eq((await runReview(["list"], path, id)).ok, false);
+    eq((await reviewClosed([path, "list"], request, id)).ok, false);
+    const stop = new AbortController();
+    let rejected = false;
+    try {
+      await watchQueue(
+        [
+          "openings",
+          path,
+          "1000",
+          "https://review.invalid",
+          "fixture",
+          "50",
+          "1",
+        ],
+        stop.signal,
+        () => {
+          calls++;
+          stop.abort();
+        },
+        request,
+        request,
+        installation,
+      );
+    } catch {
+      rejected = true;
+    }
+    eq(rejected, true);
+    eq(snapshotDigest(path), digest);
+  }
+  eq(calls, 0);
+  eq((await runReview(["list"], path, () => 17)).ok, true);
+  eq((await reviewClosed([path, "list"], request, () => 17)).ok, true);
+  const stop = new AbortController();
+  await watchQueue(
+    ["openings", path, "1000", "https://review.invalid", "fixture", "50", "1"],
+    stop.signal,
+    () => {
+      calls++;
+      stop.abort();
+    },
+    request,
+    request,
+    17,
+  );
+  eq(calls, 1);
 });

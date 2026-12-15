@@ -1,4 +1,7 @@
-import { openExistingIntake } from "./existing_queue.ts";
+import {
+  configuredInstallation,
+  openExistingIntake,
+} from "./existing_queue.ts";
 import { followupProof } from "./github_reassessment.ts";
 import type { GitHubTransport } from "./github_http.ts";
 import { REPO, sameClosedTarget } from "./queue.ts";
@@ -14,6 +17,7 @@ function positive(value: string) {
 export async function reviewClosed(
   args: string[],
   request: GitHubTransport = fetch,
+  installation?: () => number,
 ) {
   const [path, action, id, comment] = args;
   if (!path) return usage;
@@ -28,7 +32,10 @@ export async function reviewClosed(
     !positive(comment)
   ) return usage;
   try {
-    const q = openExistingIntake(path);
+    const q = openExistingIntake(
+      path,
+      installation?.(),
+    );
     try {
       if (q.mode() !== "running") return held;
       if (action === "list") {
@@ -70,7 +77,7 @@ export async function reviewClosed(
   }
 }
 if (import.meta.main) {
-  const result = await reviewClosed(Deno.args);
+  const result = await reviewClosed(Deno.args, fetch, configuredInstallation);
   if (result.ok) console.log(JSON.stringify(result));
   else {
     console.error(JSON.stringify(result));

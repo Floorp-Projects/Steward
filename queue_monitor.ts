@@ -6,7 +6,10 @@ import { answerAuthority } from "./answer_authority.ts";
 import { validateAging } from "./aging_alerts.ts";
 import { openingAuthority } from "./opening_authority.ts";
 import type { AuthorityRequest } from "./authority_json.ts";
-import { openExistingIntake } from "./existing_queue.ts";
+import {
+  configuredInstallation,
+  openExistingIntake,
+} from "./existing_queue.ts";
 import { monitorServices } from "./service_monitor.ts";
 import type { SweepResult } from "./service_observations.ts";
 
@@ -103,10 +106,11 @@ export async function watchQueue(
   report: (state: SweepResult) => void,
   request: typeof fetch = fetch,
   review: AuthorityRequest = request,
+  installation?: number,
 ) {
   const config = schedule(args, request, review);
   if (signal.aborted) return;
-  const q = openExistingIntake(args[1]);
+  const q = openExistingIntake(args[1], installation);
   try {
     await monitorServices(
       q,
@@ -127,10 +131,17 @@ export async function queueMonitorMain(args: string[]) {
   for (const signal of signals) Deno.addSignalListener(signal, cancel);
   try {
     let previous: SweepResult | undefined;
-    await watchQueue(args, stop.signal, (state) => {
-      if (state !== previous) console.log(JSON.stringify({ state }));
-      previous = state;
-    });
+    await watchQueue(
+      args,
+      stop.signal,
+      (state) => {
+        if (state !== previous) console.log(JSON.stringify({ state }));
+        previous = state;
+      },
+      fetch,
+      fetch,
+      configuredInstallation(),
+    );
   } catch {
     console.error("Queue monitor unavailable.");
     Deno.exitCode = 1;

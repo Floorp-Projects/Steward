@@ -56,6 +56,14 @@ op run --env-file=deploy/receiver.env.tpl -- deno task receive
 
 ## 受付と再照合
 
+受信専用パッケージから全体版へ進む場合、`queue_monitor.ts`、`active_issue_monitor.ts`、
+`review_intake.ts`、`review_closed.ts`、`recover_workspace.ts` は 受信と同じ
+`STEWARD_INSTALLATION_ID` を運転記録から設定し、
+`--allow-env=STEWARD_INSTALLATION_ID` を指定する。署名用の値は渡さない。
+未登録の台帳、設定の欠落、リポジトリやインストール先の不一致では起動しない。
+旧版からの移行前に旧版で停止処理を完了し、[移行手順](RECEIVER.md#台帳の初期設定と更新)に従って登録する。
+同じインストール先の別コピーは区別できないため、各コマンドの台帳パスを運転記録と照合する。
+
 この段階で動くのは受信と、運用担当者が実行する分類まで。常駐ワーカー・外部投稿・旧
 Bot の切り替えは自動では開始しない。 受信プロセスは `127.0.0.1:8788`
 に限定する。管理画面や確認用 CLI を公開しない。
@@ -243,7 +251,7 @@ Bot の切り替えは自動では開始しない。 受信プロセスは `127.
 下記の周期、滞留の基準と件数は例。運用上の基準と公開 API の利用枠に合わせる。
 
 ```sh
-deno run --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite queue_monitor.ts aging ./steward.sqlite 60000 86400 50
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite queue_monitor.ts aging ./steward.sqlite 60000 86400 50
 ```
 
 `aging` の末尾は周期ミリ秒、受付からの経過秒数、1 回の最大件数（1〜100）。
@@ -252,7 +260,7 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --al
 後から対象の通知を送信し得るため、試験には隔離した合成 DB を使う。
 
 ```sh
-deno run --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite queue_monitor.ts backlog ./steward.sqlite 120000
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite queue_monitor.ts backlog ./steward.sqlite 120000
 ```
 
 `backlog` は公開 GET で 1 回につき最大 20 件の一覧を読み、PR を除いて
@@ -706,8 +714,8 @@ api.github.com への接続を許可する。本文・本人 ID は出力しな�
 の番号を指定する。 機密の疑いがあれば、外部照会の前に `quarantine` で隔離する。
 
 ```sh
-deno run --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts list
-deno run --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts quarantine <issue> <revision>
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts list
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --deny-net --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts quarantine <issue> <revision>
 ```
 
 通常案件は担当者が原本と内容を確認してから `inspect` で現況を取得する。 `accept`
@@ -727,8 +735,8 @@ ID・担当者 ID 一覧をメモリ内で SHA-256
 画面と取得結果の一致は保証しない。原本の取得不能時も不確定な送信の受領照合は続ける。
 
 ```sh
-deno run --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts inspect <issue>
-deno run --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts accept <ref>
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts inspect <issue>
+deno run --allow-env=STEWARD_INSTALLATION_ID --cached-only --no-prompt --allow-net=api.github.com:443 --allow-read=./steward.sqlite --allow-write=./steward.sqlite review_intake.ts accept <ref>
 ```
 
 | 結果                  | 扱い                                                                                       |
@@ -1398,7 +1406,7 @@ DB を指定する。コピーと稼働用 DB は自動で区別できない。
 
 ```sh
 deno run --cached-only --no-prompt --deny-net --deny-write \
-  --allow-read=queue.sqlite,channel.sqlite,binding.json \
+  --allow-env=STEWARD_INSTALLATION_ID --allow-read=queue.sqlite,channel.sqlite,binding.json \
   recover_workspace.ts --check 1/2 queue.sqlite channel.sqlite binding.json
 ```
 
@@ -1417,7 +1425,7 @@ deno run --cached-only --no-prompt --deny-net --deny-write \
 
 ```sh
 deno run --cached-only --no-prompt --deny-net \
-  --allow-read=queue.sqlite,channel.sqlite,binding.json \
+  --allow-env=STEWARD_INSTALLATION_ID --allow-read=queue.sqlite,channel.sqlite,binding.json \
   --allow-write=queue.sqlite,channel.sqlite \
   recover_workspace.ts --pending 1/2 queue.sqlite channel.sqlite binding.json
 ```

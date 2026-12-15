@@ -2,14 +2,13 @@ import { auditDeliveries, readAuditBatch } from "./receiver_audit.ts";
 import { snapshotDigest } from "./snapshot_digest.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue, REPO } from "./queue.ts";
-import { requireIntakeSchema } from "./existing_queue.ts";
+import {
+  installationId,
+  requireBinding,
+  requireIntakeSchema,
+} from "./existing_queue.ts";
 
-export function installationId(raw: string | undefined) {
-  if (
-    !raw || !/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw))
-  ) throw Error("Invalid installation ID");
-  return Number(raw);
-}
+export { installationId } from "./existing_queue.ts";
 function existing(path: string, readOnly = false) {
   const file = Deno.lstatSync(path);
   if (!file.isFile || !file.size) throw Error("Missing receiver database");
@@ -18,19 +17,11 @@ function existing(path: string, readOnly = false) {
   try {
     if (readOnly) db.exec("PRAGMA query_only=ON; BEGIN");
     requireIntakeSchema(db);
-    db.prepare("SELECT issue,target,event FROM operations LIMIT 0").all();
     return db;
   } catch (error) {
     db.close();
     throw error;
   }
-}
-function requireBinding(db: DatabaseSync, id: number) {
-  const rows = db.prepare("SELECT repo,installation FROM receiver_identity")
-    .all();
-  if (
-    rows.length !== 1 || rows[0].repo !== REPO || rows[0].installation !== id
-  ) throw Error("Receiver identity mismatch");
 }
 export function receiverAudit(path: string, id: number, bytes: Uint8Array) {
   const db = existing(path, true);

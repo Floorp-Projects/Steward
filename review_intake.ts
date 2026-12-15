@@ -5,7 +5,10 @@ import {
 } from "./github_reader.ts";
 import { pendingActions, timestamp } from "./github_intake.ts";
 import type { Queue } from "./queue.ts";
-import { openExistingIntake } from "./existing_queue.ts";
+import {
+  configuredInstallation,
+  openExistingIntake,
+} from "./existing_queue.ts";
 
 type ReviewQueue = {
   github: Pick<
@@ -197,10 +200,17 @@ export async function reviewIntake(
   }
 }
 
-export async function runReview(args: string[], path: string) {
+export async function runReview(
+  args: string[],
+  path: string,
+  installation?: () => number,
+) {
   if (!parse(args)) return invalid;
   try {
-    const q = openExistingIntake(path);
+    const q = openExistingIntake(
+      path,
+      installation?.(),
+    );
     try {
       return await reviewIntake(q, args);
     } finally {
@@ -212,7 +222,11 @@ export async function runReview(args: string[], path: string) {
 }
 
 if (import.meta.main) {
-  const result = await runReview(Deno.args, "steward.sqlite");
+  const result = await runReview(
+    Deno.args,
+    "steward.sqlite",
+    configuredInstallation,
+  );
   if (result.ok) console.log(JSON.stringify(result));
   else {
     console.error(JSON.stringify(result));

@@ -4,13 +4,14 @@ export async function interruptMonitor(
   args: string[],
   expected: string[],
   observe: (state: string, line: string) => void,
+  env: Record<string, string> = {},
 ) {
   const child = new Deno.Command("deno", {
     args,
     stdout: "piped",
     stdin: "null",
     clearEnv: true,
-    env: { DENO_NO_UPDATE_CHECK: "1" },
+    env: { ...env, DENO_NO_UPDATE_CHECK: "1" },
   }).spawn();
   let exited = false;
   const done = child.status.then(() => {

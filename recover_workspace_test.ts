@@ -1,3 +1,4 @@
+import { initializeReceiver } from "./receiver_store.ts";
 import { DatabaseSync } from "node:sqlite";
 import { opened } from "./demo.ts";
 import { Queue } from "./queue.ts";
@@ -16,6 +17,8 @@ Deno.test("復旧前の照合では運転・試行・管理先と停止予定を
     channel = temporary(),
     file = temporary(),
     other = temporary();
+  new Queue(queue).close();
+  initializeReceiver(queue, 17, true);
   const binding = { lineage: crypto.randomUUID(), profile };
   const db = new DatabaseSync(channel),
     peer = new DatabaseSync(other),
@@ -27,8 +30,19 @@ Deno.test("復旧前の照合では運転・試行・管理先と停止予定を
     q.receive(opened(8));
     check(q.claim(undefined, binding.lineage)?.attempt === 1);
     const inspect = (action = "--check", generation = "8/1", path = channel) =>
-      recoverWorkspace([action, generation, queue, path, file]);
+      recoverWorkspace([action, generation, queue, path, file], 17);
     const before = [queue, channel, other].map(snapshotDigest);
+    for (const id of [undefined, 18]) {
+      for (const action of ["--check", "--orphan"]) {
+        let refused = false;
+        try {
+          recoverWorkspace([action, "8/1", queue, channel, file], id);
+        } catch {
+          refused = true;
+        }
+        check(refused);
+      }
+    }
     check(inspect() === "owner-unconfirmed");
     check(inspect("--pending") === "mismatch");
     check(inspect("--check", "8/1", other) === "mismatch");
