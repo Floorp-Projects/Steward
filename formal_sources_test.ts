@@ -2384,3 +2384,67 @@ Deno.test("PR更新後に同じ未承認を再確認したら更新待ちを解�
     q.close();
   }
 });
+Deno.test("正式 QA の保存直前に処理が中断された場合は合格と通知を書き込まない", async () => {
+  const f = setup();
+  try {
+    acknowledge(f.q);
+    await f.sync();
+    await f.decide();
+    const original = f.q.result.bind(f.q);
+    let attempted = false;
+    f.q.result = (...args) => {
+      attempted = true;
+      f.stop.abort();
+      return original(...args);
+    };
+    const result = await f.assess();
+    eq(attempted, true);
+    eq(result, "ignored");
+    eq(f.q.get(issue)?.stage, "qa");
+    eq(f.q.reviewProof(issue), undefined);
+    eq(f.q.outbox.pending().some((o) => o.event === "result"), false);
+  } finally {
+    f.q.close();
+  }
+});
+Deno.test("既存レビューの再照合中に本人対応表の有効期限を超えたら承認と通知を撤回する", async () => {
+  const directory: import("./formal_actors.ts").ActorDirectory = {
+    issue,
+    revision: "approved",
+    expiresAt: Date.now() + 60000,
+    bindings: [
+      { role: "implementer", handle: "author", actor: "author" },
+      { role: "verification", handle: "verifier", actor: "verifier" },
+      { role: "review", handle: "reviewer", actor: "reviewer" },
+    ],
+  };
+  const f = setup(new Queue(), () => Promise.resolve(directory));
+  try {
+    acknowledge(f.q);
+    await f.sync();
+    await f.decide();
+    eq(await f.assess(), "review");
+    const index = f.source.index;
+    f.source.index = async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 170));
+      return index(...args);
+    };
+    directory.expiresAt = Date.now() + 100;
+    const r = await reviewFormalPage(f.q, {
+      inputs: f.source,
+      limit: 1,
+      timeoutMs: 2000,
+    }, f.stop.signal);
+    eq(r.invalidated, 1);
+    eq(f.q.get(issue)?.stage, "qa");
+    eq(f.q.reviewProof(issue), undefined);
+    eq(
+      f.q.outbox.pending().some((o) =>
+        o.target === "discord" && o.event === "result"
+      ),
+      false,
+    );
+  } finally {
+    f.q.close();
+  }
+});

@@ -1,3 +1,4 @@
+import { captureWindow } from "./formal_window.ts";
 import {
   formalExpired,
   type FormalSources,
@@ -95,7 +96,7 @@ export async function confirmHumanMerge(
       commit,
       mergedAt,
       authority,
-    });
+    }, captureWindow(sources, signal));
   } catch {
     return false;
   }

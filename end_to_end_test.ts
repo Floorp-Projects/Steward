@@ -385,6 +385,7 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
       sha: merged.merge_commit_sha,
       parents: [{ sha: facts.change.base }, { sha: run.sha }],
     };
+    let mergeStop = new AbortController();
     const confirm = (
       data: unknown,
       check: FormalSources = formalSources(q, issue, inputs, signal, {
@@ -403,7 +404,7 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
           authority: (id) => Promise.resolve(id === 6 ? "approved-23" : null),
         },
         check,
-        new AbortController().signal,
+        mergeStop.signal,
         (input, init) => {
           eq(init?.method, "GET");
           if (
@@ -479,6 +480,17 @@ Deno.test("受入07（合成）署名付き受付から QA・マージ確認・C
     );
     eq(q.get(issue)?.stage, "review");
     eq(q.outbox.pending().length, 0);
+    const finish = q.finish.bind(q);
+    q.finish = (...args) => {
+      mergeStop.abort();
+      return finish(...args);
+    };
+    eq(await confirm(merged), false);
+    eq(mergeStop.signal.aborted, true);
+    eq(q.get(issue)?.stage, "review");
+    eq(q.outbox.pending().length, 0);
+    q.finish = finish;
+    mergeStop = new AbortController();
     eq(await confirm(merged), true);
     eq(await confirm(merged), false);
     const record = JSON.parse(String(q.history().at(-1)?.detail));

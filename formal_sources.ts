@@ -634,7 +634,7 @@ export function formalSources(
   target?: FormalTarget,
 ): FormalSources {
   const actors = source.actors?.bind(source);
-  let actorDeadline = Infinity;
+  let actorDeadline = Infinity, validUntil = Infinity;
   async function collect() {
     const input = requireQA(await readPlan(q, issue, source, signal, target));
     const directory = actors
@@ -649,6 +649,7 @@ export function formalSources(
         directory.resolve("implementer", handle)
       );
       change.actorDirectoryDigest = directory.digest;
+      validUntil = Math.min(validUntil, directory.expires);
       actorDeadline = Math.min(
         actorDeadline,
         performance.now() + directory.expires - Date.now(),
@@ -679,6 +680,9 @@ export function formalSources(
   }
   return {
     signal,
+    get validUntil() {
+      return validUntil;
+    },
     get expiresAt() {
       return Math.min(target?.expiresAt ?? Infinity, actorDeadline);
     },

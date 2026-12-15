@@ -1,3 +1,4 @@
+import { formalExpired, type FormalWindow } from "./formal_window.ts";
 import { PriorityReviews } from "./priority_monitor.ts";
 import { DeliveryReviews } from "./delivery_review.ts";
 import { DashboardHours } from "./dashboard_hours.ts";
@@ -873,6 +874,7 @@ export class Queue {
       mergedAt: string;
       authority: string;
     },
+    window?: FormalWindow,
   ) {
     const message = mergedNotice(locale);
     if (!message) return false;
@@ -896,6 +898,7 @@ export class Queue {
             this.modeRevision() !== confirmation.modeRevision)
           : !!proof
       ) return false;
+      if (window && formalExpired(window)) return false;
       if (
         !this.db.prepare(
           "UPDATE jobs SET stage='closed',reason='merged and verified' WHERE issue=? AND stage='review' AND sha=?",
@@ -2681,11 +2684,13 @@ export class Queue {
     expectedPlan?: object,
     expectedRevision?: number,
     expectedMode?: number,
+    window?: FormalWindow,
   ) {
     return this.tx(() => {
       const job = this.get(issue);
       if (
-        !job || job.stage !== "qa" || job.sha !== r.sha ||
+        (window && formalExpired(window)) || !job || job.stage !== "qa" ||
+        job.sha !== r.sha ||
         (expectedMode !== undefined && this.modeRevision() !== expectedMode) ||
         (expectedRevision !== undefined &&
           (this.revision(issue) !== expectedRevision ||
@@ -2754,6 +2759,7 @@ export class Queue {
           this.workflowAdvanced(issue, r.run, r.sha, reviewedPr)
         ) return "ignored";
       }
+      if (window && formalExpired(window)) return "ignored";
       if (stage === "queued") {
         this.outbox.withdrawWork(issue);
         stage = this.recordFailure(

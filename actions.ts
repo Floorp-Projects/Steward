@@ -104,6 +104,7 @@ type Unmeasured = Omit<Report, "artifacts"> & {
   artifacts: Omit<Report["artifacts"][number], "actualDigest">[];
 };
 type Binding = {
+  window?: import("./formal_window.ts").FormalWindow;
   revision: number;
   modeRevision: number;
   provenance: Record<string, string | number | readonly (number | string)[]>;
@@ -244,5 +245,6 @@ export function assess(q: Queue, issue: number, r: Report, binding?: Binding) {
     p,
     binding?.revision,
     binding?.modeRevision,
+    binding?.window,
   );
 }

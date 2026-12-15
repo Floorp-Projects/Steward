@@ -1,4 +1,10 @@
 import {
+  captureWindow,
+  formalExpired,
+  type FormalWindow,
+} from "./formal_window.ts";
+export { formalExpired } from "./formal_window.ts";
+import {
   type Archive,
   assessArchives,
   type Plan,
@@ -44,23 +50,13 @@ export type Review = Decision & {
 // stable actor aliases independently of PR code and the report's contents.
 // Read the latest records, including a dismissal or failure, never the latest
 // successful ones. No free text, account names or archive bytes in provenance.
-export interface FormalSources {
-  readonly signal?: AbortSignal;
-  readonly expiresAt?: number;
+export interface FormalSources extends FormalWindow {
   change(issue: number): Promise<Change>;
   latestQA(issue: number): Promise<Execution>;
   requiredChecks(issue: number): Promise<Check[]>;
   verification(issue: number): Promise<Verification | null>;
   review(issue: number): Promise<Review | null>;
   archive(id: number): Promise<Archive | null>;
-}
-
-export function formalExpired(
-  sources: Pick<FormalSources, "signal" | "expiresAt">,
-) {
-  return sources.signal?.aborted === true ||
-    (sources.expiresAt !== undefined &&
-      !(performance.now() < sources.expiresAt));
 }
 
 function canonical(value: unknown) {
@@ -259,6 +255,7 @@ export async function assessFormalState(
       p,
       revision,
       modeRevision,
+      captureWindow(sources),
     );
   }
   try {
@@ -300,7 +297,12 @@ export async function assessFormalState(
         const latest = await collect(sources, issue);
         inconsistent = canonical(latest) !== canonical(snapshot);
         return !inconsistent && !changed()
-          ? { revision, modeRevision, provenance }
+          ? {
+            revision,
+            modeRevision,
+            provenance,
+            window: captureWindow(sources),
+          }
           : null;
       },
     );
@@ -327,12 +329,13 @@ export async function formalReviewState(
 ) {
   const revision = q.revision(issue), mode = q.modeRevision();
   const changed = () =>
-    formalExpired(sources) || q.mode() === "emergency" ||
+    sources.signal?.aborted || q.mode() === "emergency" ||
     q.modeRevision() !== mode || q.revision(issue) !== revision ||
     q.github.restricted(issue) || q.get(issue)?.stage !== "review";
   try {
     const proof = q.reviewProof(issue);
     if (!proof || changed()) return "stale";
+    if (formalExpired(sources)) return "unavailable";
     if (proof.originsChanged) return "changed";
     const p = q.plan(issue, proof.run) as Plan | undefined;
     if (!p || !pinned(p)) return "unavailable";
@@ -352,6 +355,7 @@ export async function formalReviewState(
       return "changed";
     }
     const decision = decisions(latest, context);
+    if (formalExpired(sources)) return "unavailable";
     return decision.reviewed && decision.verified &&
         canonical(decision.provenance) === canonical(proof.provenance)
       ? "same"

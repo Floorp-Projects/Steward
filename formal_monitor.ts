@@ -199,7 +199,8 @@ async function inspect(
         merge.request,
       ),
     ]);
-    return merged ? "merged" : combined.aborted ? "unavailable" : "pending";
+    if (merged) return "merged";
+    return formalExpired(source) ? revoke() : "pending";
   } catch {
     return revoke();
   } finally {
