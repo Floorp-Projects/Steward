@@ -34,6 +34,11 @@ export function initializeChannel(db: DatabaseSync, binding: Binding) {
   }
 }
 
+// Keep the registration check in the same statement as each frame
+// transition. The supervisor and manager have independent connections.
+const registered =
+  "EXISTS(SELECT 1 FROM channel_identity WHERE id=1 AND lineage=?)";
+
 function attach(db: DatabaseSync, binding: Binding) {
   const { lineage } = pin(binding);
   // The first identity read can race the supervisor's initial submission.
@@ -55,16 +60,19 @@ export function channelExchange(
     throw Error("Invalid channel deadline");
   }
   attach(db, binding);
+  const { lineage } = binding;
   const pause = new Int32Array(new SharedArrayBuffer(4));
   const submit = db.prepare(
-    `INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)
+    `INSERT INTO channel_frame SELECT 1,?,?,?,'waiting',NULL WHERE ${registered}
  ON CONFLICT(slot) DO UPDATE SET id=excluded.id,deadline=excluded.deadline,request=excluded.request,
  phase='waiting',response=NULL WHERE channel_frame.deadline<=?`,
   );
   const read = db.prepare(
-    "SELECT phase,response FROM channel_frame WHERE slot=1 AND id=?",
+    `SELECT phase,response FROM channel_frame WHERE slot=1 AND id=? AND ${registered}`,
   );
-  const discard = db.prepare("DELETE FROM channel_frame WHERE slot=1 AND id=?");
+  const discard = db.prepare(
+    `DELETE FROM channel_frame WHERE slot=1 AND id=? AND ${registered}`,
+  );
   return (frame, deadline) => {
     const start = Date.now(), end = Math.min(deadline, start + waitMs);
     if (
@@ -73,7 +81,7 @@ export function channelExchange(
     ) return;
     const budget = performance.now() + (end - start), id = crypto.randomUUID();
     try {
-      if (!submit.run(id, end, frame, start).changes) return;
+      if (!submit.run(id, end, frame, lineage, start).changes) return;
       for (;;) {
         const remaining = Math.min(
           budget - performance.now(),
@@ -84,7 +92,7 @@ export function channelExchange(
         // Retry only the same SELECT within the original two deadlines.
         let row;
         try {
-          row = read.get(id);
+          row = read.get(id, lineage);
         } catch (error) {
           if (!contention(error)) return;
           Atomics.wait(pause, 0, 0, Math.min(5, remaining));
@@ -104,7 +112,7 @@ export function channelExchange(
       return;
     } finally {
       try {
-        discard.run(id);
+        discard.run(id, lineage);
       } catch { /* Expired frames are replaceable. */ }
     }
   };
@@ -143,11 +151,12 @@ export function channelReceiver(
   db.exec(
     "CREATE TABLE IF NOT EXISTS channel_inventory_hold(id INTEGER PRIMARY KEY CHECK(id=1),lineage TEXT NOT NULL)",
   );
+  const identity = db.prepare(`SELECT 1 WHERE ${registered}`);
   const held = db.prepare(
     "SELECT lineage FROM channel_inventory_hold WHERE id=1",
   );
   const ackHold = db.prepare(
-    "DELETE FROM channel_inventory_hold WHERE id=1 AND lineage=?",
+    `DELETE FROM channel_inventory_hold WHERE id=1 AND lineage=? AND ${registered}`,
   );
   let restore = true;
   const reconcile = () => {
@@ -159,25 +168,25 @@ export function channelReceiver(
         }
         // Idempotent after a crash between the manager commit and this acknowledgement.
         manager.holdUntracked();
-        ackHold.run(lineage);
+        ackHold.run(lineage, lineage);
       }
       restore = false;
     }
     manager.flushInventoryHold();
   };
   const pending = db.prepare(
-    "SELECT 1 FROM channel_frame WHERE slot=1 AND id=? AND phase='claimed' AND deadline=? AND deadline>? AND request=?",
+    `SELECT 1 FROM channel_frame WHERE slot=1 AND id=? AND phase='claimed' AND deadline=? AND deadline>? AND request=? AND ${registered}`,
   );
   const next = db.prepare(
     "SELECT id FROM channel_frame WHERE slot=1 AND phase='waiting' AND deadline>?",
   );
   const claim = db.prepare(
     `UPDATE channel_frame SET phase='claimed' WHERE slot=1 AND id=? AND phase='waiting'
- AND deadline>? RETURNING request,deadline`,
+ AND deadline>? AND ${registered} RETURNING request,deadline`,
   );
   const answer = db.prepare(
     `UPDATE channel_frame SET phase='answered',response=? WHERE slot=1 AND id=? AND phase='claimed'
- AND request=? AND deadline=? AND deadline>?`,
+ AND request=? AND deadline=? AND deadline>? AND ${registered}`,
   );
   // A transient conflict writing the receipt must never replay the command.
   // Retain at most one response in this receiver, bound to the original claim.
@@ -192,6 +201,7 @@ export function channelReceiver(
     }
   };
   return () => {
+    if (!identity.get(lineage)) throw Error("Unexpected channel identity");
     if (retry) {
       // When both stores were busy, either one may recover first.
       try {
@@ -207,7 +217,7 @@ export function channelReceiver(
     const row = next.get(clock());
     if (!row) return false;
     const start = performance.now(), claimedAt = clock();
-    const item = claim.get(row.id, claimedAt);
+    const item = claim.get(row.id, claimedAt, lineage);
     if (!item) return false;
     const until = start + (Number(item.deadline) - claimedAt);
     const timely = () =>
@@ -228,7 +238,8 @@ export function channelReceiver(
           manager,
           clock,
           () =>
-            !!pending.get(row.id, item.deadline, clock(), request) && timely(),
+            !!pending.get(row.id, item.deadline, clock(), request, lineage) &&
+            timely(),
         );
         reply = handle(request, expires);
       }
@@ -241,7 +252,14 @@ export function channelReceiver(
         saveChannelHold(db, lineage);
       }
       if (timely()) {
-        answer.run(reply ?? null, row.id, item.request, item.deadline, clock());
+        answer.run(
+          reply ?? null,
+          row.id,
+          item.request,
+          item.deadline,
+          clock(),
+          lineage,
+        );
       }
     });
     return true;

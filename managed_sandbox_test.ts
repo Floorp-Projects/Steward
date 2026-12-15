@@ -2254,3 +2254,95 @@ for (const first of ["manager", "channel", "neither"] as const) {
     },
   );
 }
+Deno.test("接続後に通信台帳の管理先が変われば旧担当は送信・取得・作業開始をしない", () => {
+  const { db, binding, runtime, calls, client, time } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const poll = channelReceiver(
+      channel,
+      new WorkspaceManager(db, runtime, binding),
+      time,
+    );
+    const exchange = channelExchange(channel, binding, 10);
+    const replace = channel.prepare("UPDATE channel_identity SET lineage=?");
+    replace.run(crypto.randomUUID());
+    const before = channel.prepare("SELECT total_changes() AS n").get()?.n;
+    eq(exchange(new Uint8Array([1]), Date.now() + 500), undefined);
+    eq(channel.prepare("SELECT total_changes() AS n").get()?.n, before);
+    client((frame, deadline) => {
+      channel.prepare(
+        "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+      ).run("held", deadline, frame);
+      return;
+    }).start("1/1", defaults);
+    throws(poll);
+    eq(calls.creates, 0);
+    eq(
+      channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+      "waiting",
+    );
+    replace.run(binding.lineage);
+    eq(poll(), true);
+    eq(calls.creates, 1);
+  } finally {
+    channel.close();
+    db.close();
+  }
+});
+Deno.test("通信先が環境一覧の確認中に変われば許可も応答も残さない", () => {
+  const { db, binding, runtime, calls, client, time } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const poll = channelReceiver(
+      channel,
+      new WorkspaceManager(db, runtime, binding),
+      time,
+    );
+    const list = runtime.list;
+    runtime.list = () => {
+      channel.prepare("UPDATE channel_identity SET lineage=?").run(
+        crypto.randomUUID(),
+      );
+      return list();
+    };
+    client((frame, deadline) => {
+      channel.prepare(
+        "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+      ).run("held", deadline, frame);
+      return;
+    }).start("1/1", defaults);
+    eq(poll(), true);
+    eq(calls.creates, 0);
+    eq(
+      channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+      "claimed",
+    );
+    throws(poll);
+    eq(calls.creates, 0);
+  } finally {
+    channel.close();
+    db.close();
+  }
+});
+Deno.test("送信後に管理先が変わった応答は取得せず他の管理先の通信枠も消さない", () => {
+  const { db, binding } = setup();
+  const channel = new DatabaseSync(":memory:");
+  try {
+    initializeChannel(channel, binding);
+    const exchange = channelExchange(channel, binding, 500);
+    channel.exec(`CREATE TRIGGER replaced AFTER INSERT ON channel_frame BEGIN
+      UPDATE channel_frame SET phase='answered',response=x'01' WHERE slot=1;
+      UPDATE channel_identity SET lineage='replacement' WHERE id=1;
+    END`);
+    eq(exchange(new Uint8Array([1]), Date.now() + 1000), undefined);
+    eq(
+      channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+      "answered",
+    );
+  } finally {
+    channel.close();
+    db.close();
+  }
+});
