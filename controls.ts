@@ -18,6 +18,7 @@ type Action =
   | "handoff"
   | "reinvestigate"
   | "decision"
+  | "hours"
   | "view";
 export type Principal = { id: string; grants: readonly Action[] };
 type Directory = ReadonlyMap<string, readonly Action[]>;

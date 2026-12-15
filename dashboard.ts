@@ -1,3 +1,4 @@
+import { fields, parseWeek } from "./hours.ts";
 import {
   type DashboardKnowledge,
   knowledgeCounts,
@@ -28,6 +29,19 @@ import type { CloudSite } from "./tracking_cloud.ts";
 const local = "http://127.0.0.1:8787";
 // Only accept a closed vocabulary. The server supplies identity, time and
 // decision ID. Never include these generated fields in the retry intent.
+function hoursCommand(text: string) {
+  if (!text.startsWith("/hours ")) return null;
+  const [, start, ...entries] = text.split(" ");
+  const week = parseWeek(start, entries);
+  return week ? { action: "hours" as const, week } : null;
+}
+function weeklyReport(queue: Queue) {
+  try {
+    return queue.hours.weeks();
+  } catch {
+    return null;
+  }
+}
 function outcomeCommand(text: string) {
   const proposal =
     /^\/propose #([1-9]\d*) (recurrence|additional-info|misclassification)$/
@@ -190,7 +204,7 @@ export function dashboardApi(
       return fail(403);
     }
     let command;
-    let revision;
+    let revision: number | undefined;
     const cursor = (kind: string) => {
       const value = req.headers.get("X-Steward-" + kind + "-Before");
       if (value === null) return;
@@ -210,7 +224,8 @@ export function dashboardApi(
       const bytes = await readBoundedBody(req, 256, 3000, /^text\/plain$/);
       if (typeof bytes === "number") return fail(bytes);
       const text = new TextDecoder().decode(bytes);
-      command = recoveryCommand(text) ?? retryCommand(text) ??
+      command = hoursCommand(text) ?? recoveryCommand(text) ??
+        retryCommand(text) ??
         choiceCommand(text) ??
         outcomeCommand(text) ?? parse(text);
       if (!command || command.action === "view") return fail(403);
@@ -258,8 +273,18 @@ export function dashboardApi(
         ? {
           id,
           intent: JSON.stringify([
-            "recover" in command || "choice" in command ||
-              "restore" in command || "retry" in command
+            "week" in command
+              ? {
+                action: "hours",
+                digest: createHash("sha256").update(
+                  JSON.stringify([
+                    command.week.start,
+                    ...fields.map((k) => command.week[k]),
+                  ]),
+                ).digest("hex"),
+              }
+              : "recover" in command || "choice" in command ||
+                  "restore" in command || "retry" in command
               ? {
                 ...command,
                 reason: createHash("sha256").update(command.reason).digest(
@@ -273,7 +298,8 @@ export function dashboardApi(
         : undefined;
       if (
         command &&
-        ("proposal" in command || "eventId" in command || "choice" in command ||
+        ("week" in command || "proposal" in command || "eventId" in command ||
+          "choice" in command ||
           "restore" in command || "retry" in command || "recover" in command) &&
         (!request || revision === undefined)
       ) return fail(428);
@@ -288,7 +314,14 @@ export function dashboardApi(
         return fail(403);
       }
       const applied = command &&
-        ("proposal" in command
+        ("week" in command
+          ? queue.auditedCommand(user.id, "hours", undefined, (reject) => {
+            if (queue.mode() === "emergency") return reject("emergency");
+            if (queue.modeRevision() !== revision) return reject("stale");
+            return queue.hours.append(command.week) ||
+              queue.hours.matches(command.week);
+          }, { ...request!, forbidden: demo || !user.grants.includes("hours") })
+          : "proposal" in command
           ? queue.auditedCommand(
             user.id,
             "decision",
@@ -395,6 +428,9 @@ export function dashboardApi(
           references,
         ),
         demo,
+        hours: !demo && user.grants.includes("hours")
+          ? weeklyReport(queue)
+          : undefined,
         measurementFailed: measurement === null,
         quota: contract ? queue.contracts.report(contract) : undefined,
         ...result,

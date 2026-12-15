@@ -1,4 +1,4 @@
-import { fields, validWeek } from "./hours.ts";
+import { parseWeek } from "./hours.ts";
 import { HoursStore } from "./hours_store.ts";
 
 const invalid = { ok: false, reason: "input" } as const;
@@ -7,13 +7,8 @@ export function runHours(args: string[], path = "steward-hours.sqlite") {
   let store: HoursStore | undefined;
   try {
     if (action === "add") {
-      if (values.length !== fields.length) return invalid;
-      const entries = values.map((value) => {
-        const match = /^([a-z]+)=(0|[1-9][0-9]*)$/.exec(value);
-        return match ? [match[1], Number(match[2])] : ["", NaN];
-      });
-      const week = { start, ...Object.fromEntries(entries) };
-      if (!validWeek(week)) return invalid;
+      const week = parseWeek(start, values);
+      if (!week) return invalid;
       store = new HoursStore(path);
       const saved = store.append(week);
       if (!saved && !store.matches(week)) {

@@ -1,3 +1,4 @@
+import { HoursLedger } from "./hours_store.ts";
 import {
   preserveHold,
   quotaHold,
@@ -167,6 +168,7 @@ export class Queue {
   readonly progress: ServiceProgress;
   readonly observations: ServiceObservations;
   readonly formalWaits: FormalWaits;
+  readonly hours: HoursLedger;
   readonly failureReviews: FailureReviews;
   readonly jira: JiraWorkflowStore;
   readonly github: GitHubIntake;
@@ -308,6 +310,7 @@ export class Queue {
     this.db.exec(`CREATE INDEX IF NOT EXISTS knowledge_reservation
       ON operations(json_extract(payload,'$.knowledgeId'))
       WHERE target='confluence' AND event='knowledge' AND json_valid(payload)`);
+    this.hours = new HoursLedger(this.db);
     this.failureReviews = new FailureReviews(this, this.db);
     this.jira = new JiraWorkflowStore(this.db);
     // Earlier versions retained pending drafts after failed checks or merge.

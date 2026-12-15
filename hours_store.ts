@@ -4,18 +4,29 @@ import { compareHours, fields, validWeek, type Week } from "./hours.ts";
 // Both dates are inclusive week starts.
 export type WeekRange = { first: string; last: string };
 
-export class HoursStore {
-  private db: DatabaseSync;
-  constructor(path = ":memory:", readOnly = false) {
-    this.db = new DatabaseSync(path, { readOnly });
-    if (readOnly) return;
-    this.db.exec(`CREATE TABLE IF NOT EXISTS weekly_hours (
+export class HoursLedger {
+  protected readonly db: DatabaseSync;
+  constructor(source: DatabaseSync | string, readOnly = false) {
+    this.db = typeof source === "string"
+      ? new DatabaseSync(source, { readOnly })
+      : source;
+    try {
+      if (readOnly) return;
+      this.db.exec(`CREATE TABLE IF NOT EXISTS weekly_hours (
       start TEXT PRIMARY KEY NOT NULL, investigation INTEGER NOT NULL,
       review INTEGER NOT NULL, rework INTEGER NOT NULL, supervision INTEGER NOT NULL,
       research INTEGER NOT NULL, release INTEGER NOT NULL)`);
+    } catch (error) {
+      if (typeof source === "string") this.db.close();
+      throw error;
+    }
   }
-  close() {
-    this.db.close();
+  weeks() {
+    const rows: unknown[] = this.db.prepare(
+      "SELECT start," + fields.join(",") + " FROM weekly_hours ORDER BY start",
+    ).all();
+    if (!rows.every(validWeek)) throw Error("Invalid weekly aggregate");
+    return rows;
   }
   matches(week: Week) {
     const row = this.db.prepare("SELECT * FROM weekly_hours WHERE start=?").get(
@@ -48,5 +59,13 @@ export class HoursStore {
     const a = this.range(before), b = this.range(after);
     if (!a || !b) return { ok: false, reason: "coverage" } as const;
     return compareHours(a, b);
+  }
+}
+export class HoursStore extends HoursLedger {
+  constructor(path = ":memory:", readOnly = false) {
+    super(path, readOnly);
+  }
+  close() {
+    this.db.close();
   }
 }
