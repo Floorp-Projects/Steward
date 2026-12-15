@@ -1496,6 +1496,34 @@ deno run --cached-only --no-prompt --deny-net \
 
 ### 管理画面と作業監視の分離
 
+全体版では [openDashboard](../dashboard_server.ts) に受信用の既存台帳パス、
+運転記録で確認したインストール ID、HTTPS オリジンと認証プロバイダーを含む
+設定を渡す。台帳の登録先を照合して管理画面専用の接続を開く。
+未登録・不一致の場合は起動を止める。デモ用の `deno task dashboard` は
+メモリ上の合成案件だけを使うので、運用台帳の確認には使わない。
+
+```ts
+const dashboard = openDashboard(queuePath, installation, {
+  origin,
+  provider,
+  loginSeconds,
+  sessionSeconds,
+  timeoutMs,
+});
+try {
+  await runHttpsHost(dashboard.handler);
+} finally {
+  await dashboard.close();
+}
+```
+
+`runHttpsHost` は配置先が提供する HTTPS サーバーを示す。待ち受け終了まで
+待機し、停止時は新規受付を止める。管理画面側も `close()` 開始後の新規要求には
+503 を返し、受付済みの処理を終えてから専用接続を閉じる。
+認証プロバイダーや追加の閲覧用台帳は呼び出し側で管理する。
+再起動後は再ログインして対象操作の記録を確認し、応答が届かなかった操作を
+新しい操作として繰り返さない。受信専用 ZIP に管理画面は含まれない。
+
 `dashboardServer` は HTTPS のリクエストを受け取るハンドラー。Google
 との交換・公開鍵・権限台帳は
 運用側の実装に依存する。作業環境の管理ドライバーは渡さない。緊急停止の受理後は

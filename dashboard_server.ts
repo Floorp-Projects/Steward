@@ -1,3 +1,4 @@
+import { openReceiver } from "./receiver_store.ts";
 import { workspaceDashboard } from "./workspace_dashboard.ts";
 
 // The compiled shell contains no case data. Only serve Vite's entry point and
@@ -51,4 +52,56 @@ export function dashboardServer(options: Options) {
     }
     return await dashboardAsset(req);
   };
+}
+
+// The HTTPS host owns the listener and the provider. This instance owns
+// only its receiver connection. Stop admitting requests before closing it.
+export function openDashboard(
+  path: string,
+  installation: number,
+  options: Omit<Options, "queue">,
+) {
+  const queue = openReceiver(path, installation);
+  try {
+    const serve = dashboardServer({ ...options, queue });
+    let active = 0;
+    let closing = false;
+    const drained = Promise.withResolvers<void>();
+    const finish = () => {
+      if (!closing || active !== 0) return;
+      try {
+        queue.close();
+        drained.resolve();
+      } catch (error) {
+        drained.reject(error);
+      }
+    };
+    return {
+      async handler(req: Request) {
+        if (closing) {
+          return new Response(null, {
+            status: 503,
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
+        active++;
+        try {
+          return await serve(req);
+        } finally {
+          active--;
+          finish();
+        }
+      },
+      close() {
+        if (!closing) {
+          closing = true;
+          finish();
+        }
+        return drained.promise;
+      },
+    };
+  } catch (error) {
+    queue.close();
+    throw error;
+  }
 }

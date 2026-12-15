@@ -1,4 +1,5 @@
-import { dashboardAsset, dashboardServer } from "./dashboard_server.ts";
+import { initializeReceiver } from "./receiver_store.ts";
+import { dashboardAsset, openDashboard } from "./dashboard_server.ts";
 import { opened } from "./demo.ts";
 import { type Principal } from "./controls.ts";
 import { Queue } from "./queue.ts";
@@ -339,20 +340,21 @@ Deno.test("管理画面専用のプロセスは停止の受理と終了確認を
   const owner = new Queue(path),
     host = new MockGVisor(),
     worker = new Worker(owner, host);
-  let admin = new Queue(path);
+  let admin: ReturnType<typeof openDashboard> | undefined;
   try {
-    const s = setup(admin);
+    initializeReceiver(path, 17, true);
+    const s = setup(owner);
     s.directory.set(subject, ["view", "emergency", "resume"]);
     const server = () =>
-      dashboardServer({
+      openDashboard(path, 17, {
         origin,
-        queue: admin,
         provider: s.provider,
         loginSeconds: 60,
         sessionSeconds: 120,
         timeoutMs: 2000,
       });
-    let serve = server();
+    admin = server();
+    let serve = admin.handler;
     const login = async () => {
       const res = await (await s.start(serve))();
       check(res.status === 303);
@@ -390,9 +392,10 @@ Deno.test("管理画面専用のプロセスは停止の受理と終了確認を
       (await call("/resume", state.modeRevision, crypto.randomUUID()))
         .status === 409,
     );
-    admin.close();
-    admin = new Queue(path);
-    serve = server();
+    await admin.close();
+    check((await call()).status === 503);
+    admin = server();
+    serve = admin.handler;
     check((await call()).status === 401);
     cookie = await login();
     const current = await (await call()).json();
@@ -415,7 +418,7 @@ Deno.test("管理画面専用のプロセスは停止の受理と終了確認を
     check(owner.mode() === "running" && owner.workingJob()?.issue === 2);
     check((await serve(new Request("https://wrong.invalid/"))).status === 403);
   } finally {
-    admin.close();
+    await admin?.close();
     owner.close();
     Deno.removeSync(path);
   }
@@ -473,5 +476,75 @@ Deno.test("管理画面の配布は HTML とビルド済み JS・CSS に限定�
         "",
       ]
     ) Deno.removeSync(root + path);
+  }
+});
+Deno.test("登録先の不一致を拒否し、終了時は受理中の操作を完了して新規処理を止める", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const owner = new Queue(path);
+  const s = setup(owner);
+  const open = (id: number) =>
+    openDashboard(path, id, {
+      origin,
+      provider: s.provider,
+      loginSeconds: 60,
+      sessionSeconds: 120,
+      timeoutMs: 2000,
+    });
+  let admin: ReturnType<typeof openDashboard> | undefined;
+  try {
+    for (const registered of [false, true]) {
+      if (registered) initializeReceiver(path, 17, true);
+      let refused = false;
+      try {
+        admin = open(18);
+      } catch {
+        refused = true;
+      }
+      check(refused && !s.calls());
+    }
+    admin = open(17);
+    const res = await (await s.start(admin.handler))();
+    const cookie = res.headers.getSetCookie().find((c) =>
+      c.startsWith("__Host-steward-session=")
+    )!.split(";")[0];
+    let writer!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        writer = c;
+      },
+    });
+    const pending = admin.handler(
+      new Request(origin + "/api", {
+        method: "POST",
+        body,
+        headers: {
+          cookie,
+          origin,
+          "Content-Type": "text/plain",
+          "X-Steward-Command": crypto.randomUUID(),
+          "X-Steward-Revision": String(owner.modeRevision()),
+        },
+      }),
+    );
+    const closed = admin.close();
+    check(closed === admin.close());
+    const refused = await admin.handler(
+      new Request(origin + "/api", { headers: { cookie } }),
+    );
+    check(
+      refused.status === 503 &&
+        refused.headers.get("Cache-Control") === "no-store" &&
+        owner.mode() === "running",
+    );
+    writer.enqueue(new TextEncoder().encode("/pause"));
+    writer.close();
+    check((await pending).status === 200);
+    await closed;
+    check(owner.mode() === "paused");
+  } finally {
+    await admin?.close();
+    owner.close();
+    Deno.removeSync(path);
   }
 });
