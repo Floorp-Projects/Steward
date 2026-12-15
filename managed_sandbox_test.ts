@@ -2167,3 +2167,90 @@ for (const first of ["manager", "channel"]) {
     },
   );
 }
+for (const first of ["manager", "channel", "neither"] as const) {
+  Deno.test(
+    "管理側の終了要求後も未登録環境の保留だけを保存し、保存不能を報告 " + first,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" }),
+        wire = Deno.makeTempFileSync({ dir: ".test" });
+      const { db, runtime, calls, binding, active } = setup(path);
+      const channel = new DatabaseSync(wire),
+        a = new DatabaseSync(path),
+        b = new DatabaseSync(wire);
+      const stop = new AbortController();
+      let release: ReturnType<typeof setTimeout> | undefined;
+      try {
+        initializeChannel(channel, binding);
+        db.exec("PRAGMA busy_timeout=0");
+        const manager = new WorkspaceManager(db, runtime, binding);
+        active.set("9/1", profile);
+        let reads = 0;
+        const list = runtime.list;
+        runtime.list = () => {
+          reads++;
+          a.exec("BEGIN IMMEDIATE");
+          b.exec("BEGIN IMMEDIATE");
+          stop.abort();
+          if (first !== "neither") {
+            release = setTimeout(
+              () => (first === "manager" ? a : b).exec("ROLLBACK"),
+              80,
+            );
+          }
+          return list();
+        };
+        new ManagedSandbox(binding, (frame, deadline) => {
+          channel.prepare(
+            "INSERT INTO channel_frame VALUES(1,?,?,?,'waiting',NULL)",
+          ).run("old", deadline, frame);
+          return;
+        }).inventory();
+        const status = await serveChannel(channel, manager, stop.signal).then(
+          () => "ok",
+          (e) => e.message,
+        );
+        eq(reads, 1);
+        eq(calls.creates + calls.retires + calls.revocations, 0);
+        eq(
+          channel.prepare("SELECT phase FROM channel_frame").get()?.phase,
+          "claimed",
+        );
+        if (first === "neither") {
+          eq(status, "Manager stopped with an unsaved inventory hold");
+          eq(manager.inventoryHoldPending, true);
+          return;
+        }
+        eq(status, "ok");
+        if (first === "manager") {
+          eq(
+            a.prepare("SELECT untracked FROM manager_identity").get()
+              ?.untracked,
+            1,
+          );
+        } else {eq(
+            b.prepare("SELECT lineage FROM channel_inventory_hold").get()
+              ?.lineage,
+            binding.lineage,
+          );}
+        for (const peer of [a, b]) {
+          if (peer.isTransaction) peer.exec("ROLLBACK");
+        }
+        active.clear();
+        const fresh = new WorkspaceManager(a, runtime, binding);
+        eq(channelReceiver(b, fresh)(), false);
+        eq(fresh.hasUntrackedWorkspace(), true);
+        eq(reads, 1);
+        eq(b.prepare("SELECT 1 FROM channel_inventory_hold").get(), undefined);
+      } finally {
+        clearTimeout(release);
+        a.close();
+        b.close();
+        channel.close();
+        db.close();
+        Deno.removeSync(path);
+        Deno.removeSync(wire);
+      }
+    },
+  );
+}

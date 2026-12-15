@@ -110,6 +110,25 @@ export function channelExchange(
   };
 }
 
+// This marker is independent of any individual request or reply. Never
+// report an uncommitted marker or write one to a different manager's channel.
+function saveChannelHold(db: DatabaseSync, lineage: string) {
+  if (db.isTransaction) {
+    throw Error("Inventory hold requires independent commit");
+  }
+  db.prepare(`INSERT OR IGNORE INTO channel_inventory_hold(id,lineage)
+    SELECT id,lineage FROM channel_identity WHERE id=1 AND lineage=?`).run(
+    lineage,
+  );
+  if (
+    !db.prepare(`SELECT 1 FROM channel_inventory_hold h
+    JOIN channel_identity c USING(id,lineage) WHERE h.id=1 AND h.lineage=?`)
+      .get(lineage)
+  ) {
+    throw Error("Inventory hold not saved");
+  }
+}
+
 // Claim before calling the runtime. A crash after claim is never replayed.
 // The next supervisor pass must use inventory/cleanup and the manager ledger.
 export function channelReceiver(
@@ -126,9 +145,6 @@ export function channelReceiver(
   );
   const held = db.prepare(
     "SELECT lineage FROM channel_inventory_hold WHERE id=1",
-  );
-  const saveHold = db.prepare(
-    "INSERT OR IGNORE INTO channel_inventory_hold VALUES(1,?)",
   );
   const ackHold = db.prepare(
     "DELETE FROM channel_inventory_hold WHERE id=1 AND lineage=?",
@@ -222,10 +238,7 @@ export function channelReceiver(
     flush(() => {
       if (manager.inventoryHoldPending) {
         restore = true;
-        saveHold.run(lineage);
-        if (held.get()?.lineage !== lineage) {
-          throw Error("Inventory hold not saved");
-        }
+        saveChannelHold(db, lineage);
       }
       if (timely()) {
         answer.run(reply ?? null, row.id, item.request, item.deadline, clock());
@@ -236,6 +249,40 @@ export function channelReceiver(
 }
 
 export async function serveChannel(
+  db: DatabaseSync,
+  manager: WorkspaceManager,
+  signal: AbortSignal,
+) {
+  try {
+    await receiveFrames(db, manager, signal);
+  } finally {
+    // Do not poll during shutdown: polling could claim a fresh command.
+    if (manager.inventoryHoldPending) await drainHold(db, manager);
+  }
+}
+
+async function drainHold(db: DatabaseSync, manager: WorkspaceManager) {
+  const deadline = performance.now() + 5000;
+  do {
+    let busy = false;
+    try {
+      manager.flushInventoryHold();
+      return;
+    } catch (error) {
+      busy = contention(error);
+    }
+    try {
+      saveChannelHold(db, manager.binding.lineage);
+      return;
+    } catch (error) {
+      if (!busy && !contention(error)) break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  } while (performance.now() < deadline);
+  throw Error("Manager stopped with an unsaved inventory hold");
+}
+
+async function receiveFrames(
   db: DatabaseSync,
   manager: WorkspaceManager,
   signal: AbortSignal,
