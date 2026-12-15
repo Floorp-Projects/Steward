@@ -6,15 +6,19 @@ function fields(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function text(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== "";
+// Case records are immutable within an attempt. Apply the same per-field
+// rules before reserving a publication and when rendering a saved record.
+export function caseText(value: unknown, limit = 10000): value is string {
+  return typeof value === "string" && value.length <= limit &&
+    value.trim() !== "" &&
+    !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(value);
 }
 
 function lines(value: unknown) {
   if (!Array.isArray(value) || !value.length) return null;
   const result: string[] = [];
   for (const line of value) {
-    if (!text(line)) return null;
+    if (!caseText(line)) return null;
     result.push(line);
   }
   return result;
@@ -25,9 +29,10 @@ function baseline(input: unknown) {
   const { os, version, actual, expected, impact, reproduced, before } = input;
   const steps = lines(input.steps), criteria = lines(input.criteria);
   if (
-    !text(os) || !text(version) || !steps || !text(actual) ||
-    !text(expected) || !text(impact) || typeof reproduced !== "boolean" ||
-    !text(before) || !criteria
+    !caseText(os) || !caseText(version) || !steps || !caseText(actual) ||
+    !caseText(expected) || !caseText(impact) ||
+    typeof reproduced !== "boolean" ||
+    !caseText(before) || !criteria
   ) return null;
   return {
     os,
@@ -46,8 +51,9 @@ function proposal(input: unknown) {
   if (!fields(input)) return null;
   const { cause, fix, after, risks, sha, regression } = input;
   if (
-    !text(cause) || !text(fix) || !text(after) || !text(risks) ||
-    !text(sha) || !/^[0-9a-f]{40}$/.test(sha) || !text(regression) ||
+    !caseText(cause) || !caseText(fix) || !caseText(after) ||
+    !caseText(risks) ||
+    !caseText(sha) || !/^[0-9a-f]{40}$/.test(sha) || !caseText(regression) ||
     !Array.isArray(input.approaches)
   ) return null;
   const approaches = [];
@@ -55,8 +61,8 @@ function proposal(input: unknown) {
     if (!fields(item)) return null;
     const { plan, accepted, reason, decidedBy } = item;
     if (
-      !text(plan) || typeof accepted !== "boolean" || !text(reason) ||
-      !text(decidedBy)
+      !caseText(plan) || typeof accepted !== "boolean" || !caseText(reason) ||
+      !caseText(decidedBy, 160)
     ) return null;
     approaches.push({ plan, accepted, reason, decidedBy });
   }
@@ -84,7 +90,8 @@ export function submitProposal(
 ) {
   const current = q.get(job.issue);
   if (
-    !text(checkpoint) || current?.stage !== "working" || current.hold ||
+    typeof checkpoint !== "string" || !checkpoint.trim() ||
+    current?.stage !== "working" || current.hold ||
     current.attempt !== job.attempt || q.mode() === "emergency" ||
     q.stopPlan(current) ||
     !baseline(q.caseRecord(current, "baseline"))?.reproduced

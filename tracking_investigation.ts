@@ -1,3 +1,4 @@
+import { caseText } from "./case_record.ts";
 import { createHash } from "node:crypto";
 import type { Plan, Report } from "./actions.ts";
 import type { Operation } from "./outbox.ts";
@@ -42,10 +43,7 @@ function digest(value: unknown) {
   return value;
 }
 function text(value: unknown, limit = 10000) {
-  ensure(
-    typeof value === "string" && value.trim() && value.length <= limit &&
-      !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(value),
-  );
+  ensure(caseText(value, limit));
   return storageText(value);
 }
 function flag(value: unknown) {

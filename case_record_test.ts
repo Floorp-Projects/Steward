@@ -167,3 +167,49 @@ Deno.test("台帳の許可項目と PR 用要約を区別し、削除確認後�
     q.close();
   }
 });
+
+Deno.test("掲載できない調査要約は書き直せるように履歴・予約の確定前に拒否", () => {
+  const { q, job } = setup();
+  try {
+    const initial = q.revision(job.issue), pending = q.outbox.pending().length;
+    for (
+      const invalid of [
+        { steps: ["step\n2"] },
+        { actual: "a".repeat(10001) },
+        { criteria: ["A\u2028B"] },
+        { before: "x\ud800" },
+      ]
+    ) eq(recordBaseline(q, job, { ...baseline, ...invalid }), false);
+    eq(q.revision(job.issue), initial);
+    eq(q.outbox.pending().length, pending);
+    eq(
+      recordBaseline(q, job, { ...baseline, actual: "a".repeat(10000) }),
+      true,
+    );
+    const revision = q.revision(job.issue);
+    for (
+      const invalid of [{ decidedBy: "a".repeat(161) }, { reason: "a\tb" }, {
+        plan: "plan\u2029next",
+      }]
+    ) {
+      eq(
+        recordProposal(q, job, {
+          ...proposal,
+          approaches: [{ ...chosen, ...invalid }],
+        }),
+        false,
+      );
+    }
+    eq(q.revision(job.issue), revision);
+    eq(q.outbox.pending().length, pending + 2);
+    eq(
+      recordProposal(q, job, {
+        ...proposal,
+        approaches: [{ ...chosen, decidedBy: "a".repeat(160) }],
+      }),
+      true,
+    );
+  } finally {
+    q.close();
+  }
+});
