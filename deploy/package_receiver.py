@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -28,6 +29,53 @@ def source_files(entry):
         if path != Path("deno.json") and (path.suffix != ".ts" or path.name.endswith("_test.ts")):
             raise ValueError("Non-source dependency")
         yield path.as_posix()
+
+
+def verify_inventory(directory):
+    """Exercise the actual packaged Deno task with more than one audit batch."""
+    env = {k: os.environ[k] for k in
+           ("SystemRoot", "PATH", "USERPROFILE", "HOME", "LOCALAPPDATA", "TEMP", "TMP")
+           if k in os.environ}
+    env.update(STEWARD_INSTALLATION_ID="7", DENO_NO_UPDATE_CHECK="1", NO_COLOR="1")
+
+    def task(name, *args, data=b"", code=0):
+        result = subprocess.run(
+            ["deno", "task", "receiver-" + name, *args], cwd=directory, env=env,
+            input=data, capture_output=True, timeout=30,
+        )
+        if result.returncode != code or b"synthetic-" in result.stdout + result.stderr:
+            raise ValueError(f"Unexpected receiver-{name} result")
+        return result.stdout.strip().decode()
+
+    task("init", "new")
+    rows = []
+    db = sqlite3.connect(Path(directory) / "steward.sqlite")
+    try:
+        with db:
+            for i in range(3200):
+                delivery = f"synthetic-{i:04d}"
+                digest = sha256(delivery.encode()).hexdigest()
+                db.execute("INSERT INTO deliveries VALUES(?,?)", (delivery, i + 1))
+                db.execute("INSERT INTO webhook_receipts VALUES(?,?)", (delivery, digest))
+                rows.append(dict(delivery=delivery, issue=i + 1, digest=digest))
+    finally:
+        db.close()
+
+    def encode(records):
+        header = dict(repo="Floorp-Projects/Floorp", installation=7, count=len(records))
+        return "\r\n".join(map(json.dumps, [header, *records])).encode()
+
+    checkpoint = task("checkpoint")
+    valid = encode(rows)
+    if task("verify-inventory", checkpoint, data=valid) != "Receiver inventory verified":
+        raise ValueError("Missing full receiver inventory verification")
+    for bad in (valid[:-20], encode(rows[:-1]), valid.replace(b"synthetic-3000", b"synthetic-300X"),
+                valid + b"\n{}"):
+        if task("verify-inventory", checkpoint, data=bad, code=1):
+            raise ValueError("Unexpected inventory error output")
+    if task("checkpoint") != checkpoint:
+        raise ValueError("Inventory checks changed the receiver copy")
+    print("Receiver inventory task OK: 3200 synthetic deliveries, 4 refusals, unchanged copy")
 
 
 def package(destination):
@@ -62,6 +110,7 @@ def package(destination):
         if b"Receiver entry point OK:" not in result:
             raise ValueError("No receiver smoke completion")
         print(result.decode().strip())
+        verify_inventory(tmp)
     name = destination / f"Steward-receiver-{commit[:12]}.zip"
     if not name.exists():
         with name.open("xb") as f:
