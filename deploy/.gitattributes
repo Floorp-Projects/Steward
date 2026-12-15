@@ -1,1 +1,2 @@
 check-test-issue.sh text eol=lf
+devin-auth.sh text eol=lf
