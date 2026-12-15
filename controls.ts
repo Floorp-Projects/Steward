@@ -1,3 +1,7 @@
+import {
+  type DashboardHandoffs,
+  handoffSummaries,
+} from "./dashboard_handoffs.ts";
 import { auditReason } from "./ui/audit.ts";
 import { type Job, type Queue, REPO } from "./queue.ts";
 import type { Service, TrackingLedger } from "./tracking_ledger.ts";
@@ -200,6 +204,7 @@ function trackingLinks(
 }
 
 type Page = {
+  handoffs?: DashboardHandoffs;
   knowledge?: () => ReturnType<
     typeof import("./knowledge_status.ts").knowledgeCounts
   >;
@@ -281,10 +286,14 @@ function readSnapshot(
   tracking?: DashboardTracking | false,
 ) {
   const published = tracking === false ? undefined : publications(q);
-  const jobs = q.dashboardJobs(!!page && user.grants.includes("decision")).map((
-    job,
-  ) => ({
+  const decision = !!page && user.grants.includes("decision");
+  const visibleJobs = q.dashboardJobs(decision);
+  const handoffs = decision && page?.handoffs
+    ? handoffSummaries(page.handoffs, user.id, visibleJobs)
+    : undefined;
+  const jobs = visibleJobs.map((job) => ({
     ...job,
+    handoff: handoffs?.get(job.issue),
     change: page?.failureReview && user.grants.includes("decision") &&
         (job.hold === "limit" || job.hold === "unchanged")
       ? q.failureReviews.preview(job.issue, page.failureReview)

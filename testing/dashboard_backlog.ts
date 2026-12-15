@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { DiscordInbox } from "../discord_inbox.ts";
+import fixture from "../legacy.synthetic.json" with { type: "json" };
 import { reviewOpenings } from "../github_openings.ts";
 import { importBacklogPage, reviewActiveIssue } from "../github_scheduling.ts";
 import type { Worker } from "../worker.ts";
@@ -74,12 +77,21 @@ export async function dashboardBacklog(
   }, signal);
   eq(result.queued, 1);
   eq(q.openingProof(94)?.source, "automatic");
+  const database = new DatabaseSync(":memory:");
+  const threads = new DiscordInbox(database).delivery.threads;
+  const legacy = structuredClone(fixture.legacy);
+  legacy.threads[0].issue = 93;
+  legacy.threads[1].issue = 92;
+  eq(threads.importInventory(legacy, legacy).ok, true);
+  let access = true;
   const advance = async () => {
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     Object.assign(reports[0], { assignees: [{ id: 8 }] });
     reports[1].body = "fixture-content-changed";
     automatic.title = "fixture-title-edited";
     eq((await sweep()).held, 3);
+    eq(threads.complete(93, "legacy", 0, "reply-2"), true);
+    eq(threads.switchOwner(93, "legacy", 0), true);
     console.log("held");
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     await approve(reports[1]);
@@ -98,6 +110,7 @@ export async function dashboardBacklog(
     );
     await approve(active);
     eq(worker.start()?.issue, 95);
+    eq(threads.complete(93, "steward", 1, "request-1"), true);
     console.log("approved");
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     const finish = q.observations.watch("activeIssue", 3600000).start();
@@ -108,6 +121,7 @@ export async function dashboardBacklog(
     });
     eq(status, "unconfirmed");
     eq(finish(status), true);
+    database.exec("DELETE FROM inherited WHERE ref='reply-3'");
     console.log("closed");
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     const recovered = { ...reports[0], ...early };
@@ -118,6 +132,7 @@ export async function dashboardBacklog(
     );
     eq(check.ok, true);
     eq(q.github.get(early.number)?.action, "closure-check");
+    access = false;
     console.log("checking");
     eq(await Deno.stdin.read(new Uint8Array(1)), 1);
     const delayed = await signedDelivery("issues", {
@@ -137,4 +152,18 @@ export async function dashboardBacklog(
     console.log("reviewed");
   };
   void advance();
+  return {
+    database,
+    visibleThread(actor: string, issue: number) {
+      if (!access || actor !== "google/fixture") return;
+      const row = legacy.threads.find((t) => t.issue === issue);
+      if (row) {
+        return {
+          account: legacy.account,
+          channel: row.channel,
+          thread: row.thread,
+        };
+      }
+    },
+  };
 }

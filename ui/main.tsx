@@ -192,6 +192,13 @@ type State = summary.Summary & {
     reopening: boolean;
     closing: boolean;
     proposed?: boolean;
+    handoff?: {
+      owner: "legacy" | "steward";
+      generation: number;
+      reports: number;
+      requests: number;
+      replies: number;
+    } | null;
     followupPending?: boolean;
     closurePending?: boolean;
     earlyFollowups?: { awaitingClosure: number; unmatched: number };
@@ -615,6 +622,35 @@ function App() {
                         </td>
                         <td data-label="セッション・待機理由">
                           <SessionSummary job={j} />
+                          {!error && grants.includes("decision") &&
+                            j.handoff !== undefined && (
+                            <div className="discord-handoff">
+                              {j.handoff === null
+                                ? (
+                                  <span className="attention">
+                                    Discord の引継ぎ記録を確認できません
+                                  </span>
+                                )
+                                : (
+                                  <>
+                                    <strong>
+                                      Discord 引継ぎ ·{" "}
+                                      {j.handoff.owner === "legacy"
+                                        ? "旧Bot"
+                                        : "Steward"} 担当
+                                    </strong>
+                                    <span>
+                                      世代 {j.handoff.generation} · 添付{" "}
+                                      {j.handoff.reports} 件
+                                    </span>
+                                    <span>
+                                      未処理の依頼 {j.handoff.requests}{" "}
+                                      件 · 返信 {j.handoff.replies} 件
+                                    </span>
+                                  </>
+                                )}
+                            </div>
+                          )}
                           {!error && grants.includes("decision") &&
                             j.proposed !== undefined && (
                             <Suspense fallback="提案を読み込み中…">

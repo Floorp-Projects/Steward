@@ -520,6 +520,9 @@ def exercise_backlog(browser, root, command, screenshots=None):
             return page.locator(f'.jobs a[href="https://github.com/Floorp-Projects/Floorp/issues/{issue}"]')
         for issue in (91, 92, 93, 94):
             expect(link(issue)).to_be_visible()
+        inherited = page.locator(".jobs tr").filter(has=page.get_by_text("#93", exact=True)).locator(".discord-handoff")
+        expect(inherited).to_contain_text("旧Bot 担当")
+        expect(inherited).to_contain_text("返信 2 件")
         for visible in (False, True):
             process.stdin.write("1")
             process.stdin.flush()
@@ -539,6 +542,14 @@ def exercise_backlog(browser, root, command, screenshots=None):
                 else:
                     expect(page.get_by_text("#92", exact=True)).to_have_count(0)
                 expect(page.locator("body")).not_to_contain_text("fixture-content")
+                expect(inherited).to_contain_text("Steward 担当")
+                expect(inherited).to_contain_text("世代 1")
+                expect(inherited).to_contain_text("添付 2 件")
+                expect(inherited).to_contain_text("返信 1 件")
+                expect(inherited).to_contain_text("未処理の依頼 " + ("0" if visible else "1") + " 件")
+                assert inherited.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+                if visible and screenshots:
+                    inherited.screenshot(path=screenshots / f"Steward-Inherited-{width}.png")
                 expect(page.locator("body")).not_to_contain_text("fixture-title")
                 expect(page.locator("body")).not_to_contain_text("synthetic-classifier")
         expect(link(95)).to_be_visible()
@@ -551,6 +562,8 @@ def exercise_backlog(browser, root, command, screenshots=None):
             page.wait_for_timeout(100)
         monitors = page.locator("details.monitor-report")
         toggle = monitors.locator("summary")
+        expect(inherited).to_contain_text("引継ぎ記録を確認できません")
+        expect(inherited).not_to_contain_text("返信 1 件")
         expect(toggle).to_contain_text("作業中の Issue · 停止・再確認待ち")
         toggle.click()
         active = monitors.get_by_role("listitem").filter(has_text="作業中の Issue 照合")
@@ -573,6 +586,7 @@ def exercise_backlog(browser, root, command, screenshots=None):
                 if bool(early_row.count()) != pending:
                     break
                 page.wait_for_timeout(100)
+            expect(inherited).to_have_count(0)
             if pending:
                 expect(early_row).to_have_count(0)
             else:

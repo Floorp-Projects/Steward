@@ -1,3 +1,5 @@
+import { DiscordInbox } from "./discord_inbox.ts";
+import fixture from "./legacy.synthetic.json" with { type: "json" };
 import { exerciseHistory } from "./dashboard_scale.ts";
 import { DatabaseSync } from "node:sqlite";
 import { Queue } from "./queue.ts";
@@ -299,4 +301,90 @@ Deno.test("全期間の集計はページ境界に依存せず、履歴は直前
     q.close();
   }
   exerciseHistory(100000);
+});
+Deno.test("Discord 引継ぎは可視案件と本人のスレッド権限を毎回照合し、内容や別名を返さない", async () => {
+  const q = new Queue(), db = new DatabaseSync(":memory:");
+  const threads = new DiscordInbox(db).delivery.threads;
+  const { legacy, candidate } = fixture;
+  const [one, two] = legacy.threads;
+  let user: Principal = admin, allowed = true, wrong = false;
+  const seen: number[] = [];
+  const api = dashboardApi({
+    origin,
+    queue: q,
+    worker: "supervised",
+    identify: () => user,
+    handoffs: {
+      database: db,
+      visibleThread(actor, issue) {
+        seen.push(issue);
+        if (!allowed || actor !== admin.id) return;
+        const row = legacy.threads.find((t) => t.issue === issue)!;
+        return {
+          account: legacy.account,
+          channel: row.channel,
+          thread: wrong ? "thread-999" : row.thread,
+        };
+      },
+    },
+  });
+  async function jobs() {
+    const response = await api(request());
+    eq(response.status, 200);
+    const text = await response.text();
+    for (
+      const ref of [
+        "bot-1",
+        "channel-1",
+        "thread-1",
+        "request-1",
+        "reply-1",
+        "report-1",
+      ]
+    ) eq(text.includes(ref), false);
+    return JSON.parse(text).jobs;
+  }
+  try {
+    eq(threads.importInventory(legacy, candidate).ok, true);
+    q.receive(opened(one.issue));
+    q.receive(opened(two.issue));
+    eq((await jobs())[0].handoff, undefined);
+    eq(seen.length, 0);
+    user = { ...admin, grants: ["view", "decision"] };
+    const initial = await jobs();
+    eq(initial[0].handoff.owner, "legacy");
+    eq(initial[0].handoff.generation, 0);
+    eq(initial[0].handoff.requests, 1);
+    eq(initial[0].handoff.replies, 2);
+    eq(initial[0].handoff.reports, 2);
+    eq(initial[1].handoff.replies, 0);
+    eq(threads.complete(one.issue, "legacy", 0, "reply-2"), true);
+    eq(threads.switchOwner(one.issue, "legacy", 0), true);
+    const updated = (await jobs())[0].handoff;
+    eq(updated.owner, "steward");
+    eq(updated.generation, 1);
+    eq(updated.replies, 1);
+    wrong = true;
+    eq((await jobs())[0].handoff, null);
+    wrong = false;
+    allowed = false;
+    eq((await jobs())[0].handoff, undefined);
+    allowed = true;
+    q.github.observe({
+      issue: two.issue,
+      action: "edited",
+      state: "open",
+      assigned: false,
+      updatedAt: "2026-12-12T05:00:00Z",
+      delivery: "private",
+    });
+    seen.length = 0;
+    eq((await jobs()).length, 1);
+    eq(seen.join(","), String(one.issue));
+    db.exec("DELETE FROM inherited WHERE ref='reply-3'");
+    eq((await jobs())[0].handoff, null);
+  } finally {
+    db.close();
+    q.close();
+  }
 });

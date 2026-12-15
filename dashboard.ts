@@ -99,6 +99,7 @@ const uuidV4 =
 type Options = {
   knowledge?: DashboardKnowledge;
   contractScope?: import("./contract_quota.ts").ContractScope;
+  handoffs?: import("./dashboard_handoffs.ts").DashboardHandoffs;
   failureReview?: import("./failure_review.ts").FailureReview;
   origin: string;
   queue: Queue;
@@ -122,6 +123,7 @@ export function dashboardApi(
     sample,
     knowledge,
     tracking,
+    handoffs,
     failureReview,
     contractScope,
     demo = false,
@@ -338,6 +340,7 @@ export function dashboardApi(
             knowledge: knowledge && !demo
               ? () => knowledgeCounts(queue, user.id, knowledge)
               : undefined,
+            handoffs: demo ? undefined : handoffs,
             failureReview: demo ? undefined : failureReview,
           },
           references,

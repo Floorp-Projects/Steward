@@ -417,10 +417,11 @@ if (retirement) {
     console.log("released");
   });
 }
-if (Deno.args[0] === "--backlog") {
-  await dashboardBacklog(queue, worker, { ...payload.issue, number: 13 });
-}
+const handoffs = Deno.args[0] === "--backlog"
+  ? await dashboardBacklog(queue, worker, { ...payload.issue, number: 13 })
+  : undefined;
 const handle = dashboardServer({
+  handoffs,
   sample: () => {
     throw Error("synthetic measurement unavailable");
   },
