@@ -1,0 +1,208 @@
+import { openingAuthority } from "./opening_authority.ts";
+import { reviewOpenings } from "./github_openings.ts";
+import { Queue, REPO } from "./queue.ts";
+import { readReviewedIssue } from "./github_reader.ts";
+import { startVerified } from "./github_scheduling.ts";
+import { MockGVisor, Worker } from "./worker.ts";
+import { TrackingLedger } from "./tracking_ledger.ts";
+import { TrackingFixture } from "./testing/services.ts";
+import { deliverServices } from "./service_delivery.ts";
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error("Unexpected classification flow");
+}
+const authority = "reviewed-fixture", origin = "https://review.example.invalid";
+const signal = new AbortController().signal;
+const issue = 88, updatedAt = "2026-12-10T08:00:00Z";
+const subject = {
+  issue,
+  updatedAt,
+  state: "open" as const,
+  assigned: false,
+  author: "User" as const,
+  revision: 1,
+  repo: REPO,
+};
+const manual = () =>
+  Promise.resolve(Response.json({
+    number: issue,
+    repository_url: "https://api.github.com/repos/" + REPO,
+    state: "open",
+    updated_at: updatedAt,
+    assignees: [],
+    user: { type: "User", id: 42 },
+    title: "fixture-title",
+    body: "fixture-body",
+  }));
+const config = { origin, authority, manual, limit: 10, timeoutMs: 1500 };
+const { contentDigest } = await readReviewedIssue(issue, signal, manual);
+const decision = {
+  ...subject,
+  contentDigest,
+  record: 11,
+  authority,
+  verdict: "normal",
+};
+function answer(req: Request, value = decision) {
+  const [reservation, step] = new URL(req.url).pathname.split("/").slice(-2);
+  return {
+    authority,
+    reservation,
+    step: Number(step),
+    state: "decided",
+    decision: value,
+  };
+}
+function receive(q: Queue) {
+  q.github.observe({
+    issue,
+    updatedAt,
+    assigned: false,
+    state: "open",
+    delivery: "new",
+    action: "opened",
+  });
+}
+Deno.test("共通判定元で初回・確定前の照合後、着手前に最新記録を再取得し、原文や期待値を送信しない", async () => {
+  for (const mode of ["same", "changed", "withdrawn", "extra"]) {
+    const q = new Queue(), host = new MockGVisor();
+    try {
+      receive(q);
+      const posts: string[] = [], gets: string[] = [];
+      const { openings, readOpening } = openingAuthority({
+        ...config,
+        request: async (req) => {
+          check(
+            req.credentials === "omit" && req.redirect === "error" &&
+              req.cache === "no-store",
+          );
+          if (req.method === "POST") {
+            posts.push(req.url);
+            const sent = await req.json();
+            check(
+              Object.keys(sent).sort().join() ===
+                "assigned,author,authority,issue,repo,revision,state,updatedAt",
+            );
+            for (
+              const [key, value] of Object.entries({ ...subject, authority })
+            ) check(sent[key] === value);
+            return Response.json(answer(req));
+          }
+          check(req.method === "GET" && !req.body);
+          gets.push(req.url);
+          return Response.json(
+            mode === "same"
+              ? decision
+              : mode === "changed"
+              ? { ...decision, contentDigest: "sha256:" + "a".repeat(64) }
+              : mode === "withdrawn"
+              ? { ...decision, verdict: "security" }
+              : { ...decision, note: "unexpected" },
+          );
+        },
+      });
+      check((await reviewOpenings(q, openings, signal)).queued === 1);
+      check(
+        posts.length === 2 &&
+          posts[0].startsWith(origin + "/v1/openings/requests/") &&
+          posts[0].endsWith("/1") && posts[1] === posts[0].slice(0, -1) + "2",
+      );
+      const start = await startVerified(q, new Worker(q, host), {
+        signal,
+        request: manual,
+        readOpening,
+        quotaAvailable: () => true,
+      });
+      check(
+        gets.join() === origin + "/v1/openings/current/88" &&
+          !!host.active === (mode === "same"),
+      );
+      check(start.state === (mode === "same" ? "started" : "held"));
+    } finally {
+      q.close();
+    }
+  }
+});
+Deno.test("判定元で機密決定後に応答消失。再起動後は同じ依頼だけ照合し、別段階・欠落で新規依頼しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  try {
+    receive(q);
+    const calls: string[] = [];
+    let receipt: ReturnType<typeof answer> | undefined;
+    const service = () =>
+      openingAuthority({
+        ...config,
+        request: (req) => {
+          calls.push(req.method + " " + req.url);
+          if (req.method === "POST") {
+            receipt = answer(req, { ...decision, verdict: "security" });
+            return Promise.reject(Error("lost"));
+          }
+          if (calls.length === 2) {
+            return Promise.resolve(new Response(null, { status: 404 }));
+          }
+          return Promise.resolve(
+            Response.json(
+              calls.length === 3 ? { ...receipt, step: 2 } : receipt,
+            ),
+          );
+        },
+      }).openings;
+    check((await reviewOpenings(q, service(), signal)).held === 1);
+    q.close();
+    q = new Queue(path);
+    for (let i = 0; i < 2; i++) {
+      check(
+        (await reviewOpenings(q, service(), signal)).held === 1 &&
+          !q.get(issue) && !q.outbox.pending().length,
+      );
+    }
+    check((await reviewOpenings(q, service(), signal)).isolated === 1);
+    check(
+      calls.length === 4 &&
+        calls.slice(1).every((c) => c === calls[0].replace("POST", "GET")),
+    );
+    check(
+      q.get(issue)?.hold === "security" &&
+        q.github.privateHandoffs()[0].record === 11 &&
+        !q.outbox.pending().length,
+    );
+  } finally {
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+Deno.test("配信準備後に判定撤回を観測したら公開処理を止めて送信回数を保持", async () => {
+  const q = new Queue(),
+    ledger = new TrackingLedger(":memory:"),
+    cloud = new TrackingFixture();
+  try {
+    receive(q);
+    const { openings, readOpening } = openingAuthority({
+      ...config,
+      request: (req) =>
+        Promise.resolve(Response.json(
+          req.method === "POST"
+            ? answer(req)
+            : cloud.reads
+            ? { ...decision, verdict: "security" }
+            : decision,
+        )),
+    });
+    check((await reviewOpenings(q, openings, signal)).queued === 1);
+    await deliverServices(q, {
+      tracking: { ...cloud.options(q), ledger, spaceKey: "DEMO" },
+      readOpening,
+    }, signal);
+    check(
+      cloud.reads > 0 && !cloud.writes.length &&
+        q.github.get(issue)?.revision === 2 && q.outbox.pending().every((o) =>
+          o.tries === 0
+        ),
+    );
+  } finally {
+    ledger.close();
+    q.close();
+  }
+});
