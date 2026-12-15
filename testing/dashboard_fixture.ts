@@ -578,6 +578,11 @@ if (Deno.args[0] === "--delivery-pages") {
   if ((await rank(0)).state !== "processed") {
     throw Error("Missing ranking fixture");
   }
+  const retry = await rank(0);
+  if (retry.state !== "waiting") {
+    throw Error("Expected previously applied review");
+  }
+  queue.observations.watch("ranking", 3600000).start()(retry.state);
   for (let i = 101; i <= 127; i++) queue.receive(opened(i));
   await queue.outbox.drainRoutes((op) =>
     op.issue >= 101 && op.issue <= 127 && op.target === "discord"

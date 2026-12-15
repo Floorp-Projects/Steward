@@ -217,6 +217,16 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                 {r.result === "waiting" && reviewHelp[r.key] && (
                   <p className="attention">{reviewHelp[r.key]}</p>
                 )}
+                {r.key === "ranking" && r.result === "waiting" && (
+                  <p className="attention">
+                    審査番号と有効期限、案件の版、採点設定を確認してください。適用済みの記録は再利用しません。
+                  </p>
+                )}
+                {r.key === "ranking" && r.result === "unavailable" && (
+                  <p className="attention">
+                    審査元の応答と保存状況を確認してください。他の案件は順位が更新されている場合があります。
+                  </p>
+                )}
                 {r.key === "githubReceiver" && (
                   <>
                     {r.failed != null && (

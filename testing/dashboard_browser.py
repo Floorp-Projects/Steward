@@ -852,6 +852,18 @@ def exercise_delivery_pages(browser, root, command, screenshots=None):
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="最新の予約に戻る").click()
             expect(delivery).to_contain_text("Discord #127")
+        monitors = page.locator("details.monitor-report")
+        monitors.locator("summary").click()
+        ranking_status = monitors.get_by_role("listitem").filter(has_text="自動順位の判定")
+        expect(ranking_status).to_contain_text("確認待ちあり")
+        expect(ranking_status.get_by_text(re.compile("適用済みの記録は再利用"))).to_be_visible()
+        expect(ranking_status).not_to_contain_text("private-ranking")
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            assert ranking_status.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots:
+                ranking_status.screenshot(path=screenshots / f"Steward-Ranking-Status-{width}.png")
+        monitors.locator("summary").click()
         ranked = page.locator(".jobs tr").filter(has=page.get_by_text("#99", exact=True))
         ranking = ranked.locator("details.ranking")
         ranking.locator("summary").click()
