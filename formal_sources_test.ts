@@ -1317,6 +1317,53 @@ Deno.test("予定の取得途中に中断・運転状態・対象が変化した
   }
 });
 
+Deno.test("新しい巡回の取得障害後に旧巡回の最終承認が戻っても通知せず、新規照合でのみ復帰", async () => {
+  const f = setup(), { q, source, stop } = f;
+  const run = (inputs = source) =>
+    reviewFormalPage(q, { limit: 1, inputs, timeoutMs: 3000 }, stop.signal);
+  const release = Promise.withResolvers<void>(),
+    ready = Promise.withResolvers<void>();
+  try {
+    acknowledge(q);
+    eq(await f.sync(), "scheduled");
+    await f.decide();
+    let reads = 0;
+    const old = run({
+      ...source,
+      async review(...args) {
+        const approved = await source.review(...args);
+        if (++reads === 2) {
+          ready.resolve();
+          await release.promise;
+        }
+        return approved;
+      },
+    });
+    await Promise.race([
+      ready.promise,
+      old.then(() => {
+        throw Error("No final review");
+      }),
+    ]);
+    const revision = q.revision(issue), pending = q.outbox.pending().length;
+    const newer = await run({
+      ...source,
+      change: () => Promise.reject(Error("unavailable")),
+    });
+    release.resolve();
+    const late = await old;
+    eq(newer.unavailable, 1);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.revision(issue), revision);
+    eq(q.outbox.pending().length, pending);
+    eq(late.stale, 1);
+    eq((await run()).review, 1);
+  } finally {
+    release.resolve();
+    q.close();
+  }
+});
+
 Deno.test("正式巡回は受領した PR に固定。判定撤回と欠測時に通知を撤回し同じ判定の復帰で二重通知しない", async () => {
   const f = setup(), { q, source, stop } = f;
   const run = (timeoutMs = 500) =>
@@ -1894,6 +1941,22 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     f.review.verdict = "approved";
     f.review.id = "new-approval";
     eq((await run()).review, 1);
+    const finish = q.finish.bind(q);
+    let superseded = false;
+    q.finish = (...args) => {
+      superseded = q.formalWaits.begin(
+        issue,
+        q.modeRevision(),
+        q.revision(issue),
+        "review",
+      )("mergeProof");
+      return finish(...args);
+    };
+    eq((await run()).stale, 1);
+    eq(superseded, true);
+    eq(q.get(issue)?.stage, "review");
+    eq(q.dashboardJobs()[0].qaWait, "mergeProof");
+    q.finish = finish;
     eq((await run()).merged, 1);
     eq(q.get(issue)?.stage, "closed");
     eq(q.dashboardJobs()[0].qaWait, undefined);
@@ -2482,6 +2545,53 @@ Deno.test("PR更新後に同じ未承認を再確認したら更新待ちを解�
     q.close();
   }
 });
+Deno.test("保存直前に別接続で巡回を更新したら再起動後も旧合格・通知を残さない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  try {
+    const f = setup(new Queue(path)), { q, source, stop } = f;
+    const peer = new Queue(path);
+    const run = (db: Queue) =>
+      reviewFormalPage(
+        db,
+        { limit: 1, inputs: source, timeoutMs: 2000 },
+        stop.signal,
+      );
+    try {
+      acknowledge(q);
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      const original = q.result.bind(q);
+      const revision = q.revision(issue);
+      let replaced = false;
+      q.result = (...args) => {
+        replaced = peer.formalWaits.begin(issue, peer.modeRevision(), revision)(
+          "evidence",
+        );
+        return original(...args);
+      };
+      const r = await run(q);
+      eq(replaced, true);
+      eq(r.stale, 1);
+    } finally {
+      peer.close();
+      q.close();
+    }
+    const restored = new Queue(path);
+    try {
+      eq(restored.get(issue)?.stage, "qa");
+      eq(restored.dashboardJobs()[0].qaWait, "evidence");
+      eq(restored.reviewProof(issue), undefined);
+      eq(restored.outbox.pending().some((o) => o.event === "result"), false);
+      eq((await run(restored)).review, 1);
+    } finally {
+      restored.close();
+    }
+  } finally {
+    Deno.removeSync(path);
+  }
+});
+
 Deno.test("正式 QA の保存直前に処理が中断された場合は合格と通知を書き込まない", async () => {
   const f = setup();
   try {

@@ -73,7 +73,7 @@ export class FormalWaits {
           mode,
         ).changes,
     );
-    return (reason: QAWait | null, observed = revision) => {
+    const update = (reason: QAWait | null, observed = revision) => {
       if (reason !== null && !Object.hasOwn(qaWaitLabels, reason)) {
         throw Error("Invalid QA wait");
       }
@@ -103,5 +103,12 @@ export class FormalWaits {
             issue,
           ).changes);
     };
+    // Check through the same connection as the result transaction. A newer
+    // sweep can supersede this one without appending a history event.
+    const current = () =>
+      !!started && !!this.db.prepare(
+        "SELECT 1 FROM formal_waits WHERE issue=? AND cycle=?",
+      ).get(issue, cycle);
+    return Object.assign(update, { current });
   }
 }

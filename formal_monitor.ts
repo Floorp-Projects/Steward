@@ -60,6 +60,8 @@ async function inspect(
   const mergeWait = original.stage === "review"
     ? q.formalWaits.begin(issue, target.modeRevision, revision, "review")
     : undefined;
+  const sweep = wait ?? mergeWait;
+  if (!sweep?.current()) return "stale";
   let phase: "pull" | "schedule" | "evidence" = "pull";
   let phaseRevision = revision;
   function revoke(changed = false): Outcome {
@@ -158,13 +160,17 @@ async function inspect(
       performance.now() >= expiresAt
     ) return revoke();
     if (status === "ignored") return "stale";
-    const source = formalSources(q, issue, options.inputs, combined, target);
+    if (!sweep.current()) return "stale";
+    const source = Object.assign(
+      formalSources(q, issue, options.inputs, combined, target),
+      { currentSweep: sweep.current },
+    );
     if (original.stage === "qa") {
       phase = "evidence";
       const assessmentRevision = q.revision(issue);
       phaseRevision = assessmentRevision;
       const result = await assessFormalState(q, issue, source);
-      if (signal.aborted || !active()) return "stale";
+      if (signal.aborted || !active() || !sweep.current()) return "stale";
       if (
         (result === "ignored" || result === "changed") &&
         formalExpired(source)
@@ -198,6 +204,7 @@ async function inspect(
       return "pending";
     }
     const state = await formalReviewState(q, issue, source);
+    if (!sweep.current()) return "stale";
     if (combined.aborted || performance.now() >= expiresAt) return revoke();
     if (state === "stale" || revision !== q.revision(issue)) return "stale";
     if (state !== "same") return revoke(state === "changed");
@@ -237,6 +244,7 @@ async function inspect(
       ),
     ]);
     if (merged === "merged") return "merged";
+    if (!sweep.current()) return "stale";
     if (signal.aborted || !active() || revision !== q.revision(issue)) {
       return "stale";
     }
