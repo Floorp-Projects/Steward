@@ -324,27 +324,46 @@ export function incomingFiles(directory: string) {
   };
 }
 
-if (import.meta.main) {
+export function intakeArgs(args: string[]) {
   const [path, digest, repo, run, attempt, limit, input, output, max, min] =
-    Deno.args;
-  const capacity = Deno.args.length === 8 ? undefined : capacityArgs(max, min);
-  const result = [8, 10].includes(Deno.args.length) && capacity !== null &&
-      [repo, run, attempt, limit].every((s) => /^[1-9]\d*$/.test(s))
-    ? await collectArtifacts(
-      { path, digest },
-      {
-        repository: Number(repo),
-        run: Number(run),
-        attempt: Number(attempt),
-        maxBytes: Number(limit),
-        capacity,
-      },
-      output,
-      incomingFiles(input),
-      new AbortController().signal,
-    )
-    : null;
+    args;
+  const capacity = args.length === 8 ? undefined : capacityArgs(max, min);
+  if (
+    ![8, 10].includes(args.length) || capacity === null ||
+    ![repo, run, attempt, limit].every((s) => /^[1-9]\d*$/.test(s))
+  ) return null;
+  return {
+    copy: { path, digest },
+    target: {
+      repository: Number(repo),
+      run: Number(run),
+      attempt: Number(attempt),
+      maxBytes: Number(limit),
+      capacity,
+    },
+    input,
+    output,
+  };
+}
+
+export function reportIntake(
+  result: Awaited<ReturnType<typeof collectArtifacts>>,
+) {
   if (result) console.log(JSON.stringify(result));
   else console.error("Archive intake unconfirmed.");
   if (!result || result.conflict || result.unavailable) Deno.exitCode = 1;
+}
+
+if (import.meta.main) {
+  const args = intakeArgs(Deno.args);
+  reportIntake(
+    args &&
+      await collectArtifacts(
+        args.copy,
+        args.target,
+        args.output,
+        incomingFiles(args.input),
+        new AbortController().signal,
+      ),
+  );
 }

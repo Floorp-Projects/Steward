@@ -1,4 +1,9 @@
-import { collectArtifacts, type Target } from "./artifact_import.ts";
+import {
+  collectArtifacts,
+  intakeArgs,
+  reportIntake,
+  type Target,
+} from "./artifact_import.ts";
 import type { ArchiveCapacity, FreeBytes } from "./artifact_capacity.ts";
 import type { Copy } from "./snapshot.ts";
 
@@ -63,4 +68,24 @@ export async function collectMirror(
   } catch {
     return null;
   }
+}
+if (import.meta.main) {
+  const args = intakeArgs(Deno.args.slice(0, 10));
+  const timeout = Deno.args[10];
+  reportIntake(
+    Deno.args.length === 11 && args?.target.capacity &&
+      /^[1-9]\d*$/.test(timeout)
+      ? await collectMirror(
+        args.copy,
+        {
+          ...args.target,
+          capacity: args.target.capacity,
+          timeoutMs: Number(timeout),
+        },
+        args.output,
+        args.input,
+        new AbortController().signal,
+      )
+      : null,
+  );
 }

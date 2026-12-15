@@ -488,8 +488,40 @@ async function exerciseArchiveInspection() {
         "Unexpected capacity result",
       );
     }
+    // Network is denied in this subprocess. Keep the pre-crash original,
+    // never report missing bytes as stored, and allow offline repair.
+    const mirror = [
+      sys,
+      "artifact_mirror.ts",
+      path,
+      digest,
+      "1",
+      "1001",
+      "1",
+      "6",
+      "https://qa.example.invalid",
+      output,
+      "6",
+      "1",
+      "3000",
+    ];
+    const offlineMirror = await collect(...mirror);
+    const missing = JSON.parse(new TextDecoder().decode(offlineMirror.stdout));
+    check(
+      offlineMirror.code === 1 && missing.existing === 1 &&
+        missing.unavailable === 1 && !missing.stored && !missing.capacityHeld &&
+        !missing.releaseAllowed,
+      "Unexpected mirror outage state",
+    );
     const retry = await collect(sys, ...args, "6", "1");
     check(retry.code === 0, "Archive retry failed");
+    const restart = await collect(...mirror);
+    const restored = JSON.parse(new TextDecoder().decode(restart.stdout));
+    check(
+      restart.code === 0 && restored.existing === 2 && !restored.stored &&
+        !restored.releaseAllowed,
+      "Mirror retry required network after repair",
+    );
     for (const [limit, expected] of [["6", 2], ["7", 0]] as const) {
       const report = await new Deno.Command("deno", {
         args: [
