@@ -1,5 +1,6 @@
 // Stable, public categories only. Never display a provider error or free-form reason.
 const mergeLabels = {
+  mergePending: "マージ後の確認待ち",
   mergeProof: "マージの証拠を確認できません",
   mergeSetup: "マージの確認先が未設定です",
   mergeLocale: "完了案内の言語を確認できません",

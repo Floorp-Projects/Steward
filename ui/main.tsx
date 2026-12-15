@@ -486,7 +486,13 @@ function App() {
                   ).length,
                   "作業枠": Number(data.occupied) + " / 1",
                   "回答・判断待ち": count("reporter") + decisions,
-                  "QA・レビュー待ち": count("qa", "review"),
+                  [
+                    jobs.some((j) =>
+                        j.stage === "review" && isMergeWait(j.qaWait)
+                      )
+                      ? "QA・レビュー・完了確認待ち"
+                      : "QA・レビュー待ち"
+                  ]: count("qa", "review"),
                 }).map(([k, v]) => (
                   <div key={k}>
                     {k}

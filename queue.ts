@@ -2609,6 +2609,7 @@ export class Queue {
         this.dashboardPublications(issue)[0]?.publication !== pr
       ) return false;
       this.outbox.withdrawReview(issue);
+      this.formalWaits.markMerged(issue, revision);
       return true;
     });
   }

@@ -1,5 +1,7 @@
 import type { QAWait } from "./qa_wait.ts";
 const qaGuidance: Record<QAWait, string> = {
+  mergePending:
+    "マージ済みの報告を受け取りました。次の巡回でマージ内容と権限を照合するまで、完了案内は送られません。",
   mergeProof:
     "対象 PR、マージコミットの両親、マージ時点の担当者の権限を確認してください。照合が済むまで完了案内は送られません。",
   mergeSetup:

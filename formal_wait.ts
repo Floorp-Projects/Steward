@@ -43,6 +43,15 @@ export class FormalWaits {
     db.exec(`CREATE TABLE IF NOT EXISTS formal_waits(
     issue INTEGER PRIMARY KEY,cycle TEXT NOT NULL, revision INTEGER,reason TEXT)`);
   }
+  // Called inside the same transaction that drops the obsolete review notice.
+  // Preserve the active sweep and any more specific observation on this revision.
+  markMerged(issue: number, revision: number) {
+    this.db.prepare(
+      `INSERT INTO formal_waits(issue,cycle,revision,reason) VALUES(?,?,?,'mergePending')
+      ON CONFLICT(issue) DO UPDATE SET revision=excluded.revision,reason=excluded.reason
+      WHERE formal_waits.revision IS NOT excluded.revision OR formal_waits.reason IS NULL`,
+    ).run(issue, crypto.randomUUID(), revision);
+  }
   begin(
     issue: number,
     mode: number,

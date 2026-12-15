@@ -311,6 +311,7 @@ def exercise(browser, base, width, screenshots=None):
         guide.locator("summary").press("Enter")
         expect(guide.locator("p")).to_be_hidden()
         merge = page.locator(".jobs tr").filter(has=page.get_by_text("#23", exact=True))
+        expect(page.locator(".metrics > div").filter(has_text="QA・レビュー・完了確認待ち").locator("b")).to_have_text("2")
         expect(merge).to_contain_text("完了確認待ち")
         expect(merge).not_to_contain_text("レビュー待ち")
         expect(merge.locator(".qa-wait")).to_have_text("マージの証拠を確認できません")

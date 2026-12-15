@@ -1841,6 +1841,7 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
       ),
       false,
     );
+    eq(q.dashboardJobs()[0].qaWait, "mergePending");
     eq((await run()).merged, 0);
     eq(q.get(issue)?.stage, "review");
     eq(q.dashboardJobs()[0].qaWait, "mergeProof");
