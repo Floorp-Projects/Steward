@@ -630,3 +630,35 @@ Deno.test("応答前と本文途中の停止を原本ごとに打ち切り、遅
     );
     check(retry?.stored === 2);
   }));
+Deno.test("確定前の同期測定で期限が過ぎた原本は公開せず、次の原本は個別期限で取得", () =>
+  fixture(async ({ copy, output }) => {
+    let delayed = false;
+    const result = await collectMirror(
+      copy,
+      { ...options, timeoutMs: 250 },
+      output,
+      mirror,
+      signal,
+      (req) =>
+        Promise.resolve(
+          new Response(req.url.endsWith("5.zip") ? first : second, {
+            headers: zip,
+          }),
+        ),
+      () => {
+        const part = output + "/.steward-import.part";
+        if (
+          !delayed && staged(output).some((e) => e.name.endsWith(".part")) &&
+          Deno.statSync(part).size === first.length
+        ) {
+          delayed = true;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+        }
+        return free();
+      },
+    );
+    check(
+      delayed && result?.stored === 1 && result.unavailable === 1 &&
+        staged(output).map((e) => e.name).join() === "6.zip",
+    );
+  }));

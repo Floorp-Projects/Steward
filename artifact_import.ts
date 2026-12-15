@@ -161,6 +161,7 @@ async function collectOne(
   entry: Entry,
   read: Source,
   signal: AbortSignal,
+  expiresAt: number,
   capacity?: ArchiveCapacity,
   measure?: FreeBytes,
 ) {
@@ -182,6 +183,7 @@ async function collectOne(
       });
       created = true;
       signal.throwIfAborted();
+      if (performance.now() >= expiresAt) return "unavailable";
       const stream = await openSource(read, entry, signal);
       if (!stream) return "unavailable";
       const result = await stage(stream, output, entry, signal, (left) => {
@@ -205,6 +207,8 @@ async function collectOne(
     // A link publishes the completed file without replacing a concurrent
     // winner. A filesystem without this guarantee cannot publish an archive.
     signal.throwIfAborted();
+    // Synchronous verification can outlast a deadline without yielding to timers.
+    if (performance.now() >= expiresAt) return "unavailable";
     try {
       Deno.linkSync(temp, final);
     } catch (e) {
@@ -267,6 +271,7 @@ export async function collectArtifacts(
     };
     for (const entry of entries) {
       if (signal.aborted) return null;
+      const expiresAt = performance.now() + (timeoutMs ?? Infinity);
       const controller = new AbortController();
       const timer = timeoutMs === undefined
         ? undefined
@@ -279,6 +284,7 @@ export async function collectArtifacts(
           timer === undefined
             ? signal
             : AbortSignal.any([signal, controller.signal]),
+          expiresAt,
           capacity,
           measure,
         );
