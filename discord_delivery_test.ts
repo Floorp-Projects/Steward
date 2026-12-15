@@ -196,7 +196,11 @@ type Context = {
   adapter: ReturnType<typeof discordDelivery>;
   restart: () => void;
 };
-function scenario(name: string, run: (ctx: Context) => void | Promise<void>) {
+function scenario(
+  name: string,
+  run: (ctx: Context) => void | Promise<void>,
+  limit = 1,
+) {
   Deno.test(name, async () => {
     Deno.mkdirSync(".test", { recursive: true });
     const local = Deno.makeTempFileSync({ dir: ".test" });
@@ -207,7 +211,7 @@ function scenario(name: string, run: (ctx: Context) => void | Promise<void>) {
       const registry = new MockServices(shared);
       db = new DatabaseSync(shared);
       const store = new DiscordDeliveryStore(db);
-      const q = new Queue(local, 1);
+      const q = new Queue(local, limit);
       const adapter = discordDelivery(store, {
         request: (req) => remote.request(req),
         reviewed: () => remote.destination,
@@ -799,3 +803,44 @@ scenario(
     eq(s.q.outbox.pending("discord").length, 0);
   },
 );
+for (const repeat of [false, true]) {
+  scenario(
+    "失敗相談の応答消失と再起動後に元のスレッドで一度だけ照合 " +
+      (repeat ? "同条件" : "上限"),
+    async (s) => {
+      const drain = () =>
+        s.q.outbox.drainRoutes(() => s.adapter, false, "discord");
+      s.q.receive(opened(issue));
+      for (let n = 1; n <= 2; n++) {
+        const job = s.q.claim()!;
+        await drain();
+        s.q.release(job, "private-checkpoint", {
+          stage: "failed",
+          reason: "private-note-" + (repeat ? 1 : n),
+        });
+        s.remote.loseReply = n === 2;
+        await drain();
+      }
+      eq(s.q.outbox.pending("discord")[0]?.uncertain, true);
+      const posts = s.remote.posts.map((p) => p.content);
+      eq(posts.filter((p) => p.includes("再修正を待っています")).length, 1);
+      eq(
+        posts.filter((p) => p.includes(repeat ? "同じ条件" : "試行上限"))
+          .length,
+        1,
+      );
+      eq(posts.join("").includes("private-"), false);
+      s.restart();
+      s.remote.loseReply = false;
+      s.remote.hideRecent = true;
+      await drain();
+      eq(s.q.outbox.pending("discord")[0]?.uncertain, true);
+      s.remote.hideRecent = false;
+      await drain();
+      eq(s.q.outbox.pending("discord").length, 0);
+      eq(s.remote.posts.length, posts.length);
+      eq(s.q.get(issue)?.hold, repeat ? "unchanged" : "limit");
+    },
+    2,
+  );
+}

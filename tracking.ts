@@ -141,6 +141,27 @@ export async function readInvestigation(
   }
 }
 
+// Build from the reserved snapshot, never the current job. Reconciliation
+// still uses the saved body hash, including for pre-upgrade comments.
+function progressAttempt(op: Operation, attempt: number | undefined) {
+  if (op.target !== "jira" || op.event !== "failure") return String(attempt);
+  const { job } = JSON.parse(op.payload);
+  const count = job.failures;
+  ensure(
+    attempt !== undefined && attempt > 0 && Number.isSafeInteger(count) &&
+      count > 0 && count <= attempt,
+  );
+  const status = job.stage === "queued" && job.hold === null
+    ? "再修正待ち"
+    : job.stage === "blocked" && job.hold === "limit"
+    ? "上限到達で保留"
+    : job.stage === "blocked" && job.hold === "unchanged" && count > 1
+    ? "同条件の反復で保留"
+    : null;
+  ensure(status);
+  return `試行${attempt}・失敗${count}回・${status}`;
+}
+
 // Handles case tracking only. Route Discord, GitHub and feature knowledge
 // separately. Site, stage names and authenticated HTTP transport are injected.
 export function trackingAdapter(
@@ -341,7 +362,7 @@ export function trackingAdapter(
           // Progress entries include no investigation notes or reviewer text.
           const message = link ? key : [
             stage,
-            String(attempt),
+            progressAttempt(op, attempt),
             priority?.text,
             "https://github.com/" + REPO + "/issues/" + op.issue,
             key,

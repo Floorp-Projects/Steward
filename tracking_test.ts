@@ -513,3 +513,63 @@ Deno.test("初回検索で既存案件がある場合と書込直前に停止し
     await q.outbox.drainAsync(adapter);
     check(mock.writes.length === 0 && q.outbox.pending().length === 2);
   }));
+Deno.test("Jira は試行ごとの失敗と保留種別を記録し、受領消失後も原文も重複も残さない", async () => {
+  for (const repeated of [true, false]) {
+    const q = new Queue(":memory:", 2), ledger = new TrackingLedger(":memory:");
+    try {
+      const mock = new Services(), options = mock.options(q);
+      options.stages = { ...options.stages, blocked: "保留" };
+      const send = () =>
+        q.outbox.drainRoutes(
+          () => trackingAdapter(ledger, options),
+          false,
+          "jira",
+        );
+      q.receive(opened(issue));
+      for (let n = 1; n <= 2; n++) {
+        const job = q.claim()!;
+        check(job.attempt === n);
+        await send();
+        q.release(job, "private-checkpoint", {
+          stage: "failed",
+          reason: "private-cause-" + (repeated ? 1 : n),
+        });
+        mock.lose = true;
+        await send();
+        check(q.outbox.pending("jira")[0]?.uncertain);
+        mock.lose = false;
+        await send();
+        check(!q.outbox.pending("jira").length);
+      }
+      const bodies = mock.comments.map((c) => JSON.stringify(c.body));
+      check(bodies.length === 4 && !bodies.join("").includes("private-"));
+      check(bodies[1].includes("試行1・失敗1回・再修正待ち"));
+      check(
+        bodies[3].includes(
+          "試行2・失敗2回・" +
+            (repeated ? "同条件の反復で保留" : "上限到達で保留"),
+        ),
+      );
+    } finally {
+      ledger.close();
+      q.close();
+    }
+  }
+});
+Deno.test("Jira は失敗回数と保留の矛盾を送信せず後続も止める", () =>
+  withCloud(async (q, ledger, mock) => {
+    const adapter = trackingAdapter(ledger, mock.options(q));
+    reserve(q, "opened", ["jira"]);
+    await q.outbox.drainAsync(adapter);
+    q.outbox.reserve(
+      issue,
+      "failure",
+      ["jira"],
+      JSON.stringify({
+        job: { issue, stage: "queued", attempt: 1, failures: 2, hold: null },
+      }),
+    );
+    reserve(q, "claimed", ["jira"]);
+    await q.outbox.drainAsync(adapter);
+    check(mock.writes.length === 1 && q.outbox.pending("jira").length === 2);
+  }));
