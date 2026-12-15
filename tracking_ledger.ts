@@ -130,30 +130,26 @@ export class TrackingLedger {
       result: row.result === null ? undefined : JSON.parse(String(row.result)),
     };
   }
-  private checked(step?: Step) {
-    if (
-      step &&
-      !this.creations.matches(
-        step.intent,
-        step.result?.id ?? step.intent.prior?.id,
-      )
-    ) throw Error("Tracking creation identity mismatch");
-    return step;
-  }
-  get(key: string) {
-    const row = this.db.prepare(
-      "SELECT service,issue,serial,intent,result FROM tracking_steps WHERE operation=?",
-    ).get(key);
+  private checked(row: Record<string, unknown> | undefined) {
     if (!row) return;
     const step = this.parse(row)!;
     const i = step.intent;
     if (
-      i.key !== key || i.issue !== row.issue || i.serial !== row.serial ||
+      i.key !== row.operation || i.issue !== row.issue ||
+      i.serial !== row.serial ||
       i.service !== row.service
-    ) {
-      throw Error("Tracking reservation identity mismatch");
+    ) throw Error("Tracking reservation identity mismatch");
+    if (!this.creations.matches(i, step.result?.id ?? i.prior?.id)) {
+      throw Error("Tracking creation identity mismatch");
     }
-    return this.checked(step);
+    return step;
+  }
+  get(key: string) {
+    return this.checked(
+      this.db.prepare(
+        "SELECT * FROM tracking_steps WHERE operation=?",
+      ).get(key),
+    );
   }
   // A creation, link or progress receipt (including a pre-upgrade one)
   // never attests to the content of an investigation.
@@ -249,18 +245,18 @@ export class TrackingLedger {
     return { intent, result };
   }
   head(service: Service, issue: number) {
-    return this.checked(this.parse(
+    return this.checked(
       this.db.prepare(
-        "SELECT intent,result FROM tracking_steps WHERE service=? AND issue=? ORDER BY serial DESC LIMIT 1",
+        "SELECT * FROM tracking_steps WHERE service=? AND issue=? ORDER BY serial DESC LIMIT 1",
       ).get(service, issue),
-    ));
+    );
   }
   confirmed(service: Service, issue: number) {
-    return this.checked(this.parse(
+    return this.checked(
       this.db.prepare(
-        "SELECT intent,result FROM tracking_steps WHERE service=? AND issue=? AND result IS NOT NULL ORDER BY serial DESC LIMIT 1",
+        "SELECT * FROM tracking_steps WHERE service=? AND issue=? AND result IS NOT NULL ORDER BY serial DESC LIMIT 1",
       ).get(service, issue),
-    ));
+    );
   }
   begin(intent: Intent, authorize?: () => void) {
     return reserveDispatch(this.db, () => {

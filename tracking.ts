@@ -189,7 +189,17 @@ export function trackingAdapter(
 
   // Reuse exactly the same publication checks before and after waiting
   // for the ledger. Approval callbacks must be synchronous local reads.
-  function authorize(intent: Intent, op: Operation) {
+  function authorize(intent: Intent, op: Operation, linkedKey?: string) {
+    if (intent.peerId) {
+      const peer = ledger.confirmed(
+        intent.service === "jira" ? "confluence" : "jira",
+        intent.issue,
+      );
+      ensure(
+        peer?.intent.scope === intent.scope &&
+          peer.result?.id === intent.peerId && peer.result.key === linkedKey,
+      );
+    }
     if (intent.investigation) {
       ensure(
         approvedInvestigation(op, policy).digest ===
@@ -333,7 +343,7 @@ export function trackingAdapter(
         if (known.kind === "confirmed") return known.receipt;
         throw Error("Tracking reconciliation required");
       }
-      let write, intent: Intent;
+      let write, intent: Intent, linkedKey: string | undefined;
       try {
         const { scope, fingerprint, stage, attempt, service, link } =
           await describe(
@@ -355,6 +365,7 @@ export function trackingAdapter(
           op.issue,
         );
         const linked = other?.intent.scope === scope ? other.result : undefined;
+        linkedKey = linked?.key;
         if (link) {
           ensure(
             last?.intent.peerId === null && prior && linked &&
@@ -407,7 +418,7 @@ export function trackingAdapter(
         };
         intent.reservation = reservationDigest(intent, op.event, op.payload);
         if (recheck) await recheck();
-        authorize(intent, op);
+        authorize(intent, op, linkedKey);
       } catch (error) {
         if (ledger.get(key)) throw Error("Tracking reconciliation required");
         if (error instanceof BeforeDispatch) throw error;
@@ -418,7 +429,7 @@ export function trackingAdapter(
       try {
         ensure(ledger.begin(intent, () => {
           try {
-            authorize(intent, op);
+            authorize(intent, op, linkedKey);
           } catch {
             throw new BeforeDispatch("Tracking authorization changed");
           }

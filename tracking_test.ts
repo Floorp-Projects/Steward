@@ -215,7 +215,9 @@ Deno.test("新規受付だけでも不足する Jira 側のリンクを一回だ
   }));
 
 for (const service of ["jira", "confluence"] as const) {
-  for (const phase of ["commit-busy", "busy", "revoked", "receipt"]) {
+  for (
+    const phase of ["commit-busy", "busy", "revoked", "receipt", "peer-id"]
+  ) {
     Deno.test(
       "片側の追跡予約・受領の競合を区別し再起動で相互参照を復元 " + service +
         " " + phase,
@@ -252,6 +254,11 @@ for (const service of ["jira", "confluence"] as const) {
                   check(q.requestMode("emergency"));
                   check(q.requestMode("running"));
                 }
+                if (phase === "peer-id") {
+                  peer.exec(
+                    "INSERT OR REPLACE INTO creation_hints SELECT 'tracking_steps',operation,'99999' FROM tracking_steps",
+                  );
+                }
                 const result = begin(...args);
                 if (phase === "receipt") peer.exec("BEGIN IMMEDIATE");
                 return result;
@@ -277,6 +284,11 @@ for (const service of ["jira", "confluence"] as const) {
         try {
           await pass(true);
           if (peer.isTransaction) peer.exec("ROLLBACK");
+          if (phase === "peer-id") {
+            peer.exec(
+              "INSERT OR REPLACE INTO creation_hints SELECT 'tracking_steps',operation,json_extract(result,'$.id') FROM tracking_steps",
+            );
+          }
           await pass(false);
         } finally {
           peer.close();
@@ -915,6 +927,13 @@ Deno.test("再起動後も Jira 作成時の ID と違う履歴を参照・追�
       step.intent.key,
     );
     check(ref());
+    const swap = db.prepare(
+      "UPDATE tracking_steps SET intent=json_set(intent,'$.issue',?) WHERE operation=?",
+    );
+    swap.run(issue + 1, step.intent.key);
+    await dispatch(q, ledger, mock);
+    check(mock.writes.length === count);
+    swap.run(issue, step.intent.key);
     await dispatch(q, ledger, mock);
     check(mock.writes.length === count + 1);
   } finally {
