@@ -1,3 +1,6 @@
+import { TrackingFixture } from "./testing/services.ts";
+import { trackingAdapter } from "./tracking.ts";
+import { TrackingLedger } from "./tracking_ledger.ts";
 import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
@@ -393,5 +396,51 @@ Deno.test("配信の例外は新着を挟んでも予約番号で区切り、前
     } finally {
       db.close();
       q.close();
+    }
+  }));
+Deno.test("相互リンクの未送信確定後に再予約し、受領消失と再起動後も Jira への追記は一回", () =>
+  disk(async (path) => {
+    let q = new Queue(path), ledger = new TrackingLedger(path);
+    const mock = new TrackingFixture();
+    const pass = async () => {
+      const adapter = trackingAdapter(ledger, mock.options(q));
+      await q.outbox.drainRoutes((op) =>
+        op.target === "jira" || op.target === "confluence" ? adapter : undefined
+      );
+    };
+    try {
+      q.receive(opened(88));
+      await pass();
+      mock.allow = false;
+      for (let n = 0; n < 3; n++) await pass();
+      const [item] = (await (await client(q)()).json()).deliveryExceptions;
+      check(
+        item.kind === "tracking-link" && item.target === "jira" &&
+          item.tries === 3 && item.source && mock.writes.length === 2,
+      );
+      const id = crypto.randomUUID();
+      check((await client(q)(item, id)).status === 200);
+      mock.allow = true;
+      mock.lose = true;
+      await pass();
+      check(q.deliveryReviews.list()[0].state === "uncertain");
+      q.close();
+      ledger.close();
+      q = new Queue(path);
+      ledger = new TrackingLedger(path);
+      check((await client(q)(item, id)).status === 200);
+      await pass();
+      await pass();
+      check(
+        !q.deliveryReviews.list().length && !q.outbox.pending("jira").length &&
+          !q.outbox.pending("confluence").length,
+      );
+      check(
+        Number(mock.writes.length) === 3 && mock.comments.length === 1 &&
+          JSON.stringify(mock.comments).includes("pageId=25"),
+      );
+    } finally {
+      q.close();
+      ledger.close();
     }
   }));
