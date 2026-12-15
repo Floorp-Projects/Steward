@@ -96,7 +96,8 @@ async function compareFollowup(
   const state = issueState(target.issue, raw);
   if (
     !c || c.issue !== target.issue || c.intake !== target.intake ||
-    state.assigned || state.state !== "closed" || state.updatedAt < c.seen ||
+    state.assigned || state.state !== "closed" ||
+    state.updatedAt < target.updatedAt || state.updatedAt < c.seen ||
     state.updatedAt < c.updated ||
     raw.user?.type !== "User" || raw.user.id !== c.reporter ||
     typeof raw.title !== "string" || !raw.title.trim() ||

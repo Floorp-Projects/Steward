@@ -1718,3 +1718,96 @@ disk(
     eq(reads, 3);
   },
 );
+
+disk(
+  "終了確認時点より古い Issue で追記の比較値を発行せず、無関係として取り下げない",
+  async (q) => {
+    const f = await fixture(q);
+    const issue = {
+      ...f.issue,
+      state: "closed",
+      closed_at: replied,
+      updated_at: edited,
+      closed_by: { type: "User", id: 41 },
+    };
+    const comment = { ...f.comment, created_at: edited, updated_at: edited };
+    eq(await f.send(q, "early", { issue, comment }), 202);
+    eq(
+      await f.send(q, "close", {
+        action: "closed",
+        issue: { ...issue, updated_at: replied },
+      }, "issues"),
+      202,
+    );
+    const approved = "2026-12-01T00:00:04Z";
+    eq(
+      q.github.confirm(1, q.github.get(1)!.revision, "normal", {
+        ...current,
+        state: "closed",
+        updatedAt: approved,
+      }),
+      "closed",
+    );
+    const target = q.closedTarget(1)!;
+    eq(target.updatedAt, approved);
+    let reads = 0;
+    const request = (req: Request) => {
+      reads++;
+      return Promise.resolve(
+        Response.json(req.url === issueUrl ? issue : comment),
+      );
+    };
+    eq(await followupProof(q, target, 51, request), undefined);
+    eq(reads, 1);
+    const digest = "sha256:" +
+      createHash("sha256").update(
+        JSON.stringify([
+          "closed-comment-v1",
+          REPO,
+          1,
+          target.intake,
+          23,
+          51,
+          1,
+          edited,
+          edited,
+          edited,
+          replied,
+          "User",
+          41,
+          issue.title,
+          issue.body,
+          comment.body,
+        ]),
+      ).digest("hex");
+    eq(
+      await reassessClosed(q, 1, 15, {
+        botId: 88,
+        request,
+        reviewed: () => ({
+          ...target,
+          repo: REPO,
+          record: 15,
+          event: 19,
+          actor: 41,
+          reason: "unrelated",
+          followup: { comment: 51, updatedAt: edited, digest },
+        }),
+        latest: () =>
+          Promise.resolve({
+            repo: REPO,
+            issue: 1,
+            actor: 41,
+            event: 19,
+            action: "closed",
+            updatedAt: replied,
+          }),
+      }),
+      "held",
+    );
+    eq(q.github.followups.waiting(), true);
+    issue.updated_at = approved;
+    const proof = await followupProof(q, target, 51, request);
+    eq(proof?.updatedAt, approved);
+  },
+);
