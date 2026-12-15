@@ -31,6 +31,7 @@ export type GatewayResult = typeof gatewayResults[number];
 export const monitorResults = [
   ...gatewayResults,
   "intakeErrors",
+  "workspaceUntracked",
   "dispatching",
   "lookupOnly",
   "capacityOk",

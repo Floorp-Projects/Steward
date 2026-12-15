@@ -255,6 +255,10 @@ export class WorkspaceManager {
       Number(mismatch),
     );
   }
+  hasUntrackedWorkspace() {
+    return this.db.prepare("SELECT untracked FROM manager_identity WHERE id=1")
+      .get()?.untracked === 1;
+  }
   private holdUntracked() {
     // Never store an unverified runtime label or fabricate a slot for it.
     this.db.exec(

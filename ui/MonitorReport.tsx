@@ -28,6 +28,7 @@ const results: Record<MonitorResult, string> = {
   gatewayWaiting: "再接続待ち",
   gatewayReleased: "通常指示の受付を許可",
   gatewayDenied: "接続許可を確認できず",
+  workspaceUntracked: "未登録の作業環境を検出",
   intakeErrors: "24 時間以内に受付失敗",
   dispatching: "送信中の記録あり",
   lookupOnly: "投稿の照合待ち",
@@ -63,7 +64,8 @@ function resultProblem(row: MonitorRow) {
   return "result" in row &&
     (row.result === "gatewayHeld" || row.result === "gatewayDenied" ||
       row.result === "gatewayWaiting" ||
-      row.result === "intakeErrors" || row.result === "unavailable" ||
+      row.result === "workspaceUntracked" || row.result === "intakeErrors" ||
+      row.result === "unavailable" ||
       row.result === "unconfirmed" ||
       row.result === "dispatching" || row.result === "lookupOnly" ||
       row.result === "capacityLow" || row.result === "capacityFull");
@@ -142,6 +144,10 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
               作業中の Issue · {resultLabel(active.key, active.result)}
             </span>
           )}
+          {rows.some((r) =>
+            r.key === "worker" && "result" in r &&
+            r.result === "workspaceUntracked"
+          ) && <span className="attention">未登録の作業環境あり</span>}
           {receiver && (
             <span className="attention">
               GitHub 受信 ·{" "}
@@ -219,6 +225,15 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                     {resultLabel(r.key, r.result)}
                   </span>
                 </div>
+                {r.key === "worker" && r.result === "workspaceUntracked" && (
+                  <p className="attention">
+                    <span>新しい作業の開始を保留しています。</span>
+                    <span>
+                      管理台帳と作業キュー、環境の生成・削除記録を照合してください。
+                    </span>
+                    <span>再起動だけでは保留は解除されません。</span>
+                  </p>
+                )}
                 {r.result === "waiting" && reviewHelp[r.key] && (
                   <p className="attention">{reviewHelp[r.key]}</p>
                 )}

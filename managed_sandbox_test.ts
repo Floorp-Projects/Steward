@@ -1,3 +1,4 @@
+import { monitorVerified } from "./loop.ts";
 import {
   channelExchange,
   channelReceiver,
@@ -1889,5 +1890,44 @@ Deno.test("旧管理台帳の移行後、別接続が作成直前に検出した
     db.close();
     peer.close();
     Deno.removeSync(path);
+  }
+});
+Deno.test("未登録環境の保留を監視記録に残し、別の接続にも識別子を渡さない", async () => {
+  const { db, active, client, server, calls } = setup();
+  const q = new Queue();
+  try {
+    active.set("918273/42", profile);
+    for (const index of [1, 2]) {
+      const host = client((frame, deadline) => {
+        const reply = server(frame, deadline);
+        eq(new TextDecoder().decode(reply).includes("918273"), false);
+        return reply;
+      });
+      const controller = new AbortController();
+      await monitorVerified(new Supervisor(q, host), {
+        intervalMs: 1000,
+        observationMs: 1000,
+        observe: () => Promise.resolve({ quotaAvailable: true }),
+        request: () => Promise.reject(Error("unexpected request")),
+        quotaAvailable: () => true,
+        record: () => {},
+        signal: controller.signal,
+      }, () => {
+        controller.abort();
+        return Promise.resolve();
+      });
+      const row = q.observations.report()?.find((r) => r.key === "worker");
+      eq(row && "result" in row && row.result, "workspaceUntracked");
+      eq(JSON.stringify(row).includes("918273"), false);
+      eq(host.untrackedWorkspace, true);
+      eq(host.start(index + "/1", defaults).state, "unknown");
+      active.clear();
+    }
+    eq(calls.creates, 0);
+    const other = q.observations.begin("github", 1000);
+    throws(() => q.observations.finish(other, "workspaceUntracked"));
+  } finally {
+    db.close();
+    q.close();
   }
 });

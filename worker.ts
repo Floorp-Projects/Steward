@@ -53,6 +53,7 @@ export type Retirement =
 // proves neither deletion nor the absence of an outstanding create request.
 export interface Sandbox {
   readonly lineage?: string;
+  readonly untrackedWorkspace?: boolean;
   inventory(): Inventory;
   readonly limits?: Readonly<Limits>;
   // Physical presence can outlive permission to run. Read this only in
@@ -160,6 +161,9 @@ export class Worker {
   };
   private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  get untrackedWorkspace() {
+    return this.host.untrackedWorkspace === true;
+  }
   cancelHandoff(generation: string) {
     const owner = this.owner;
     if (owner?.generation !== generation) return false;

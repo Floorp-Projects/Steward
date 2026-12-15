@@ -167,7 +167,13 @@ export async function monitorVerified(
       if (!signal.aborted) report("supervision-failed");
     } finally {
       const outcome = interrupted ?? result;
-      if (!signal.aborted && outcome) finish(resultOf(outcome));
+      if (!signal.aborted && outcome) {
+        finish(
+          supervisor.worker.untrackedWorkspace
+            ? "workspaceUntracked"
+            : resultOf(outcome),
+        );
+      }
       if (inFlight === cancel) inFlight = undefined;
       cancel.abort();
     }

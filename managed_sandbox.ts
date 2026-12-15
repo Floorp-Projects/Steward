@@ -122,7 +122,13 @@ export function managementHandler(
           return;
       }
       if (!timely(m, now())) return;
-      return encode({ ...m, profile: manager.binding.profile, receipt });
+      const untracked = manager.hasUntrackedWorkspace();
+      return encode({
+        ...m,
+        profile: manager.binding.profile,
+        receipt,
+        ...(untracked ? { untracked: true } : {}),
+      });
     } catch {
       // The manager may already have committed intent. The client must
       // reconcile through inventory and retirement, never repeat a create.
@@ -134,6 +140,10 @@ export function managementHandler(
 export class ManagedSandbox implements Sandbox {
   private readonly binding: Binding;
   private owner?: string;
+  private held = false;
+  get untrackedWorkspace() {
+    return this.held;
+  }
   constructor(
     binding: Binding,
     private exchange: Exchange,
@@ -149,6 +159,9 @@ export class ManagedSandbox implements Sandbox {
   }
   private request(operation: Operation, generation: string | null): Receipt {
     try {
+      if (this.held && (operation === "start" || operation === "sample")) {
+        return unknown;
+      }
       if (operation !== "inventory" && !validGeneration(generation!)) {
         return unknown;
       }
@@ -173,7 +186,15 @@ export class ManagedSandbox implements Sandbox {
         ) ||
         !sameProfile(reply.profile, this.binding.profile)
       ) return unknown;
+      // Relay only the manager's aggregate hold. Cleanup remains available.
+      if (reply.untracked === true) this.held = true;
       const r: Receipt = reply.receipt;
+      if (
+        this.held && (operation === "sample" || operation === "start" ||
+          (operation === "inventory" &&
+            (r.state === "active" ||
+              (r.state === "idle" && r.ready !== false))))
+      ) return unknown;
       if (
         operation === "inventory" && r.state === "unknown" && "denial" in r &&
         r.denial
