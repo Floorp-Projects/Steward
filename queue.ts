@@ -1741,7 +1741,11 @@ export class Queue {
       (initial && typeof lineage === "string" &&
         /^[a-f0-9-]{36}$/.test(lineage) && !this.occupied());
   }
-  claim(expected?: ClaimCandidate, lineage?: string) {
+  claim(
+    expected?: ClaimCandidate,
+    lineage?: string,
+    admission?: { signal: AbortSignal; contractGate?: ContractQuota },
+  ) {
     return this.tx(() => {
       const row = this.claimCandidate(expected);
       // Expiry permits another check. It never authorizes an unchecked start.
@@ -1750,6 +1754,14 @@ export class Queue {
         !this.managerMatches(lineage, true) ||
         this.db.prepare("SELECT 1 FROM managed_claims WHERE outcome IS NULL")
           .get()
+      ) return null;
+      // The writer wait may have consumed the remaining grant. Only the
+      // queue-bound ledger can validate it here. Do not call remote readers.
+      if (
+        admission &&
+        (admission.signal.aborted ||
+          (admission.contractGate !== undefined &&
+            !admission.contractGate.validFor(this.contracts)))
       ) return null;
       if (lineage !== undefined) {
         this.db.prepare(

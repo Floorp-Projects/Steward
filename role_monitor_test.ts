@@ -898,3 +898,58 @@ Deno.test("担当の応答・終了通知と契約元が同時に停止しても
     Deno.removeSync(path);
   }
 });
+
+for (const fault of ["abort", "emergency", "revoked", "foreign"]) {
+  Deno.test(
+    "取得済みの作業枠からホスト作成までの取消と別キューの許可を拒否 " + fault,
+    async () => {
+      const { q, host, supervisor, stop, options } = setup();
+      const peer = new Queue();
+      const gate = supervisor.contractQuota(options.contract);
+      const other = new ContractQuota(options.contract, peer.contracts);
+      const signal = stop.signal;
+      try {
+        eq(await gate.refresh(signal), true);
+        eq(await other.refresh(signal), true);
+        const claim = q.claim.bind(q);
+        let claimed = false, called = false;
+        q.claim = (...args) => {
+          const job = claim(...args);
+          if (job) {
+            claimed = true;
+            if (fault === "abort") stop.abort();
+            else if (fault === "emergency") q.requestMode("emergency");
+            else if (fault === "revoked") {
+              gate.validFor = () => false;
+            }
+          }
+          return job;
+        };
+        const result = await supervisor.tickVerified({ quotaAvailable: true }, {
+          ...options,
+          contractGate: fault === "foreign" ? other : gate,
+          onStarted: () => {
+            called = true;
+          },
+        });
+        eq(host.active, undefined);
+        eq(called, false);
+        if (fault === "foreign") {
+          eq(claimed, false);
+          eq(result, "quota");
+          eq(q.get(1)?.attempt, 0);
+        } else {
+          eq(claimed, true);
+          eq(result, "stopping");
+          eq(q.occupied(), true);
+          host.confirmNeverStarted("1/1");
+          eq(supervisor.recoverPending(), "stopped");
+          if (fault === "revoked") eq(q.get(1)?.hold, "quota");
+        }
+      } finally {
+        peer.close();
+        q.close();
+      }
+    },
+  );
+}

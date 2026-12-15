@@ -1,7 +1,7 @@
 import { quotaHold } from "./stop_policy.ts";
 import { type ContractPolicy, ContractQuota } from "./contract_quota.ts";
 import type { Job, Queue } from "./queue.ts";
-import { startVerified } from "./github_scheduling.ts";
+import { confirmStart, startVerified } from "./github_scheduling.ts";
 import {
   key,
   type ResourceSample,
@@ -160,8 +160,7 @@ export class Supervisor {
     observation: Tick,
     options: Parameters<typeof startVerified>[2] & {
       context?: ObservationContext;
-      contractGate?: ContractQuota;
-      onStarted?: (job: Readonly<Job>, queue: Queue) => void;
+      onStarted?: (job: Readonly<Job>, queue: Queue, readyAt: number) => void;
     },
   ) {
     if (options.signal.aborted) return "aborted";
@@ -176,7 +175,10 @@ export class Supervisor {
     if (state !== "ready") return state;
     const started = await startVerified(this.q, this.worker, options);
     if (started.state === "started") {
-      options.onStarted?.(Object.freeze(started.job), this.q);
+      if (!confirmStart(this.q, this.worker, started.job, options)) {
+        return "stopping";
+      }
+      options.onStarted?.(Object.freeze(started.job), this.q, started.readyAt);
     }
     return started.state;
   }

@@ -272,9 +272,15 @@ export class Worker {
       if (this.owner === owner) this.owner = undefined;
     }
   }
-  start(expected?: Parameters<Queue["claim"]>[0]) {
+  start(
+    expected?: Parameters<Queue["claim"]>[0],
+    admission?: Parameters<Queue["claim"]>[2] & { ready: () => boolean },
+  ) {
     if (this.inventory().state !== "idle") return null;
-    const j = this.q.claim(expected, this.host.lineage);
+    if (admission && (!admission.ready() || admission.signal.aborted)) {
+      return null;
+    }
+    const j = this.q.claim(expected, this.host.lineage, admission);
     if (!j) return null;
     const id = key(j);
     // One monotonic budget includes host startup, preparation and every role.
@@ -287,6 +293,20 @@ export class Worker {
       profile = Object.freeze({ ...limits });
       expiresAt = began + Math.min(limits.seconds, defaults.seconds) * 1000;
       if (!(expiresAt > began)) throw Error("Invalid workspace deadline");
+      // A committed claim can outlive permission while SQLite commits or
+      // the manager profile is loaded. Never dispatch an obsolete creation.
+      requireActive(this.q, j);
+      if (
+        admission?.contractGate &&
+        !admission.contractGate.validFor(this.q.contracts)
+      ) {
+        this.q.prepareStop(j, j.checkpoint ?? id, {
+          stage: "blocked",
+          ...quotaHold,
+        });
+        return { state: "unknown" } as const;
+      }
+      admission?.signal.throwIfAborted();
       return this.host.start(id, limits);
     });
     const acknowledged = receipt.state === "started" &&

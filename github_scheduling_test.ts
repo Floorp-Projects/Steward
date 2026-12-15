@@ -1107,3 +1107,112 @@ Deno.test("旧版が保持した終了後通知と稼働枠を開き直すと停
     Deno.removeSync(path);
   }
 });
+
+for (const fault of ["quota", "abort", "unavailable"]) {
+  Deno.test(
+    "着手直前の環境一覧取得中に許可を失ったら試行を消費しない " + fault,
+    async () => {
+      const q = new Queue(),
+        host = new MockGVisor(),
+        worker = new Worker(q, host),
+        stop = new AbortController();
+      try {
+        enqueue(q, 1);
+        let reads = 0, permitted = true;
+        const inventory = host.inventory.bind(host);
+        host.inventory = () => {
+          if (++reads === 2) {
+            permitted = false;
+            if (fault === "abort") stop.abort();
+          }
+          return inventory();
+        };
+        const result = await startVerified(q, worker, {
+          signal: stop.signal,
+          request: reply(item(1)),
+          quotaAvailable: () => {
+            if (!permitted && fault === "unavailable") throw Error("fixture");
+            return permitted || fault === "abort";
+          },
+        });
+        eq(result.state, fault === "abort" ? "aborted" : "quota");
+        eq(q.get(1)?.attempt, 0);
+        eq(q.occupied(), false);
+        eq(host.active, undefined);
+        eq(
+          (await startVerified(q, worker, {
+            signal,
+            request: reply(item(1)),
+            quotaAvailable,
+          })).state,
+          "started",
+        );
+      } finally {
+        q.close();
+      }
+    },
+  );
+}
+for (const phase of ["start", "handoff"]) {
+  for (const fault of ["abort", "quota", "emergency"]) {
+    Deno.test(
+      "環境起動後に許可が失効したら担当を呼ばず、終了確認までは後続を止める " +
+        phase + " " + fault,
+      async () => {
+        const q = new Queue(),
+          host = new MockGVisor(),
+          supervisor = new Supervisor(q, host),
+          stop = new AbortController();
+        try {
+          enqueue(q, 1);
+          enqueue(q, 2);
+          let allowed = true, callbacks = 0, afterStop = 0;
+          const original = host.start.bind(host);
+          host.confirm = false;
+          const revoke = () => {
+            if (fault === "quota") allowed = false;
+            if (fault === "abort") stop.abort();
+            if (fault === "emergency") q.requestMode("emergency");
+          };
+          host.start = (...args) => {
+            const result = original(...args);
+            if (phase === "start") revoke();
+            else queueMicrotask(revoke);
+            return result;
+          };
+          const state = await supervisor.tickVerified(
+            { quotaAvailable: true },
+            {
+              signal: stop.signal,
+              quotaAvailable: () => {
+                if (q.mode() === "emergency" || stop.signal.aborted) {
+                  afterStop++;
+                }
+                return allowed;
+              },
+              request: reply(item(1)),
+              onStarted: () => {
+                callbacks++;
+              },
+            },
+          );
+          eq(callbacks, 0);
+          eq(afterStop, 0);
+          eq(state, "stopping");
+          eq(q.occupied(), true);
+          eq(q.claim(), null);
+          eq(q.get(2)?.attempt, 0);
+          eq(supervisor.worker.lifetime("1/1").aborted, true);
+          host.confirm = true;
+          eq(new Worker(q, host).recover("1/1"), true);
+          eq(q.get(1)?.stage, "blocked");
+          if (fault === "quota") eq(q.get(1)?.hold, "quota");
+          if (fault === "emergency") eq(q.get(1)?.reason, "emergency");
+          eq(host.active, undefined);
+        } finally {
+          q.close();
+        }
+      },
+    );
+  }
+}

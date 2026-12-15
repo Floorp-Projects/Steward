@@ -7,7 +7,7 @@ import {
   readOpenIssues,
   readReviewedIssue,
 } from "./github_reader.ts";
-import type { Queue } from "./queue.ts";
+import type { Job, Queue } from "./queue.ts";
 import {
   type AutomaticReader,
   compareAutomatic,
@@ -15,7 +15,9 @@ import {
   type OpeningReader,
   verifyOpening,
 } from "./github_content.ts";
-import { StartUnconfirmed, type Worker } from "./worker.ts";
+import { quotaHold } from "./stop_policy.ts";
+import type { ContractQuota } from "./contract_quota.ts";
+import { key, StartUnconfirmed, type Worker } from "./worker.ts";
 
 type Input = { request: typeof fetch; signal: AbortSignal };
 
@@ -100,15 +102,70 @@ export async function importBacklogPage(
 // assignment from an HTTP error. One scheduler observation issues at most one GET.
 const issueRetryMs = 60_000;
 
+type StartPermission = {
+  signal: AbortSignal;
+  quotaAvailable: () => boolean;
+  contractGate?: ContractQuota;
+};
+// Local checks only. The synchronous host calls or the microtask between
+// scheduling and the role callback can both outlast a grant.
+export function confirmStart(
+  q: Queue,
+  worker: Worker,
+  job: Job,
+  permission: StartPermission,
+) {
+  const generation = key(job);
+  function running() {
+    const current = q.get(job.issue);
+    if (
+      current?.stage !== "working" || key(current) !== generation ||
+      worker.lifetime(generation).aborted
+    ) {
+      worker.refreshLifetime();
+      return;
+    }
+    if (q.mode() === "emergency" || worker.stopPlan(current)) {
+      worker.recover(generation);
+      return;
+    }
+    const expired = worker.deadlineExceeded(generation);
+    if (permission.signal.aborted || expired) {
+      worker.stop(current, current.checkpoint ?? generation, {
+        stage: "blocked",
+        reason: expired
+          ? "workspace deadline exceeded"
+          : "workspace start unconfirmed",
+      });
+      return;
+    }
+    return current;
+  }
+  // A pending stop must not wait on a provider. A local check may itself
+  // outlast the generation; repeat the ownership check before acting on it.
+  if (!running()) return false;
+  const available = quotaReady(permission.quotaAvailable) &&
+    (!permission.contractGate || permission.contractGate.validFor(q.contracts));
+  const current = running();
+  if (!current) return false;
+  if (available) return true;
+  worker.stop(current, current.checkpoint ?? generation, {
+    stage: "blocked",
+    ...quotaHold,
+  });
+  return false;
+}
 // Use the supervisor's worker. No SQLite transaction spans the GET.
 export async function startVerified(
   q: Queue,
   worker: Worker,
-  { signal, request, quotaAvailable, readOpening, context }: Input & {
-    context?: { modeRevision: number };
-    readOpening?: OpeningReader;
-    quotaAvailable: () => boolean;
-  },
+  { signal, request, quotaAvailable, readOpening, context, contractGate }:
+    & Input
+    & StartPermission
+    & {
+      context?: { modeRevision: number };
+      readOpening?: OpeningReader;
+    },
 ) {
   if (signal.aborted) return { state: "aborted" } as const;
   if (!quotaReady(quotaAvailable)) return { state: "quota" } as const;
@@ -158,10 +215,24 @@ export async function startVerified(
     }
     if (!quotaReady(quotaAvailable)) return { state: "quota" } as const;
     if (signal.aborted) return { state: "aborted" } as const;
-    const job = worker.start(candidate);
-    return job
-      ? { state: "started", job } as const
-      : { state: "stale" } as const;
+    let permitted = true;
+    const permission = { signal, quotaAvailable, contractGate };
+    const job = worker.start(candidate, {
+      ...permission,
+      ready: () => permitted = quotaReady(quotaAvailable),
+    });
+    if (!job) {
+      if (signal.aborted) return { state: "aborted" } as const;
+      if (!permitted || (contractGate && !contractGate.validFor(q.contracts))) {
+        return { state: "quota" } as const;
+      }
+      return { state: "stale" } as const;
+    }
+    const readyAt = performance.now();
+    if (!confirmStart(q, worker, job, permission)) {
+      return { state: "stopping" } as const;
+    }
+    return { state: "started", job, readyAt } as const;
   } catch (error) {
     if (error instanceof StartUnconfirmed) {
       return { state: "stopping" } as const;

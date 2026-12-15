@@ -49,7 +49,7 @@ export async function monitorRoles(
   };
   const quota = () => localQuota() && contract?.available() === true;
   let refreshDeadline: (() => void) | undefined;
-  async function drive(job: Readonly<Job>, q: Queue) {
+  async function drive(job: Readonly<Job>, q: Queue, readyAt: number) {
     const generation = key(job), owner = worker.lifetime(generation);
     const timeout = new AbortController();
     const lifetime = AbortSignal.any([
@@ -85,10 +85,14 @@ export async function monitorRoles(
     const stopped = Promise.withResolvers<null>();
     const cancel = () => stopped.resolve(null);
     lifetime.addEventListener("abort", cancel, { once: true });
-    const budget = Math.min(preparationMs, worker.remainingMs(generation));
+    // Include the synchronous local checks before the role callback.
+    const expiresAt = Math.min(
+      readyAt + preparationMs,
+      performance.now() + worker.remainingMs(generation),
+    );
+    const budget = Math.max(0, expiresAt - performance.now());
     // A synchronous provider can return a resolved promise after the
     // deadline, before the timer gets a chance to run.
-    const expiresAt = performance.now() + budget;
     function checkPreparation() {
       if (performance.now() >= expiresAt) timeout.abort();
       lifetime.throwIfAborted();
@@ -188,8 +192,8 @@ export async function monitorRoles(
         };
       },
       // Never await ACP or evidence on the monitor's observation path.
-      onStarted(job, queue) {
-        const task = drive(job, queue).catch(() => {
+      onStarted(job, queue, readyAt) {
+        const task = drive(job, queue, readyAt).catch(() => {
           // A database fault can prevent even a hold. Surface the failure
           // independently of the asynchronous reporting sink.
           console.warn("Role supervision unavailable");
