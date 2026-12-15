@@ -186,6 +186,18 @@ a:hover {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.case-transition {
+  margin-top: 4px;
+  padding: 6px 10px;
+  max-width: 19rem;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-left: 3px solid #bc6100;
+  color: #693400;
+  background: #fff5e7;
+}
 .case-notes {
   max-width: 19rem;
   white-space: normal;

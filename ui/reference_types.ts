@@ -16,5 +16,6 @@ export type PublicationNote = {
 export type CaseLink = {
   kind: keyof typeof referenceNames;
   href: string;
+  workflow?: "uncertain" | "rejected";
   notes?: PublicationNote[];
 };

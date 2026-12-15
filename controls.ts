@@ -154,18 +154,13 @@ function report(
     return null;
   }
 }
-function workflowCounts(
-  q: Queue,
-  tracking: DashboardTracking,
-  visible: Set<number>,
-) {
-  const counts = { uncertain: 0, rejected: 0 };
+function workflowSummary(q: Queue, tracking: DashboardTracking) {
+  const states = new Map<number, "uncertain" | "rejected">();
   for (const row of q.jira.unresolved(tracking.scope)) {
-    if (!visible.has(Number(row.issue))) continue;
-    if (row.uncertain) counts.uncertain++;
-    else counts.rejected++;
+    states.set(Number(row.issue), row.uncertain ? "uncertain" : "rejected");
   }
-  return counts;
+  const counts = { uncertain: 0, rejected: 0 };
+  return { counts, states };
 }
 function approvalCounts(
   q: Queue,
@@ -215,6 +210,7 @@ function readSnapshot(
     ? handoffSummaries(page.handoffs, user.id, visibleJobs)
     : undefined;
   const scores = decision ? q.priorities.breakdown() : undefined;
+  const workflow = tracking ? workflowSummary(q, tracking) : undefined;
   const jobs = visibleJobs.map((job) => ({
     ...job,
     ranking: scores?.get(job.issue)?.priority === job.priority
@@ -233,7 +229,14 @@ function readSnapshot(
       : undefined,
     links: [
       ...(published?.get(job.issue) ?? []),
-      ...(tracking ? trackingLinks(q, tracking, user.id, job.issue) : []),
+      ...(tracking
+        ? trackingLinks(q, tracking, user.id, job.issue).map((link) => {
+          const state = workflow?.states.get(job.issue);
+          if (link.kind !== "jira" || !state || !workflow) return link;
+          workflow.counts[state]++;
+          return { ...link, workflow: state };
+        })
+        : []),
     ],
   }));
   const visible = new Set(jobs.map((j) => j.issue));
@@ -286,17 +289,7 @@ function readSnapshot(
     monitors: q.observations.report(),
     knowledge: page?.knowledge?.(),
     ...q.github.branches.dashboardCounts(),
-    jiraWorkflow: tracking
-      ? workflowCounts(
-        q,
-        tracking,
-        new Set(
-          jobs.filter((j) => j.links.some((l) => l.kind === "jira")).map((j) =>
-            j.issue
-          ),
-        ),
-      )
-      : undefined,
+    jiraWorkflow: workflow?.counts,
     priorities: tracking
       ? approvalCounts(q, user.id, tracking, "jira")
       : undefined,

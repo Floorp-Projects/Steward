@@ -7,6 +7,7 @@ const titles = {
 export default function CaseLinks(
   { issue, links }: { issue: number; links: CaseLink[] },
 ) {
+  const workflow = links.find((l) => l.kind === "jira")?.workflow;
   const notes = links.find((l) => l.kind === "confluence")?.notes;
   return (
     <>
@@ -24,6 +25,19 @@ export default function CaseLinks(
           </a>
         ))}
       </nav>
+      {workflow && (
+        <p className="case-transition">
+          <strong>
+            {workflow === "uncertain"
+              ? "Jira の状態変更を照合中"
+              : "Jira の状態変更は未反映です"}
+          </strong>
+          <br />
+          {workflow === "uncertain"
+            ? "再送しないでください。"
+            : "新しい進捗と承認が必要です。"}
+        </p>
+      )}
       {!!notes?.length && (
         <details className="case-notes">
           <summary>調査ページの掲載履歴</summary>

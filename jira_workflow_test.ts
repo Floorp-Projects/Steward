@@ -270,13 +270,19 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     await run();
     const first = writes[0];
     check(first && q.jira.waiting() === 1);
-    const counts = (permission = true, scope = approval.scope) =>
+    const dashboard = (permission = true, scope = approval.scope) =>
       snapshot(q, { id: "reader", grants: ["view"] }, undefined, undefined, {
         scope,
         ledger,
         origin: site.origin,
         canView: () => permission,
-      }).jiraWorkflow!;
+      });
+    const counts = (permission = true, scope = approval.scope) =>
+      dashboard(permission, scope).jiraWorkflow!;
+    const status = (permission = true) =>
+      dashboard(permission).jobs[0].links.find((l) => l.kind === "jira")
+        ?.workflow;
+    check(status() === "uncertain" && status(false) === undefined);
     check(
       counts().uncertain === 1 && counts(false).uncertain === 0 &&
         counts(true, "other").uncertain === 0,
@@ -307,6 +313,7 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     await run();
     check(q.jira.waiting() === 0 && writes.length === 1);
     check(counts().rejected === 1 && counts(false).rejected === 0);
+    check(status() === "rejected" && status(false) === undefined);
     q.requestMode("running");
     await run();
     check(writes.at(-1)?.stage === "working" && q.jira.waiting() === 1);
@@ -325,6 +332,7 @@ Deno.test("Jira の未確認遷移があっても進捗は残し、恒久的な�
     await run();
     check(q.jira.waiting() === 0 && writes.slice().length === 2);
     check(counts().uncertain === 0 && counts().rejected === 0);
+    check(status() === undefined);
   } finally {
     q.close();
     ledger.close();

@@ -786,14 +786,17 @@ function App() {
                     <p>再試行には、未反映の記録を指定した再承認が必要です。</p>
                   </div>
                 )}
-                {(data.jiraWorkflow?.uncertain || data.jiraWorkflow?.rejected ||
-                  data.investigations !== undefined ||
-                  data.knowledge !== undefined ||
-                  data.priorities !== undefined) && (
-                  <Suspense fallback={<p>掲載状況を読み込み中…</p>}>
-                    <PublicationStatus data={data} />
-                  </Suspense>
-                )}
+                {!error &&
+                  (data.jiraWorkflow?.uncertain ||
+                    data.jiraWorkflow?.rejected ||
+                    data.investigations !== undefined ||
+                    data.knowledge !== undefined ||
+                    data.priorities !== undefined) &&
+                  (
+                    <Suspense fallback={<p>掲載状況を読み込み中…</p>}>
+                      <PublicationStatus data={data} />
+                    </Suspense>
+                  )}
               </section>
             </div>
             {(audit.length > 0 || page.audit) && (

@@ -295,16 +295,23 @@ def exercise(browser, base, width, screenshots=None):
         for number in (7, 8, 12):
             expect(page.get_by_role("link", name=f"#{number} Jira（新しいタブ）")).to_have_attribute(
                 "href", f"https://tracking.invalid/browse/DEMO-{number}")
+            transition_note = page.locator(".jobs tr").filter(has=page.get_by_text(f"#{number}", exact=True)).locator(".case-transition")
+            expect(transition_note).to_contain_text("未反映です" if number == 12 else "再送しないでください")
+            assert transition_note.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots and number == 12:
+                transition_note.screenshot(path=screenshots / f"Steward-Jira-Case-{width}.png")
         jira_state = "limited"
         refresh.click()
         expect(change_status.locator("dd")).to_have_text(["1 件", "0 件"])
         expect(change_status).not_to_contain_text("新しい進捗記録と承認")
         expect(page.get_by_role("link", name="#8 Jira（新しいタブ）")).to_have_count(0)
         expect(page.get_by_role("link", name="#12 Jira（新しいタブ）")).to_have_count(0)
+        expect(page.locator(".case-transition")).to_have_count(1)
         jira_state = "finished"
         refresh.click()
         expect(jira).to_contain_text("次回待ち")
         expect(change_status).to_have_count(0)
+        expect(page.locator(".case-transition")).to_have_count(0)
         expect(page_link).to_be_visible()
         expect(notes.locator("li").first).to_be_hidden()
         expect(jira).to_contain_text("処理あり")
@@ -444,9 +451,17 @@ def exercise(browser, base, width, screenshots=None):
         assert len(commands) == 1
         # First interruption never reaches the server. The emergency path is
         # exercised separately. No earlier ID may starve the next receipt.
+        capacity = "capacityLow"
+        jira_state = "limited"
+        refresh.click()
+        expect(change_status).to_be_visible()
+        capacity = None
         faults.append(lambda r: r.abort())
         pause.click()
         expect(page.get_by_role("alert")).to_contain_text("操作結果が不明")
+        expect(change_status).to_have_count(0)
+        expect(page.locator(".case-transition")).to_have_count(0)
+        jira_state = "recent"
         expect(page.locator(".qa-wait")).to_have_count(0)
         expect(page.locator(".followup-notice")).to_have_count(0)
         expect(page_link).to_have_count(0)
