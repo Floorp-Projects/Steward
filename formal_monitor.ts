@@ -398,6 +398,7 @@ export async function confirmReviewNotice(
   if (withdrawChangedOrigins(q, issue, q.modeRevision())) return false;
   let target: FormalTarget | undefined = reviewNoticeTarget(q, issue, payload);
   if (!target) return false;
+  const sameSweep = q.formalWaits.watch(issue), mode = target.modeRevision;
   const revision = q.revision(issue), run = q.get(issue)?.expected;
   if (!run) return false;
   try {
@@ -449,7 +450,22 @@ export async function confirmReviewNotice(
     state === "same" && reviewNoticeTarget(q, issue, payload) &&
     !formalExpired(sources)
   ) {
-    retain?.(captureWindow(sources));
+    // Once a pre-commit read fails the same delivery attempt cannot regain
+    // authorization, even if the queue is immediately readable again.
+    let valid = true;
+    retain?.({
+      ...captureWindow(sources),
+      currentSweep: () => {
+        try {
+          valid = valid && !!reviewNoticeTarget(q, issue, payload) &&
+            revision === q.revision(issue) &&
+            mode === q.modeRevision() && sameSweep();
+        } catch {
+          valid = false;
+        }
+        return valid;
+      },
+    });
     return true;
   }
   q.invalidateFormalReview(

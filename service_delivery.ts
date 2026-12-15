@@ -65,7 +65,7 @@ type GitHub =
 type Discord =
   & Omit<
     Parameters<typeof discordDelivery>[1],
-    "canPublish" | "verifyReview" | "verifyReply"
+    "canPublish" | "verifyReview" | "verifyReply" | "reservationCurrent"
   >
   & {
     store: DiscordDeliveryStore;
@@ -364,6 +364,7 @@ async function deliverPass(
           ? discordDelivery(discord.store, {
             ...discord,
             request: wrap(discord.request),
+            reservationCurrent: check,
             canPublish,
             verifyReply: (op, t) =>
               discord.replies

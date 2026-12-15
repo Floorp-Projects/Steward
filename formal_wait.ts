@@ -52,6 +52,15 @@ export class FormalWaits {
       WHERE formal_waits.revision IS NOT excluded.revision OR formal_waits.reason IS NULL`,
     ).run(issue, crypto.randomUUID(), revision);
   }
+  // Delivery observes a sweep without replacing it. An initial review may
+  // predate the first sweep, so a transition from no row also supersedes it.
+  watch(issue: number) {
+    const read = () =>
+      this.db.prepare("SELECT cycle FROM formal_waits WHERE issue=?").get(issue)
+        ?.cycle;
+    const cycle = read();
+    return () => read() === cycle;
+  }
   begin(
     issue: number,
     mode: number,

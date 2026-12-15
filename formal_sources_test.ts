@@ -2757,6 +2757,139 @@ Deno.test("独立した PR 状態の有効期間を成果物照合中に超え�
     f.q.close();
   }
 });
+for (
+  const phase of [
+    "sweep",
+    "emergency",
+    "withdraw",
+    "during-read",
+    "first-sweep",
+    "inserted",
+    "inserted-stop",
+    "busy-once",
+  ]
+) {
+  Deno.test(
+    "Discord の予約前に別接続でレビュー通知の前提が変わったら送信枠を消費しない " +
+      phase,
+    async () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const f = setup(new Queue(path)), { q, source, stop } = f;
+      const peer = new Queue(path);
+      const db = new DatabaseSync(":memory:"),
+        store = new DiscordDeliveryStore(db),
+        remote = new DiscordFixture();
+      const send = () =>
+        deliverServices(
+          q,
+          {
+            formal: source,
+            discord: {
+              store,
+              reviewed: () => destination,
+              request: (r) => remote.request(r),
+            },
+          },
+          stop.signal,
+          "discord",
+        );
+      try {
+        eq(store.threads.import(data.legacy, data.candidate).ok, true);
+        eq(store.threads.switchOwner(issue, "legacy", 0), true);
+        await f.sync();
+        await f.decide();
+        acknowledge(q);
+        eq(await f.assess(), "review");
+        const rev = peer.revision(issue), mode = peer.modeRevision();
+        const sweep = () =>
+          peer.formalWaits.begin(issue, mode, rev, "review").current();
+        if (phase !== "first-sweep") eq(sweep(), true);
+        let changed = false;
+        const begin = store.begin.bind(store), review = source.review;
+        if (phase === "during-read") {
+          source.review = (...args) => {
+            if (!changed) changed = sweep();
+            return review(...args);
+          };
+        } else {
+          store.begin = (...args) => {
+            if (phase === "sweep" || phase === "first-sweep") changed = sweep();
+            if (phase === "inserted" || phase === "inserted-stop") {
+              const assertReservation = args[4]!;
+              args[4] = () => {
+                if (
+                  !changed &&
+                  db.prepare("SELECT 1 FROM discord_post_sources").get()
+                ) {
+                  changed = phase === "inserted"
+                    ? sweep()
+                    : peer.requestMode("emergency") &&
+                      peer.requestMode("running");
+                }
+                assertReservation();
+              };
+            }
+            if (phase === "emergency") {
+              changed = peer.requestMode("emergency") &&
+                peer.requestMode("running");
+            }
+            if (phase === "busy-once") {
+              const proof = q.reviewProof.bind(q);
+              q.reviewProof = () => {
+                changed = true;
+                q.reviewProof = proof;
+                throw Error("temporary queue read failure");
+              };
+            }
+            if (phase === "withdraw") {
+              changed = peer.invalidateFormalReview(
+                issue,
+                peer.get(issue)!.expected!,
+                rev,
+                mode,
+                "formal evidence unavailable",
+              );
+            }
+            return begin(...args);
+          };
+        }
+        await send();
+        eq(changed, true);
+        eq(remote.posts.length, 0);
+        for (
+          const table of [
+            "discord_posts",
+            "discord_post_sources",
+            "discord_routes",
+          ]
+        ) {
+          eq(db.prepare("SELECT count(*) AS n FROM " + table).get()?.n, 0);
+        }
+        const pending = q.outbox.pending("discord").find((o) =>
+          o.event === "result"
+        );
+        if (phase === "withdraw") {
+          eq(q.get(issue)?.stage, "qa");
+          eq(pending, undefined);
+        } else {
+          eq(pending?.tries, 0);
+          store.begin = begin;
+          source.review = review;
+          await send();
+          await send();
+          eq(remote.posts.length, 1);
+        }
+      } finally {
+        q.close();
+        peer.close();
+        db.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+
 Deno.test("Discord のレビュー通知予約待ちで PR 確認が失効したら送信せず、次回の再確認で一度だけ送る", async () => {
   const f = setup(), { q, source, stop } = f;
   const db = new DatabaseSync(":memory:"),

@@ -205,6 +205,7 @@ export class DiscordDeliveryStore {
     expectedProgress?: number,
     replyPayload?: string,
     reviewWindow?: FormalWindow,
+    assertReservation?: () => void,
   ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -215,6 +216,7 @@ export class DiscordDeliveryStore {
         (expectedProgress !== undefined &&
           this.inheritedProgress(t.issue) !== expectedProgress)
       ) return false;
+      assertReservation?.();
       if (reviewWindow && formalExpired(reviewWindow)) return false;
       const claimed = this.db.prepare(
         `INSERT OR IGNORE INTO discord_posts
@@ -239,6 +241,7 @@ export class DiscordDeliveryStore {
         t.generation,
         currentRendering,
       );
+      assertReservation?.();
       if (reviewWindow && formalExpired(reviewWindow)) return false;
       this.db.exec("COMMIT");
       return true;

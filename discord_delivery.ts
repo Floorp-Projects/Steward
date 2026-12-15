@@ -16,6 +16,9 @@ import type {
 } from "./discord_delivery_store.ts";
 
 type Options = {
+  // Queue-only check. Never call remote providers or route resolution while
+  // the Discord ledger holds its writer reservation.
+  reservationCurrent?: (op: Readonly<Operation>) => boolean;
   verifyReply?: (
     op: Readonly<Operation>,
     target: DiscordTarget,
@@ -267,8 +270,15 @@ function validReceipt(
 // unarchive a thread, replay old replies, or transfer ownership here.
 export function discordDelivery(
   store: DiscordDeliveryStore,
-  { request, reviewed, canPublish, candidate, verifyReview, verifyReply }:
-    Options,
+  {
+    request,
+    reviewed,
+    canPublish,
+    candidate,
+    verifyReview,
+    verifyReply,
+    reservationCurrent,
+  }: Options,
   other?: AsyncAdapter,
 ): AsyncAdapter {
   async function confirm(
@@ -409,7 +419,22 @@ export function discordDelivery(
       // The ownership check and claim share the same SQLite write lock.
       // No await or callback intervenes between committing the claim and dispatch.
       const replyPayload = op.event === "reply" ? op.payload : undefined;
-      if (!store.begin(message, progress, replyPayload, reviewWindow)) {
+      const assertReservation = () => {
+        if (!reservationCurrent) return;
+        try {
+          if (reservationCurrent(op) === true) return;
+        } catch { /* No queue evidence, so no dispatch. */ }
+        throw new BeforeDispatch("Discord reservation changed");
+      };
+      if (
+        !store.begin(
+          message,
+          progress,
+          replyPayload,
+          reviewWindow,
+          assertReservation,
+        )
+      ) {
         if (store.get(key)) throw Error("Discord reconciliation required");
         if (reviewWindow && formalExpired(reviewWindow)) {
           throw new BeforeDispatch("Review evidence expired");
