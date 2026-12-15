@@ -1,3 +1,4 @@
+import { dashboardBacklog } from "./dashboard_backlog.ts";
 import { api as githubApi, signedDelivery } from "./signed_case.ts";
 import { control } from "../controls.ts";
 import { ContractQuota } from "../contract_quota.ts";
@@ -410,6 +411,7 @@ if (retirement) {
     console.log("released");
   });
 }
+if (Deno.args[0] === "--backlog") await dashboardBacklog(queue);
 const handle = dashboardServer({
   sample: () => {
     throw Error("synthetic measurement unavailable");

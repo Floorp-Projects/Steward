@@ -503,6 +503,48 @@ def exercise_retirement(browser, root, command):
             process.wait(timeout=5)
 
 
+def exercise_backlog(browser, root, command):
+    process = subprocess.Popen(command + ["--backlog"], cwd=root,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo", service_workers="block")
+    try:
+        base = process.stdout.readline().strip()
+        assert re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
+        context.route("**/*", lambda route: route.continue_() if
+                      route.request.url.startswith(base + "/") else route.abort())
+        page = context.new_page()
+        page.goto(base)
+        page.get_by_role("button", name="Google でログイン").click()
+        refresh = page.get_by_role("button", name="更新", exact=True)
+        def link(issue):
+            return page.locator(f'.jobs a[href="https://github.com/Floorp-Projects/Floorp/issues/{issue}"]')
+        for issue in (91, 92, 93):
+            expect(link(issue)).to_be_visible()
+        for visible in (False, True):
+            process.stdin.write("1")
+            process.stdin.flush()
+            for _ in range(12):
+                refresh.click()
+                if not link(91).count() and bool(link(92).count()) == visible:
+                    break
+                page.wait_for_timeout(100)
+            for width in (320, 390, 1366):
+                page.set_viewport_size({"width": width, "height": 900})
+                expect(link(93)).to_be_visible()
+                expect(page.get_by_text("#91", exact=True)).to_have_count(0)
+                if visible:
+                    expect(link(92)).to_be_visible()
+                else:
+                    expect(page.get_by_text("#92", exact=True)).to_have_count(0)
+                expect(page.locator("body")).not_to_contain_text("fixture-content")
+        print(browser.version, "Backlog assignment and edit held, only reapproved issue restored")
+    finally:
+        context.close()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
@@ -526,6 +568,7 @@ def main():
                 exercise(browser, base, width, args.screenshots)
                 print(browser.version, width, "Workspace and command recovery OK")
             exercise_retirement(browser, root, command)
+            exercise_backlog(browser, root, command)
             browser.close()
     finally:
         if process.poll() is None:
