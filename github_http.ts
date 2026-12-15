@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { REPO } from "./queue.ts";
 import { readBoundedBody } from "./webhook_body.ts";
@@ -85,9 +86,7 @@ async function exchange(
       });
       const bytes = await readBoundedBody(input, 2 ** 20, 10000, media);
       requireMatch(typeof bytes !== "number");
-      const value = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      ) as unknown;
+      const value = parseUniqueJson(bytes) as unknown;
       return { value, link: response.headers.get("link") };
     } finally {
       if (!response?.bodyUsed) void response?.body?.cancel().catch(() => {});

@@ -602,3 +602,41 @@ Deno.test("単独の判定巡回を再起動しても応答消失した依頼を
     Deno.removeSync(path);
   }
 });
+
+Deno.test("重複する判定を含む応答は承認せず、同じ判定の照会だけで復旧する", async () => {
+  const q = new Queue();
+  try {
+    receive(q);
+    const calls: string[] = [];
+    let original: ReturnType<typeof answer> | undefined;
+    const { openings } = openingAuthority({
+      ...config,
+      request: (req) => {
+        calls.push(req.method + " " + req.url);
+        original ??= answer(req, { ...decision, verdict: "security" });
+        if (calls.length === 3) return Promise.resolve(Response.json(original));
+        const ambiguous = JSON.stringify(answer(req)).replace(
+          '"verdict":',
+          '"verd\\u0069ct":"security","verdict":',
+        );
+        return Promise.resolve(
+          new Response(ambiguous, {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      },
+    });
+    for (let i = 0; i < 2; i++) {
+      check((await reviewOpenings(q, openings, signal)).held === 1);
+      check(!q.get(issue) && !q.outbox.pending().length);
+    }
+    check((await reviewOpenings(q, openings, signal)).isolated === 1);
+    check(
+      calls.length === 3 &&
+        calls.slice(1).every((v) => v === calls[0].replace("POST", "GET")),
+    );
+    check(q.get(issue)?.hold === "security");
+  } finally {
+    q.close();
+  }
+});

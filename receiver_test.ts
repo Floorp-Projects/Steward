@@ -19,9 +19,10 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
     id: string,
     installation = 7,
     tamper = false,
+    repeated = false,
   ) => {
     const event = opened(n);
-    const body = JSON.stringify({
+    const eventBody = JSON.stringify({
       ...event,
       installation: { id: installation },
       issue: {
@@ -31,6 +32,9 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
         assignees: n === 3 ? [{}] : [],
       },
     });
+    const body = repeated
+      ? eventBody.replace('"assignees":', '"assign\\u0065es":[{}],"assignees":')
+      : eventBody;
     const sig = new Uint8Array(
       await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)),
     ).toHex();
@@ -50,6 +54,8 @@ Deno.test("受信APIの署名・配信対象・再起動・隔離と分類の一
   try {
     eq(await send(1, "a", 7, true), 401);
     eq(await send(1, "a", 55), 403);
+    eq(await send(1, "a", 7, false, true), 400);
+    eq(q.github.get(1), undefined);
     eq(await send(1, "a"), 202);
     eq(await send(2, "b"), 202);
     eq(await send(3, "c"), 202);

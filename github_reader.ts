@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import { createHash } from "node:crypto";
 import { timestamp } from "./github_time.ts";
 import { REPO } from "./queue.ts";
@@ -118,11 +119,7 @@ async function load(
       offset += value.length;
     }
     try {
-      return JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(
-          bytes.subarray(0, offset),
-        ),
-      );
+      return parseUniqueJson(bytes.subarray(0, offset));
     } catch {
       throw new IssueReadError("invalid_response");
     }

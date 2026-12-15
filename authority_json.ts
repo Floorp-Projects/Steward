@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { readBoundedBody } from "./webhook_body.ts";
 
@@ -68,9 +69,7 @@ export function authorityJson(
             });
             const bytes = await readBoundedBody(body, 8192, timeoutMs, media);
             if (typeof bytes === "number") return null;
-            return JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-            );
+            return parseUniqueJson(bytes);
           } finally {
             if (!response.bodyUsed) {
               void response.body?.cancel().catch(() => {});

@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./unique_json.ts";
 import { actions, timestamp } from "./github_intake.ts";
 import { parseIssue, Queue, REPO } from "./queue.ts";
 import { readWebhookBody } from "./webhook_body.ts";
@@ -22,7 +23,7 @@ function signed(
   );
 }
 function decode(raw: Uint8Array<ArrayBuffer>) {
-  const e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+  const e = parseUniqueJson(raw);
   const issue = parseIssue(e);
   if (!issue) return null;
   return {
@@ -95,7 +96,7 @@ export function receiver(q: Queue, key: CryptoKey, installation: number) {
     }
     let e;
     try {
-      e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+      e = parseUniqueJson(raw);
     } catch {
       return reply(400);
     }
