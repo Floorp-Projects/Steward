@@ -445,3 +445,45 @@ Deno.test("単独順位巡回は固定した設定で独立審査を照合し、
     Deno.removeSync(file);
   }
 });
+
+Deno.test("順位の記録中に審査期限を過ぎたら変更・予約・既読記録をまとめて戻し、再起動後に再照合", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let q = new Queue(path);
+  const now = Date.now;
+  try {
+    q.receive(opened(1));
+    const revision = q.revision.bind(q), original = revision(1);
+    let expired = false;
+    // Move the clock only after the change, when the result revision is read.
+    q.revision = (issue) => {
+      if (q.get(issue)?.priority === 1) {
+        expired = true;
+        Date.now = () => now() + 120000;
+      }
+      return revision(issue);
+    };
+    try {
+      const result = await pass(q);
+      check(expired && result === "unavailable");
+    } finally {
+      Date.now = now;
+    }
+    q.close();
+    q = new Queue(path);
+    check(
+      q.get(1)?.priority === 3 && q.revision(1) === original &&
+        !q.outbox.pending().some((o) => o.event === "priority"),
+    );
+    if (q.progress.read("ranking")?.position) await pass(q);
+    check(await pass(q) === "processed" && q.get(1)?.priority === 1);
+    check(
+      q.outbox.pending("jira").filter((o) => o.event === "priority").length ===
+        1,
+    );
+  } finally {
+    Date.now = now;
+    q.close();
+    Deno.removeSync(path);
+  }
+});

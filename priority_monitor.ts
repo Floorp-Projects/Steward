@@ -90,6 +90,8 @@ export class PriorityReviews {
     const { severity, impact, frequency, workaround, release } =
       approval.factors;
     const facts = { severity, impact, frequency, workaround, release };
+    const expired = () =>
+      signal.aborted || performance.now() >= deadline || Date.now() >= expires;
     return this.tx(() => {
       if (!this.current(subject)) return "waiting";
       const now = Date.now();
@@ -114,9 +116,7 @@ export class PriorityReviews {
         factors,
         ...result,
       });
-      if (
-        signal.aborted || performance.now() >= deadline || Date.now() >= expires
-      ) return "waiting";
+      if (expired()) return "waiting";
       this.db.prepare("INSERT OR IGNORE INTO priority_models VALUES(?,?)").run(
         policy,
         model.definition,
@@ -139,6 +139,10 @@ export class PriorityReviews {
         decision,
       );
       if (saved.changes !== 1) throw Error("Missing priority assessment");
+      // Writing the history and delivery intents can exhaust the remaining
+      // window. Throw to roll back the entire transaction, including the
+      // record that prevents a second application.
+      if (expired()) throw Error("Priority assessment expired during commit");
       return "processed";
     });
   }
