@@ -18,6 +18,7 @@ export type WorkspaceReview = {
   source: string;
   outcome: "exited" | "never-started";
   kind:
+    | "restore"
     | "lost"
     | "start"
     | "deadline"
@@ -92,7 +93,9 @@ export function RestartReview(
                   {workspace.outcome === "exited"
                     ? "前の作業環境は終了・削除済みです。"
                     : "前の作業環境が起動しなかったことを確認済みです。"}
-                  {workspace.kind === "lost" || workspace.kind === "start"
+                  {workspace.kind === "restore"
+                    ? "保存元と復元先、承認の有効期限を確認してください。再開時にもう一度照合します。"
+                    : workspace.kind === "lost" || workspace.kind === "start"
                     ? null
                     : "制限時間内に終えられる作業範囲を確認してください。"}次回は新しい作業環境を使い、失敗回数と履歴を引き継ぎます。
                 </p>

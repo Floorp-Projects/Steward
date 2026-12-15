@@ -563,6 +563,21 @@ def exercise_retirement(browser, root, command, screenshots=None):
         expect(page.locator(".jobs tr").filter(has=page.get_by_text("#16", exact=True))).to_contain_text("着手待ち")
         expect(page.get_by_role("region", name="#17 作業環境の復旧判断")).to_contain_text("担当の作業が時間内に完了しませんでした")
         expect(pending).to_be_visible()
+        recheck = page.get_by_role("region", name="#22 作業環境の復旧判断")
+        expect(recheck).to_contain_text("保存元と復元先、承認の有効期限")
+        expect(page.get_by_text("private-condition", exact=False)).to_have_count(0)
+        recheck.get_by_label("再開の理由").fill("承認の更新を確認済み")
+        recheck.get_by_role("checkbox").check()
+        for width in (320, 390, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            assert recheck.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+            if screenshots:
+                recheck.screenshot(path=screenshots / f"Steward-Recheck-{width}.png")
+        recheck.get_by_role("button", name="再開を記録する").click()
+        expect(recheck).to_have_count(0)
+        page.reload()
+        expect(page.locator(".jobs tr").filter(has=page.get_by_text("#22", exact=True))).to_contain_text("着手待ち")
+        expect(pending).to_be_visible()
         print(browser.version, "Retirement confirmation and emergency resume OK")
     finally:
         context.close()

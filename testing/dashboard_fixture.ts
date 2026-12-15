@@ -1,3 +1,4 @@
+import { Checkpoints } from "../checkpoints.ts";
 import { dashboardBacklog } from "./dashboard_backlog.ts";
 import { api as githubApi, signedDelivery } from "./signed_case.ts";
 import { control } from "../controls.ts";
@@ -6,14 +7,14 @@ import { KnowledgeLedger } from "../knowledge_ledger.ts";
 import { KnowledgeFixture } from "./knowledge.ts";
 import { deliverServices } from "../service_delivery.ts";
 import { runRoleFlow } from "../role_flow.ts";
-import { driverFixture } from "./role_fixture.ts";
+import { driverFixture, fake as roleTransport } from "./role_fixture.ts";
 // Browser tests only. Localhost simulates the HTTPS entry point and replaces
 // the provider redirect with a signed, in-memory identity. Never deploy this.
 import { dashboardServer } from "../dashboard_server.ts";
 import { issuer } from "./workspace.ts";
 import { Queue, REPO } from "../queue.ts";
 import { MockGVisor, Worker } from "../worker.ts";
-import { opened } from "../demo.ts";
+import { opened, sample } from "../demo.ts";
 import { TrackingLedger } from "../tracking_ledger.ts";
 import { site } from "./services.ts";
 let local = "";
@@ -379,7 +380,54 @@ if (retirement) {
       })
     ) throw Error("Missing branch rejection");
   }
-  Object.assign(host, { lineage: crypto.randomUUID() });
+  const lineage = crypto.randomUUID();
+  Object.assign(host, { lineage });
+  const store = new Checkpoints(":memory:");
+  try {
+    const saved = driverFixture().driver;
+    saved.open = ({ role }) =>
+      roleTransport("synthetic-22/" + role, [], [], false);
+    saved.handoff = {
+      store,
+      lineage,
+      maxBytes: 10,
+      capture: (origin) =>
+        Promise.resolve({
+          ...origin,
+          base: "b".repeat(40),
+          bytes: Uint8Array.of(1),
+        }),
+      review: (r) =>
+        Promise.resolve({
+          ...r,
+          approval: 1,
+          approved: true,
+          eligible: true,
+          next: "private-step",
+          condition: "private-condition",
+          validUntil: r.destination === null ? expires : 1,
+        }),
+      install() {
+        throw Error("Unexpected installation");
+      },
+      inspect() {
+        throw Error("Unexpected inspection");
+      },
+    };
+    queue.receive(opened(22));
+    if (await runRoleFlow(queue, worker, worker.start()!, saved) !== "qa") {
+      throw Error("Missing checkpoint");
+    }
+    queue.expect(22, sample.sha, sample.run);
+    if (
+      queue.result(22, { ...sample, qa: "failed" }) !== "queued" ||
+      await runRoleFlow(queue, worker, worker.start()!, saved) !== "blocked" ||
+      queue.workspaceReview(22)?.kind !== "restore"
+    ) throw Error("Missing expired approval");
+  } finally {
+    store.close();
+  }
+
   queue.receive(opened(21));
   if (worker.start()?.issue !== 21) throw Error("Missing orphan");
   host.loseOwner("21/1");
