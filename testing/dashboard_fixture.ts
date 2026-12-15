@@ -318,7 +318,7 @@ for (const issue of [13, 14]) {
   const start = { ...opening, issue, delivery: "start-" + issue };
   queue.github.observe(start);
   queue.github.confirm(issue, 1, "normal", { ...start, author: "User" });
-  for (let n = 0; n < (issue === 13 ? 2 : 1); n++) {
+  for (let n = 0; n < 2; n++) {
     const early = await signedDelivery("issue_comment", {
       ...payload,
       issue: { ...payload.issue, number: issue },
@@ -337,6 +337,23 @@ for (const issue of [13, 14]) {
     }
   }
   if (issue === 14) {
+    // One notice stays unmatched, the other reports a different closure on edit.
+    const edit = await signedDelivery("issue_comment", {
+      ...payload,
+      issue: { ...payload.issue, number: issue, closed_at: when },
+      sender: user,
+      action: "edited",
+      comment: {
+        id: 14001,
+        user,
+        issue_url: githubApi + "/issues/14",
+        created_at: when,
+        updated_at: when,
+      },
+    });
+    if ((await edit(queue, "closure-edit")).status !== 202) {
+      throw Error("Missing closure edit");
+    }
     const later = {
       ...closed,
       issue,

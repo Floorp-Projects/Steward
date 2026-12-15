@@ -347,7 +347,7 @@ def exercise(browser, base, width, screenshots=None):
         expect(transition.locator("p")).to_be_hidden()
         assert len(commands) == before_check
         for number, message in (("#13", "追記 2 件の終了通知待ち"),
-                                ("#14", "追記 1 件と終了記録が一致しません。GitHub の履歴を確認してください。")):
+                                ("#14", "追記 2 件と終了記録が一致しません。GitHub の履歴を確認してください。")):
             early = page.locator(".jobs tr").filter(has=page.get_by_text(number, exact=True))
             if number == "#13":
                 expect(early).to_contain_text("開閉の確認待ち")
