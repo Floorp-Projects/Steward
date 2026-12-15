@@ -1,3 +1,4 @@
+import { githubDraftClient } from "./github_draft_client.ts";
 import { githubBranchClient } from "./github_branch_client.ts";
 import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -100,7 +101,7 @@ class GitHubFixture {
   beforeReplace = () => {};
   replacements = 0;
   atomic = false;
-  readonly updates: AtomicDraftUpdates = {
+  updates: AtomicDraftUpdates = {
     guarantee: "compare-and-swap",
     replaceIfUnchanged: (expected, body, signal) => {
       this.replacements++;
@@ -1310,4 +1311,100 @@ for (const change of ["approval", "stop"] as const) {
       },
     );
   }
+}
+
+for (
+  const scenario of [
+    "updated",
+    "manual",
+    "conflict",
+    "nonce",
+    "proof",
+    "extra",
+    "lost",
+    "unknown",
+  ]
+) {
+  Deno.test(
+    "PR 条件付き更新の実行先と独立した読み戻し " + scenario,
+    async () => {
+      const { remote, next, id } = await revision();
+      remote.atomic = true;
+      const old = remote.saved!.body;
+      let calls = 0, valid = false, reads = 0;
+      const digest = async (text: string) =>
+        new Uint8Array(
+          await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+        ).toHex();
+      remote.updates = githubDraftClient(
+        "https://writer.invalid",
+        async (req) => {
+          calls++;
+          const data = await req.json();
+          const { nonce, intent, replacement } = data;
+          valid = req.method === "POST" &&
+            req.url === "https://writer.invalid/v1/github/drafts/19" &&
+            req.redirect === "error" && req.credentials === "omit" &&
+            !req.headers.has("authorization") &&
+            Object.keys(data).sort().join() === "intent,nonce,replacement" &&
+            !!nonce &&
+            intent.repo === REPO && intent.number === 19 &&
+            intent.head === "steward/1" && intent.base === "main" &&
+            intent.sha === remote.current && intent.botId === 8 &&
+            intent.title === remote.saved!.title && intent.state === "open" &&
+            intent.draft === true && intent.merged === false &&
+            !Object.hasOwn(intent, "body") &&
+            intent.bodyDigest === await digest(old) &&
+            intent.replacementDigest === await digest(replacement) &&
+            replacement !== old;
+          remote.beforeRead = () => {
+            reads++;
+          };
+          if (scenario === "conflict") {
+            return Response.json({ nonce, intent, state: "fenced-conflict" });
+          }
+          if (scenario === "unknown") {
+            return Response.json({ nonce, intent, state: "conflict" });
+          }
+          remote.saved!.body = scenario === "manual" ? "edited" : replacement;
+          if (scenario === "lost") {
+            throw Error("lost");
+          }
+          if (scenario === "proof") {
+            intent.bodyDigest = intent.replacementDigest;
+          }
+          return Response.json({
+            nonce: scenario === "nonce" ? "old" : nonce,
+            intent,
+            state: "updated",
+            ...(scenario === "extra" ? { more: true } : {}),
+          });
+        },
+      );
+      const result = await Promise.resolve(remote.adapter().apply(id, next))
+        .catch((e: unknown) => e);
+      eq(valid, true);
+      eq(calls, 1);
+      eq(remote.calls.some((r) => r.method === "PATCH"), false);
+      if (scenario === "updated") {
+        eq(typeof result, "string");
+        eq(reads, 1);
+        return;
+      }
+      eq(result instanceof Error, true);
+      eq(result instanceof NotSent, scenario === "conflict");
+      if (scenario === "conflict") {
+        eq(remote.saved!.body, old);
+        return;
+      }
+      eq(reads, scenario === "manual" ? 1 : 0);
+      eq(
+        (await remote.adapter().lookup(id, next)).kind,
+        scenario === "manual" || scenario === "unknown"
+          ? "unknown"
+          : "confirmed",
+      );
+      eq(calls, 1);
+    },
+  );
 }

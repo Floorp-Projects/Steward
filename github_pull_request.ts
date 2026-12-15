@@ -63,6 +63,8 @@ export type AtomicDraftUpdates = {
     signal: AbortSignal,
   ): Promise<
     | { kind: "updated"; pull: unknown }
+    // A bound acknowledgement without a PR document. Require the live GET.
+    | { kind: "readback" }
     // Both outcomes guarantee no write was issued or can subsequently commit.
     | { kind: "conflict" | "unsupported" }
   >;
@@ -434,7 +436,7 @@ export function githubPullRequests(
         }
         if (recheck) await recheck();
         const { title, body, head, base } = draft;
-        let result: unknown;
+        let savedNumber: number;
         if (found) {
           requireMatch(
             updates?.guarantee === "compare-and-swap" &&
@@ -465,30 +467,36 @@ export function githubPullRequests(
           if (outcome.kind === "conflict" || outcome.kind === "unsupported") {
             dispatched = false;
           }
-          requireMatch(outcome.kind === "updated");
-          result = outcome.pull;
+          if (outcome.kind === "readback") savedNumber = found.number;
+          else {
+            requireMatch(outcome.kind === "updated");
+            const saved = pull(outcome.pull, draft, botId, found.number);
+            requireMatch(saved.body === body);
+            savedNumber = saved.number;
+          }
         } else {
-          result = await json(guarded, "/pulls", "POST", {
+          const result = await json(guarded, "/pulls", "POST", {
             title,
             body,
             head,
             base,
             draft: true,
           });
+          const saved = pull(result, draft, botId);
+          requireMatch(saved.body === body);
+          savedNumber = saved.number;
         }
-        const saved = pull(result, draft, botId, found?.number);
-        requireMatch(saved.body === body);
         const latest = pull(
-          await json(guarded, "/pulls/" + saved.number),
+          await json(guarded, "/pulls/" + savedNumber),
           draft,
           botId,
-          saved.number,
+          savedNumber,
         );
         const confirmed = await match(draft, latest);
         requireMatch(
-          confirmed && recorded && publications.pin(op, recorded, saved.number),
+          confirmed && recorded && publications.pin(op, recorded, savedNumber),
         );
-        return receiptFor(op, recorded, saved.number);
+        return receiptFor(op, recorded, savedNumber);
       } catch {
         // Even a transport exception labelled NotSent is ambiguous after dispatch.
         if (!dispatched) throw new NotSent("GitHub publication withheld");
