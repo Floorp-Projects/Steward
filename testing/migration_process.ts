@@ -121,8 +121,8 @@ export async function exerciseMigrationProcess() {
     check([...Deno.readDirSync(output)].length === 0);
     const measured = await run(false, true);
     check(measured);
-    const saved = await run(false);
     await run(true);
+    const saved = await run(false);
     check(
       saved && snapshotDigest(saved.path) === saved.digest &&
         snapshotDigest(measured.path) === measured.digest &&
@@ -202,6 +202,41 @@ export async function exerciseMigrationProcess() {
           verified.pendingRequests === (index === 2 ? 0 : 1),
       );
     }
+    // Re-read the initial six inputs after ownership has changed three times.
+    const proof = [
+      baseline,
+      copy(legacy),
+      copy(candidate),
+      ...["source", "legacy", "candidate"].map((role) =>
+        copy(dir + "/measurement-" + role)
+      ),
+    ];
+    const review = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "--cached-only",
+        "--no-prompt",
+        "--deny-net",
+        "--allow-read=" + dir,
+        "discord_measurement_review.ts",
+        initial.path,
+        initial.digest,
+        current.path,
+        current.digest,
+        current.checkpoint,
+        ...proof.flatMap((c) => [c.path, c.digest]),
+      ],
+      clearEnv: true,
+      env: { DENO_NO_UPDATE_CHECK: "1" },
+      stdin: "null",
+    }).output();
+    check(review.success);
+    const verified = JSON.parse(new TextDecoder().decode(review.stdout));
+    check(
+      verified.initialMeasurementsVerified && verified.reports === 2 &&
+        verified.requests === 2 && verified.replies === 3 &&
+        verified.releaseAllowed === false,
+    );
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }

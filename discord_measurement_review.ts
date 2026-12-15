@@ -1,0 +1,92 @@
+import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
+import {
+  measurementAnchor,
+  measurementBinding,
+  type Measurements,
+  sameMeasurements,
+} from "./discord_measurements.ts";
+import { inspectDiscord } from "./discord_snapshot.ts";
+import { previewMigration } from "./legacy_migration.ts";
+import { type Copy, inspectPair, snapshotDigest } from "./snapshot.ts";
+
+// Check the exact initial six files against a later stopped pair. This
+// does not remeasure current content or attest to the providers' independence.
+export async function reviewMeasurements(
+  queue: Copy,
+  delivery: Copy,
+  checkpoint: string,
+  inputs: Measurements,
+  records: Measurements,
+) {
+  try {
+    if (
+      typeof checkpoint !== "string" ||
+      !/^sha256:[0-9a-f]{64}$/.test(checkpoint)
+    ) return null;
+    const files = [
+      inputs.source,
+      inputs.legacy,
+      inputs.candidate,
+      records.source,
+      records.legacy,
+      records.candidate,
+    ];
+    if (!distinctCopies(files)) return null;
+    const state = await inspectDiscord(
+      queue,
+      delivery,
+      inputs.source,
+      checkpoint,
+    );
+    if (
+      !state?.measurementRecordPresent || !state.checkpointVerified ||
+      !state.registrationsVerified
+    ) return null;
+    const source = readInventoryFile(inputs.source);
+    const counts = previewMigration(source, readInventoryFile(inputs.legacy));
+    if (
+      !counts.ok ||
+      !previewMigration(source, readInventoryFile(inputs.candidate)).ok ||
+      !sameMeasurements(source, inputs, records)
+    ) return null;
+    const matches = await inspectPair(
+      queue,
+      delivery,
+      (_, d) =>
+        measurementAnchor(d, inputs.source.digest)?.[1] ===
+          measurementBinding(inputs, records),
+    );
+    if (
+      !matches || !distinctCopies(files) ||
+      files.some((f) => snapshotDigest(f.path) !== f.digest)
+    ) return null;
+    return {
+      initialMeasurementsVerified: true,
+      reports: counts.reports,
+      requests: counts.requests,
+      replies: counts.replies,
+      releaseAllowed: false,
+    };
+  } catch {
+    return null;
+  }
+}
+if (import.meta.main) {
+  const file = (index: number) => ({
+    path: Deno.args[index],
+    digest: Deno.args[index + 1],
+  });
+  const set = (i: number) => ({
+    source: file(i),
+    legacy: file(i + 2),
+    candidate: file(i + 4),
+  });
+  const result = Deno.args.length === 17
+    ? await reviewMeasurements(file(0), file(2), Deno.args[4], set(5), set(11))
+    : null;
+  if (result) console.log(JSON.stringify(result));
+  else {
+    console.error("Initial measurements unverified.");
+    Deno.exitCode = 1;
+  }
+}

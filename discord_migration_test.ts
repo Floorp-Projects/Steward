@@ -1,3 +1,4 @@
+import { reviewMeasurements } from "./discord_measurement_review.ts";
 import { prepareDiscordOwnership } from "./discord_ownership.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { discordDelivery } from "./discord_delivery.ts";
@@ -700,4 +701,33 @@ Deno.test("照合記録の変更・削除や表の消失を移管前のチェッ
       ),
     );
   }
+});
+Deno.test("再照合時に全員一致の異なる照合値や古いチェックポイントを拒否し、識別子を返さない", async () => {
+  using f = files();
+  const r = records(f);
+  const result = await compare(f, r);
+  check(result);
+  const delivery = copy(f.dir + "/" + result.file);
+  const run = (checkpoint: string) =>
+    reviewMeasurements(f.queue, delivery, checkpoint, f, {
+      source: f.save("source-record", r.source),
+      legacy: f.save("legacy-record", r.legacy),
+      candidate: f.save("candidate-record", r.candidate),
+    });
+  const confirmed = await run(result.checkpoint);
+  check(
+    confirmed?.initialMeasurementsVerified && !confirmed.releaseAllowed &&
+      confirmed.replies === 3 && confirmed.reports === 2 &&
+      confirmed.requests === 2,
+  );
+  check(
+    !JSON.stringify(confirmed).includes("sha256:") &&
+      !JSON.stringify(confirmed).includes("reply-"),
+  );
+  check(!await run("sha256:" + "0".repeat(64)));
+  for (const item of Object.values(r)) {
+    item.entries[0].digest = "sha256:" + "f".repeat(64);
+  }
+  check(!await run(result.checkpoint));
+  check(copy(delivery.path).digest === delivery.digest);
 });

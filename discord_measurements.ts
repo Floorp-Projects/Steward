@@ -63,9 +63,8 @@ export function sameMeasurements(
   return true;
 }
 // Retain only a commitment to the checked input set. The content digests
-// themselves and their aliases stay outside the delivery database.
-export function recordMeasurements(
-  db: DatabaseSync,
+// themselves stay outside the delivery database.
+export function measurementBinding(
   inputs: Measurements,
   records: Measurements,
 ) {
@@ -78,12 +77,19 @@ export function recordMeasurements(
     records.legacy.digest,
     records.candidate.digest,
   ])).digest("hex");
+  return "sha256:" + binding;
+}
+export function recordMeasurements(
+  db: DatabaseSync,
+  inputs: Measurements,
+  records: Measurements,
+) {
   db.exec(
     "CREATE TABLE discord_measurements(id INTEGER PRIMARY KEY CHECK(id=1),source TEXT NOT NULL,binding TEXT NOT NULL)",
   );
   db.prepare("INSERT INTO discord_measurements VALUES(1,?,?)").run(
     inputs.source.digest,
-    "sha256:" + binding,
+    measurementBinding(inputs, records),
   );
 }
 export function measurementAnchor(db: DatabaseSync, source?: string) {
