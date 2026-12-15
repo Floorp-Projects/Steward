@@ -12,7 +12,7 @@ import {
   formalExpired,
   formalReviewState,
 } from "./formal_qa.ts";
-import { confirmHumanMerge, type MergePolicy } from "./github_merge.ts";
+import { inspectHumanMerge, type MergePolicy } from "./github_merge.ts";
 import type { Queue } from "./queue.ts";
 import type { Locale } from "./public_reply.ts";
 
@@ -198,12 +198,23 @@ async function inspect(
     if (combined.aborted || performance.now() >= expiresAt) return revoke();
     if (state === "stale" || revision !== q.revision(issue)) return "stale";
     if (state !== "same") return revoke(state === "changed");
-    const merge = options.merge, locale = merge?.locale(issue);
     if (!target.merged) return "unchanged";
-    if (!merge || !locale) return "pending";
+    const merge = options.merge;
+    if (!merge) return "pending";
+    let locale: Locale | null;
+    try {
+      locale = merge.locale(issue);
+    } catch {
+      locale = null;
+    }
+    if (signal.aborted || !active() || revision !== q.revision(issue)) {
+      return "stale";
+    }
+    if (formalExpired(source)) return revoke();
+    if (!locale) return "pending";
     const merged = await Promise.race([
       cancelled.promise,
-      confirmHumanMerge(
+      inspectHumanMerge(
         q,
         issue,
         locale,
@@ -213,8 +224,13 @@ async function inspect(
         merge.request,
       ),
     ]);
-    if (merged) return "merged";
-    return formalExpired(source) ? revoke() : "pending";
+    if (merged === "merged") return "merged";
+    if (signal.aborted || !active() || revision !== q.revision(issue)) {
+      return "stale";
+    }
+    if (merged === "changed") return revoke(true);
+    if (merged === "unavailable" || formalExpired(source)) return revoke();
+    return merged === "stale" ? "stale" : "pending";
   } catch {
     return revoke();
   } finally {

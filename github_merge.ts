@@ -1,8 +1,8 @@
 import { captureWindow } from "./formal_window.ts";
 import {
   formalExpired,
+  formalReviewState,
   type FormalSources,
-  sameFormalReview,
 } from "./formal_qa.ts";
 import { readMergeParents, readPublicGitHub } from "./github_reader.ts";
 import { timestamp } from "./github_intake.ts";
@@ -34,7 +34,7 @@ type Pull = {
 
 // No merge request is issued. The approved PR number comes from the persisted
 // QA record. A merge commit and the tested head need not have the same SHA.
-export async function confirmHumanMerge(
+export async function inspectHumanMerge(
   q: Queue,
   issue: number,
   locale: Locale,
@@ -42,7 +42,7 @@ export async function confirmHumanMerge(
   sources: FormalSources,
   signal: AbortSignal,
   request: typeof fetch,
-) {
+): Promise<"merged" | "pending" | "changed" | "stale" | "unavailable"> {
   const revision = q.revision(issue), modeRevision = q.modeRevision();
   const proof = q.reviewProof(issue);
   const changed = () =>
@@ -52,7 +52,7 @@ export async function confirmHumanMerge(
     q.get(issue)?.stage !== "review";
   if (
     !proof || proof.originsChanged || !policy.targetBranch.trim() || changed()
-  ) return false;
+  ) return "pending";
   try {
     const pull = await readPublicGitHub(
       `pulls/${proof.pr}`,
@@ -73,31 +73,40 @@ export async function confirmHumanMerge(
       !Number.isSafeInteger(id) || id <= 0 ||
       !timestamp(mergedAt) || Date.parse(mergedAt) > Date.now() ||
       typeof commit !== "string" || !/^[a-f0-9]{40}$/.test(commit)
-    ) return false;
+    ) return "pending";
     // The moving target branch name cannot establish which base was merged.
     // Squash and rebase require separate evidence and stay pending.
     const parents = await readMergeParents(commit, signal, request);
     if (
       !parents || parents[0] !== proof.provenance.base ||
       parents[1] !== proof.sha || changed()
-    ) return false;
+    ) return "pending";
     const authority = await policy.authority(id, mergedAt, commit);
     if (
       typeof authority !== "string" || !/^[\w.:-]{1,128}$/.test(authority) ||
       changed()
-    ) return false;
-    if (!await sameFormalReview(q, issue, sources) || changed()) return false;
+    ) return "pending";
+    const review = await formalReviewState(q, issue, sources);
+    if (review !== "same") return review;
+    if (changed()) return "stale";
     return q.finish(issue, proof.sha, locale, {
-      revision,
-      modeRevision,
-      pr: proof.pr,
-      run: proof.run,
-      parents,
-      commit,
-      mergedAt,
-      authority,
-    }, captureWindow(sources, signal));
+        revision,
+        modeRevision,
+        pr: proof.pr,
+        run: proof.run,
+        parents,
+        commit,
+        mergedAt,
+        authority,
+      }, captureWindow(sources, signal))
+      ? "merged"
+      : "pending";
   } catch {
-    return false;
+    return "pending";
   }
+}
+export async function confirmHumanMerge(
+  ...args: Parameters<typeof inspectHumanMerge>
+) {
+  return await inspectHumanMerge(...args) === "merged";
 }

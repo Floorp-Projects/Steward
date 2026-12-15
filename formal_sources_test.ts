@@ -1749,7 +1749,7 @@ Deno.test("再確認中に停止・再開やPR通知があれば以前の指摘�
 Deno.test("PRのマージ済み表示だけでは完了せず、本人権限とマージ両親を正式巡回で確認する", async () => {
   const f = setup(), { q, source, stop } = f;
   const commit = "d".repeat(40), repo = { full_name: REPO };
-  let allowed = false;
+  let allowed = false, withdraw = false;
   const run = () =>
     reviewFormalPage(q, {
       limit: 1,
@@ -1759,8 +1759,10 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
         locale: () => "ja",
         policy: {
           targetBranch: "stable",
-          authority: (id) =>
-            Promise.resolve(allowed && id === 6 ? "operator-6" : null),
+          authority: (id) => {
+            if (withdraw) f.review.verdict = "changes_requested";
+            return Promise.resolve(allowed && id === 6 ? "operator-6" : null);
+          },
         },
         request: (input, init) => {
           eq(init?.method, "GET");
@@ -1802,6 +1804,14 @@ Deno.test("PRのマージ済み表示だけでは完了せず、本人権限と�
     eq((await run()).merged, 0);
     eq(q.get(issue)?.stage, "review");
     allowed = true;
+    withdraw = true;
+    eq((await run()).invalidated, 1);
+    eq(q.get(issue)?.stage, "qa");
+    eq(q.reviewProof(issue), undefined);
+    withdraw = false;
+    f.review.verdict = "approved";
+    f.review.id = "new-approval";
+    eq((await run()).review, 1);
     eq((await run()).merged, 1);
     eq(q.get(issue)?.stage, "closed");
   } finally {
@@ -2743,3 +2753,41 @@ for (
     },
   );
 }
+Deno.test("未マージなら完了文の言語を読まず、言語台帳の障害で現在の合格を取り消さない", async () => {
+  const f = setup();
+  let calls = 0;
+  try {
+    acknowledge(f.q);
+    await f.sync();
+    await f.decide();
+    eq(await f.assess(), "review");
+    const scan = () =>
+      reviewFormalPage(f.q, {
+        inputs: f.source,
+        limit: 1,
+        timeoutMs: 2000,
+        merge: {
+          policy: {
+            targetBranch: "stable",
+            authority: () => Promise.resolve(null),
+          },
+          request: () => {
+            throw Error("unexpected merge read");
+          },
+          locale: () => {
+            calls++;
+            throw Error("language unavailable");
+          },
+        },
+      }, f.stop.signal);
+    eq((await scan()).unchanged, 1);
+    eq(calls, 0);
+    f.source.pullState = () =>
+      Promise.resolve({ ...target, complete: true, status: "merged" });
+    eq((await scan()).pending, 1);
+    eq(calls, 1);
+    eq(f.q.get(issue)?.stage, "review");
+  } finally {
+    f.q.close();
+  }
+});
