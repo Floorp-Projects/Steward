@@ -1,3 +1,4 @@
+import { artifactOrigins } from "./artifact_origins.ts";
 import {
   type ArchiveCapacity,
   capacityArgs,
@@ -62,6 +63,14 @@ function selected(copy: Copy, target: Target) {
       entries.push({ id, bytes, digest });
       remaining -= bytes;
     }
+    // Publication uses a flat ID namespace. Apply the same cross-repository
+    // ambiguity check as historical review before opening any source.
+    const bound = artifactOrigins(
+      db,
+      new Map(entries.map((e) => [e.id, e.digest])),
+      { runId: run, attempt, sha: String(rows[0].sha) },
+    );
+    if (bound?.origins.size !== entries.length) return null;
     return snapshotDigest(copy.path) === copy.digest ? entries : null;
   } finally {
     db.close();

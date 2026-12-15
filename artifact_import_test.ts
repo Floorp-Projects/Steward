@@ -38,6 +38,7 @@ async function fixture(
       copy: { path: string; digest: string };
     },
   ) => Promise<void>,
+  ambiguous = false,
 ) {
   Deno.mkdirSync(".test", { recursive: true });
   const dir = Deno.makeTempDirSync({ dir: ".test" });
@@ -61,13 +62,28 @@ async function fixture(
           new Map([[5, info(first)], [6, info(second)]]),
         ),
       );
+      if (ambiguous) {
+        check(
+          q.bindArtifactOrigins(
+            {
+              repositoryId: 2,
+              headRepositoryId: 2,
+              workflowId: 3,
+              sha: "a".repeat(40),
+            },
+            { runId: 8, attempt: 2 },
+            new Map([[6, info(second)]]),
+          ),
+        );
+      }
     } finally {
       q.close();
     }
     const copy = { path, digest: snapshotDigest(path) };
     await test({ input, output, copy });
     check(snapshotDigest(path) === copy.digest);
-    check(staged(output).every((e) => e.name.endsWith(".zip")));
+    if (ambiguous) check([...Deno.readDirSync(output)].length === 0);
+    else check(staged(output).every((e) => e.name.endsWith(".zip")));
   } finally {
     for (const sub of [input, output]) {
       for (const id of [5, 6, 7]) remove(sub + "/" + id + ".zip");
@@ -662,3 +678,20 @@ Deno.test("確定前の同期測定で期限が過ぎた原本は公開せず、
         staged(output).map((e) => e.name).join() === "6.zip",
     );
   }));
+Deno.test("別リポジトリの同一原本IDは内容が同じでも取得と保存を全件保留", () =>
+  fixture(async ({ copy, output }) => {
+    let calls = 0;
+    const result = await collectMirror(
+      copy,
+      options,
+      output,
+      mirror,
+      signal,
+      () => {
+        calls++;
+        return Promise.resolve(new Response(second, { headers: zip }));
+      },
+      free,
+    );
+    check(result === null && calls === 0);
+  }, true));
