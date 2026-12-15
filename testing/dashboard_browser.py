@@ -956,21 +956,23 @@ def exercise_private_review(browser, root, command):
         expect(history.first).to_be_visible()
         expect(page.locator("body")).not_to_contain_text("fixture-private-")
         withdraw = True
-        with page.expect_response(lambda r: r.url == base + "/api" and r.request.method == "GET") as response:
-            page.get_by_role("button", name="更新", exact=True).click()
-        assert response.value.ok
-        payload = response.value.text()
-        assert not re.search(r"(?<![0-9])778833(?![0-9])", payload)
-        for value in ("fixture-private-", "dashboard-approval-fixture"):
-            assert value not in payload
-        expect(job).to_have_count(0)
-        expect(history).to_have_count(0)
+        # First response lost, then independently confirmed by the private authority.
+        for _ in range(2):
+            with page.expect_response(lambda r: r.url == base + "/api" and r.request.method == "GET") as response:
+                page.get_by_role("button", name="更新", exact=True).click()
+            assert response.value.ok
+            payload = response.value.text()
+            assert not re.search(r"(?<![0-9])77883[345](?![0-9])", payload)
+            for value in ("fixture-private-", "dashboard-approval-fixture"):
+                assert value not in payload
+            expect(job).to_have_count(0)
+            expect(history).to_have_count(0)
         expect(page.locator("body")).not_to_contain_text("#778833")
         expect(page.locator('.jobs a[href$="/issues/11"]')).to_be_visible()
         page.reload()
         expect(page.locator('.jobs a[href$="/issues/11"]')).to_be_visible()
         expect(job).to_have_count(0)
-        print(browser.version, "Withdrawn approval removed from API, queue and history OK")
+        print(browser.version, "Private referral hidden during lost receipt and after acceptance OK")
     finally:
         context.close()
         if process.poll() is None:

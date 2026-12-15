@@ -1,3 +1,4 @@
+import { privateAuthority } from "../private_authority.ts";
 import { openingAuthority } from "../opening_authority.ts";
 import { reviewOpenings } from "../github_openings.ts";
 import { verifyOpening } from "../github_content.ts";
@@ -67,9 +68,44 @@ export async function dashboardAuthority(queue: Queue) {
   });
   eq((await reviewOpenings(queue, openings, signal)).queued, 1);
   const proof = queue.openingProof(issue)!;
+  let requested = false;
   return async () => {
-    eq(await verifyOpening(queue, proof, readOpening, signal), false);
+    if (queue.github.referrals.receipt(issue)) return;
+    if (!requested) {
+      eq(await verifyOpening(queue, proof, readOpening, signal), false);
+    }
     eq(queue.get(issue)?.hold, "security");
-    eq(queue.github.referrals.pending().some((r) => r.issue === issue), true);
+    const ref = queue.github.referrals.pending().find((r) =>
+      r.issue === issue
+    )!;
+    const name = "fixture-private-receiver";
+    const service = privateAuthority({
+      origin: "https://private.example.invalid",
+      authority: name,
+      timeoutMs: 1000,
+      request: (req) => {
+        if (req.method === "POST") {
+          requested = true;
+          throw Error("Synthetic receipt lost");
+        }
+        return Promise.resolve(
+          Response.json({
+            ...ref,
+            authority: name,
+            outcome: "accepted",
+            record: 778834,
+            recipient: 778835,
+          }),
+        );
+      },
+    });
+    if (!requested) {
+      eq(await service.submit(queue, ref, signal), "unconfirmed");
+      eq(requested, true);
+    } else {
+      eq(await service.lookup(queue, ref, signal), "accepted");
+      eq(queue.github.referrals.receipt(issue)?.recipient, 778835);
+      eq(queue.get(issue)?.hold, "security");
+    }
   };
 }
