@@ -46,3 +46,67 @@ export async function privateRecovery(path: string, child: boolean) {
     q.close();
   }
 }
+// Lose the monitor while looking up the second receipt. Its predecessor
+// remains unavailable, so only a durable page position can advance the scan.
+export async function privateSweepRecovery(path: string, child: boolean) {
+  const q = new Queue(path);
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 4000);
+  try {
+    const ledger = q.github.referrals;
+    if (child) {
+      for (const issue of [452, 453, 454]) {
+        eq(q.receive(opened(issue), true, undefined, "security"), true);
+      }
+    }
+    const refs = ledger.pending();
+    const calls: string[] = [];
+    const api = privateAuthority({
+      origin: "https://private.example.invalid",
+      authority: "private-test",
+      timeoutMs: 1000,
+      request: (req) => {
+        const ref = refs.find((x) => req.url.endsWith("/" + x.reference))!;
+        calls.push(req.method + "-" + ref.issue);
+        if (
+          child && req.method === "GET" && ref.issue === 453 &&
+          calls.join() === "POST-452,POST-453,GET-452,GET-453"
+        ) Deno.exit(92);
+        if (child || req.method !== "GET") {
+          return Promise.resolve(new Response(null, { status: 202 }));
+        }
+        return Promise.resolve(
+          Response.json({
+            ...ref,
+            authority: "private-test",
+            record: ref.issue + 100,
+            recipient: 221,
+            outcome: "accepted",
+          }),
+        );
+      },
+    });
+    if (child) {
+      for (const ref of refs.slice(0, 2)) {
+        eq(await api.submit(q, ref, signal), "unconfirmed");
+      }
+    }
+    let pages = 0;
+    await api.monitor(q, {
+      intervalMs: 5,
+      limit: 1,
+      record: () => {
+        if (++pages === 2) stop.abort();
+      },
+    }, stop.signal);
+    eq(child, false);
+    eq(calls.join(), "GET-453,GET-452");
+    eq(ledger.pending().length, 1);
+    eq(ledger.pending()[0].issue, 454);
+    eq(ledger.receipt(453)?.record, 553);
+    eq(ledger.receipt(452)?.record, 552);
+  } finally {
+    clearTimeout(timer);
+    q.close();
+  }
+}
