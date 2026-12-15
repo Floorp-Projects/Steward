@@ -1855,6 +1855,22 @@ for (const early of [true, false]) {
         },
         comment: { ...comment, updated_at: later },
       };
+      const db = new DatabaseSync(path);
+      try {
+        db.exec(
+          "CREATE TRIGGER fail_conflict BEFORE INSERT ON github_followup_conflicts BEGIN SELECT RAISE(ABORT,'interrupt'); END;",
+        );
+        eq(await f.send(q, "edit", edit), 503);
+        eq(
+          db.prepare("SELECT version FROM github_followups WHERE comment=51")
+            .get()?.version,
+          1,
+        );
+        eq(q.github.followups.list().length, early ? 0 : 1);
+        db.exec("DROP TRIGGER fail_conflict");
+      } finally {
+        db.close();
+      }
       eq(await f.send(q, "edit", edit), 202);
       if (early) await close();
       const peer = new Queue(path);
