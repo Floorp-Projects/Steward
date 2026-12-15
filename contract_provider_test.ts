@@ -243,3 +243,62 @@ Deno.test("同じ観測時刻の枠切れを再確認した場合は照会障害
     q.close();
   }
 });
+
+Deno.test("別接続の最新照会失敗後は旧許可も遅着した残量も使わず、再照会中と復旧後に復活させない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const a = new Queue(path), b = new Queue(path);
+  const at = Date.now() - 500;
+  const gate = (
+    q: Queue,
+    delay?: Promise<void>,
+    contract = settings.contract,
+  ) =>
+    new ContractQuota({
+      ...settings,
+      contract,
+      read: async (nonce) => {
+        await delay;
+        return {
+          nonce,
+          unit: settings.unit,
+          contract,
+          active: true,
+          paidFallback: false,
+          remaining: 1,
+          asOf: at,
+          expires: at + 30000,
+        };
+      },
+    }, q.contracts);
+  try {
+    const live = gate(a),
+      dormant = gate(a),
+      other = gate(a, undefined, "other");
+    check(await dormant.refresh(signal));
+    check(await live.refresh(signal) && await other.refresh(signal));
+    const wait = Promise.withResolvers<void>(), old = gate(a, wait.promise);
+    const pending = old.refresh(signal);
+    const fail = new ContractQuota({
+      ...settings,
+      read: () => Promise.resolve(null),
+    }, b.contracts);
+    check(!await fail.refresh(signal));
+    wait.resolve();
+    check(!await pending && !old.available());
+    check(!live.available() && other.available());
+    check(a.contracts.readStatus(settings)?.state === "failed");
+    const next = Promise.withResolvers<void>(), fresh = gate(b, next.promise);
+    const recovery = fresh.refresh(signal);
+    check(!live.available() && !old.available());
+    next.resolve();
+    check(await recovery && fresh.available());
+    check(!dormant.available());
+    check(!live.available() && !old.available() && other.available());
+    check(await live.refresh(signal));
+  } finally {
+    a.close();
+    b.close();
+    Deno.removeSync(path);
+  }
+});

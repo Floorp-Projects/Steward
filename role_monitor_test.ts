@@ -619,10 +619,10 @@ Deno.test("共有台帳の同期読取中に短縮期限を過ぎた場合は直
     const gate = supervisor.contractQuota(options.contract);
     eq(await gate.refresh(options.signal), true);
     const read = q.contracts.bound.bind(q.contracts);
-    q.contracts.bound = (scope, at) => {
+    q.contracts.bound = (scope, at, epoch) => {
       const until = Date.now() + 40;
       eq(q.contracts.accept(scope, at, "positive", until), true);
-      const stored = read(scope, at);
+      const stored = read(scope, at, epoch);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70);
       return stored;
     };
@@ -1046,3 +1046,83 @@ for (
     },
   );
 }
+
+Deno.test("別接続の契約照会障害を準備中に確認し、枠を保存して次の担当を起動しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { q, supervisor, options, stop, host, opened } = setup(path);
+  const peer = new Queue(path);
+  const failure = new ContractQuota({
+    ...options.contract,
+    read: () => Promise.reject(Error("synthetic outage")),
+  }, peer.contracts);
+  options.intervalMs = 10000;
+  options.preparationMs = 6000;
+  options.prepare = (_, signal) =>
+    new Promise(() => {
+      signal.addEventListener("abort", () => stop.abort(), { once: true });
+      void failure.refresh(new AbortController().signal);
+    });
+  const timer = setTimeout(() => stop.abort(), 2000);
+  try {
+    await monitorRoles(supervisor, options);
+    eq(q.get(1)?.hold, "quota");
+    eq(host.active, undefined);
+    eq(opened(), 0);
+    eq(peer.contracts.readStatus(options.contract)?.state, "failed");
+  } finally {
+    clearTimeout(timer);
+    peer.close();
+    q.close();
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("契約照会の取消や古い失敗は別担当の許可を奪わず、最新の障害を挟んだ着手は試行数を消費しない", async () => {
+  const { q, supervisor, options } = setup();
+  const signal = options.signal;
+  const time = Date.now() - 100;
+  const make = () =>
+    supervisor.contractQuota({
+      ...options.contract,
+      read: (n) => Promise.resolve({ ...entitlement(n, 10000), asOf: time }),
+    });
+  const gate = make();
+  try {
+    const slow = Promise.withResolvers<null>();
+    const late = supervisor.contractQuota({
+      ...options.contract,
+      read: () => slow.promise,
+    });
+    const older = late.refresh(signal);
+    eq(await gate.refresh(signal), true);
+    slow.resolve(null);
+    eq(await older, false);
+    eq(gate.available(), true);
+    const stop = new AbortController();
+    const local = supervisor.contractQuota({
+      ...options.contract,
+      read: () => new Promise(() => {}),
+    });
+    const cancelled = local.refresh(stop.signal);
+    stop.abort();
+    eq(await cancelled, false);
+    eq(gate.available(), true);
+    const candidate = q.claimCandidate()!;
+    const fail = supervisor.contractQuota({
+      ...options.contract,
+      read: () => Promise.resolve(null),
+    });
+    eq(await fail.refresh(signal), false);
+    const current = make();
+    eq(await current.refresh(signal), true);
+    eq(q.claim(candidate, undefined, { signal, contractGate: gate }), null);
+    eq(q.get(1)?.attempt, 0);
+    eq(
+      q.claim(candidate, undefined, { signal, contractGate: current })?.attempt,
+      1,
+    );
+  } finally {
+    q.close();
+  }
+});

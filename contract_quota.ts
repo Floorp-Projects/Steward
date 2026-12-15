@@ -55,15 +55,39 @@ export class ContractObservations {
     db.exec(
       "CREATE TABLE IF NOT EXISTS contract_reads(scope TEXT PRIMARY KEY,attempt TEXT NOT NULL,started INTEGER NOT NULL,failed INTEGER NOT NULL)",
     );
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS contract_epochs(scope TEXT PRIMARY KEY,epoch TEXT NOT NULL)",
+    );
   }
   begin(scope: string, attempt: string) {
-    this.db.prepare("INSERT OR REPLACE INTO contract_reads VALUES(?,?,?,0)")
-      .run(scope, attempt, Date.now());
+    return this.tx(() => {
+      this.db.prepare("INSERT OR IGNORE INTO contract_epochs VALUES(?,?)").run(
+        scope,
+        attempt,
+      );
+      this.db.prepare("INSERT OR REPLACE INTO contract_reads VALUES(?,?,?,0)")
+        .run(scope, attempt, Date.now());
+      return String(
+        this.db.prepare("SELECT epoch FROM contract_epochs WHERE scope=?").get(
+          scope,
+        )!.epoch,
+      );
+    });
   }
-  fail(scope: string, attempt: string) {
-    this.db.prepare(
-      "UPDATE contract_reads SET failed=1 WHERE scope=? AND attempt=? AND failed=0",
-    ).run(scope, attempt);
+  fail(scope: string, attempt: string, cancelled: boolean) {
+    this.tx(() => {
+      const row = this.db.prepare(
+        "UPDATE contract_reads SET failed=1 WHERE scope=? AND attempt=? AND failed=0",
+      ).run(scope, attempt);
+      // A newer failed read invalidates earlier live grants and in-flight
+      // reads. Cancelling a local monitor is not a provider outage.
+      if (row.changes && !cancelled) {
+        this.db.prepare("UPDATE contract_epochs SET epoch=? WHERE scope=?").run(
+          crypto.randomUUID(),
+          scope,
+        );
+      }
+    });
   }
   readStatus(scope: ContractScope) {
     const row = this.db.prepare(
@@ -133,11 +157,12 @@ export class ContractObservations {
     });
   }
   // Shared evidence can only shorten an existing live grant.
-  bound(scope: string, at: number) {
+  bound(scope: string, at: number, epoch: string) {
     const row = this.db.prepare(
       `SELECT expires FROM contract_observations JOIN contract_reports USING(scope, observed)
-      WHERE scope=? AND observed=? AND available=1 AND outcome='positive'`,
-    ).get(scope, at);
+      JOIN contract_epochs USING(scope)
+      WHERE scope=? AND observed=? AND available=1 AND outcome='positive' AND epoch=?`,
+    ).get(scope, at, epoch);
     return Number.isSafeInteger(row?.expires) ? Number(row!.expires) : 0;
   }
 }
@@ -147,6 +172,7 @@ export class ContractQuota {
   private expires = 0;
   private asOf = 0;
   private latest = "";
+  private epoch = "";
   private unavailableAt = -1;
   private readonly scope: string;
   constructor(
@@ -171,7 +197,7 @@ export class ContractQuota {
       if (this.observations) {
         this.expires = Math.min(
           this.expires,
-          this.observations.bound(this.scope, this.asOf),
+          this.observations.bound(this.scope, this.asOf, this.epoch),
         );
         this.deadline = Math.min(
           this.deadline,
@@ -198,19 +224,24 @@ export class ContractQuota {
     const nonce = this.latest = crypto.randomUUID();
     const attempt = crypto.randomUUID();
     try {
-      this.observations?.begin(this.scope, attempt);
-      const recorded = await this.observe(signal, nonce, attempt);
+      const epoch = this.observations?.begin(this.scope, attempt) ?? "";
+      const recorded = await this.observe(signal, nonce, attempt, epoch);
       if (recorded !== null) return recorded;
     } catch {
       if (nonce === this.latest) this.deadline = 0;
     }
     // A storage outage leaves an unresolved marker for the operator.
     try {
-      this.observations?.fail(this.scope, attempt);
+      this.observations?.fail(this.scope, attempt, signal.aborted);
     } catch { /* unavailable */ }
     return false;
   }
-  private async observe(signal: AbortSignal, nonce: string, attempt: string) {
+  private async observe(
+    signal: AbortSignal,
+    nonce: string,
+    attempt: string,
+    epoch: string,
+  ) {
     const { read, contract, unit, maxAgeMs } = this.policy;
     const start = performance.now();
     let entry: Entitlement | null = null;
@@ -260,6 +291,7 @@ export class ContractQuota {
       !this.observations.accept(this.scope, this.asOf, outcome, until, attempt)
     ) return null;
     if (!permitted) return false;
+    this.epoch = epoch;
     this.expires = same ? Math.min(this.expires, until) : until;
     // A backwards wall-clock jump cannot lengthen a grant.
     this.deadline = Math.min(
