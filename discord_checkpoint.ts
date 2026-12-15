@@ -1,3 +1,4 @@
+import { measurementAnchor } from "./discord_measurements.ts";
 import type { Transfer } from "./discord_progress.ts";
 import { createHash } from "node:crypto";
 import { registrationSchema } from "./legacy_store.ts";
@@ -52,6 +53,10 @@ export function discordCheckpoint(
   hash.update(
     JSON.stringify([scope, inventoryDigest ?? null]) + "\n",
   );
+  const anchor = measurementAnchor(d, inventoryDigest);
+  if (anchor) {
+    hash.update(JSON.stringify(["discord-measurements-v1", ...anchor]) + "\n");
+  }
   let candidate: ReturnType<typeof createHash> | undefined;
   const add = (value: unknown, after?: unknown) => {
     const line = JSON.stringify(value) + "\n";
@@ -138,6 +143,7 @@ export function discordCheckpoint(
   }
   const checkpoint = "sha256:" + hash.digest("hex");
   return {
+    measurementRecordPresent: !!anchor,
     checkpoint,
     expectedCandidate: candidate
       ? "sha256:" + candidate.digest("hex")

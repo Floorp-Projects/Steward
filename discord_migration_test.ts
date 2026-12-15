@@ -662,3 +662,42 @@ Deno.test("同じ別名で内容だけが異なる場合や同一要素の重複
   }
   check(f.outputs().length === 0);
 });
+Deno.test("照合記録の変更・削除や表の消失を移管前のチェックポイントで検出", async () => {
+  using f = files();
+  const created = await compare(f, records(f));
+  check(created);
+  const delivery = copy(f.dir + "/" + created.file);
+  const checkPoint = created.checkpoint;
+  check(
+    (await inspectDiscord(f.queue, delivery, f.source, checkPoint))
+      ?.measurementRecordPresent,
+  );
+  for (
+    const sql of [
+      "UPDATE discord_measurements SET binding='sha256:" + "f".repeat(64) + "'",
+      "DELETE FROM discord_measurements",
+      "DROP TABLE discord_measurements",
+    ]
+  ) {
+    const path = f.dir + "/changed";
+    Deno.copyFileSync(delivery.path, path);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+    const changed = copy(path);
+    check(!await inspectDiscord(f.queue, changed, f.source, checkPoint));
+    check(
+      !await prepareDiscordOwnership(
+        f.queue,
+        changed,
+        f.dir,
+        f.source,
+        checkPoint,
+        "legacy",
+      ),
+    );
+  }
+});

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { readInventoryFile } from "./discord_inventory_file.ts";
 import { inventory } from "./legacy_migration.ts";
 import type { Copy } from "./snapshot.ts";
@@ -59,4 +61,46 @@ export function sameMeasurements(
     }
   }
   return true;
+}
+// Retain only a commitment to the checked input set. The content digests
+// themselves and their aliases stay outside the delivery database.
+export function recordMeasurements(
+  db: DatabaseSync,
+  inputs: Measurements,
+  records: Measurements,
+) {
+  const binding = createHash("sha256").update(JSON.stringify([
+    "discord-measurements-v1",
+    inputs.source.digest,
+    inputs.legacy.digest,
+    inputs.candidate.digest,
+    records.source.digest,
+    records.legacy.digest,
+    records.candidate.digest,
+  ])).digest("hex");
+  db.exec(
+    "CREATE TABLE discord_measurements(id INTEGER PRIMARY KEY CHECK(id=1),source TEXT NOT NULL,binding TEXT NOT NULL)",
+  );
+  db.prepare("INSERT INTO discord_measurements VALUES(1,?,?)").run(
+    inputs.source.digest,
+    "sha256:" + binding,
+  );
+}
+export function measurementAnchor(db: DatabaseSync, source?: string) {
+  const type = db.prepare(
+    "SELECT type FROM sqlite_schema WHERE name='discord_measurements' COLLATE NOCASE",
+  ).get();
+  if (!type) return null;
+  if (type.type !== "table") throw Error("Invalid measurement ledger");
+  const rows = db.prepare("SELECT * FROM discord_measurements LIMIT 2").all();
+  const row = rows[0];
+  if (
+    rows.length !== 1 || row.id !== 1 || Object.keys(row).length !== 3 ||
+    typeof row.source !== "string" ||
+    !/^sha256:[a-f0-9]{64}$/.test(row.source) ||
+    (source !== undefined && source !== row.source) ||
+    typeof row.binding !== "string" ||
+    !/^sha256:[a-f0-9]{64}$/.test(row.binding)
+  ) throw Error("Invalid measurement binding");
+  return [row.source, row.binding];
 }

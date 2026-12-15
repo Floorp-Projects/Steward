@@ -20,7 +20,7 @@ export async function exerciseMigrationProcess() {
     Deno.writeTextFileSync(source, JSON.stringify(fixture.legacy));
     const copy = (path: string) => ({ path, digest: snapshotDigest(path) });
     const baseline = copy(source), initial = copy(queue);
-    const run = async (short: boolean) => {
+    const run = async (short: boolean, measured = false, mismatch = false) => {
       for (
         const [path, inventory] of [[legacy, fixture.legacy], [
           candidate,
@@ -33,6 +33,36 @@ export async function exerciseMigrationProcess() {
         Deno.writeTextFileSync(path, JSON.stringify({ ...inventory, threads }));
       }
       const inputs = [initial, baseline, copy(legacy), copy(candidate)];
+      const readings = measured
+        ? ["source", "legacy", "candidate"].map((role, index) => {
+          const entries = fixture.legacy.threads.flatMap((t) =>
+            [
+              ...t.reports,
+              ...t.requests.map((r) => r.id),
+              ...t.replies.map((r) => r.id),
+            ].map((id) => ({
+              issue: t.issue,
+              id,
+              size: 3,
+              digest: "sha256:" +
+                (mismatch && role === "candidate" && id === "report-1"
+                  ? "a"
+                  : "b").repeat(64),
+            }))
+          );
+          const path = dir + "/measurement-" + role;
+          Deno.writeTextFileSync(
+            path,
+            JSON.stringify({
+              version: 1,
+              role,
+              inventory: inputs[index + 1].digest,
+              entries,
+            }),
+          );
+          return copy(path);
+        })
+        : [];
       const result = await new Deno.Command("deno", {
         args: [
           "run",
@@ -44,18 +74,21 @@ export async function exerciseMigrationProcess() {
           "discord_migration.ts",
           ...inputs.flatMap((c) => [c.path, c.digest]),
           output,
+          ...readings.flatMap((c) => [c.path, c.digest]),
         ],
         stdin: "null",
         clearEnv: true,
         env: { DENO_NO_UPDATE_CHECK: "1" },
       }).output();
-      for (const c of inputs) check(snapshotDigest(c.path) === c.digest);
+      for (const c of [...inputs, ...readings]) {
+        check(snapshotDigest(c.path) === c.digest);
+      }
       const text = new TextDecoder().decode(result.stdout);
       const err = new TextDecoder().decode(result.stderr);
       for (const marker of [dir, "bot-1", "thread-1", "reply-1"]) {
         check(!text.includes(marker) && !err.includes(marker));
       }
-      if (short) {
+      if (short || mismatch) {
         check(
           result.code === 1 && !text && err.includes("Keep delivery stopped"),
         );
@@ -67,6 +100,7 @@ export async function exerciseMigrationProcess() {
         /^migration-[a-f0-9-]+\.sqlite$/.test(report.file) &&
           report.releaseAllowed === false,
       );
+      check(report.measurementsCompared === measured);
       const saved = copy(output + "/" + report.file);
       check(saved.digest === report.digest);
       const reviewed = await inspectDiscord(
@@ -76,18 +110,25 @@ export async function exerciseMigrationProcess() {
         report.checkpoint,
       );
       check(
-        reviewed?.checkpointVerified && reviewed.verifiedLegacyThreads === 2 &&
+        reviewed?.checkpointVerified &&
+          reviewed.measurementRecordPresent === measured &&
+          reviewed.verifiedLegacyThreads === 2 &&
           reviewed.pendingReplies === 2 && !reviewed.steward,
       );
       return { ...saved, checkpoint: report.checkpoint as string };
     };
+    await run(false, true, true);
+    check([...Deno.readDirSync(output)].length === 0);
+    const measured = await run(false, true);
+    check(measured);
     const saved = await run(false);
     await run(true);
     check(
       saved && snapshotDigest(saved.path) === saved.digest &&
-        Array.from(Deno.readDirSync(output)).length === 1,
+        snapshotDigest(measured.path) === measured.digest &&
+        Array.from(Deno.readDirSync(output)).length === 2,
     );
-    let current = saved;
+    let current = measured;
     for (const [index, from] of ["legacy", "steward", "legacy"].entries()) {
       const nextDir = dir + "/from-" + index;
       const progress: string[] = [];
@@ -155,6 +196,7 @@ export async function exerciseMigrationProcess() {
       );
       check(
         current.digest === report.digest && verified?.checkpointVerified &&
+          verified.measurementRecordPresent &&
           verified.steward === (from === "legacy" ? 2 : 0) &&
           verified.pendingReplies === (index === 2 ? 1 : 2) &&
           verified.pendingRequests === (index === 2 ? 0 : 1),

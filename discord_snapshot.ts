@@ -414,12 +414,13 @@ export function reviewDiscord(
     const changes = new Map<string, string>();
     const result = await compare(q, d, changes, source);
     if (!result) return null;
-    const { checkpoint, expectedCandidate } = discordCheckpoint(
-      q,
-      d,
-      source?.digest,
-      changes,
-    );
+    const { checkpoint, expectedCandidate, measurementRecordPresent } =
+      discordCheckpoint(
+        q,
+        d,
+        source?.digest,
+        changes,
+      );
     if (
       (source && snapshotDigest(source.path) !== source.digest) ||
       (expected !== undefined && expected !== checkpoint)
@@ -428,6 +429,7 @@ export function reviewDiscord(
       summary: {
         ...result,
         checkpoint: source ? checkpoint : null,
+        measurementRecordPresent,
         checkpointVerified: expected !== undefined,
       },
       expectedCandidate,

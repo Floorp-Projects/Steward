@@ -1,4 +1,8 @@
-import { type Measurements, sameMeasurements } from "./discord_measurements.ts";
+import {
+  type Measurements,
+  recordMeasurements,
+  sameMeasurements,
+} from "./discord_measurements.ts";
 import { DatabaseSync } from "node:sqlite";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { distinctCopies, readInventoryFile } from "./discord_inventory_file.ts";
@@ -74,12 +78,16 @@ export async function prepareDiscordMigration(
       const inbox = new DiscordInbox(db);
       const result = inbox.delivery.threads.importInventory(exported, proposed);
       if (!result.ok || result.inserted !== counts.threads) return null;
+      if (measurements) {
+        recordMeasurements(db, { source, legacy, candidate }, measurements);
+      }
     } finally {
       db.close();
     }
     const delivery = { path, digest: snapshotDigest(path) };
     const summary = await inspectDiscord(queue, delivery, source);
     if (
+      summary?.measurementRecordPresent !== (measurements !== undefined) ||
       !summary?.registrationsVerified || !summary.checkpoint ||
       !summary.inbox ||
       summary.verifiedLegacyThreads !== counts.threads ||
