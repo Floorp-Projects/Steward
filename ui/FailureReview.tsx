@@ -17,7 +17,12 @@ export type PendingChange = {
 export type WorkspaceReview = {
   source: string;
   outcome: "exited" | "never-started";
-  kind: "lost" | "start";
+  kind:
+    | "lost"
+    | "start"
+    | "deadline"
+    | "preparationTimeout"
+    | "executionTimeout";
 };
 export function RestartReview(
   { review, issue, revision, hold, attempt, disabled, send }: {
@@ -86,7 +91,10 @@ export function RestartReview(
                 <p>
                   {workspace.outcome === "exited"
                     ? "前の作業環境は終了・削除済みです。"
-                    : "前の作業環境が起動しなかったことを確認済みです。"}次回は新しい作業環境を使い、失敗回数と履歴を引き継ぎます。
+                    : "前の作業環境が起動しなかったことを確認済みです。"}
+                  {workspace.kind === "lost" || workspace.kind === "start"
+                    ? null
+                    : "制限時間内に終えられる作業範囲を確認してください。"}次回は新しい作業環境を使い、失敗回数と履歴を引き継ぎます。
                 </p>
               </>
             )

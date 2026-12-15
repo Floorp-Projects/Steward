@@ -5,9 +5,28 @@ export const quotaHold = {
   reason: "contract quota exhausted",
 } as const;
 
-export function needsWorkspaceReview(reason: unknown) {
-  return reason === "workspace owner lost" ||
-    reason === "workspace start unconfirmed";
+export function workspaceCause(reason: unknown) {
+  switch (reason) {
+    case "role preparation timed out":
+      return "preparationTimeout";
+    case "role flow timed out":
+      return "executionTimeout";
+    case "workspace owner lost":
+      return "lost";
+    case "workspace start unconfirmed":
+      return "start";
+    case "workspace deadline exceeded":
+      return "deadline";
+  }
+}
+// A coincidentally identical reason must never let a workspace decision
+// release a specification, handoff or quota hold.
+export function workspaceRecovery(reason: unknown, hold: unknown) {
+  const kind = workspaceCause(reason);
+  const expected = kind === "preparationTimeout" || kind === "executionTimeout"
+    ? "interrupted"
+    : null;
+  return (hold ?? null) === expected ? kind : undefined;
 }
 
 // Only a previously recorded hold can survive an emergency. An ordinary
@@ -15,7 +34,7 @@ export function needsWorkspaceReview(reason: unknown) {
 export function preserveHold(next?: Parameters<Queue["release"]>[2]) {
   return next?.stage === "blocked" &&
     (next.hold === "spec" || next.hold === "interrupted" ||
-      (next.hold === undefined && needsWorkspaceReview(next.reason)));
+      !!workspaceRecovery(next.reason, next.hold));
 }
 
 type StopPlan = { ref: string; next: Parameters<Queue["release"]>[2] };

@@ -1,8 +1,9 @@
 import {
-  needsWorkspaceReview,
   preserveHold,
   quotaHold,
   savedStopPlan,
+  workspaceCause,
+  workspaceRecovery,
 } from "./stop_policy.ts";
 import { resultOriginDigest } from "./artifact_origins.ts";
 import { managedPublication } from "./github_branch_evidence.ts";
@@ -153,18 +154,10 @@ function workspaceStop(reason: unknown): WorkspaceStop | undefined {
       return "resource";
     case "resource policy unconfirmed":
       return "measurement";
-    case "workspace deadline exceeded":
-      return "deadline";
-    case "role preparation timed out":
-      return "preparationTimeout";
-    case "role flow timed out":
-      return "executionTimeout";
     case "workspace ownership unconfirmed":
       return "ownership";
-    case "workspace start unconfirmed":
-      return "start";
-    case "workspace owner lost":
-      return "lost";
+    default:
+      return workspaceCause(reason);
   }
 }
 // One database for one repository. Only trusted adapters may call mutations.
@@ -1176,7 +1169,7 @@ export class Queue {
         ? qaWait(row.observation, row.reason)
         : undefined,
       workspaceReview: showProposals && row.stage === "blocked" &&
-          needsWorkspaceReview(row.reason)
+          workspaceRecovery(row.reason, row.hold)
         ? this.workspaceReview(Number(row.issue))
         : undefined,
       emergencyReview: showProposals && row.stage === "blocked" &&
@@ -2027,7 +2020,7 @@ export class Queue {
       }
       if (
         lineage !== undefined && outcome && next.stage === "blocked" &&
-        !next.hold && needsWorkspaceReview(next.reason)
+        workspaceRecovery(next.reason, next.hold)
       ) {
         this.db.prepare("INSERT INTO workspace_retirements VALUES(?,?)").run(
           job.issue + "/" + job.attempt,
@@ -2090,8 +2083,8 @@ export class Queue {
   workspaceReview(issue: number) {
     const j = this.get(issue);
     if (
-      j?.stage !== "blocked" || j.hold !== null ||
-      !needsWorkspaceReview(j.reason) || this.mode() !== "running" ||
+      j?.stage !== "blocked" || !workspaceRecovery(j.reason, j.hold) ||
+      this.mode() !== "running" ||
       this.pendingQuota(issue, j.attempt) || this.github.restricted(issue) ||
       this.stopPlan(j)
     ) return;
@@ -2188,7 +2181,7 @@ export class Queue {
           this.workspaceReview(issue)?.source !== evidence.workspace
         ) return false;
       } else if (
-        from === "blocked" && j.hold === null && needsWorkspaceReview(j.reason)
+        from === "blocked" && workspaceRecovery(j.reason, j.hold)
       ) return false;
       const reviewed = evidence && "target" in evidence;
       if (reviewed) {

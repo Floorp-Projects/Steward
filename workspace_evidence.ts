@@ -1,3 +1,4 @@
+import { workspaceRecovery } from "./stop_policy.ts";
 import { createHash } from "node:crypto";
 import type { Job } from "./queue.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -54,6 +55,8 @@ export function retirementReview(
   revision: number,
   modeRevision: number,
 ) {
+  const kind = workspaceRecovery(job.reason, job.hold);
+  if (!kind) return;
   const row = db.prepare(
     `SELECT b.lineage,c.outcome,r.digest FROM workspace_retirements r
  JOIN managed_claims c USING(generation) CROSS JOIN workspace_manager_binding b
@@ -63,6 +66,7 @@ export function retirementReview(
     !row || typeof row.lineage !== "string" ||
     (row.outcome !== "exited" && row.outcome !== "never-started") ||
     row.digest !== retirementDigest(job, row.lineage, row.outcome) ||
+    (row.outcome === "never-started" && kind !== "start" && kind !== "lost") ||
     (row.outcome === "exited"
       ? !db.prepare(
         "SELECT 1 FROM workspace_starts WHERE issue=? AND attempt=?",
@@ -72,6 +76,6 @@ export function retirementReview(
   return {
     source: digest(row.digest, revision, modeRevision),
     outcome: row.outcome,
-    kind: job.reason === "workspace owner lost" ? "lost" : "start",
+    kind,
   } as const;
 }

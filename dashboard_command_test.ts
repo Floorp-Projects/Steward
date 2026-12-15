@@ -1179,3 +1179,62 @@ Deno.test("未起動の照合中に緊急停止しても通常の中断解除で
     q.close();
   }
 });
+Deno.test("時間切れは作業枠・準備・実行を区別し、別案件や仕様待ちの解除に転用できない", async () => {
+  const q = new Queue(),
+    host = Object.assign(new MockGVisor(), { lineage: crypto.randomUUID() });
+  try {
+    const w = new Worker(q, host);
+    for (
+      const [issue, reason, hold, kind] of [
+        [1, "workspace deadline exceeded", undefined, "deadline"],
+        [2, "role preparation timed out", "interrupted", "preparationTimeout"],
+        [3, "role flow timed out", "interrupted", "executionTimeout"],
+        [4, "workspace deadline exceeded", "spec", undefined],
+        [5, "role flow timed out", "quota", undefined],
+        [6, "role flow timed out private", "interrupted", undefined],
+      ] as const
+    ) {
+      q.receive(opened(issue));
+      const j = w.start()!;
+      check(
+        j.issue === issue &&
+          w.stop(j, "checkpoint/private", {
+            stage: "blocked",
+            reason,
+            ...hold ? { hold } : {},
+          }),
+      );
+      check(q.workspaceReview(issue)?.kind === kind);
+      if (kind) check(!q.resume(issue, "generic", "skip"));
+    }
+    const api = dashboardApi({
+      origin,
+      queue: q,
+      worker: "supervised",
+      identify: () => ({ id: "operator", grants: ["view", "decision"] }),
+    });
+    const send = (issue: number, source: string) =>
+      api(
+        request(
+          crypto.randomUUID(),
+          "/restore #" + issue + " " + source + " 分割済み",
+          q.revision(issue),
+        ),
+      ).then((r) => r.status);
+    const sources = [1, 2, 3].map((id) => q.workspaceReview(id)!.source);
+    for (const i of [2, 3, 4, 5, 6]) check(await send(i, sources[0]) === 409);
+    for (const i of [1, 2, 3]) {
+      check(await send(i, sources[i - 1]) === 200);
+      check(
+        q.get(i)?.checkpoint === "checkpoint/private" &&
+          q.get(i)?.stage === "queued",
+      );
+    }
+    check(
+      q.get(4)?.hold === "spec" && q.get(5)?.hold === "quota" &&
+        q.get(6)?.stage === "blocked",
+    );
+  } finally {
+    q.close();
+  }
+});
