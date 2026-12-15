@@ -68,11 +68,13 @@ function managerSummary(q: DatabaseSync, copy: Copy) {
       "SELECT lineage FROM workspace_manager_binding WHERE id=1",
     ).get()?.lineage;
     const manager = m.prepare(
-      "SELECT lineage,profile FROM manager_identity WHERE id=1",
+      "SELECT * FROM manager_identity WHERE id=1",
     ).get();
     if (
       typeof lineage !== "string" || !/^[a-f0-9-]{36}$/.test(lineage) ||
-      manager?.lineage !== lineage || typeof manager.profile !== "string" ||
+      manager?.lineage !== lineage ||
+      ("untracked" in manager && manager.untracked !== 0) ||
+      typeof manager.profile !== "string" ||
       !validProfile(JSON.parse(manager.profile))
     ) return null;
     const active = q.prepare(

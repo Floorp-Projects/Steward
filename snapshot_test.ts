@@ -158,6 +158,15 @@ Deno.test("作業キューと管理台帳の隔離コピーで別の管理先・
           "bad-profile",
         ),
       );
+      check(
+        !inspectChange("UPDATE manager_identity SET untracked=1", "untracked"),
+      );
+      check(
+        inspectChange(
+          "ALTER TABLE manager_identity DROP COLUMN untracked",
+          "old-identity",
+        )?.workspaces?.pending === 1,
+      );
       const deleting = inspectChange(
         "UPDATE manager_slots SET phase='retiring',retirement_revision=2",
         "deleting",

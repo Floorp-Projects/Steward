@@ -111,7 +111,8 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
   db.exec("BEGIN IMMEDIATE");
   try {
     db.exec(`CREATE TABLE manager_identity(id INTEGER PRIMARY KEY CHECK(id=1),
-      lineage TEXT NOT NULL,profile TEXT NOT NULL);
+      lineage TEXT NOT NULL,profile TEXT NOT NULL,
+      untracked INTEGER NOT NULL DEFAULT 0 CHECK(untracked IN (0,1)));
       CREATE TABLE manager_slots(
         generation TEXT PRIMARY KEY, phase TEXT NOT NULL CHECK(
           phase IN ('creating','live','fenced','retiring','retired')),
@@ -126,10 +127,11 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
         outcome TEXT CHECK(outcome IN ('exited','never-started')));
       CREATE INDEX manager_conflicts ON manager_slots(contradiction) WHERE contradiction=1;
       CREATE UNIQUE INDEX manager_single_slot ON manager_slots(1) WHERE phase!='retired';`);
-    db.prepare("INSERT INTO manager_identity VALUES(1,?,?)").run(
-      binding.lineage,
-      JSON.stringify(binding.profile),
-    );
+    db.prepare("INSERT INTO manager_identity(id,lineage,profile) VALUES(1,?,?)")
+      .run(
+        binding.lineage,
+        JSON.stringify(binding.profile),
+      );
     db.exec("COMMIT");
     return binding;
   } catch (error) {
@@ -137,6 +139,12 @@ export function initializeManager(db: DatabaseSync, profile: Profile) {
     throw error;
   }
 }
+
+// A missing registration cannot be repaired by an empty runtime list.
+// Require an affirmative clean identity in the same statement as each grant.
+const clearInventory =
+  `EXISTS(SELECT 1 FROM manager_identity WHERE id=1 AND untracked=0)
+  AND NOT EXISTS(SELECT 1 FROM manager_slots WHERE contradiction=1)`;
 
 export class WorkspaceManager {
   readonly binding: Binding;
@@ -165,10 +173,22 @@ export class WorkspaceManager {
     const missing = (names: Set<string>) =>
       !names.has("elapsed") || !names.has("profile_mismatch") ||
       !names.has("measurement_pending");
+    const tracksUnknown = () =>
+      db.prepare(
+        "SELECT 1 FROM pragma_table_info('manager_identity') WHERE name='untracked'",
+      ).get();
     const initial = columns();
-    if (missing(initial) || !initial.has("retirement_revision")) {
+    if (
+      !tracksUnknown() || missing(initial) ||
+      !initial.has("retirement_revision")
+    ) {
       db.exec("BEGIN IMMEDIATE");
       try {
+        if (!tracksUnknown()) {
+          db.exec(
+            "ALTER TABLE manager_identity ADD COLUMN untracked INTEGER NOT NULL DEFAULT 0 CHECK(untracked IN (0,1))",
+          );
+        }
         const previous = columns();
         if (!previous.has("retirement_revision")) {
           db.exec(
@@ -235,6 +255,13 @@ export class WorkspaceManager {
       Number(mismatch),
     );
   }
+  private holdUntracked() {
+    // Never store an unverified runtime label or fabricate a slot for it.
+    this.db.exec(
+      "UPDATE manager_identity SET untracked=1 WHERE id=1 AND untracked=0",
+    );
+    return unknown;
+  }
   private inspect(cleanup = false): Inventory {
     const list = this.runtime.list();
     if (!list || !("workspaces" in list) || !Array.isArray(list.workspaces)) {
@@ -244,22 +271,24 @@ export class WorkspaceManager {
     // establish absence. Positive evidence must still survive a restart.
     if (list.complete !== true || list.workspaces.length > 1) {
       for (const item of list.workspaces) {
-        if (validGeneration(item?.generation)) {
+        if (validGeneration(item?.generation) && this.row(item.generation)) {
           this.observed(
             item.generation,
             true,
             item.accessRevoked === true,
             !sameProfile(item.profile, this.binding.profile),
           );
-        }
+        } else this.holdUntracked();
       }
       return unknown;
     }
     if (!list.workspaces.length) return { state: "idle" };
+    if (!validGeneration(list.workspaces[0]?.generation)) {
+      return this.holdUntracked();
+    }
     const { generation, profile, accessRevoked } = list.workspaces[0];
-    if (!validGeneration(generation)) return unknown;
     const row = this.row(generation);
-    if (!row) return unknown;
+    if (!row) return this.holdUntracked();
     const mismatch = !sameProfile(profile, this.binding.profile);
     if (
       !row.observed || row.phase === "retired" || row.phase === "retiring" ||
@@ -283,7 +312,7 @@ export class WorkspaceManager {
     if (result.state === "idle") {
       // Physical absence alone is not readiness to accept a new claim.
       const pending = this.db.prepare(
-        "SELECT 1 FROM manager_slots WHERE phase!='retired' UNION ALL SELECT 1 FROM manager_slots WHERE contradiction=1 LIMIT 1",
+        `SELECT 1 WHERE NOT (${clearInventory}) OR EXISTS(SELECT 1 FROM manager_slots WHERE phase!='retired')`,
       ).get();
       return { ...result, ready: !pending };
     }
@@ -292,7 +321,7 @@ export class WorkspaceManager {
     if (row?.phase !== "live" || row.revoked !== 0) return unknown;
     if (
       this.db.prepare(
-        "SELECT 1 FROM manager_slots WHERE contradiction=1 LIMIT 1",
+        `SELECT 1 WHERE NOT (${clearInventory})`,
       ).get()
     ) return unknown;
     const reason = row.restriction ??
@@ -323,13 +352,17 @@ export class WorkspaceManager {
     if (
       !this.db.prepare(
         `INSERT OR IGNORE INTO manager_slots(generation,phase)
-         SELECT ?,'creating' WHERE NOT EXISTS
-           (SELECT 1 FROM manager_slots WHERE contradiction=1)`,
+         SELECT ?,'creating' WHERE ${clearInventory}`,
       ).run(generation).changes
     ) return unknown;
     // A slow inventory or writer can outlive the original supervisor.
     // Retain the intent until retirement fences even a never-started slot.
-    if (!current()) return unknown;
+    if (
+      !current() ||
+      !this.db.prepare(
+        `SELECT 1 FROM manager_slots WHERE generation=? AND phase='creating' AND ${clearInventory}`,
+      ).get(generation)
+    ) return unknown;
     const receipt = this.runtime.create(generation, this.binding.profile);
     if (receipt.state !== "started" || receipt.generation !== generation) {
       return unknown;
@@ -344,7 +377,7 @@ export class WorkspaceManager {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const live = this.db.prepare(
-        "UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0 AND profile_mismatch=0 AND NOT EXISTS (SELECT 1 FROM manager_slots WHERE contradiction=1)",
+        `UPDATE manager_slots SET phase='live' WHERE generation=? AND phase='creating' AND revoked=0 AND profile_mismatch=0 AND ${clearInventory}`,
       ).run(generation).changes;
       if (!live || !current()) {
         this.db.exec("ROLLBACK");
@@ -366,6 +399,12 @@ export class WorkspaceManager {
     ).get();
     if (pending && pending.generation !== generation) return unknown;
     const inventory = this.inspect(true);
+    if (
+      !pending && !this.row(generation) &&
+      !this.db.prepare(
+        "SELECT 1 FROM manager_identity WHERE id=1 AND untracked=0",
+      ).get()
+    ) return unknown;
     return inventory.state === "active" && inventory.generation !== generation
       ? unknown
       : inventory;
@@ -448,7 +487,7 @@ export class WorkspaceManager {
       !this.db.prepare(`UPDATE manager_slots SET measurement_pending=1
       WHERE generation=? AND phase='live' AND measurement_pending=0 AND revoked=0
       AND restriction IS NULL AND profile_mismatch=0
-      AND NOT EXISTS(SELECT 1 FROM manager_slots WHERE contradiction=1)`).run(
+      AND ${clearInventory}`).run(
         generation,
       ).changes
     ) return null;
@@ -488,7 +527,7 @@ export class WorkspaceManager {
       restriction=CASE WHEN elapsed>? THEN 'clock' ELSE ? END,
       elapsed=MAX(elapsed,?)
       WHERE generation=? AND phase='live' AND revoked=0 AND restriction IS NULL AND profile_mismatch=0 AND measurement_pending=1
-      AND NOT EXISTS(SELECT 1 FROM manager_slots WHERE contradiction=1)
+      AND ${clearInventory}
       RETURNING restriction`,
       ).get(
         usage.seconds,

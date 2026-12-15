@@ -736,7 +736,7 @@ Deno.test("監視時に管理側の計測が欠測・遅着・期限切れなら
 });
 
 Deno.test("構成が変化した世代は実行を拒否し、当該世代だけを停止後の復旧対象にする", () => {
-  for (const point of ["start", "running", "measurement"]) {
+  for (const point of ["start", "running", "measurement", "untracked"]) {
     const { db, active, runtime, client, calls } = setup();
     const q = new Queue();
     try {
@@ -752,8 +752,9 @@ Deno.test("構成が変化した世代は実行を拒否し、当該世代だけ
         eq(s.tick({ quotaAvailable: true }), "stopping");
       } else {
         eq(s.tick({ quotaAvailable: true }), "started");
-        if (point === "running") active.get("1/1")!.uid++;
-        else {
+        if (point === "running" || point === "untracked") {
+          active.get("1/1")!.uid++;
+        } else {
           runtime.measure = (generation, nonce) => {
             active.get(generation)!.uid++;
             return { generation, nonce, usage, network: false };
@@ -769,10 +770,17 @@ Deno.test("構成が変化した世代は実行を拒否し、当該世代だけ
       eq(control.cleanupInventory("2/1").state, "unknown");
       eq(control.cleanupInventory("1/1").state, "active");
       const recovery = new Worker(q, client());
-      active.set("2/1", profile);
-      eq(recovery.recover("1/1"), false);
-      eq(calls.retires, 0);
-      active.delete("2/1");
+      if (point === "untracked") {
+        active.set("2/1", profile);
+        eq(recovery.recover("1/1"), false);
+        eq(calls.retires, 0);
+        active.delete("2/1");
+        eq(recovery.recover("1/1"), false);
+        eq(calls.retires, 1);
+        eq(q.get(1)?.stage, "working");
+        eq(control.start("2/1", defaults).state, "unknown");
+        continue;
+      }
       eq(recovery.recover("1/1"), true);
       eq(calls.retires, 1);
       eq(q.get(1)?.stage, "blocked");
@@ -784,7 +792,7 @@ Deno.test("構成が変化した世代は実行を拒否し、当該世代だけ
 });
 
 Deno.test("複数の一覧でも既知の世代の稼働は保存し、完了後の再出現には新しい削除証拠を要求", () => {
-  const { db, active, runtime, client, calls } = setup();
+  const { db, active, client, calls } = setup();
   try {
     const control = client();
     eq(control.start("1/1", defaults).state, "started");
@@ -797,6 +805,15 @@ Deno.test("複数の一覧でも既知の世代の稼働は保存し、完了後
     active.set("1/1", profile);
     eq(control.retire("1/1").state, "retired");
     eq(calls.retires, 2);
+    eq(client().start("2/1", defaults).state, "unknown");
+  } finally {
+    db.close();
+  }
+});
+Deno.test("未確認の作成後に複数の一覧で稼働を確認した世代を未作成として終了しない", () => {
+  const { db, active, runtime, client } = setup();
+  try {
+    const control = client();
     eq(client().start("2/1", defaults).state, "started");
     eq(control.permits(usage), false);
     eq(control.retire("2/1").state, "retired");
@@ -1799,3 +1816,78 @@ for (const phase of ["time", "replacement"]) {
     },
   );
 }
+for (const scenario of ["single", "partial", "multiple", "invalid"]) {
+  Deno.test(
+    "未登録環境の観測後は一覧が空に戻っても再起動で作業枠を解放しない " +
+      scenario,
+    () => {
+      Deno.mkdirSync(".test", { recursive: true });
+      const path = Deno.makeTempFileSync({ dir: ".test" });
+      const { db, binding, active, runtime, calls } = setup(path);
+      let connection = db;
+      try {
+        let manager = new WorkspaceManager(db, runtime, binding);
+        const own = scenario === "multiple";
+        if (own) eq(manager.start("1/1").state, "started");
+        const other = scenario === "invalid" ? "invalid" : "9/1";
+        active.set(other, profile);
+        const list = runtime.list;
+        if (scenario === "partial") {
+          runtime.list = () => ({ ...list(), complete: false });
+        }
+        eq(manager.inventory().state, "unknown");
+        active.delete(other);
+        runtime.list = list;
+        db.close();
+        connection = new DatabaseSync(path);
+        manager = new WorkspaceManager(connection, runtime, binding);
+        if (own) {
+          eq(manager.inventory().state, "unknown");
+          eq(manager.sample("1/1", "synthetic"), null);
+          eq(manager.retire("1/1").state, "retired");
+        }
+        const idle = manager.inventory();
+        eq(idle.state === "idle" && idle.ready, false);
+        eq(manager.start("2/1").state, "unknown");
+        eq(manager.fenceOrphan("9/1").state, "unknown");
+        eq(manager.retire("9/1").state, "unknown");
+        eq(calls.creates, Number(own));
+        eq(calls.retires, Number(own));
+        eq(calls.revocations, 0);
+      } finally {
+        connection.close();
+        Deno.removeSync(path);
+      }
+    },
+  );
+}
+Deno.test("旧管理台帳の移行後、別接続が作成直前に検出した未登録環境を無視しない", () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const { db, binding, active, runtime, calls } = setup(path);
+  const peer = new DatabaseSync(path);
+  try {
+    db.exec("ALTER TABLE manager_identity DROP COLUMN untracked");
+    const a = new WorkspaceManager(db, runtime, binding);
+    const b = new WorkspaceManager(peer, runtime, binding);
+    let step = 0;
+    eq(
+      a.start("1/1", () => {
+        if (++step === 2) {
+          active.set("9/1", profile);
+          eq(b.inventory().state, "unknown");
+          active.clear();
+        }
+        return true;
+      }).state,
+      "unknown",
+    );
+    eq(calls.creates, 0);
+    eq(a.retire("1/1").state, "retired");
+    eq(b.start("2/1").state, "unknown");
+  } finally {
+    db.close();
+    peer.close();
+    Deno.removeSync(path);
+  }
+});
