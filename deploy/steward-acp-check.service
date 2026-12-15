@@ -1,0 +1,18 @@
+[Unit]
+Description=Floorp Steward isolated offline ACP preflight
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/floorp-steward/sandbox
+RuntimeDirectory=steward-acp-check
+RuntimeDirectoryMode=0700
+PrivateNetwork=yes
+PrivateTmp=yes
+MemoryMax=4G
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=256
+TimeoutStartSec=60
+TimeoutStopSec=10
+KillMode=control-group
+ExecStart=/opt/floorp-steward/sandbox/runtime/runsc --root=/run/steward-acp-check --network=none --ignore-cgroups=true run steward-acp-check

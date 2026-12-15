@@ -1,0 +1,96 @@
+{
+  "ociVersion": "1.0.0",
+  "process": {
+    "user": {
+      "uid": 10001,
+      "gid": 10001
+    },
+    "cwd": "/workspace",
+    "args": [
+      "/bin/deno",
+      "run",
+      "--no-prompt",
+      "--cached-only",
+      "--allow-sys=uid",
+      "--allow-write=/workspace/prior",
+      "--allow-run=/opt/devin/bin/devin",
+      "/opt/steward/deploy/acp_preflight.ts"
+    ],
+    "env": [
+      "PATH=/bin:/opt/devin/bin",
+      "HOME=/tmp",
+      "DENO_NO_UPDATE_CHECK=1"
+    ],
+    "capabilities": {},
+    "noNewPrivileges": true
+  },
+  "root": {
+    "path": "rootfs",
+    "readonly": true
+  },
+  "hostname": "runsc",
+  "mounts": [
+    {
+      "destination": "/proc",
+      "type": "proc",
+      "source": "proc"
+    },
+    {
+      "destination": "/dev",
+      "type": "tmpfs",
+      "source": "tmpfs"
+    },
+    {
+      "destination": "/sys",
+      "type": "sysfs",
+      "source": "sysfs",
+      "options": [
+        "nosuid",
+        "noexec",
+        "nodev",
+        "ro"
+      ]
+    },
+    {
+      "source": "tmpfs",
+      "type": "tmpfs",
+      "destination": "/tmp",
+      "options": [
+        "nosuid",
+        "nodev",
+        "mode=1777",
+        "size=268435456"
+      ]
+    },
+    {
+      "source": "tmpfs",
+      "type": "tmpfs",
+      "destination": "/workspace",
+      "options": [
+        "nosuid",
+        "nodev",
+        "mode=1777",
+        "size=268435456"
+      ]
+    }
+  ],
+  "linux": {
+    "namespaces": [
+      {
+        "type": "pid"
+      },
+      {
+        "type": "network"
+      },
+      {
+        "type": "ipc"
+      },
+      {
+        "type": "uts"
+      },
+      {
+        "type": "mount"
+      }
+    ]
+  }
+}
