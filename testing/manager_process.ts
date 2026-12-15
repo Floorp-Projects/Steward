@@ -308,6 +308,37 @@ export async function exerciseManager() {
   await runManager(busyPhases);
   await runManager(interruptedPhases);
 }
+async function checkManagerStatus(
+  host: string,
+  wire: string,
+  registration: string,
+  state: string,
+) {
+  const paths = [host, wire, registration];
+  const before = paths.map(snapshotDigest);
+  const result = await new Deno.Command("deno", {
+    args: [
+      "run",
+      "--cached-only",
+      "--no-prompt",
+      "--deny-net",
+      "--deny-write",
+      "--allow-read=" + paths.join(","),
+      "manager_inspection.ts",
+      ...paths,
+    ],
+    clearEnv: true,
+    env: { DENO_NO_UPDATE_CHECK: "1" },
+    stdin: "null",
+  }).output();
+  check(
+    result.code === (state === "no-pending-record" ? 0 : 2) &&
+      !result.stderr.length &&
+      new TextDecoder().decode(result.stdout).trim() ===
+        JSON.stringify({ state, releaseAllowed: false }),
+  );
+  check(paths.every((p, i) => snapshotDigest(p) === before[i]));
+}
 async function runManager(sequence: Record<string, number>) {
   Deno.mkdirSync(".test", { recursive: true });
   const id = crypto.randomUUID(), [channelPath, hostPath] = files(id);
@@ -327,6 +358,10 @@ async function runManager(sequence: Record<string, number>) {
       "CREATE TABLE synthetic(gen TEXT PRIMARY KEY,active INTEGER NOT NULL,duplicate INTEGER NOT NULL DEFAULT 0,deletions INTEGER NOT NULL DEFAULT 0)",
     );
     initializeChannel(transport, binding);
+    const registration = hostPath + "-binding";
+    Deno.writeTextFileSync(registration, JSON.stringify(binding), {
+      createNew: true,
+    });
     const connect = () =>
       new ManagedSandbox(
         binding,
@@ -581,6 +616,21 @@ async function runManager(sequence: Record<string, number>) {
           `Manager exercise failed during ${phase}`,
         );
       }
+      if (
+        sequence === interruptedPhases || phase === "release" ||
+        phase === "crash"
+      ) {
+        await checkManagerStatus(
+          hostPath,
+          channelPath,
+          registration,
+          sequence === interruptedPhases
+            ? "inventory-held"
+            : phase === "crash"
+            ? "slot-pending"
+            : "no-pending-record",
+        );
+      }
       if (["deleted", "recorded", "release", "held"].includes(phase)) {
         verifyCopies(queuePath, hostPath, phase);
       }
@@ -612,6 +662,7 @@ async function runManager(sequence: Record<string, number>) {
     Deno.removeSync(queuePath);
     Deno.removeSync(channelPath);
     Deno.removeSync(hostPath);
+    Deno.removeSync(hostPath + "-binding");
   }
 }
 if (import.meta.main) {
