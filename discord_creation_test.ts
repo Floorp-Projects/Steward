@@ -1,3 +1,5 @@
+import { prepareDiscordOwnership } from "./discord_ownership.ts";
+import { DiscordInbox } from "./discord_inbox.ts";
 import { monitorServices } from "./service_monitor.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
 import { snapshotDigest } from "./snapshot.ts";
@@ -556,6 +558,43 @@ Deno.test("スレッド作成予約より古い受付のコピー、宛先や試
           ?.verifiedLegacyThreads,
         1,
       );
+      // Only the inherited issue may move. A newly provisioned thread has
+      // its own recorded creation and must keep its original generation.
+      const connection = new DatabaseSync(path);
+      try {
+        new DiscordInbox(connection);
+      } finally {
+        connection.close();
+      }
+      const point = await inspectDiscord(
+        copy(queue),
+        copy(path),
+        copy(manifest),
+      );
+      if (!point?.checkpoint) throw Error("Missing mixed checkpoint");
+      const plan = await prepareDiscordOwnership(
+        copy(queue),
+        copy(path),
+        ".test",
+        copy(manifest),
+        point.checkpoint,
+        "legacy",
+      );
+      if (!plan) throw Error("Missing mixed ownership candidate");
+      const candidate = ".test/" + plan.file;
+      try {
+        eq(plan.transferred, 1);
+        const after = await inspectDiscord(
+          copy(queue),
+          copy(candidate),
+          copy(manifest),
+          plan.checkpoint,
+        );
+        eq(after?.creations.confirmed, 1);
+        eq(after?.steward, point.steward + 1);
+      } finally {
+        Deno.removeSync(candidate);
+      }
       Deno.writeTextFileSync(manifest, JSON.stringify(data.legacy));
       eq(await inspectDiscord(copy(queue), copy(path), copy(manifest)), null);
     } finally {

@@ -37,6 +37,7 @@ export function discordCheckpoint(
     number,
     { receipt: string; error: null } | { withdrawn: 1 }
   >,
+  transfer?: { issues: ReadonlySet<number>; owner: "legacy" | "steward" },
 ) {
   const hash = createHash("sha256");
   // Registration rows are already checked against the hashed handoffs.
@@ -64,11 +65,12 @@ export function discordCheckpoint(
       const present = !!exists.get(table);
       add([table, present]);
       if (!present) continue;
-      // Only already verified decisions can change
-      // in a recovery copy. Predict the resulting digest before any write.
+      // Predict only the planned receipt, decision or ownership changes
+      // before writing a detached copy.
       if (
         !candidate && ((table === "discord_incoming" && decisions.size) ||
-          (table === "operations" && operations?.size))
+          (table === "operations" && operations?.size) ||
+          (table === "legacy" && transfer?.issues.size))
       ) {
         candidate = hash.copy();
       }
@@ -87,13 +89,20 @@ export function discordCheckpoint(
         const change = table === "operations"
           ? operations?.get(Number(row.id))
           : undefined;
+        const switched =
+          transfer && (table === "legacy" || table === "handoffs") &&
+            transfer.issues.has(Number(row.issue))
+            ? table === "legacy"
+              ? { ...row, owner: transfer.owner }
+              : { ...row, generation: Number(row.generation) + 1 }
+            : undefined;
         add(
           row,
           outcome
             ? { ...row, outcome }
             : change
             ? { ...row, ...change }
-            : undefined,
+            : switched,
         );
       }
     }

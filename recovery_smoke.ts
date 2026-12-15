@@ -555,7 +555,7 @@ async function exercise() {
   Deno.mkdirSync(".test", { recursive: true });
   await exerciseMigrationProcess();
   console.log(
-    "Discord migration OK: read-only inputs, first import, restart, common omission refused",
+    "Discord migration OK: read-only inputs, first import, ownership round trip, restart, common omission refused",
   );
   await exerciseArchiveInspection();
   await exerciseArchiveProcess();

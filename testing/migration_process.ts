@@ -79,7 +79,7 @@ export async function exerciseMigrationProcess() {
         reviewed?.checkpointVerified && reviewed.verifiedLegacyThreads === 2 &&
           reviewed.pendingReplies === 2 && !reviewed.steward,
       );
-      return saved;
+      return { ...saved, checkpoint: report.checkpoint as string };
     };
     const saved = await run(false);
     await run(true);
@@ -87,6 +87,55 @@ export async function exerciseMigrationProcess() {
       saved && snapshotDigest(saved.path) === saved.digest &&
         Array.from(Deno.readDirSync(output)).length === 1,
     );
+    let current = saved;
+    for (const from of ["legacy", "steward"]) {
+      const nextDir = dir + "/from-" + from;
+      Deno.mkdirSync(nextDir);
+      const result = await new Deno.Command("deno", {
+        args: [
+          "run",
+          "--cached-only",
+          "--no-prompt",
+          "--deny-net",
+          "--allow-read=" + dir,
+          "--allow-write=" + nextDir,
+          "discord_ownership.ts",
+          queue,
+          initial.digest,
+          current.path,
+          current.digest,
+          nextDir,
+          source,
+          baseline.digest,
+          current.checkpoint,
+          from,
+        ],
+        clearEnv: true,
+        env: { DENO_NO_UPDATE_CHECK: "1" },
+        stdin: "null",
+      }).output();
+      check(result.success && snapshotDigest(current.path) === current.digest);
+      const report = JSON.parse(new TextDecoder().decode(result.stdout));
+      check(
+        /^ownership-[a-f0-9-]+\.sqlite$/.test(report.file) &&
+          report.transferred === 2 && report.releaseAllowed === false,
+      );
+      current = {
+        ...copy(nextDir + "/" + report.file),
+        checkpoint: report.checkpoint,
+      };
+      const verified = await inspectDiscord(
+        initial,
+        current,
+        baseline,
+        current.checkpoint,
+      );
+      check(
+        current.digest === report.digest && verified?.checkpointVerified &&
+          verified.steward === (from === "legacy" ? 2 : 0) &&
+          verified.pendingReplies === 2,
+      );
+    }
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
