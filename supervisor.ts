@@ -32,16 +32,32 @@ export class Supervisor {
     // A suspended observation must not extend this process's own lease.
     // Passive supervisors have no local deadline for another owner's job.
     const generation = key(current);
-    if (this.worker.deadlineExceeded(generation)) {
+    const failed = this.worker.handoffFailed(generation);
+    if (failed || this.worker.deadlineExceeded(generation)) {
       return this.worker.stop(current, current.checkpoint ?? generation, {
           stage: "blocked",
-          reason: "workspace deadline exceeded",
+          reason: failed
+            ? "role handoff unconfirmed"
+            : "workspace deadline exceeded",
         })
         ? "stopped"
         : "stopping";
     }
   }
 
+  private failHandoff(generation: string) {
+    // Cancel before touching storage. Retry on the next observation if the
+    // durable stop could not be written, without replacing an existing plan.
+    if (!this.worker.cancelHandoff(generation)) return "stale";
+    try {
+      const current = this.q.workingJob();
+      if (!current || key(current) !== generation) return "stale";
+      return this.pending(current) ?? "stopping";
+    } catch {
+      console.warn("Role supervision unavailable");
+      return "stopping";
+    }
+  }
   recoverPending() {
     this.worker.refreshLifetime();
     const current = this.q.workingJob();
@@ -160,7 +176,11 @@ export class Supervisor {
     observation: Tick,
     options: Parameters<typeof startVerified>[2] & {
       context?: ObservationContext;
-      onStarted?: (job: Readonly<Job>, queue: Queue, readyAt: number) => void;
+      onStarted?: (
+        job: Readonly<Job>,
+        queue: Queue,
+        readyAt: number,
+      ) => void | Promise<void>;
     },
   ) {
     if (options.signal.aborted) return "aborted";
@@ -178,7 +198,19 @@ export class Supervisor {
       if (!confirmStart(this.q, this.worker, started.job, options)) {
         return "stopping";
       }
-      options.onStarted?.(Object.freeze(started.job), this.q, started.readyAt);
+      const generation = key(started.job);
+      try {
+        const task = options.onStarted?.(
+          Object.freeze(started.job),
+          this.q,
+          started.readyAt,
+        );
+        if (task) {
+          void Promise.resolve(task).catch(() => this.failHandoff(generation));
+        }
+      } catch {
+        return this.failHandoff(generation);
+      }
     }
     return started.state;
   }

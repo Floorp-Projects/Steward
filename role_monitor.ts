@@ -193,13 +193,11 @@ export async function monitorRoles(
       },
       // Never await ACP or evidence on the monitor's observation path.
       onStarted(job, queue, readyAt) {
-        const task = drive(job, queue, readyAt).catch(() => {
-          // A database fault can prevent even a hold. Surface the failure
-          // independently of the asynchronous reporting sink.
-          console.warn("Role supervision unavailable");
-        });
+        const task = drive(job, queue, readyAt);
         active.add(task);
-        void task.then(() => active.delete(task));
+        const done = () => active.delete(task);
+        void task.then(done, done);
+        return task;
       },
     }, wait);
   } finally {

@@ -154,11 +154,23 @@ export class Worker {
     issue: number;
     generation: string;
     end: AbortController;
+    handoffFailed?: boolean;
     expiresAt: number;
     limits: Readonly<Limits>;
   };
   private observed?: string;
   constructor(private q: Queue, private host: Sandbox) {}
+  cancelHandoff(generation: string) {
+    const owner = this.owner;
+    if (owner?.generation !== generation) return false;
+    owner.handoffFailed = true;
+    owner.end.abort();
+    return true;
+  }
+  handoffFailed(generation: string) {
+    return this.owner?.generation === generation &&
+      this.owner.handoffFailed === true;
+  }
   ownedLimits(generation: string) {
     return this.owner?.generation === generation &&
         !this.owner.end.signal.aborted

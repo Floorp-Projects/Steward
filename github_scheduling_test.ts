@@ -1216,3 +1216,88 @@ for (const phase of ["start", "handoff"]) {
     );
   }
 }
+
+for (const fault of ["throw", "reject", "write", "late", "spec", "emergency"]) {
+  Deno.test("担当引渡しの例外を同一世代だけに閉じ込める " + fault, async () => {
+    const q = new Queue(),
+      host = new MockGVisor(),
+      supervisor = new Supervisor(q, host);
+    const task = Promise.withResolvers<void>();
+    void task.promise.catch(() => {});
+    try {
+      enqueue(q, 1);
+      enqueue(q, 2);
+      host.confirm = fault === "late";
+      const prepare = q.prepareStop.bind(q);
+      let writes = 0;
+      q.prepareStop = (...args) => {
+        if (fault === "write" && ++writes === 1) throw Error("fixture");
+        return prepare(...args);
+      };
+      const state = await supervisor.tickVerified({ quotaAvailable: true }, {
+        signal,
+        quotaAvailable,
+        request: reply(item(1)),
+        onStarted: () => {
+          if (fault === "throw") throw Error("private");
+          return task.promise;
+        },
+      });
+      eq(state, fault === "throw" ? "stopping" : "started");
+      if (fault === "late") {
+        eq(
+          supervisor.worker.stop(q.get(1)!, "one", {
+            stage: "blocked",
+            reason: "fixture",
+          }),
+          true,
+        );
+        eq(
+          await supervisor.tickVerified({ quotaAvailable: true }, {
+            signal,
+            quotaAvailable,
+            request: reply(item(2)),
+          }),
+          "started",
+        );
+      }
+      if (fault === "spec") {
+        q.prepareStop(q.get(1)!, "one", {
+          stage: "blocked",
+          reason: "decision",
+          hold: "spec",
+        });
+      }
+      if (fault === "emergency") q.requestMode("emergency");
+      task.reject(Error("private"));
+      await new Promise((r) => setTimeout(r, 0));
+      if (fault === "late") {
+        eq(supervisor.worker.lifetime("2/1").aborted, false);
+        eq(q.stopPlan(q.get(2)!), null);
+        return;
+      }
+      eq(supervisor.worker.lifetime("1/1").aborted, true);
+      if (fault === "write") {
+        eq(writes, 1);
+        eq(supervisor.recoverPending(), "stopping");
+        eq(writes, 2);
+      }
+      eq(q.occupied(), true);
+      eq(q.claim(), null);
+      host.confirm = true;
+      eq(new Worker(q, host).recover("1/1"), true);
+      eq(q.get(1)?.stage, "blocked");
+      eq(
+        q.get(1)?.reason,
+        fault === "spec"
+          ? "decision"
+          : fault === "emergency"
+          ? "emergency"
+          : "role handoff unconfirmed",
+      );
+      eq(q.get(2)?.attempt, 0);
+    } finally {
+      q.close();
+    }
+  });
+}

@@ -953,3 +953,28 @@ for (const fault of ["abort", "emergency", "revoked", "foreign"]) {
     },
   );
 }
+
+Deno.test("担当準備失敗の保留書込が一度失敗しても監視が同じ世代の終了を引き継ぐ", async () => {
+  const { q, supervisor, stop, options, opened, host } = setup();
+  const prepare = q.prepareStop.bind(q);
+  let writes = 0;
+  q.prepareStop = (...args) => {
+    if (++writes === 1) throw Error("private storage");
+    return prepare(...args);
+  };
+  options.prepare = () => Promise.reject(Error("private role"));
+  try {
+    await monitorRoles(supervisor, options, async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      stop.abort();
+    });
+    eq(opened(), 0);
+    eq(writes, 2);
+    eq(q.get(1)?.reason, "role handoff unconfirmed");
+    eq(q.occupied(), false);
+    eq(host.active, undefined);
+    eq(JSON.stringify(q.history()).includes("private"), false);
+  } finally {
+    q.close();
+  }
+});
