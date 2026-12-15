@@ -1,3 +1,4 @@
+import { exactFields } from "./unique_json.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { readHandoff } from "./legacy_store.ts";
 import { matchMigration, type Thread } from "./legacy_migration.ts";
@@ -130,4 +131,51 @@ export function matchesStoppedProgress(
     ) return false;
   }
   return true;
+}
+// The candidate checkpoint commits to the complete operation rows, including
+// their destinations and payloads. Only compare the independent stopped
+// records; this check never resets a retry budget or authorizes publication.
+export function matchesUnsent(
+  db: DatabaseSync,
+  checkpoint: string,
+  from: "legacy" | "steward",
+  count: number,
+  evidence: ProgressEvidence,
+) {
+  const read = (copy: Copy) => {
+    const value = readInventoryFile(copy);
+    if (
+      !exactFields(value, ["checkpoint", "from", "reservations"]) ||
+      value.checkpoint !== checkpoint || value.from !== from ||
+      !Array.isArray(value.reservations) ||
+      value.reservations.length !== count
+    ) throw Error("Unbound reservation review");
+    const entries = new Map<number, Record<string, unknown>>();
+    for (const item of value.reservations) {
+      if (
+        !exactFields(item, ["id", "generation", "tries", "status"]) ||
+        typeof item.id !== "number" || !Number.isSafeInteger(item.id) ||
+        item.id < 1 ||
+        entries.has(item.id) || item.status !== "not-sent"
+      ) throw Error("Unconfirmed reservation");
+      entries.set(item.id, item);
+    }
+    return entries;
+  };
+  const lists = [read(evidence.exported), read(evidence.reviewed)];
+  for (
+    const row of db.prepare(`SELECT id,generation,tries FROM operations
+ WHERE target='discord' AND receipt IS NULL AND withdrawn=0
+ AND (tries=0 OR error='not sent')`).iterate()
+  ) {
+    if (typeof row.id !== "number") return false;
+    for (const list of lists) {
+      const item = list.get(row.id);
+      if (
+        !item || item.generation !== row.generation || item.tries !== row.tries
+      ) return false;
+      list.delete(row.id);
+    }
+  }
+  return lists.every((list) => list.size === 0);
 }

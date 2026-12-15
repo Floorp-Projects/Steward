@@ -1,3 +1,4 @@
+import { matchesUnsent } from "./discord_progress.ts";
 import { syntheticArchives } from "./testing/discord_archive.ts";
 import {
   confirmStoppedTransfer,
@@ -1362,6 +1363,47 @@ for (const empty of [false, true]) {
         result?.stoppedProgressVerified &&
           result.pendingReplies === (empty ? 0 : 2) && !result.releaseAllowed,
       );
+      check(
+        result.pendingUnsent === first.pendingUnsent &&
+          result.unsentReviewRequired && !result.unsentRecordsCompared,
+      );
+      const db = new DatabaseSync(f.queue.path, { readOnly: true });
+      let reservations;
+      try {
+        reservations = db.prepare(
+          "SELECT id,generation,tries,'not-sent' AS status FROM operations WHERE target='discord'",
+        ).all();
+      } finally {
+        db.close();
+      }
+      const reviewUnsent = (record: unknown) =>
+        confirmStoppedTransfer(input, "legacy", evidence, {
+          exported: f.save("queue-export", record),
+          reviewed: f.save("queue-reviewed", record),
+        });
+      const record = {
+        checkpoint: input.checkpoint,
+        from: "legacy",
+        reservations,
+      };
+      check((await reviewUnsent(record))?.unsentRecordsCompared);
+      for (
+        const bad of [
+          { ...record, from: "steward" },
+          { ...record, checkpoint: initial.checkpoint },
+          { ...record, reservations: [] },
+          { ...record, reservations: [...reservations, ...reservations] },
+          ...[{ generation: 3 }, { tries: 1 }, { id: 123456 }, {
+            status: "unknown",
+          }, { status: "sent" }].map((fields) => ({
+            ...record,
+            reservations: [
+              { ...reservations[0], ...fields },
+              ...reservations.slice(1),
+            ],
+          })),
+        ]
+      ) check(!await reviewUnsent(bad));
       const stop = new AbortController();
       const cancelled = confirmStoppedTransfer(
         { ...input, signal: stop.signal },
@@ -1511,5 +1553,33 @@ Deno.test("計測中に台帳が差し替わるか停止した場合、初回照
         row.name.startsWith("measurement-")
       ),
     );
+  }
+});
+Deno.test("停止中の未送信照合は予約なしと上限到達を区別し、取消・受領済みを含めない", () => {
+  using f = files();
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(
+      `CREATE TABLE operations(id, target,generation,tries,error,receipt,withdrawn);
+ INSERT INTO operations VALUES(1,'discord',0,1,NULL,'receipt',0),
+ (2,'discord',0,0,NULL,NULL,1),(3,'jira',0,0,NULL,NULL,0)`,
+    );
+    const checkpoint = f.queue.digest;
+    const compare = (reservations: unknown[]) => {
+      const value = { from: "steward", checkpoint, reservations };
+      return matchesUnsent(db, checkpoint, "steward", reservations.length, {
+        exported: f.save("independent-reservations", value),
+        reviewed: f.save("reviewed-reservations", value),
+      });
+    };
+    check(compare([]));
+    db.exec("INSERT INTO operations VALUES(4,'discord',2,3,'not sent',NULL,0)");
+    const item = { id: 4, generation: 2, tries: 3, status: "not-sent" };
+    check(!compare([]) && compare([item]) && !compare([{ ...item, tries: 0 }]));
+    check(!compare([{ ...item, id: 2 }]));
+    db.exec("UPDATE operations SET withdrawn=1 WHERE id=4");
+    check(!compare([item]) && compare([]));
+  } finally {
+    db.close();
   }
 });

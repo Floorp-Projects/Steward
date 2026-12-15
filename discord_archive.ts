@@ -20,6 +20,7 @@ import {
 import { inspectDiscord } from "./discord_snapshot.ts";
 import {
   matchesStoppedProgress,
+  matchesUnsent,
   type ProgressEvidence,
 } from "./discord_progress.ts";
 
@@ -308,6 +309,7 @@ export async function confirmStoppedTransfer(
   input: ArchiveReview,
   from: "legacy" | "steward",
   progress: ProgressEvidence,
+  reservations?: ProgressEvidence,
 ) {
   try {
     if (from !== "legacy" && from !== "steward") return null;
@@ -323,7 +325,12 @@ export async function confirmStoppedTransfer(
       exported: { ...progress.exported },
       reviewed: { ...progress.reviewed },
     };
+    const unsent = reservations === undefined ? undefined : {
+      exported: { ...reservations.exported },
+      reviewed: { ...reservations.reviewed },
+    };
     const files = [
+      ...Object.values(unsent ?? {}),
       ...Object.values(plan.inventories),
       ...Object.values(plan.records),
       ...Object.values(plan.archives),
@@ -355,7 +362,9 @@ export async function confirmStoppedTransfer(
     const matches = await inspectPair(
       queue,
       delivery,
-      (_, db) =>
+      (q, db) =>
+        (!unsent ||
+          matchesUnsent(q, checkpoint, from, state.pendingUnsent, unsent)) &&
         matchesStoppedProgress(
           db,
           new Set(original.threads.keys()),
@@ -373,6 +382,11 @@ export async function confirmStoppedTransfer(
     return {
       ...content,
       stoppedProgressVerified: true,
+      pendingUnsent: state.pendingUnsent,
+      confirmed: state.confirmed,
+      withdrawnUnsent: state.withdrawnUnsent,
+      unsentReviewRequired: state.pendingUnsent > 0 && !unsent,
+      unsentRecordsCompared: !!unsent,
       owner: from === "legacy" ? "steward" : "legacy",
       pendingReplies: state.pendingReplies,
       pendingRequests: state.pendingRequests,

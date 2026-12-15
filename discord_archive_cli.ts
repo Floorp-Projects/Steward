@@ -5,13 +5,20 @@ import {
 } from "./discord_archive.ts";
 import { readInventoryFile } from "./discord_inventory_file.ts";
 import { exactFields } from "./unique_json.ts";
-import type { Copy } from "./snapshot.ts";
+import { type Copy, snapshotDigest } from "./snapshot.ts";
 import type { Measurements } from "./discord_measurements.ts";
 
 function file(x: unknown): x is Copy {
   return exactFields(x, ["path", "digest"]) && typeof x.path === "string" &&
     !!x.path.trim() && typeof x.digest === "string" &&
     /^sha256:[a-f0-9]{64}$/.test(x.digest);
+}
+function pair(x: unknown) {
+  if (
+    !exactFields(x, ["exported", "reviewed"]) || !file(x.exported) ||
+    !file(x.reviewed)
+  ) return null;
+  return { exported: x.exported, reviewed: x.reviewed };
 }
 function files(x: unknown): x is Measurements {
   return exactFields(x, ["source", "legacy", "candidate"]) && file(x.source) &&
@@ -69,6 +76,9 @@ async function run(args: string[]) {
     "timeoutMs",
   ];
   if (confirm) fields.push("from");
+  const hasUnsent = confirm && !!plan && typeof plan === "object" &&
+    Object.hasOwn(plan, "unsent");
+  if (hasUnsent) fields.push("unsent");
   if (!review) fields.push("progress");
   if (
     !exactFields(plan, fields) || plan.version !== 1 || !file(plan.queue) ||
@@ -90,29 +100,29 @@ async function run(args: string[]) {
     signal: new AbortController().signal,
   };
   if (review) return await reviewDiscordArchives(input);
-  const p = plan.progress;
+  const progress = pair(plan.progress);
   const from = confirm ? plan.from : mode;
-  if (
-    !exactFields(p, ["exported", "reviewed"]) || !file(p.exported) ||
-    !file(p.reviewed) ||
-    (from !== "legacy" && from !== "steward")
-  ) return null;
+  if (!progress || (from !== "legacy" && from !== "steward")) return null;
   if (confirm) {
-    return await confirmStoppedTransfer(input, from, {
-      exported: p.exported,
-      reviewed: p.reviewed,
-    });
+    const unsent = hasUnsent ? pair(plan.unsent) : undefined;
+    if (unsent === null) return null;
+    const result = await confirmStoppedTransfer(input, from, progress, unsent);
+    return result && snapshotDigest(path) === digest ? result : null;
   }
   return await reviewDiscordArchives(input, {
     directory,
     from,
-    progress: { exported: p.exported, reviewed: p.reviewed },
+    progress,
   });
 }
 if (import.meta.main) {
   const result = await run(Deno.args).catch(() => null);
-  if (result) console.log(JSON.stringify(result));
-  else {
+  if (result) {
+    console.log(JSON.stringify(result));
+    if ("unsentReviewRequired" in result && result.unsentReviewRequired) {
+      Deno.exitCode = 2;
+    }
+  } else {
     console.error("Discord archive unverified. Keep delivery stopped.");
     Deno.exitCode = 1;
   }
