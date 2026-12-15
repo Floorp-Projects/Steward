@@ -7,13 +7,13 @@ import {
 import { isMergeWait, type QAWait, qaWaitLabels } from "./qa_wait.ts";
 import type { PublicationCounts } from "./PublicationStatus.tsx";
 import type { MonitorRow } from "./monitor_types.ts";
-import { auditReason, type Denial, denialReasons } from "./audit.ts";
+import { auditReason, denialReasons } from "./audit.ts";
 import type { QuotaObservation, QuotaRead } from "./QuotaReport.tsx";
 import type { DecisionJob } from "./Decisions.tsx";
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useState } from "react";
 import { useDashboard } from "./useDashboard.ts";
-import type { Classification } from "./Classify.tsx";
+import type { HistoryRows } from "./HistoryPanels.tsx";
 import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
@@ -67,9 +67,14 @@ const QuotaReport = lazy(() =>
     default: QuotaReport,
   })).catch(loadFailure("契約枠の表示"))
 );
-const Classify = lazy(() =>
-  import("./Classify.tsx").then(({ Classify }) => ({ default: Classify }))
-    .catch(loadFailure("判定フォーム", "alert"))
+const JobHistory = lazy(() =>
+  import("./HistoryPanels.tsx").then((m) => ({ default: m.JobHistory })).catch(
+    loadFailure("処理履歴"),
+  )
+);
+const AuditHistory = lazy(() =>
+  import("./HistoryPanels.tsx").then((m) => ({ default: m.AuditHistory }))
+    .catch(loadFailure("操作履歴"))
 );
 const MonitorReport = lazy(() =>
   import("./MonitorReport.tsx").catch(() => ({
@@ -88,7 +93,6 @@ const Reconsider = lazy(() =>
 );
 const labels: Record<string, string> = {
   "github-check": "GitHub 確認待ち",
-  "intake-reviewed": "受付情報を照合",
   running: "稼働中",
   paused: "一時停止中",
   emergency: "緊急停止中",
@@ -99,16 +103,9 @@ const labels: Record<string, string> = {
   qa: "QA 待ち",
   review: "レビュー待ち",
   closed: "完了",
-  opened: "新規受付",
-  claimed: "作業開始",
-  baseline: "再現条件と受入条件を記録",
-  proposal: "変更根拠を記録",
-  "check-rerun": "必須 CI を再実行",
-  "review-change": "レビュー指摘・競合で再調査",
   reinvestigate: "再調査を依頼",
   handoff: "人間への引き継ぎ",
   stopping: "終了確認中",
-  session: "セッション保存",
   priority: "優先度変更",
   spec: "仕様判断待ち",
   interrupted: "中断",
@@ -116,22 +113,10 @@ const labels: Record<string, string> = {
   quota: "利用枠待ち",
   unchanged: "条件変化待ち",
   assigned: "担当者対応中",
+  "human-closed": "担当者がクローズ",
   pause: "一時停止",
   resume: "再開",
   investigate: "原因調査",
-  "human-closed": "担当者がクローズ",
-  closing: "クローズ後の終了確認中",
-  "human-reopened": "担当者が再開",
-  "reopen-proposed": "再開を提案",
-  knowledge: "知識を記録",
-  backlog: "既存案件を受付",
-  resumed: "作業再開",
-  "quota-restored": "契約枠の復活を確認",
-  reopened: "完了後の再開",
-  failure: "作業失敗",
-  head: "変更を検出",
-  expect: "検証を予約",
-  result: "検証結果を記録",
   "delivery-retry": "配信の再試行予約",
   hours: "週次工数の登録",
   decision: "判断の記録",
@@ -149,7 +134,7 @@ const referenceNames = {
   jira: "Jira",
   confluence: "調査ページ",
 };
-type State = summary.Summary & PublicationCounts & {
+type State = HistoryRows & summary.Summary & PublicationCounts & {
   monitors?: MonitorRow[] | null;
   outcomes?: OutcomeReport | null;
   quota?: QuotaObservation | null;
@@ -200,22 +185,6 @@ type State = summary.Summary & PublicationCounts & {
     allowed: boolean;
     reason: string;
   } | null;
-  history: {
-    id: number;
-    ts: string;
-    issue: number;
-    event: string;
-    classification?: Classification;
-  }[];
-  audit: {
-    source?: "discord" | "dashboard";
-    reason?: Denial | "applied";
-    id: number;
-    ts: string;
-    action: string;
-    change?: { issue: number; from: number; to: number };
-    allowed: boolean;
-  }[];
 };
 function SessionSummary(
   { job }: { job: State["jobs"][number] },
@@ -747,49 +716,23 @@ function App() {
               )}
             </section>
             <div className="bottom">
-              <section>
-                <h2>
-                  処理履歴{" "}
-                  <Button
-                    variant="plain"
-                    colorPalette="teal"
-                    onClick={() => {
-                      if (all && page.history) void browse("history");
-                      expand(!all);
-                    }}
-                  >
-                    {all
-                      ? "折りたたむ"
-                      : data.historyNext
-                      ? "履歴を開く →"
-                      : "すべて見る →"}
-                  </Button>
-                </h2>
-                {history.slice(all ? 0 : -5).reverse().map((h) => (
-                  <div className="row" key={h.id}>
-                    <time>{h.ts} UTC</time>
-                    <b>#{h.issue}</b>
-                    {h.event === "closed"
-                      ? "クローズを決定"
-                      : h.event === "reopened"
-                      ? "再調査を決定"
-                      : name(h.event)}
-                    {h.classification && grants.includes("decision") && (
-                      <Suspense fallback="判定フォームを読み込み中…">
-                        <Classify
-                          key={h.classification.previous}
-                          value={h.classification}
-                          event={h.id}
-                          issue={h.issue}
-                          disabled={locked}
-                          send={load}
-                        />
-                      </Suspense>
-                    )}
-                  </div>
-                ))}
-                {all && navigation("history", data.historyNext)}
-              </section>
+              <Suspense fallback={<p>処理履歴を読み込み中…</p>}>
+                <JobHistory
+                  history={history}
+                  name={name}
+                  busy={!!busy}
+                  toggle={() => {
+                    if (all && page.history) void browse("history");
+                    expand(!all);
+                  }}
+                  pager={navigation("history", data.historyNext)}
+                  all={all}
+                  more={!!data.historyNext}
+                  canDecide={grants.includes("decision")}
+                  locked={locked}
+                  load={load}
+                />
+              </Suspense>
               <section className="services">
                 <h2>
                   サービス別の配信<Badge>
@@ -896,47 +839,24 @@ function App() {
                 )}
               </section>
             </div>
-            {audit.length > 0 && (
-              <section>
-                <h2>
-                  操作履歴{(audit.length > 5 || page.audit) && (
-                    <Button
-                      variant="plain"
-                      colorPalette="teal"
-                      onClick={() => {
-                        if (showAudit && page.audit) void browse("audit");
-                        expandAudit(!showAudit);
-                      }}
-                    >
-                      {showAudit ? "折りたたむ" : "操作履歴を開く →"}
-                    </Button>
-                  )}
-                </h2>
-                {audit.slice(showAudit ? 0 : -5).reverse().map((a) => (
-                  <div className="row" key={a.id}>
-                    <time>{a.ts} UTC</time>
-                    <span>
-                      {a.source === "discord"
-                        ? "Discord · "
-                        : a.source === "dashboard"
-                        ? "管理画面 · "
-                        : ""}
-                      {name(a.action)} {a.change &&
-                        ("#" + a.change.issue + " " +
-                          priorities[a.change.from] + " → " +
-                          priorities[a.change.to])}
-                    </span>
-                    <b className={a.allowed ? undefined : "audit-denied"}>
-                      {a.allowed
-                        ? "実行"
-                        : a.reason && a.reason !== "applied"
-                        ? "拒否 · " + denialReasons[a.reason]
-                        : "拒否 · 理由未記録"}
-                    </b>
-                  </div>
-                ))}
-                {showAudit && navigation("audit", data.auditNext)}
-              </section>
+            {(audit.length > 0 || page.audit) && (
+              <Suspense fallback={<p>操作履歴を読み込み中…</p>}>
+                <AuditHistory
+                  audit={audit}
+                  name={name}
+                  priorities={priorities}
+                  busy={!!busy}
+                  toggle={() => {
+                    if (showAudit && page.audit) {
+                      void browse("audit");
+                    }
+                    expandAudit(!showAudit);
+                  }}
+                  pager={navigation("audit", data.auditNext)}
+                  showAudit={showAudit}
+                  older={!!page.audit}
+                />
+              </Suspense>
             )}
           </>
         )}
