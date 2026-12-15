@@ -40,8 +40,8 @@ RECEIVER.md before switching versions. Never replace the ledger with an empty on
 ## HTTPS staging — 2026-12-15
 
 The receiver is now enabled and running on an installation-bound empty ledger.
-The preview has separate network and state. The GitHub App remains disconnected
-until its webhook shares a new signing value with the receiver. The initial
+The preview has separate network and state. At staging the GitHub App remained disconnected
+until its webhook shared a new signing value with the receiver. The initial
 random server-only value must never be exported. Do not use the preview value.
 
 Traefik uses steward.traefik.yaml.tpl as a dedicated dynamic file, without a
@@ -52,7 +52,7 @@ Coolify recreates its network or proxy. No public listener on port 18788.
 The systemd socket is wanted by the receiver. Restarting the receiver preserved
 local readiness (204) and HTTPS rejection of unsigned JSON (401). The public
 DNS resolver and VPS resolved correctly. Windows required an explicit address
-during the first check. Host reboot and external signed delivery remain untested.
+during the first check. At this point host reboot and external signed delivery were untested.
 
 For first activation only, replace __INSTALLATION_ID__ in provision-receiver.sh.tpl
 with the confirmed numeric installation ID before installing root-only as
@@ -63,3 +63,17 @@ another run. Verify a signed GitHub ping before relying on event delivery.
 Rollback before live intake: deactivate GitHub delivery first, remove the
 Steward route only, stop and disable the receiver and its socket, then remove
 the matching internal firewall rule. Retain the ledger and private configuration.
+
+## Live webhook verification — 2026-12-15
+
+Floorp Steward is installed for Floorp-Projects/Floorp with read-only Issues,
+Pull requests and Metadata permissions. Webhook active, SSL verification on.
+GitHub confirmed the subscription update for issues, issue_comment, pull_request
+and pull_request_review. Recent Deliveries showed HTTP 204 for both ping and
+installation.new_permissions_accepted. The receiver verifies the signature
+before acknowledging these control events and does not queue them.
+
+The subsequent read-only ledger check returned zero deliveries, pending items,
+jobs and operations. No test issue or PR was created. Signed transport is
+verified. Live issue persistence, downstream work and host reboot remain
+unverified. Do not infer application processing from a successful ping.
