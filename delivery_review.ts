@@ -8,6 +8,27 @@ import {
   serviceNames,
 } from "./ui/delivery_types.ts";
 
+function fingerprint(
+  row: Record<string, unknown>,
+  generation: unknown,
+  context: unknown[],
+) {
+  const [tries, ...observed] = context;
+  return createHash("sha256").update(
+    JSON.stringify([
+      "delivery",
+      row.id,
+      row.issue,
+      row.target,
+      row.event,
+      row.content,
+      tries,
+      generation,
+      ...observed,
+    ]),
+  ).digest("hex");
+}
+
 // Reset only a negative delivery result. A new budget is not permission
 // to publish: the normal service dispatcher still owns every preflight.
 export class DeliveryReviews {
@@ -15,7 +36,9 @@ export class DeliveryReviews {
     db.exec(`CREATE TABLE IF NOT EXISTS delivery_reviews(
  operation INTEGER NOT NULL,generation INTEGER NOT NULL,source TEXT NOT NULL,
  actor TEXT NOT NULL,command TEXT NOT NULL,reason TEXT NOT NULL,
- PRIMARY KEY(operation,generation),UNIQUE(actor,command))`);
+ PRIMARY KEY(operation,generation),UNIQUE(actor,command));
+ CREATE TABLE IF NOT EXISTS delivery_review_context(
+ source TEXT PRIMARY KEY,observed TEXT NOT NULL)`);
   }
   private *entries(issue?: number) {
     const mode = this.q.mode(), epoch = this.q.modeRevision();
@@ -35,6 +58,15 @@ export class DeliveryReviews {
       if (typeof target !== "string" || !Object.hasOwn(serviceNames, target)) {
         continue;
       }
+      const context = [
+        tries,
+        epoch,
+        row.revision,
+        row.intake,
+        row.stage,
+        row.attempt,
+        row.hold,
+      ];
       const item: DeliveryException = {
         reservation: Number(id),
         issue: Number(row.issue),
@@ -59,26 +91,9 @@ export class DeliveryReviews {
         typeof generation === "number" && Number.isSafeInteger(generation) &&
         generation >= 0 && generation < Number.MAX_SAFE_INTEGER
       ) {
-        item.source = createHash("sha256").update(
-          JSON.stringify([
-            "delivery",
-            id,
-            item.issue,
-            target,
-            event,
-            row.content,
-            tries,
-            generation,
-            epoch,
-            item.revision,
-            row.intake,
-            row.stage,
-            row.attempt,
-            row.hold,
-          ]),
-        ).digest("hex");
+        item.source = fingerprint(row, generation, context);
       }
-      yield { item, id: Number(id), generation: Number(generation) };
+      yield { item, context, id: Number(id), generation: Number(generation) };
     }
   }
   list() {
@@ -101,7 +116,7 @@ export class DeliveryReviews {
         /[\p{Cc}\p{Cs}\u2028\u2029\uFFFD]/u.test(reason)
       ) return false;
       if (this.q.revision(issue) !== revision) return reject("stale");
-      for (const { item, id, generation } of this.entries(issue)) {
+      for (const { item, id, generation, context } of this.entries(issue)) {
         if (item.source !== source) continue;
         if (!this.q.outbox.retry(id)) return false;
         this.db.prepare("INSERT INTO delivery_reviews VALUES(?,?,?,?,?,?)").run(
@@ -112,9 +127,95 @@ export class DeliveryReviews {
           request.id,
           reason.trim(),
         );
+        this.db.prepare("INSERT INTO delivery_review_context VALUES(?,?)").run(
+          source,
+          JSON.stringify(context),
+        );
         return true;
       }
       return reject("stale");
     }, { ...request, forbidden });
   }
+}
+function ensure(valid: unknown): asserts valid {
+  if (!valid) throw Error("Unconfirmed delivery decision");
+}
+
+// Detached copy only. The dispatch may already have finished or advanced
+// through several retry generations. Validate the original operation against
+// the state observed at approval, without treating approval as a receipt.
+export function inspectDeliveryReviews(db: DatabaseSync) {
+  const applied = db.prepare(
+    "SELECT count(*) n FROM dashboard_commands WHERE action='delivery-retry' AND reason='applied'",
+  ).get()?.n;
+  const audit = db.prepare(
+    "SELECT count(*) n FROM audit WHERE action='delivery-retry' AND allowed=1 AND reason='applied'",
+  ).get()?.n;
+  ensure(audit === applied);
+  const tables = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('delivery_reviews','delivery_review_context')",
+  ).all();
+  if (tables.length < 2) {
+    ensure(applied === 0 && tables.length === 0);
+    return null;
+  }
+  const count = db.prepare("SELECT count(*) n FROM delivery_reviews").get()?.n;
+  ensure(
+    count === applied &&
+      count ===
+        db.prepare("SELECT count(*) n FROM delivery_review_context").get()?.n,
+  );
+  // Multiple generations may have identical audit state. Match multiplicity.
+  const unmatched = new Map<string, number>();
+  for (
+    const row of db.prepare(
+      "SELECT actor,before,after FROM audit WHERE action='delivery-retry' AND allowed=1 AND reason='applied'",
+    ).iterate()
+  ) {
+    ensure(typeof row.before === "string" && row.before === row.after);
+    const { issue, stage } = JSON.parse(row.before);
+    const key = JSON.stringify([row.actor, issue, stage]);
+    unmatched.set(key, (unmatched.get(key) ?? 0) + 1);
+  }
+  let verified = 0;
+  for (
+    const row of db.prepare(
+      `SELECT r.actor,r.generation,r.source,r.reason,c.observed,d.intent,o.id,o.issue,o.payload content,o.target,o.event,o.generation current
+ FROM delivery_reviews r JOIN delivery_review_context c USING(source)
+ JOIN dashboard_commands d ON d.id=r.command AND d.actor=r.actor AND d.action='delivery-retry' AND d.reason='applied'
+ JOIN operations o ON o.id=r.operation`,
+    ).iterate()
+  ) {
+    ensure(
+      typeof row.generation === "number" &&
+        Number.isSafeInteger(row.generation) && row.generation >= 0 &&
+        typeof row.current === "number" && Number.isSafeInteger(row.current) &&
+        row.current > row.generation &&
+        typeof row.observed === "string" && typeof row.reason === "string" &&
+        row.reason.trim() && typeof row.intent === "string",
+    );
+    const context = JSON.parse(row.observed);
+    ensure(
+      Array.isArray(context) && context.length === 7 &&
+        Number.isSafeInteger(context[0]) && context[0] >= 3 &&
+        fingerprint(row, row.generation, context) === row.source,
+    );
+    const reason = createHash("sha256").update(row.reason).digest("hex");
+    ensure(
+      row.intent ===
+        JSON.stringify([{
+          action: "decision",
+          issue: row.issue,
+          redeliver: row.source,
+          reason,
+        }, context[2]]),
+    );
+    const key = JSON.stringify([row.actor, row.issue, context[4]]);
+    const remaining = unmatched.get(key);
+    ensure(remaining);
+    unmatched.set(key, remaining - 1);
+    verified++;
+  }
+  ensure(verified === count);
+  return verified;
 }

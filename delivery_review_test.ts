@@ -1,3 +1,4 @@
+import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dashboardApi } from "./dashboard.ts";
 import { Queue } from "./queue.ts";
@@ -232,6 +233,82 @@ Deno.test("同じ案件・種別の複数予約を区別し、判断記録の書
       );
     } finally {
       db.close();
+      q.close();
+    }
+  }));
+Deno.test("隔離コピーは再試行の判断と予約・世代・登録結果を照合し、判断を配信成功に数えない", () =>
+  disk(async (path) => {
+    const q = new Queue(path);
+    try {
+      q.receive(opened(1));
+      const pass = () =>
+        q.outbox.drainRoutes(
+          () => ({
+            lookup: () => ({ kind: "unknown" }),
+            apply: () => {
+              throw new NotSent();
+            },
+          }),
+          false,
+          "jira",
+        );
+      const inspect = (sql?: string) => {
+        const copy = path + "-copy";
+        Deno.copyFileSync(path, copy);
+        try {
+          if (sql) {
+            const db = new DatabaseSync(copy);
+            try {
+              db.exec(sql);
+            } finally {
+              db.close();
+            }
+          }
+          const before = snapshotDigest(copy);
+          const result = inspectSnapshot(copy, before);
+          check(
+            snapshotDigest(copy) === before &&
+              !JSON.stringify(result).includes("private"),
+          );
+          return result;
+        } finally {
+          Deno.removeSync(copy);
+        }
+      };
+      for (let n = 1; n <= 2; n++) {
+        for (let i = 0; i < 3; i++) await pass();
+        const [review] = q.deliveryReviews.list();
+        check((await client(q)(review)).status === 200);
+        const result = inspect();
+        check(
+          result?.deliveryRetries === n && result.outstanding === 3 &&
+            !result.releaseAllowed,
+        );
+      }
+      for (
+        const mutation of [
+          "DROP TABLE delivery_review_context",
+          "UPDATE audit SET actor='other' WHERE action='delivery-retry'",
+          "UPDATE audit SET before='{}',after='{}' WHERE action='delivery-retry'",
+          "DELETE FROM delivery_review_context",
+          "DELETE FROM delivery_reviews",
+          "DELETE FROM dashboard_commands",
+          "DELETE FROM audit",
+          "UPDATE delivery_reviews SET reason='other'",
+          "UPDATE operations SET payload='other' WHERE target='jira'",
+          "UPDATE operations SET generation=1 WHERE target='jira'",
+        ]
+      ) check(inspect(mutation) === null);
+      await q.outbox.drainRoutes(
+        () => ({
+          lookup: () => ({ kind: "unknown" }),
+          apply: () => "confirmed",
+        }),
+        false,
+        "jira",
+      );
+      check(inspect()?.deliveryRetries === 2 && inspect()?.outstanding === 2);
+    } finally {
       q.close();
     }
   }));
