@@ -14,6 +14,7 @@ const labels: Record<MonitorKey, string> = {
   github: "GitHub 配信",
   githubReceiver: "GitHub 受信",
   discord: "Discord 配信",
+  discordGateway: "Discord 受信接続",
   discordInbox: "Discord 受信台帳",
   discordPosts: "Discord 投稿台帳",
   discordThreads: "Discord スレッド作成",
@@ -21,6 +22,11 @@ const labels: Record<MonitorKey, string> = {
   confluence: "Confluence 配信",
 };
 const results: Record<MonitorResult, string> = {
+  gatewayConnecting: "接続を開始",
+  gatewayHeld: "通常指示を保留中",
+  gatewayWaiting: "再接続待ち",
+  gatewayReleased: "通常指示の受付を許可",
+  gatewayDenied: "接続許可を確認できず",
   intakeErrors: "24 時間以内に受付失敗",
   dispatching: "送信中の記録あり",
   lookupOnly: "投稿の照合待ち",
@@ -54,7 +60,9 @@ function phaseProblem(row: MonitorRow) {
 }
 function resultProblem(row: MonitorRow) {
   return "result" in row &&
-    (row.result === "intakeErrors" || row.result === "unavailable" ||
+    (row.result === "gatewayHeld" || row.result === "gatewayDenied" ||
+      row.result === "gatewayWaiting" ||
+      row.result === "intakeErrors" || row.result === "unavailable" ||
       row.result === "unconfirmed" ||
       row.result === "dispatching" || row.result === "lookupOnly" ||
       row.result === "capacityLow" || row.result === "capacityFull");
@@ -99,6 +107,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
   const receiver = rows.find((r) =>
     r.key === "githubReceiver" && (phaseProblem(r) || resultProblem(r))
   );
+  const gateway = rows.find((r) =>
+    r.key === "discordGateway" && (phaseProblem(r) || resultProblem(r))
+  );
   const posts = rows.find((r) => r.key === "discordPosts" && resultProblem(r));
   const missing = rows.filter((r) => r.phase === "unobserved").length;
   const prolonged = rows.filter((r) => r.phase === "prolonged").length;
@@ -126,6 +137,14 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
           {archive && "result" in archive && (
             <span className="attention">
               QA 保管先 · {resultLabel(archive.key, archive.result)}
+            </span>
+          )}
+          {gateway && (
+            <span className="attention">
+              Discord 受信接続 ·{" "}
+              {phaseProblem(gateway) || !("result" in gateway)
+                ? phases[gateway.phase]
+                : resultLabel(gateway.key, gateway.result)}
             </span>
           )}
           {unresolved && (
@@ -159,7 +178,9 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
             <div>
               <strong>{labels[r.key]}</strong>
               <b className={phaseProblem(r) ? "attention" : ""}>
-                {phases[r.phase]}
+                {r.key === "discordGateway" && r.phase === "scheduled"
+                  ? "更新期限内"
+                  : phases[r.phase]}
               </b>
             </div>
             {"started" in r && (
@@ -168,6 +189,8 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                   <span>
                     {r.key === "githubReceiver"
                       ? "受付履歴"
+                      : r.key === "discordGateway" && phaseProblem(r)
+                      ? "最後の記録"
                       : r.phase === "prolonged" || r.phase === "unfinished"
                       ? "前回の結果"
                       : "最終結果"}
@@ -225,6 +248,28 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                     <span>{guidance[r.result]}</span>
                   </p>
                 )}
+                {r.key === "discordGateway" && (
+                  phaseProblem(r) || r.result === "unavailable" ||
+                    r.result === "gatewayDenied"
+                    ? (
+                      <p className="attention">
+                        受信担当と接続許可を確認してください。以前の受付許可は現在の接続を保証しません。
+                      </p>
+                    )
+                    : r.result === "gatewayHeld"
+                    ? (
+                      <p className="attention">
+                        切断中の履歴と担当世代を照合してください。確認後も保留中の指示は実行されません。
+                      </p>
+                    )
+                    : r.result === "gatewayWaiting"
+                    ? (
+                      <p className="attention">
+                        再接続の待機中です。停止指示の結果は運転状態と操作履歴で確認してください。
+                      </p>
+                    )
+                    : null
+                )}
                 {r.key === "discordPosts" && r.result === "dispatching" && (
                   <p className="attention">
                     <span>
@@ -278,7 +323,10 @@ export default function MonitorReport({ rows }: { rows: MonitorRow[] | null }) {
                   : r.lastAt !== null && (
                     <div>
                       <span>
-                        {r.key === "githubReceiver" ? "更新の期限" : "次回予定"}
+                        {r.key === "githubReceiver" ||
+                            r.key === "discordGateway"
+                          ? "更新の期限"
+                          : "次回予定"}
                       </span>
                       {stamp(r.lastAt + r.intervalMs)}
                     </div>

@@ -13,12 +13,22 @@ export const monitorKeys = [
   "reassessments",
   "discord",
   "discordInbox",
+  "discordGateway",
   "discordPosts",
   "discordThreads",
   "jira",
   "confluence",
 ] as const;
+export const gatewayResults = [
+  "gatewayConnecting",
+  "gatewayHeld",
+  "gatewayReleased",
+  "gatewayWaiting",
+  "gatewayDenied",
+] as const;
+export type GatewayResult = typeof gatewayResults[number];
 export const monitorResults = [
+  ...gatewayResults,
   "intakeErrors",
   "dispatching",
   "lookupOnly",

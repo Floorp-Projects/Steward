@@ -285,3 +285,67 @@ Deno.test("再接続上限・期限・乱数の境界を守り、担当交代で
     env.close();
   }
 });
+Deno.test("接続記録と台帳の状態を区別し、競合や旧監視の停止で現担当の記録を変えない", async () => {
+  const env = setup();
+  const { start, peers, reviews, s, advance } = env;
+  const row = () =>
+    s.q.observations.report()?.find((r) => r.key === "discordGateway");
+  function verify(expected: string, phase = "scheduled") {
+    const r = row();
+    check(r && "result" in r && r.result === expected && r.phase === phase);
+  }
+  try {
+    const old = start();
+    verify("gatewayConnecting");
+    peers[0].greet();
+    await flush();
+    verify("gatewayHeld");
+    const conflict = start();
+    check(conflict.status().state === "unavailable");
+    verify("gatewayHeld");
+    check(reviews[0]());
+    verify("gatewayReleased");
+    peers[0].close();
+    verify("gatewayWaiting");
+    env.timers.clear(); // A delayed callback has not yet run in the previous supervisor.
+    advance(1010);
+    const current = start();
+    old.stop();
+    verify("gatewayConnecting");
+    peers[1].greet();
+    await flush();
+    verify("gatewayHeld");
+    current.stop();
+    verify("gatewayHeld", "stopped");
+  } finally {
+    env.close();
+  }
+});
+Deno.test("接続記録の保存失敗は緊急停止にも承認の保留にも影響しない", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const env = setup(path);
+  const { s, start, peers } = env;
+  try {
+    s.db.exec(
+      "CREATE TRIGGER no_observation BEFORE INSERT ON service_observations BEGIN SELECT RAISE(ABORT,'fixture');END",
+    );
+    const run = start();
+    peers[0].greet();
+    await flush();
+    s.fake.text = "/emergency";
+    peers[0].receive(
+      frame(2, undefined, { id: "101", channel_id: room.channelId }),
+    );
+    await flush();
+    check(run.status().state === "held" && s.q.mode() === "emergency");
+    check(
+      s.q.observations.report()?.find((r) => r.key === "discordGateway")
+        ?.phase === "unobserved",
+    );
+  } finally {
+    env.close();
+    Deno.removeSync(path);
+    Deno.removeSync(path + ".receiver.sqlite");
+  }
+});

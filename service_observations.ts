@@ -5,19 +5,28 @@ import {
 } from "./intake_observations.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type GatewayResult,
+  gatewayResults,
   type MonitorKey,
   monitorKeys,
   type MonitorResult as Result,
   monitorResults,
   type MonitorRow,
 } from "./ui/monitor_types.ts";
-export type SweepResult = Exclude<Result, "suspended" | "intakeErrors">;
+export type SweepResult = Exclude<
+  Result,
+  "suspended" | "intakeErrors" | GatewayResult
+>;
 type Cycle = Readonly<{ key: MonitorKey; id: string }>;
 function validResult(key: MonitorKey, result: Result) {
   if (!monitorResults.includes(result) || result === "intakeErrors") {
     return false;
   }
   if (result === "unavailable") return true;
+  if (key === "discordGateway" || result.startsWith("gateway")) {
+    return key === "discordGateway" &&
+      gatewayResults.includes(result as GatewayResult);
+  }
   if (key === "discordPosts") {
     return result === "idle" || result === "dispatching" ||
       result === "lookupOnly";
