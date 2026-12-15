@@ -265,6 +265,26 @@ deno run --cached-only --no-prompt --deny-net --allow-read=./inspection,./review
 - ファイルを分けただけでは記録元の独立性、実際の処理完了、取得後の変化を
   証明できない。候補を用いた実運用への切替は別途確認する。
 
+### 進捗と内容を一緒に確認して候補を作る
+
+合成データの読み取り元を用意した場合は `discord_ownership.ts` の
+`prepareMeasuredOwnership(queue, delivery, directory, checkpoint, from, evidence, review)`
+を使う。入力はいずれも更新を止めた別コピーとする。
+
+- `evidence` は上記の移管方向に対応する最新の進捗 2 点
+  `{ exported, reviewed }`。初回移管時も必要。
+- `review` は `{ inventories, records, sources, signal }`。 第 1
+  節の初回台帳、初回照合記録、現在の内容の読み取り元をそれぞれ
+  `{ source, legacy, candidate }` で渡す。台帳と記録は `{ path, digest }`
+  の組。読み取り元の時間と容量を制限し、全体の取消には `signal` を使う。
+- 先に現在の処理状態を確認し、新着・処理漏れなどの不一致があれば
+  内容の読み出し前に止める。続いて元の参照を三者から読み直し、候補の作成前と
+  作成後に進捗・初回台帳・照合記録を再確認する。 取消や不一致の場合は null
+  となり、台帳だけの照合に切り替えない。
+- 成功時は `transferContentVerified` と移管方向に対応する進捗確認結果が true
+  になる。コマンドラインの台帳照合だけでは `transferContentVerified` は false
+  となる。いずれも実運用の切替許可は発行しない。
+
 ## 3. 送信結果が不明なときは照合だけを行う
 
 [Outbox](outbox.ts) は送信前に試行回数と成否不明の状態を保存する。 `drain`

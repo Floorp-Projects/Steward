@@ -1,3 +1,6 @@
+import { reviewTransferContent } from "./discord_measurement_review.ts";
+import { type Measurements, pinCopies } from "./discord_measurements.ts";
+import type { MeasurementSource } from "./discord_measure_inventory.ts";
 import {
   planTransfer,
   type ProgressEvidence,
@@ -70,6 +73,73 @@ export async function prepareDiscordOwnership(
   from: Owner,
   evidence?: ProgressEvidence,
 ) {
+  return await prepare(
+    queue,
+    delivery,
+    directory,
+    source,
+    expected,
+    from,
+    evidence,
+  );
+}
+
+type MeasurementReview = {
+  inventories: Measurements;
+  records: Measurements;
+  sources: Record<keyof Measurements, MeasurementSource>;
+  signal: AbortSignal;
+};
+
+// The measured path always requires current paired progress and all three
+// readers. A missing input must never downgrade it to the ledger-only path.
+export async function prepareMeasuredOwnership(
+  queue: Copy,
+  delivery: Copy,
+  directory: string,
+  expected: string,
+  from: Owner,
+  evidence: ProgressEvidence,
+  review: MeasurementReview,
+) {
+  try {
+    if (!evidence || review.signal.aborted) return null;
+    const { sources } = review;
+    const pinned = {
+      inventories: pinCopies(review.inventories),
+      records: pinCopies(review.records),
+      sources: {
+        source: { ...sources.source },
+        legacy: { ...sources.legacy },
+        candidate: { ...sources.candidate },
+      },
+      signal: review.signal,
+    };
+    return await prepare(
+      queue,
+      delivery,
+      directory,
+      pinned.inventories.source,
+      expected,
+      from,
+      evidence,
+      pinned,
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function prepare(
+  queue: Copy,
+  delivery: Copy,
+  directory: string,
+  source: Copy,
+  expected: string,
+  from: Owner,
+  evidence?: ProgressEvidence,
+  review?: MeasurementReview,
+) {
   let partial: string | undefined;
   try {
     if (from !== "legacy" && from !== "steward") return null;
@@ -86,6 +156,16 @@ export async function prepareDiscordOwnership(
     const inputs = evidence
       ? [source, evidence.exported, evidence.reviewed]
       : [];
+    if (review) {
+      inputs.push(
+        review.inventories.legacy,
+        review.inventories.candidate,
+        ...Object.values(review.records),
+      );
+    }
+    const unchanged = () =>
+      !review?.signal.aborted && distinctCopies(inputs) &&
+      inputs.every((c) => snapshotDigest(c.path) === c.digest);
     if (!distinctCopies(inputs)) return null;
     const state = await inspectDiscord(queue, delivery, source, expected);
     if (
@@ -123,6 +203,18 @@ export async function prepareDiscordOwnership(
       !point || point.checkpoint !== expected ||
       point.expectedCandidate === expected
     ) return null;
+    if (review) {
+      const status = await reviewTransferContent(
+        queue,
+        delivery,
+        expected,
+        review.inventories,
+        review.records,
+        review.sources,
+        review.signal,
+      );
+      if (!status?.transferContentVerified || !unchanged()) return null;
+    }
     const file = "ownership-" + crypto.randomUUID() + ".sqlite";
     const path = directory + "/" + file;
     {
@@ -148,9 +240,7 @@ export async function prepareDiscordOwnership(
       !after?.checkpointVerified || after.confirmed !== state.confirmed ||
       after.steward !==
         state.steward + (owner === "legacy" ? -issues.size : issues.size) ||
-      !distinctCopies(inputs) || inputs.some((c) =>
-        snapshotDigest(c.path) !== c.digest
-      ) ||
+      !unchanged() ||
       snapshotDigest(queue.path) !== queue.digest ||
       snapshotDigest(delivery.path) !== delivery.digest
     ) return null;
@@ -161,6 +251,7 @@ export async function prepareDiscordOwnership(
       combined,
       owner,
       transferred: issues.size,
+      transferContentVerified: !!review,
       legacyProgressCompared: from === "legacy" && !!evidence,
       rollbackProgressCompared: from === "steward" && !!evidence,
       completedOnLegacy: plan.completions.length,

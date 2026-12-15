@@ -1,3 +1,4 @@
+import { prepareMeasuredOwnership } from "../discord_ownership.ts";
 import {
   reviewCandidateContent,
   reviewTransferContent,
@@ -179,7 +180,10 @@ export async function exerciseMigrationProcess() {
         },
         new AbortController().signal,
       );
-    for (const [index, from] of ["legacy", "steward", "legacy"].entries()) {
+    for (
+      const [index, from] of (["legacy", "steward", "legacy"] as const)
+        .entries()
+    ) {
       if (from === "steward") check(!await verifyTransfer(true));
       const matched = await verifyTransfer(false);
       check(
@@ -247,6 +251,40 @@ export async function exerciseMigrationProcess() {
           report.rollbackProgressCompared === (index === 1) &&
           report.completedOnLegacy === (index === 2 ? 2 : 0),
       );
+      check(report.transferContentVerified === false);
+      if (index > 0) {
+        const detached = dir + "/measured-" + index;
+        Deno.mkdirSync(detached);
+        const checked = await prepareMeasuredOwnership(
+          initial,
+          current,
+          detached,
+          current.checkpoint,
+          from,
+          {
+            exported: { path: progress[0], digest: progress[1] },
+            reviewed: { path: progress[2], digest: progress[3] },
+          },
+          {
+            inventories: set(0),
+            records: set(3),
+            sources: {
+              source: content(false),
+              legacy: content(false),
+              candidate: content(false),
+            },
+            signal: new AbortController().signal,
+          },
+        );
+        check(
+          checked?.transferContentVerified &&
+            checked.checkpoint === report.checkpoint &&
+            checked.completedOnLegacy === report.completedOnLegacy &&
+            checked.pendingReplies === report.pendingReplies &&
+            checked.pendingRequests === report.pendingRequests &&
+            checked.releaseAllowed === false,
+        );
+      }
       current = {
         ...copy(nextDir + "/" + report.file),
         checkpoint: report.checkpoint,

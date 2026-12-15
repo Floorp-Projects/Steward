@@ -7,7 +7,10 @@ import {
   reviewMeasurements,
   reviewTransferContent,
 } from "./discord_measurement_review.ts";
-import { prepareDiscordOwnership } from "./discord_ownership.ts";
+import {
+  prepareDiscordOwnership,
+  prepareMeasuredOwnership,
+} from "./discord_ownership.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { discordDelivery } from "./discord_delivery.ts";
 import { DiscordFixture, target } from "./testing/services.ts";
@@ -943,6 +946,73 @@ Deno.test("移管後に候補から再読込した内容を初回の控えに結
     legacy: { ...source },
     candidate: { ...source },
   });
+  const transfer = (
+    input: Copy,
+    checkpoint: string,
+    from: "legacy" | "steward",
+    fault: string,
+  ) => {
+    const inventory = structuredClone(fixture.legacy);
+    if (fault === "new") inventory.threads[1].reports.push("report-4");
+    const data = {
+      checkpoint,
+      inventory,
+      ...(from === "steward" ? { owner: from } : {}),
+    };
+    const evidence = {
+      exported: f.save("latest", data),
+      reviewed: f.save("review", data),
+    };
+    const sources = readers(), stop = new AbortController();
+    let reads = 0;
+    sources.source.open = (ref, s) => {
+      reads++;
+      if (fault === "new") throw Error("Unnecessary content read");
+      if (fault === "abort") stop.abort();
+      if (fault === "swap") {
+        Deno.writeTextFileSync(
+          evidence.reviewed.path,
+          JSON.stringify(data) + " ",
+        );
+        evidence.reviewed.digest = snapshotDigest(evidence.reviewed.path);
+      }
+      return source.open(ref, s);
+    };
+    const promise = prepareMeasuredOwnership(
+      f.queue,
+      input,
+      f.dir,
+      checkpoint,
+      from,
+      evidence,
+      { inventories: f, records, sources, signal: stop.signal },
+    );
+    return promise.then((result) => {
+      if (fault === "new") check(reads === 0);
+      return result;
+    });
+  };
+  const first = await transfer(delivery, result.checkpoint, "legacy", "ok");
+  check(
+    first?.transferContentVerified && first.legacyProgressCompared &&
+      !first.releaseAllowed,
+  );
+  const moved = copy(f.dir + "/" + first.file);
+  for (const fault of ["new", "abort", "swap", "content"]) {
+    if (fault === "content") value++;
+    check(!await transfer(moved, first.checkpoint, "steward", fault));
+    if (fault === "content") value--;
+  }
+  check(
+    [...Deno.readDirSync(f.dir)].filter((e) => e.name.startsWith("ownership-"))
+      .length === 1,
+  );
+  const back = await transfer(moved, first.checkpoint, "steward", "ok");
+  check(
+    back?.rollbackProgressCompared && back.transferContentVerified &&
+      !back.releaseAllowed && back.pendingReplies === 2,
+  );
+  check(snapshotDigest(moved.path) === moved.digest);
   const complete = await all(readers());
   check(
     complete?.transferContentVerified && complete.reports === 2 &&
