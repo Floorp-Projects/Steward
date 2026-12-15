@@ -26,6 +26,7 @@ import {
 import { snapshotDigest } from "./snapshot.ts";
 import { mergeRepair } from "./testing/outcome.ts";
 import { inspectDiscord } from "./discord_snapshot.ts";
+import { exerciseOrphan } from "./testing/orphan_process.ts";
 import { exerciseManager } from "./testing/manager_process.ts";
 import { monitorVerified } from "./loop.ts";
 import { Supervisor } from "./supervisor.ts";
@@ -674,6 +675,10 @@ async function exercise() {
       live.close();
     }
     await exerciseManager();
+    await exerciseOrphan();
+    console.log(
+      "Orphan recovery OK: owner exit before stop plan, check only, lost receipt, no replay",
+    );
     await run("receipt", receiptLost);
     await exerciseReceiptCopy(local + "-receipt");
     await run("reply", replyLost);
