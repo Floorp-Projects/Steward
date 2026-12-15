@@ -899,9 +899,21 @@ Deno.test("専用ブランチ更新は直前の受領と Bot を照合し、停�
     eq(q.github.branches.pending().length, 1);
     const counts = () => q.github.branches.dashboardCounts();
     eq(counts().branchChecks, 1);
+    // A terminal hold also creates a private referral. The synthetic reset
+    // must restore both sides before exercising the unrelated branch retry.
+    eq(q.github.referrals.pending().length, 0);
     db.prepare("UPDATE jobs SET hold='security' WHERE issue=1").run();
     eq(counts().branchChecks, 0);
+    eq(q.github.referrals.pending()[0]?.issue, 1);
     db.prepare("UPDATE jobs SET hold=NULL WHERE issue=1").run();
+    eq(snapshot(), null);
+    eq(
+      db.prepare(
+        "DELETE FROM private_referrals WHERE issue=1 AND confirmed IS NULL AND target IS NULL",
+      ).run().changes,
+      1,
+    );
+    eq(snapshot()?.branchChecks, 1);
     const rejected = {
       kind: "fenced-absent" as const,
       intent: old,
