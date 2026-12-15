@@ -1,3 +1,4 @@
+import { watchActiveIssue } from "./active_issue_monitor.ts";
 import { Queue } from "./queue.ts";
 import { MockGVisor, Worker } from "./worker.ts";
 import { monitorServices } from "./service_monitor.ts";
@@ -334,5 +335,95 @@ Deno.test("別の試行・受信版・停止要求と競合した場合、遅れ
     } finally {
       q.close();
     }
+  }
+});
+Deno.test("単独監視は誤った起動引数や空の台帳を初期化せず、監視開始前の中止も尊重する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  let calls = 0;
+  const stop = new AbortController();
+  const request = () => {
+    calls++;
+    throw Error("unexpected");
+  };
+  try {
+    for (
+      const args of [
+        [path, "1000"],
+        [path + "-missing", "1000"],
+        [path, "0"],
+        [path, "1e3"],
+        [path, "2147483648"],
+        [path, "1", "extra"],
+      ]
+    ) {
+      let failed = false;
+      try {
+        await watchActiveIssue(args, stop.signal, () => stop.abort(), request);
+      } catch {
+        failed = true;
+      }
+      eq(failed, true);
+    }
+    eq(Deno.statSync(path).size, 0);
+    let missing = false;
+    try {
+      Deno.statSync(path + "-missing");
+    } catch (e) {
+      missing = e instanceof Deno.errors.NotFound;
+    }
+    eq(missing, true);
+    stop.abort();
+    await watchActiveIssue([path, "1000"], stop.signal, () => {}, request);
+    eq(calls, 0);
+  } finally {
+    Deno.removeSync(path);
+  }
+});
+
+Deno.test("単独監視は起動時の緊急停止中に照会せず、再開後の担当変更だけで停止予約する", async () => {
+  Deno.mkdirSync(".test", { recursive: true });
+  const path = Deno.makeTempFileSync({ dir: ".test" });
+  const q = new Queue(path);
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 3000);
+  try {
+    const { worker } = await setup(q);
+    eq(q.requestMode("emergency"), true);
+    let calls = 0;
+    const run = async () => {
+      const cycle = new AbortController();
+      let result = "";
+      await watchActiveIssue(
+        [path, "1000"],
+        AbortSignal.any([stop.signal, cycle.signal]),
+        (state) => {
+          result = state;
+          cycle.abort();
+        },
+        (url, init) => {
+          calls++;
+          return reply({ assignees: [{ id: 1 }] })(url, init);
+        },
+      );
+      return result;
+    };
+    eq(await run(), "waiting");
+    eq(calls, 0);
+    eq(q.requestMode("running"), false);
+    eq(worker.recover(), true);
+    eq(q.requestMode("running"), true);
+    eq(q.get(issue)?.hold, "interrupted");
+    eq(worker.start(), null);
+    eq(q.resume(issue, "operator-decision", "rechecked"), true);
+    const job = worker.start()!;
+    eq(job.attempt, 2);
+    eq(await run(), "unconfirmed");
+    eq(calls, 1);
+    eq(q.stopPlan(job)?.next.stage, "blocked");
+  } finally {
+    clearTimeout(timer);
+    q.close();
+    Deno.removeSync(path);
   }
 });

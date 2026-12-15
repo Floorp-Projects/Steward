@@ -2,7 +2,7 @@ import { Queue } from "../queue.ts";
 import { eq, issue, signal, signedDelivery, state } from "./signed_case.ts";
 import { reviewIntake } from "../review_intake.ts";
 import { importBacklogPage } from "../github_scheduling.ts";
-import { monitorServices } from "../service_monitor.ts";
+import { watchActiveIssue } from "../active_issue_monitor.ts";
 import { MockGVisor, Worker } from "../worker.ts";
 
 const report = {
@@ -16,28 +16,16 @@ const original = () => Promise.resolve(Response.json(report));
 const list = () => Promise.resolve(Response.json([edited]));
 
 export async function activeIssueChild(path: string) {
-  const q = new Queue(path);
   const watchdog = setTimeout(() => Deno.exit(86), 4000);
   try {
-    await monitorServices(
-      q,
-      {
-        activeIssue: {
-          intervalMs: 1000,
-          config: {
-            request: () =>
-              Promise.resolve(Response.json({ ...edited, state: "closed" })),
-          },
-        },
-      },
+    await watchActiveIssue(
+      [path, "1000"],
       signal,
-      ({ state }) => {
-        Deno.exit(state === "unconfirmed" ? 85 : 87);
-      },
+      (state) => Deno.exit(state === "unconfirmed" ? 85 : 87),
+      () => Promise.resolve(Response.json({ ...edited, state: "closed" })),
     );
   } finally {
     clearTimeout(watchdog);
-    q.close();
   }
 }
 
