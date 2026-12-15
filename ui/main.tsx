@@ -18,6 +18,29 @@ import type { OutcomeReport } from "./outcome_types.ts";
 import { Badge, Button, ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import * as summary from "./summary.ts";
 import "./style.css";
+const Guidance = lazy(() =>
+  import("./QAGuidance.tsx").catch(() => ({
+    default: () => (
+      <p role="status">確認手順を読み込めません。再読み込みしてください。</p>
+    ),
+  }))
+);
+function QAHelp({ reason }: { reason: QAWait }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="qa-guide"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>確認手順</summary>
+      {open && (
+        <Suspense fallback={<span>読み込み中…</span>}>
+          <Guidance reason={reason} />
+        </Suspense>
+      )}
+    </details>
+  );
+}
 const PublicationStatus = lazy(() =>
   import("./PublicationStatus.tsx").catch(() => ({
     default: () => (
@@ -277,7 +300,12 @@ function SessionSummary(
         </span>
       )}
       {stop && <span className="workspace-stop">{stop}</span>}
-      {wait && <span className="qa-wait">{wait}</span>}
+      {wait && job.qaWait && (
+        <>
+          <span className="qa-wait">{wait}</span>
+          <QAHelp key={job.qaWait} reason={job.qaWait} />
+        </>
+      )}
     </>
   );
 }

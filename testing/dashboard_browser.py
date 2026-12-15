@@ -16,6 +16,7 @@ def exercise(browser, base, width, screenshots=None):
         service_workers="block",
     )
     faults = []
+    guide_requests = []
     missing_month = width == 320
     missing_decisions = width == 390
     missing_classify = width == 1366
@@ -30,6 +31,10 @@ def exercise(browser, base, width, screenshots=None):
         req = route.request
         if not req.url.startswith(base + "/"):
             return route.abort()
+        if req.url.startswith(base + "/assets/QAGuidance-"):
+            guide_requests.append(1)
+            if width == 390 and len(guide_requests) == 1:
+                return route.abort()
         if missing_classify and req.url.startswith(base + "/assets/Classify-"):
             missing_classify = False
             return route.abort()
@@ -67,6 +72,11 @@ def exercise(browser, base, width, screenshots=None):
             expect(page.get_by_role("alert")).to_contain_text("判断フォームを読み込めません")
             expect(page.get_by_role("button", name=re.compile("一時停止"))).to_be_enabled()
             expect(page.get_by_role("region", name="#7 互換性の判断")).to_have_count(0)
+            assert not guide_requests
+            page.locator(".qa-guide summary").first.click()
+            expect(page.get_by_text("確認手順を読み込めません。再読み込みしてください。")).to_be_visible()
+            expect(page.locator(".qa-wait").filter(has_text="QA・必須 CI の実行計画を確認できません")).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile("一時停止"))).to_be_enabled()
             page.reload()
             expect(page.get_by_role("region", name="#7 互換性の判断")).to_be_visible()
         expect(page.get_by_role("heading", name="作業キュー", exact=True)).to_be_visible()
@@ -271,7 +281,18 @@ def exercise(browser, base, width, screenshots=None):
             assert early.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         qa = page.locator(".jobs tr").filter(has=page.get_by_text("#11", exact=True))
         expect(qa.locator(".qa-wait")).to_have_text("QA・必須 CI の実行計画を確認できません")
+        guide = qa.locator(".qa-guide")
+        assert len(guide_requests) == (1 if width == 390 else 0)
+        expect(guide.locator("p")).to_be_hidden()
+        guide.locator("summary").click()
+        expect(guide.locator("p")).to_be_visible()
+        expect(guide).to_contain_text("実行番号・試行番号")
+        assert guide.evaluate("(e) => e.scrollWidth <= e.clientWidth")
         assert qa.evaluate("(e) => e.scrollWidth <= e.clientWidth")
+        if screenshots:
+            qa.screenshot(path=screenshots / f"Steward-QA-{width}.png")
+        guide.locator("summary").press("Enter")
+        expect(guide.locator("p")).to_be_hidden()
         stopped = page.locator(".jobs tr").filter(has=page.get_by_text("#12", exact=True))
         expect(stopped.locator(".workspace-stop")).to_have_text("作業環境の設定が承認内容と一致しません")
         assert stopped.evaluate("(e) => e.scrollWidth <= e.clientWidth")
