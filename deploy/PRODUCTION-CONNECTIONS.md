@@ -145,7 +145,7 @@ https://api.atlassian.com/ex/confluence/{cloudId}/wiki/api/v2/ に限定する�
   service_delivery、discord_creation、workspace_dashboard、workspace_google、
   workspace_identity、integration_check、deploy/google_smoke、deploy/wiki_smoke
   の各テスト。 署名付き受信、追跡、スレッド、PR、応答喪失後の再起動を含む。
-  実サービス全体を 1 案件で通す試験と正式製品 QA は未実施。
+  この時点では実サービス全体を 1 案件で通す試験と正式製品 QA は未実施。
 
 ## 2026-12-16 の追加承認分・実サービス連携試験
 
@@ -181,3 +181,41 @@ linked_trial.py と linked_check.ts はこの試験専用。通常案件に対�
 自動起動・独立レビュー・正式製品 QA
 や、各外部サービス間の自動復旧を実証するものではない。 Google
 ログインは別途確認済みで、今回の実行には管理画面を使用していない。
+
+## 2026-12-16 22時30分07秒 JST 以降の自動運転
+
+署名付きの初回 opened を steward-opening-watch.timer で照合し、
+steward-auto.timer が前回終了の約 35 秒後に次の 1 件を確認する。 開始時刻は
+/etc/floorp-steward/automatic-since に UTC で固定。 外部連携用の systemd
+暗号化資格情報は root 所有 0600。
+ホスト鍵と同じディスクを取得された場合の保護には別途ディスク暗号化が必要。
+
+| 受入条件             | 実装と証拠                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 未担当の新規案件のみ | auto/ledger.py と policy.py で受信記録、公開内容、変更・重複・担当状態を照合。変更時は保留                                |
+| 実装と独立レビュー   | auto/worker.py と boundary.py で Devin ACP の別セッションを使用。隔離環境で修正前に成功と失敗の両方、修正後に全成功を要求 |
+| 公開範囲             | auto/delivery.py で main の固定 SHA と単一ファイル差分を確認し、専用ブランチと下書きだけを作成。正式 QA は別工程          |
+| 再送防止             | auto/worker_test.py で応答消失、中断、重複、停止、レビュー拒否を検証。送信結果不明時は照合待ち                            |
+| 連携                 | 分類通過後に KAN と FI を作成。下書き確認後に Discord と Jira コメントを読み戻す                                          |
+
+対象は browser-features または libs 配下の単独で評価できる TS、JS、MJS
+モジュールの局所修正。複数ファイル、ブラウザ全体のビルド、正式製品 QA、
+自動マージは対象外。管理画面の通常キューと自動運転の台帳は別管理。
+
+[試験 #3330](https://github.com/Floorp-Projects/Floorp/issues/3330)
+ではソース照合と比較 URL の修正を途中で反映し、タイマーが再開した。 10 件中 5
+件失敗から全成功となり、
+[下書き #3331](https://github.com/Floorp-Projects/Floorp/pull/3331)
+を確認。両方を閉じ、専用ブランチを削除。マージなし。
+[KAN-164](https://example-steward.atlassian.net/browse/KAN-164)、
+[FI](https://example-steward.atlassian.net/wiki/spaces/FI/pages/10000004)、
+[Discord](https://discord.com/channels/1000000000000000001/1000000000000000002/1000000000000000004)
+に証跡を残した。試験後、仮想演習を保留する通常判定に変更。
+最終版での新規実案件の無介入完走は未確認。
+
+停止時は sudo touch /etc/floorp-steward/automatic-stop を実行し、 sudo systemctl
+stop steward-auto.timer で新規起動を止める。
+実行中の外部処理の完了を確認する。/var/lib/steward-auto/work.sqlite の cases と
+events を読み取り専用で確認し、interrupted や held の場合は
+外部の受領記録と照合する。再送目的で台帳を削除しない。
+停止理由の解消と照合後に停止ファイルを外し、タイマーを開始する。

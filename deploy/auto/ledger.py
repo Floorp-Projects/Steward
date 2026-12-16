@@ -105,7 +105,7 @@ class Ledger:
             self.db.execute(
                 """UPDATE cases SET status='working',updated=?
             WHERE issue=? AND created=? AND digest=? AND status IN
-            ('held:triage:review_hold','held:triage:hold_evidence','held:triage:hold_unclear')
+            ('held:triage:hold_evidence','held:triage:hold_unclear')
             AND NOT EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage NOT IN ('triage','base'))
             AND EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage='triage')
             AND EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage='base' AND receipt IS NOT NULL)

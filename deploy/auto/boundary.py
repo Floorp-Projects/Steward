@@ -40,8 +40,7 @@ def ask(role, instructions, data):
         "No tools, commands, network, secrets, personal data or callbacks. Do not investigate "
         "security issues. For a sensitive, unclear or unsupported request return "
         '{"hold":true,"reason":"sensitive"} (or reason "unclear", "scope" or "evidence"). '
-        "Evaluate explicit acceptance criteria in a self-contained regression exercise as a hypothetical "
-        "specification, not a request to change shipped policy. Assess the current role only. "
+        "Hold hypothetical exercises and product policy changes. Assess the current role only. "
         + instructions
         + "\nDATA\n"
         + json.dumps(data, ensure_ascii=False, allow_nan=False)

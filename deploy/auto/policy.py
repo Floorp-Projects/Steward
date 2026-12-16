@@ -166,6 +166,12 @@ def edit(src, plan):
             re.findall(pattern, before) == re.findall(pattern, after), "edit_structure"
         )
     patched = src.replace(before, after, 1)
+
+    # Check full tokens too: the edit may start or end inside an identifier.
+    def names(text):
+        return re.findall(r"[a-zA-Z_$][\w$]*", text)
+
+    require(names(src) == names(patched), "identifier_change")
     source_ok(patched)
     require(
         patched.splitlines() != src.splitlines()

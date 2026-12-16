@@ -312,6 +312,28 @@ class Test(unittest.TestCase):
         self.assertEqual(self.demo.run(self.open()), "idle")
         self.assertFalse(self.demo.roles)
 
+        self.assertEqual(
+            self.open().db.execute("SELECT status FROM cases").fetchone()[0],
+            "interrupted",
+        )
+
+    def test_setup_failure(self):
+        def unavailable(_ticket):
+            raise TimeoutError
+
+        self.assertEqual(
+            tick(self.demo, self.open(), unavailable), "held:setup:unavailable"
+        )
+        self.assertEqual(self.demo.run(self.open()), "idle")
+
+    def test_generic_hold_does_not_retry(self):
+        state = self.open()
+        state.take(self.demo.ticket)
+        state.record(77, "base", BASE)
+        state.begin(77, "triage")
+        state.status(77, "held:triage:review_hold")
+        self.assertEqual(self.demo.run(self.open()), "idle")
+
     def test_sensitive(self):
         self.demo.issue["body"] += " This is a security report"
         self.demo.arrange()
@@ -332,6 +354,10 @@ class Test(unittest.TestCase):
         self.demo.issue["title"] += "!"
         self.assertIn("changed", self.demo.run(self.open()))
         self.assertFalse(self.demo.roles)
+
+    def test_partial_identifier(self):
+        with self.assertRaises(Held):
+            edit("export const getValue = 5;", {"before": "Val", "after": "true"})
 
     def test_scope(self):
         with self.assertRaises(Held):

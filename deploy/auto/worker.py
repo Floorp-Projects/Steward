@@ -195,8 +195,8 @@ class Job:
         triage = self.think(
             "source_triage" if evidence else "triage",
             'Classify this public browser report. Respond {"decision":"bug","priority":"normal"} '
-            "only for a safe, specific defect with unambiguous expected and actual behavior, including "
-            "a fully specified isolated regression exercise. Otherwise hold. No product policy decisions. "
+            "only for a safe, specific defect with unambiguous expected and actual behavior. "
+            "Hold synthetic exercises and all other reports. No product policy decisions. "
             "Choose priority low, normal or high.",
             triage_input,
         )
@@ -322,7 +322,11 @@ def tick(intake, state, factory):
             or state.corroborate(ticket)
             or state.resume_comparison(ticket)
         ):
-            job = factory(ticket)
+            try:
+                job = factory(ticket)
+            except Exception:  # noqa: BLE001 - never log provider payloads
+                state.status(ticket[0], "held:setup:unavailable")
+                return "held:setup:unavailable"
             job.process()
             return state.db.execute(
                 "SELECT status FROM cases WHERE issue=?", (ticket[0],)
