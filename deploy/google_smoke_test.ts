@@ -26,6 +26,15 @@ for (const hd of ["floorp.app", "outside.invalid"]) {
           });
         },
       }, (e) => sent.push(e));
+      const landing = await endpoint(new Request(origin + "/auth/check"));
+      if (landing.headers.get("Referrer-Policy") !== "origin") throw Error();
+      const invalid = await endpoint(
+        new Request(origin + "/auth/login", {
+          method: "POST",
+          headers: { origin: "null" },
+        }),
+      );
+      if (invalid.status !== 403) throw Error();
       const start = await endpoint(
         new Request(origin + "/auth/login", {
           method: "POST",

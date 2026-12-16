@@ -26,7 +26,7 @@ function page(ok: boolean, status = 200) {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
+        "Referrer-Policy": "origin",
         "Content-Security-Policy":
           "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
         "X-Content-Type-Options": "nosniff",
