@@ -53,6 +53,10 @@ if (import.meta.main) {
       return me.bot === true && typeof me.id === "string" &&
         /^\d+$/.test(me.id);
     });
+  }
+  if (
+    !Deno.args.includes("--wiki-only") && !Deno.args.includes("--discord-wiki")
+  ) {
     await probe("Jira active account", async (get) => {
       const me = await get(base("jira") + "/rest/api/3/myself", auth("jira"));
       return me.active === true && typeof me.accountId === "string" &&
@@ -78,6 +82,9 @@ if (import.meta.main) {
       base("confluence") + "/wiki/api/v2/spaces?keys=FI&limit=1",
       auth("confluence"),
     );
+    if (Array.isArray(data.results) && data.results.length === 0) {
+      console.log("FI not visible in results");
+    }
     return Array.isArray(data.results) && data.results.length === 1 &&
       data.results[0]?.key === "FI" && data.results[0]?.id === "100001";
   });
@@ -96,7 +103,9 @@ if (import.meta.main) {
     );
     return space.id === "100001" && space.key === "FI";
   });
-  if (!Deno.args.includes("--wiki-only")) {
+  if (
+    !Deno.args.includes("--wiki-only") && !Deno.args.includes("--discord-wiki")
+  ) {
     await probe("Google client shape and signing keys only", async () => {
       googleProvider({
         audience: env("GOOGLE_CLIENT_ID"),
