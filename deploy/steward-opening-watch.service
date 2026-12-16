@@ -1,0 +1,29 @@
+[Unit]
+Description=Floorp Steward new issue verification
+After=steward-receiver.service
+
+[Service]
+Type=oneshot
+User=steward-receiver
+DynamicUser=yes
+StateDirectory=steward-receiver steward-opening-watch
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/steward-receiver
+ReadOnlyPaths=/var/lib/steward-receiver
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=64
+TimeoutStartSec=35
+Environment=DENO_NO_UPDATE_CHECK=1 DENO_DIR=/tmp/deno
+EnvironmentFile=/etc/floorp-steward/opening-watch.conf
+ExecStart=/opt/floorp-steward/releases/8c0c6856f427/bin/deno run --no-prompt --cached-only --allow-read=./steward.sqlite,/var/lib/steward-opening-watch --allow-write=/var/lib/steward-opening-watch --allow-net=api.github.com:443 /opt/floorp-steward/sandbox/rootfs/opt/steward/deploy/opening_watch.ts 100000001 ${STEWARD_ACTIVATED_AT}
