@@ -87,6 +87,26 @@ function loginFailure(status: 403 | 503 = 403) {
 // Single HTTPS dashboard process. A restart discards both pending logins and
 // sessions. Directory membership is resolved again on each API operation.
 export function workspaceDashboard(options: Options) {
+  return workspaceRoutes(options);
+}
+// Isolated identity check. There is no queue, API or active session in this mode.
+type IdentityCheck = Pick<
+  Options,
+  "origin" | "provider" | "loginSeconds" | "timeoutMs"
+>;
+export function workspaceLoginCheck(options: IdentityCheck) {
+  const { origin, provider, loginSeconds, timeoutMs } = options;
+  return workspaceRoutes({
+    origin,
+    provider,
+    loginSeconds,
+    timeoutMs,
+    sessionSeconds: 1,
+  });
+}
+function workspaceRoutes(
+  options: Options | (IdentityCheck & { sessionSeconds: number }),
+) {
   const { origin, provider, loginSeconds, sessionSeconds, timeoutMs } = options;
   const { audience } = provider;
   if (
@@ -110,22 +130,25 @@ export function workspaceDashboard(options: Options) {
     for (const [id, l] of pending) if (l.expires <= t) cancelLogin(id);
     for (const [id, s] of sessions) if (s.expires <= t) sessions.delete(id);
   }
-  const api = dashboardApi({
-    ...options,
-    demo: false,
-    identify(req) {
-      const id = cookie(req, activeName), s = sessions.get(id);
-      if (!s || s.expires <= now()) return null;
-      const grants = provider.directory().get(s.subject);
-      if (!grants) {
-        sessions.delete(id);
-        return null;
-      }
-      return { id: "google/" + s.subject, grants: [...grants] };
-    },
-  });
+  const api = "queue" in options
+    ? dashboardApi({
+      ...options,
+      demo: false,
+      identify(req) {
+        const id = cookie(req, activeName), s = sessions.get(id);
+        if (!s || s.expires <= now()) return null;
+        const grants = provider.directory().get(s.subject);
+        if (!grants) {
+          sessions.delete(id);
+          return null;
+        }
+        return { id: "google/" + s.subject, grants: [...grants] };
+      },
+    })
+    : null;
   async function start(req: Request) {
     cancelLogin(cookie(req, pendingName));
+    if (pending.size >= 128) return reply(429);
     const login = {
       state: random(),
       nonce: random(),
@@ -208,6 +231,11 @@ export function workspaceDashboard(options: Options) {
       };
       const result = await Promise.race([authenticate(), expiry.promise]);
       if (!result || !current()) return loginFailure();
+      if (!api) {
+        const checked = reply(204);
+        checked.headers.append("Set-Cookie", set(pendingName, "", 0));
+        return checked;
+      }
       const subject = result.subject;
       if (!provider.directory().get(subject)?.includes("view")) {
         return loginFailure();
@@ -238,6 +266,7 @@ export function workspaceDashboard(options: Options) {
       if (url.origin !== origin) return reply(403);
       prune();
       if (url.pathname === "/api") {
+        if (!api) return reply(404);
         const res = await api(req);
         res.headers.set("X-Steward-Workspace", "1");
         return res;
