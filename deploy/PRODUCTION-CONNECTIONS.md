@@ -146,3 +146,38 @@ https://api.atlassian.com/ex/confluence/{cloudId}/wiki/api/v2/ に限定する�
   workspace_identity、integration_check、deploy/google_smoke、deploy/wiki_smoke
   の各テスト。 署名付き受信、追跡、スレッド、PR、応答喪失後の再起動を含む。
   実サービス全体を 1 案件で通す試験と正式製品 QA は未実施。
+
+## 2026-12-16 の追加承認分・実サービス連携試験
+
+[Issue #3327](https://github.com/Floorp-Projects/Floorp/issues/3327) で VPS
+の署名付き受領と公開原本を照合後、運用者が専用の試験処理を起動した。 実際の
+Devin ACP には固定した合成例だけを渡した。修正前の失敗、修正後の 8
+ケース成功を確認。Bot が
+[下書き PR #3328](https://github.com/Floorp-Projects/Floorp/pull/3328)
+を作成した。差分は steward-trial/restore.test.mjs の追加のみ。 基点は
+`3695858213785112b42731ddf723347f206b9649`、 対象は
+`903044af0a98756767fa3d1a28c01559442869cb`。
+
+同じ下書きの作成者・基点・対象・変更件数を VPS
+上で照合してから、以下を作成し読み戻した。
+
+- [KAN-163](https://example-steward.atlassian.net/browse/KAN-163)
+  と関連先を示すコメント 1 件。 KAN
+  のタスクは作成用メタデータで照合した。最初のプロジェクト照合で停止した時点では未送信。
+- [FI の記録](https://example-steward.atlassian.net/wiki/spaces/FI/pages/10000003)
+  は 試験ページ 10000002 の直接の子ページ。要件定義は変更していない。
+- [Discord 試験通知](https://discord.com/channels/1000000000000000001/1000000000000000002/1000000000000000003)
+  は指定テキストチャンネルへの 1 件。旧 Bot
+  の停止状態を問わず許可された単発投稿。 常駐
+  Gateway、権限移譲、緊急停止チャンネルは対象外。
+
+確認後に Issue と PR を閉じ、専用ブランチを削除。マージなし。
+受信データベースは受領記録 2 件、最終状態 closed、対象のジョブ 0 件。
+前回の記録は維持し、公開処理は steward-publish-linked、外部連携は
+steward-linked-3327 に送信記録を分けた。試験枠は消費済み。
+送信済み記録の削除や同一試験の再実行は禁止。
+
+linked_trial.py と linked_check.ts はこの試験専用。通常案件に対する常駐の
+自動起動・独立レビュー・正式製品 QA
+や、各外部サービス間の自動復旧を実証するものではない。 Google
+ログインは別途確認済みで、今回の実行には管理画面を使用していない。
