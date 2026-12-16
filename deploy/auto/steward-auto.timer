@@ -1,0 +1,11 @@
+[Unit]
+Description=Continuously process verified new Floorp issues one at a time
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=35s
+AccuracySec=3s
+Unit=steward-auto.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Floorp Steward verified opening to reviewed draft
+After=network-online.target steward-receiver.service steward-opening-watch.service
+ConditionPathExists=/etc/floorp-steward/automatic-since
+ConditionPathExists=!/etc/floorp-steward/automatic-stop
+
+[Service]
+Type=oneshot
+StateDirectory=steward-auto
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/steward-auto
+LoadCredentialEncrypted=links:/etc/floorp-steward/auto-links.cred
+LoadCredential=app.pem:/etc/floorp-steward/github-app.pem
+ExecStart=/usr/bin/python3 -I -B /opt/floorp-steward/auto-20261216/auto/worker.py
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/steward-receiver /var/lib/steward-opening-watch
+ReadWritePaths=/run
+InaccessiblePaths=-/run/docker.sock -/etc/floorp-steward/github-app.pem
+LimitCORE=0
+MemoryMax=2G
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=256
+TimeoutStartSec=18min
+TimeoutStopSec=20s
+KillMode=control-group

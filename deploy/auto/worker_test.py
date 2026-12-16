@@ -1,0 +1,250 @@
+import base64
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from boundary import Held
+from ledger import Ledger
+from policy import REPO, ROOT, digest, edit
+from worker import Job, tick
+
+BASE = "a" * 40
+HEAD = "b" * 40
+TREE = "c" * 40
+PATH = "browser-features/example/calc.ts"
+SOURCE = "export function limit(n:number){return n>1?1:n;}\n"
+FIXED = SOURCE.replace("n>1?1", "n>2?2")
+
+
+def blob(s):
+    return hashlib.sha1(("blob " + str(len(s)) + "\x00" + s).encode()).hexdigest()
+
+
+class Demo:
+    def __init__(self):
+        self.created = "2026-12-16T14:00:00Z"
+        self.issue = {
+            "number": 77,
+            "user": {"type": "User", "id": 12},
+            "repository_url": "https://api.github.com" + ROOT,
+            "title": "Regression in limit",
+            "body": "Return 2 rather than 1 for the upper bound. Preserve values below 2.",
+            "assignees": [],
+            "comments": 0,
+            "labels": [],
+            "state": "open",
+            "locked": False,
+            "created_at": self.created,
+            "updated_at": self.created,
+        }
+        self.writes = []
+        self.roles = []
+        self.arrange()
+        self.stopped = False
+        self.approve = True
+        self.loss = False
+
+    def arrange(self):
+        data = [
+            "manual-v1",
+            REPO,
+            77,
+            12,
+            "User",
+            [],
+            self.issue["title"],
+            self.issue["body"],
+        ]
+        self.ticket = (
+            77,
+            self.created,
+            "sha256:" + digest(json.dumps(data, separators=(",", ":"))),
+        )
+
+    def candidates(self):
+        return [self.ticket]
+
+    def live(self, ticket):
+        if self.stopped or ticket != self.ticket:
+            raise Held("stopped")
+
+    def running(self):
+        return not self.stopped
+
+    def call(self, path, data=None):
+        if data:
+            self.writes.append(path)
+        if path == "/issues/77":
+            return self.issue
+        if path.startswith(("/issues?", "/git/matching-refs/")):
+            return []
+        if path == "/git/ref/heads/main":
+            return {"object": {"sha": BASE}}
+        if path.endswith("?recursive=1"):
+            return {
+                "sha": BASE,
+                "truncated": False,
+                "tree": [
+                    {
+                        "mode": "100644",
+                        "type": "blob",
+                        "path": PATH,
+                        "sha": blob(SOURCE),
+                        "size": len(SOURCE),
+                    }
+                ],
+            }
+        if path.startswith("/git/blobs/"):
+            return {"content": base64.b64encode(SOURCE.encode()), "sha": blob(SOURCE)}
+        if path == "/git/commits/" + BASE:
+            return {"sha": BASE, "tree": {"sha": TREE}}
+        if path == "/git/trees":
+            if data["tree"][0]["content"] != FIXED:
+                raise AssertionError
+            return {"sha": "d" * 40}
+        if path == "/git/commits":
+            return {"sha": HEAD, "tree": {"sha": "d" * 40}, "parents": [{"sha": BASE}]}
+        if path.startswith("/compare/"):
+            return {
+                "files": [{"filename": PATH, "status": "modified", "sha": blob(FIXED)}],
+                "ahead_by": 1,
+                "behind_by": 0,
+            }
+        if path in ("/git/refs", "/git/ref/heads/steward/77"):
+            return {"ref": "refs/heads/steward/77", "object": {"sha": HEAD}}
+        if path == "/pulls":
+            if (
+                not data["draft"]
+                or data["head"] != "steward/77"
+                or data["base"] != "main"
+            ):
+                raise AssertionError
+            if self.loss:
+                raise TimeoutError
+            return {"number": 78}
+        if path == "/pulls/78":
+            return {
+                "state": "open",
+                "draft": True,
+                "merged": False,
+                "user": {"login": "floorp-steward[bot]"},
+                "head": {"ref": "steward/77", "sha": HEAD},
+                "base": {"ref": "main", "sha": BASE},
+            }
+        raise AssertionError(path)
+
+    def ai(self, role, *_):
+        self.roles.append(role)
+        return {
+            "triage": {"decision": "bug", "priority": "normal"},
+            "source_selection": {"path": PATH},
+            "reproduction": {
+                "name": "limit",
+                "cases": [{"args": [i], "expected": min(i, 2)} for i in range(4)],
+            },
+            "implementation": {"before": "n>1?1", "after": "n>2?2"},
+            "independent_review": {
+                "verdict": "approve" if self.approve else "reject",
+                "scope": "local",
+            },
+        }[role]
+
+    def run(self, state):
+        with patch("worker.Delivery"):
+            return tick(
+                self,
+                state,
+                lambda t: Job(
+                    t,
+                    self,
+                    state,
+                    self.call,
+                    None,
+                    self.ai,
+                    lambda src, *_: [True, True, src == FIXED, src == FIXED],
+                    lambda: nullcontext(self.call),
+                ),
+            )
+
+
+class Test(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "auto.sqlite"
+        self.demo = Demo()
+
+    def open(self):
+        state = Ledger(self.path)
+        self.addCleanup(state.db.close)
+        return state
+
+    def test_complete(self):
+        state = self.open()
+        self.assertEqual(self.demo.run(state), "draft_qa_pending")
+        self.assertEqual(state.read(77, "verified_draft"), 78)
+        self.assertEqual(self.demo.run(self.open()), "idle")
+        self.assertEqual(
+            self.demo.writes, ["/git/trees", "/git/commits", "/git/refs", "/pulls"]
+        )
+        self.assertEqual(
+            self.demo.roles,
+            [
+                "triage",
+                "source_selection",
+                "reproduction",
+                "implementation",
+                "independent_review",
+            ],
+        )
+
+    def test_lost_reply(self):
+        self.demo.loss = True
+        self.assertIn("held:publication", self.demo.run(self.open()))
+        self.assertEqual(self.demo.run(self.open()), "idle")
+        self.assertEqual(self.demo.writes.count("/pulls"), 1)
+
+    def test_review(self):
+        self.demo.approve = False
+        self.assertIn("held:independent_review", self.demo.run(self.open()))
+        self.assertFalse(self.demo.writes)
+
+    def test_interrupted(self):
+        self.open().take(self.demo.ticket)
+        self.assertEqual(self.demo.run(self.open()), "idle")
+        self.assertFalse(self.demo.roles)
+
+    def test_sensitive(self):
+        self.demo.issue["body"] += " This is a security report"
+        self.demo.arrange()
+        self.assertIn("private", self.demo.run(self.open()))
+        self.assertFalse(self.demo.roles)
+
+    def test_assigned(self):
+        self.demo.issue["assignees"] = [{}]
+        self.assertIn("superseded", self.demo.run(self.open()))
+        self.assertFalse(self.demo.roles)
+
+    def test_stop(self):
+        self.demo.stopped = True
+        self.assertEqual(self.demo.run(self.open()), "stopped")
+        self.assertFalse(self.demo.roles)
+
+    def test_change(self):
+        self.demo.issue["title"] += "!"
+        self.assertIn("changed", self.demo.run(self.open()))
+        self.assertFalse(self.demo.roles)
+
+    def test_scope(self):
+        with self.assertRaises(Held):
+            edit(SOURCE, {"before": "n>1", "after": "newCall(n)"})
+
+
+if __name__ == "__main__":
+    unittest.main()
