@@ -229,7 +229,7 @@ events を読み取り専用で確認し、interrupted や held の場合は
   import が必要な変更、ブラウザ依存の再現は自動修正対象外。
 - auto/browser_qa.py は空き時間に最短 5 分ごと、公開時にも #3312 と main
   のワークフロー 5 件を照合する。確認した版は
-  24fe77f12a944f715cc24c1facb16dbee3c3be20。
+  c65aceaa8240d3540b14ec2cf827fc61472c961c。
   定義が変わった場合は再レビューする。一致したら新規の下書きタイトルに [QA
   trial] を付け、既存の PR イベントでブラウザ試験を起動する。 既存 PR
   の書き換えやリリースの起動は行わない。
@@ -238,9 +238,11 @@ events を読み取り専用で確認し、interrupted や held の場合は
   Actions 実行の対応を確認する。Linux、Windows、macOS の試験、
   製品コホート、ランナーを照合する。trial、shadow、成功ステータス単独は
   正式合格にならない。古い観測や取得失敗も合格に使わない。
-- #3312 の手順にある監査、専用環境、手動確認、独立した証跡承認は別途必要。
+- 以降の正式判定には、対象 PR、base、head と変更一覧に対応する Mira
+  の署名付き静的監査が必要。試験結果で代替しない。 #3312
+  の手順にある監査、専用環境、手動確認、独立した証跡承認は別途必要。
   判定の代行、保護設定の解除、正式合格への自動昇格は行わない。 参考
-  [QA 手順](https://github.com/Floorp-Projects/Floorp/blob/24fe77f12a944f715cc24c1facb16dbee3c3be20/tools/agentic_qa/README.md)。
+  [QA 手順](https://github.com/Floorp-Projects/Floorp/blob/c65aceaa8240d3540b14ec2cf827fc61472c961c/tools/agentic_qa/README.md)。
 - VPS の読み取り専用観測で 49801569491 の macOS と集計の欠落、 49801569292 の
   macOS Native Runtime の未達を検出した。 実案件での複数変更公開と正式 QA
   完走の証拠は未取得。
