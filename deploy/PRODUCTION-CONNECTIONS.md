@@ -123,3 +123,26 @@ https://api.atlassian.com/ex/confluence/{cloudId}/wiki/api/v2/ に限定する�
 現行のスコープ付きトークンは 2027-12-16 失効。2027-11-16 を目安に再発行し、
 接続確認後に旧トークンを失効させる。作成権限が不足するときは対象プロジェクトの
 ロールとスペース権限を確認し、課題削除権限は付与しない。
+
+## 2026-12-16 22:06 JST の VPS 確認
+
+- Google は `https://steward.ex.invalid/auth/callback` で実際にコードを交換し、
+  署名、宛先、nonce、有効期限、確認済みメール、floorp.app 所属を検証した。
+  ブラウザへの復帰も確認した。一時経路と確認プロセスは撤去済み。
+  管理画面のログイン権限は付与していない。管理画面本体の操作には別途権限台帳が必要。
+- 実ブラウザでフォームの送信元が失われた問題は、確認ページの Referrer-Policy を
+  origin に変更して解消。VPS では一時プロキシで適用し、6e9eacc
+  でソースにも反映した。 送信元 null は引き続き拒否する。
+- VPS から Discord Bot 本人、Jira アカウント、KAN の閲覧・作成・コメント権限と
+  削除権限なしを照合。Discord への投稿と Jira 課題作成は行っていない。
+- Confluence は FI と要件ページの閲覧に成功。
+  [試験ページ](https://example-steward.atlassian.net/wiki/spaces/FI/pages/10000002)
+  は VPS から作成し第 1 版と編集後の第 2 版を読み戻した。今回の再確認でも第 2
+  版。
+- 受信サービスの healthz と readyz はともに 204。受信記録の整合性確認と 新規
+  Issue 監視は正常終了。常駐の受信版は変更していない。
+- 6e9eacc の合成試験 50 件が VPS の外部通信なしの一時環境で成功。 対象は
+  service_delivery、discord_creation、workspace_dashboard、workspace_google、
+  workspace_identity、integration_check、deploy/google_smoke、deploy/wiki_smoke
+  の各テスト。 署名付き受信、追跡、スレッド、PR、応答喪失後の再起動を含む。
+  実サービス全体を 1 案件で通す試験と正式製品 QA は未実施。
