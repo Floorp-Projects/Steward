@@ -98,14 +98,15 @@ export async function checkJira(
   );
   const me = await get("/rest/api/3/myself");
   requireMatch(me.accountId === accountId && me.active === true);
-  const project = await get(
-    "/rest/api/3/project/" + projectId + "?expand=issueTypes",
+  const project = await get("/rest/api/3/project/" + projectId);
+  requireMatch(project.id === projectId);
+  const metadata = await get(
+    "/rest/api/3/issue/createmeta/" + projectId + "/issuetypes?maxResults=50",
   );
+  const types = metadata.issueTypes ?? metadata.values;
   requireMatch(
-    project.id === projectId && Array.isArray(project.issueTypes) &&
-      project.issueTypes.some((x) =>
-        x?.id === issueTypeId && x.subtask === false
-      ),
+    Array.isArray(types) &&
+      types.some((t) => t?.id === issueTypeId && t.subtask === false),
   );
   const permissions = await get(
     "/rest/api/3/mypermissions?projectId=" + projectId +

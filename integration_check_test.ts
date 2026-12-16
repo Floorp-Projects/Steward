@@ -57,7 +57,8 @@ Deno.test("Discord preflight binds bot and both channels without reading convers
 });
 Deno.test("Atlassian preflight rejects unapproved sites, wrong parents and missing permissions", async () => {
   const me = { active: true, accountId: "operator" },
-    project = { id: "1", issueTypes: [{ id: "2", subtask: false }] };
+    project = { id: "1" },
+    metadata = { issueTypes: [{ id: "2", subtask: false }] };
   const yes = { havePermission: true };
   const rights = {
     permissions: {
@@ -76,23 +77,33 @@ Deno.test("Atlassian preflight rejects unapproved sites, wrong parents and missi
       signal,
       replies("Basic ", items),
     );
-  await run([me, project, rights, parent]);
+  await run([me, project, metadata, rights, parent]);
+  await rejects(() =>
+    run([me, { ...project, ...metadata }, { issueTypes: [] }, rights, parent])
+  );
+  await rejects(() =>
+    run([me, project, { values: [{ id: "2", subtask: true }] }, rights, parent])
+  );
   for (const deletion of [yes, undefined]) {
     await rejects(() =>
-      run([me, project, {
+      run([me, project, metadata, {
         permissions: { ...rights.permissions, DELETE_ISSUES: deletion },
       }, parent])
     );
   }
   await rejects(() =>
-    run([me, project, rights, parent], {
+    run([me, project, metadata, rights, parent], {
       ...tracker,
       origin: "https://other.atlassian.net",
     })
   );
-  await rejects(() => run([me, project, {}, parent]));
-  await rejects(() => run([me, project, rights, { ...parent, spaceId: "7" }]));
-  await rejects(() => run([{ ...me, active: false }, project, rights, parent]));
+  await rejects(() => run([me, project, metadata, {}, parent]));
+  await rejects(() =>
+    run([me, project, metadata, rights, { ...parent, spaceId: "7" }])
+  );
+  await rejects(() =>
+    run([{ ...me, active: false }, project, metadata, rights, parent])
+  );
 });
 Deno.test("No retries or downstream calls after an ambiguous integration response", async () => {
   let count = 0;
@@ -110,7 +121,8 @@ Deno.test("Scoped credentials select the two product gateways without trying an 
   const yes = { havePermission: true };
   const send = replies("Basic ", [{ active: true, accountId: "operator" }, {
     id: "1",
-    issueTypes: [{ id: "2", subtask: false }],
+  }, {
+    values: [{ id: "2", subtask: false }],
   }, {
     permissions: {
       BROWSE_PROJECTS: yes,
