@@ -62,6 +62,12 @@ class Trial(unittest.TestCase):
     def publish(self):
         app["publish"](self.call, 42, "date", base, app["source"])
 
+    def test_state_directory_identity(self):
+        Path("other").mkdir()
+        app["verify_directory"](Path("other") / "..")
+        with self.assertRaises(ValueError):
+            app["verify_directory"](Path("other"))
+
     def test_success(self):
         self.publish()
         self.assertEqual(self.posts, ["/git/trees", "/git/commits", "/git/refs", "/pulls"])

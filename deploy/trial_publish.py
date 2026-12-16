@@ -108,11 +108,16 @@ def publish(call, issue, created, base, verified):
     print("Verified draft", number, sha)
 
 
+def verify_directory(expected):
+    # DynamicUser may expose /var/lib/private instead of the public symlink.
+    require(Path.cwd().samefile(expected))
+
+
 def main():
     issue, created, base = sys.argv[1:]
     require(issue.isdigit() and str(int(issue)) == issue and int(issue) > 0)
     require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", created))
-    require(Path.cwd() == Path("/var/lib/steward-publish-trial"))
+    verify_directory("/var/lib/steward-publish-trial")
     require(not Path("started").exists())
     proof = json.loads(Path("/run/steward-trial-proof/result.json").read_text())
     require(proof == [issue, created, base, source, hashlib.sha256(content.encode()).hexdigest()])
