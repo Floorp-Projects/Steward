@@ -34,8 +34,8 @@ steward-github-check.service は起動時だけ署名し、対象登録と権限
   で pr_qa_candidate.yml、agentic_qa_pr.yml、agentic_qa.yml が未確認。
   試行結果だけで正式合格にしない。必須 CI、対象 SHA、OS 別結果と証拠、
   回帰試験、独立レビューを照合する。正式 QA 不在時は検証保留とする。
-- 一度限りの公開試験は Issue、専用ブランチ、下書き PR 各 1 件。
-  使用前に外部結果と台帳を再照合する。既存テスト #3319〜3321 は再利用しない。
+- 一度限りの公開試験は Issue、専用ブランチ、下書き PR 各 1 件。 #3323 と #3324
+  で実施済み。送信済みの記録は消さず再利用しない。
 
 ## ほかの専用接続
 
@@ -57,3 +57,54 @@ VPS で新鍵の公開フィンガープリントを GitHub と照合し、root 
 GitHub 上の登録鍵は新鍵 1 件。Windows のダウンロード先に今回の鍵は残していない。
 受信サービス、受信ソケット、監視タイマーは稼働を継続し、/readyz は 204。
 この試験ではリポジトリへの書き込みを行っていない。#3312 は別途対応する。
+
+## 2026-12-16 の実接続試験
+
+[Issue #3323](https://github.com/Floorp-Projects/Floorp/issues/3323) の作成後、
+運用者が番号と作成日時を指定して trial_run.py を起動した。署名済みの受信記録と
+公開本文を照合した。実際の Devin ACP に保存値復元の演算子を提案させ、
+許可済みの候補だけを gVisor で評価した。修正前は 8 ケース中 3 件失敗。 修正後は
+8 件成功。Windows の Node.js と VPS の Deno でもファイルを検証した。
+本人確認や契約枠の実装を省略して一般案件に流用してはならない。
+
+最初の公開処理は systemd の保存先の別名で停止した。送信記録、ブランチ、 PR
+がないことを照合し、同一ディレクトリの確認を samefile に修正した。
+同じ修正結果を使って公開処理だけを再開した。再推論はしていない。
+
+[下書き PR #3324](https://github.com/Floorp-Projects/Floorp/pull/3324) は
+floorp-steward[bot] が作成。対象は steward-trial/restore.test.mjs のみ。
+差分を確認後、両方を閉じ、専用ブランチを削除した。マージなし。 正式製品 QA
+は保留。試験では単一の合成変更の内容を事前に固定した。
+一般の修正に必要な独立審査や変更と同時に条件を確認する書き込み処理は未検証。
+
+- 基点 75613230427aac4c6c474c4877780596c5ac3b24
+- 対象 a7a8c8327a1ce384404d71c6e309429f6547bcf4
+- 公開後に review_patch.py で基点に差分を再適用し、対象ファイルとツリー
+  2716e57184d960e2f496d7d58937c0be44738def の一致を確認した。
+  省略取得したミラーは不可。実際の比較にはファイルの実体を含む浅い履歴を使用した。
+
+## 自動照合
+
+steward-opening-watch.timer が 1 分間隔で起動する。設定ファイル
+/etc/floorp-steward/opening-watch.conf の STEWARD_ACTIVATED_AT は
+2026-12-16T07:24:51Z。再起動・再配置で上書きしない。 受信 DB
+を読み取り専用で開き、署名付き新規通知に対応する公開原本を 2 回検査する。
+同一秒の編集も照合対象。結果の格納先は
+/var/lib/steward-opening-watch/observations.sqlite。 本文は保持せず、失敗時は 15
+分待って再照会する。停止する場合は sudo systemctl disable --now
+steward-opening-watch.timer を実行する。
+この監視は分類承認や外部送信を行わない。受信と 5 分ごとの死活監視は独立する。
+
+## 専用接続の事前確認
+
+秘密値をリポジトリに置かない。専用実行環境で deno task check-connections
+を使用する。 設定値はすべて STEWARD_
+で始まる環境変数。未設定や照合失敗の場合は終了値 1。
+他の接続も最後まで検査する。実際の外部投稿、履歴の読み出し、OAuth
+ログインは行わない。
+
+| 対象      | 変数名の STEWARD_ より後の部分                                                                                                     | 確認範囲                                                                                                                                                                                              |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Discord   | DISCORD_BOT_ID、DISCORD_GUILD、DISCORD_CHANNEL、DISCORD_EMERGENCY、DISCORD_TOKEN                                                   | Bot 本人と同一サーバー内の別々のチャンネル。書き込み権限と停止ロールは別途確認                                                                                                                        |
+| Atlassian | ATLASSIAN_ACCOUNT、ATLASSIAN_EMAIL、ATLASSIAN_TOKEN、ATLASSIAN_ROUTE、JIRA_PROJECT、JIRA_TYPE、CONFLUENCE_SPACE、CONFLUENCE_PARENT | Jira のプロジェクト・課題タイプは数値 ID。専用アカウントと作成・コメント権限、親ページの所属と閲覧を確認。スコープ付きはルートにサイトの cloud ID、従来方式は direct を指定。別ルートに自動切替しない |
+| Workspace | GOOGLE_CLIENT_ID、GOOGLE_CLIENT_SECRET、DASHBOARD_ORIGIN                                                                           | 設定形式と公開署名鍵のみ。実利用は社内 OAuth、ログイン、所属・権限照合と公開経路の確認後                                                                                                              |
