@@ -128,7 +128,7 @@ def destinations(services):
 
 
 @contextlib.contextmanager
-def github_installation(write=False):
+def github_installation(write=False, observe=False):
     gh = runpy.run_path(
         str(Path(__file__).resolve().parent.parent / "github_app_check.py")
     )
@@ -142,6 +142,9 @@ def github_installation(write=False):
         "pull_requests": "write" if write else "read",
         "metadata": "read",
     }
+    if observe:
+        require(not write, "read_only")
+        rights.update(actions="read", statuses="read")
     grant = api(
         "POST",
         path + "/access_tokens",

@@ -24,6 +24,6 @@ MemoryMax=2G
 MemorySwapMax=0
 CPUQuota=200%
 TasksMax=256
-TimeoutStartSec=18min
+TimeoutStartSec=40min
 TimeoutStopSec=20s
 KillMode=control-group

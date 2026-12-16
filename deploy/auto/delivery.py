@@ -5,6 +5,7 @@ import re
 from urllib.parse import quote
 
 from boundary import require
+from browser_qa import marker
 from policy import SHA, allowed, validate
 from transport import CHANNEL, GUILD, PARENT, SPACE, WEB, destinations
 
@@ -163,6 +164,11 @@ def publish(gh, job, path, code, count, failures):
     """Never edit an existing ref; only an independently reviewed tree can be submitted."""
     i = job.i
     require(allowed(path) and SHA.fullmatch(job.base), "scope")
+    changes = code if isinstance(code, dict) else {path: code}
+    require(
+        1 <= len(changes) <= 4 and path in changes and all(allowed(p) for p in changes),
+        "scope",
+    )
     branch = "steward/" + str(i)
     ref = "refs/heads/" + branch
 
@@ -172,6 +178,7 @@ def publish(gh, job, path, code, count, failures):
         require(gh("/git/ref/heads/main")["object"]["sha"] == job.base, "base_changed")
 
     current()
+    prefix = marker(gh, job.base)
     require(gh("/git/matching-refs/heads/" + branch) == [], "branch_exists")
     commit = gh("/git/commits/" + job.base)
     require(commit["sha"] == job.base, "parent")
@@ -200,6 +207,7 @@ def publish(gh, job, path, code, count, failures):
         new = gh("/git/commits/" + sha)
         require(new["sha"] == sha, "resume_sha")
         code = job.read_source_at(gh, sha, path)
+        changes[path] = code
         require(
             hashlib.sha256(code.encode()).hexdigest()
             == job.state.read(i, "local_qa")["hash"],
@@ -212,7 +220,8 @@ def publish(gh, job, path, code, count, failures):
             {
                 "base_tree": tree,
                 "tree": [
-                    {"path": path, "mode": "100644", "type": "blob", "content": code}
+                    {"path": p, "mode": "100644", "type": "blob", "content": value}
+                    for p, value in changes.items()
                 ],
             },
             "sha",
@@ -222,7 +231,7 @@ def publish(gh, job, path, code, count, failures):
             "commit",
             "/git/commits",
             {
-                "message": f"Fix reported behavior in {path} (#{i})",
+                "message": f"Fix reported behavior in {len(changes)} module(s) (#{i})",
                 "parents": [job.base],
                 "tree": created["sha"],
             },
@@ -236,15 +245,18 @@ def publish(gh, job, path, code, count, failures):
     )
     comparison = gh("/compare/" + job.base + "..." + sha)
     files = comparison["files"]
-    raw = code.encode()
-    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\x00" + raw).hexdigest()
     require(
-        len(files) == 1
-        and files[0]["filename"] == path
-        and files[0]["status"] == "modified"
-        and files[0]["sha"] == blob
-        and comparison["ahead_by"] == 1
-        and comparison["behind_by"] == 0,
+        len(files) == len(changes) and {f["filename"] for f in files} == set(changes),
+        "compare_scope",
+    )
+    for f in files:
+        raw = changes[f["filename"]].encode()
+        blob = hashlib.sha1(
+            b"blob " + str(len(raw)).encode() + b"\x00" + raw
+        ).hexdigest()
+        require(f["status"] == "modified" and f["sha"] == blob, "compare_blob")
+    require(
+        comparison["ahead_by"] == 1 and comparison["behind_by"] == 0,
         "compare",
     )
     require(gh("/git/matching-refs/heads/" + branch) == [], "conflict")
@@ -260,7 +272,7 @@ def publish(gh, job, path, code, count, failures):
     check_ref()
     body = (
         f"Floorp Steward (Bot) · Refs #{i}\n\n"
-        f"Candidate change to `{path}`. The original failed {failures} of {count} targeted cases. "
+        f"Candidate change to {len(changes)} module(s). The original failed {failures} of {count} targeted cases. "
         f"The candidate passed {count} of {count} in an isolated TypeScript runner. "
         "A separate Devin session reviewed the change and evidence.\n\n"
         "**Verification pending.** These checks do not exercise a full browser build. "
@@ -274,7 +286,7 @@ def publish(gh, job, path, code, count, failures):
             "base": "main",
             "draft": True,
             "maintainer_can_modify": False,
-            "title": f"[Steward] Candidate fix for #{i}",
+            "title": f"{prefix}[Steward] Candidate fix for #{i}",
             "body": body,
         },
         "number",

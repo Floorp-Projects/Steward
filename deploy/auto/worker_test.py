@@ -80,6 +80,12 @@ class Demo:
     def call(self, path, data=None):
         if data:
             self.writes.append(path)
+        if path == "/pulls/3312":
+            return {
+                "number": 3312,
+                "merged": False,
+                "base": {"ref": "main", "repo": {"full_name": REPO}},
+            }
         if path == "/issues/77":
             return self.issue
         if path.startswith(("/issues?", "/git/matching-refs/")):
@@ -276,6 +282,149 @@ class Test(unittest.TestCase):
         self.assertEqual(
             self.demo.writes, ["/git/trees", "/git/commits", "/git/refs", "/pulls"]
         )
+
+    def multi(self, fail=False, missing=False):
+        second = "libs/helpers/limit.ts"
+        old = self.demo.call
+        role_call = self.demo.ai
+
+        def ai(role, *args):
+            if role == "source_selection":
+                return {"paths": [PATH, second]}
+            if role == "implementation_1" and fail:
+                raise Held("rejected")
+            if role == "independent_review":
+                self.assertEqual(len(args[-1]["modules"]), 2)
+            return role_call(role.removesuffix("_0").removesuffix("_1"), *args)
+
+        def api(path, data=None):
+            result = old(path, data)
+            if path.endswith("?recursive=1"):
+                result["tree"].append({**result["tree"][0], "path": second})
+            if path == "/git/trees":
+                self.assertEqual(
+                    {x["path"]: x["content"] for x in data["tree"]},
+                    {PATH: FIXED, second: FIXED},
+                )
+            if path.startswith("/compare/") and not missing:
+                result["files"].append({**result["files"][0], "filename": second})
+            return result
+
+        self.demo.ai = ai
+        self.demo.call = api
+        return self.demo.run(self.open())
+
+    def test_atomic_multi(self):
+        self.assertEqual(self.multi(), "draft_qa_pending")
+        self.assertEqual(
+            self.demo.writes, ["/git/trees", "/git/commits", "/git/refs", "/pulls"]
+        )
+        self.assertEqual(self.demo.roles.count("independent_review"), 1)
+        self.assertEqual(self.demo.run(self.open()), "idle")
+
+    def test_second_failure(self):
+        self.assertIn("held:implementation_1", self.multi(fail=True))
+        self.assertFalse(self.demo.writes)
+
+    def test_missing_file(self):
+        self.assertIn("compare_scope", self.multi(missing=True))
+        self.assertNotIn("/git/refs", self.demo.writes)
+
+    def test_rollout(self):
+        import browser_qa as qa
+
+        def gh(path):
+            if path == "/pulls/3312":
+                return {
+                    **self.demo.call(path),
+                    "merged": True,
+                    "merged_at": self.demo.created,
+                }
+            name = path.split("?")[0].split("/")[-1]
+            return {"type": "file", "sha": qa.FILES[name], "path": qa.PREFIX + name}
+
+        self.assertEqual(qa.marker(self.demo.call, BASE), "")
+        self.assertEqual(qa.marker(gh, BASE), "[QA trial] ")
+        self.assertEqual(qa.marker(lambda p: {**gh(p), "sha": BASE}, BASE), "")
+        state = self.open()
+
+        def waiting(path):
+            return self.demo.call(path)
+
+        qa.poll(state.db, lambda: nullcontext(waiting), lambda: 1200)
+        qa.poll(state.db, lambda: None, lambda: 1400)
+        self.assertIn(
+            "waiting_merge",
+            state.db.execute("SELECT result FROM browser_checks").fetchone()[0],
+        )
+
+    def test_browser_checks(self):
+        import browser_qa as qa
+
+        repo = {"id": qa.REPOSITORY}
+        item = self.demo.call("/pulls/78")
+        item["number"] = 78
+        item["head"]["repo"] = item["base"]["repo"] = repo
+        runs = [
+            {
+                "id": idx + 1,
+                "run_attempt": 1,
+                "event": "pull_request",
+                "repository": repo,
+                "head_repository": repo,
+                "head_sha": HEAD,
+                "head_branch": "steward/77",
+                "pull_requests": [item],
+                "path": qa.PREFIX + name,
+                "status": "completed",
+                "conclusion": "success",
+                "display_title": "QA",
+            }
+            for idx, name in enumerate((qa.PRODUCT, qa.RUNNER, qa.CANDIDATE))
+        ]
+
+        def gh(path):
+            if path == "/pulls/78":
+                return item
+            if "/attempts/" in path:
+                run = int(path.split("/")[3])
+                jobs = [
+                    {
+                        "run_id": run,
+                        "run_attempt": 1,
+                        "head_sha": HEAD,
+                        "name": n,
+                        "conclusion": "skipped" if n == skip else "success",
+                    }
+                    for n in qa.REQUIRED[(qa.PRODUCT, qa.RUNNER, qa.CANDIDATE)[run - 1]]
+                ]
+                return {"total_count": len(jobs), "jobs": jobs}
+            if path.startswith("/commits/"):
+                return {
+                    "sha": HEAD,
+                    "total_count": 1,
+                    "statuses": [
+                        {"context": "Floorp / Agentic QA (shadow)", "state": "success"}
+                    ],
+                }
+            return {"total_count": len(runs), "workflow_runs": runs}
+
+        def phase():
+            return qa.inspect(gh, 77, 78, HEAD, BASE)["phase"]
+
+        skip = "pr-trial / pr-trial / macos-arm64"
+        self.assertEqual(phase(), "missing_jobs")
+        skip = None
+        self.assertEqual(phase(), "waiting_formal")
+        runs[1]["conclusion"] = "failure"
+        self.assertEqual(phase(), "blocked_ci")
+        runs[1]["head_sha"] = BASE
+        with self.assertRaises(Held):
+            phase()
+        item["head"]["sha"] = BASE
+        self.assertEqual(phase(), "superseded")
+        item["state"] = "closed"
+        self.assertEqual(phase(), "closed")
 
     def test_complete(self):
         state = self.open()

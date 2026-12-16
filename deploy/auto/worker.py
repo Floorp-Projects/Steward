@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boundary import Held, ask, evaluate, require
+from browser_qa import poll
 from delivery import Delivery, publish
 from ledger import Intake, Ledger
 from policy import SHA, allowed, digest, edit, rank, source_ok, validate
@@ -211,22 +212,75 @@ class Job:
         self.delivery.start()
         if evidence:
             path, src = evidence
+            sources = {path: src}
         else:
             entries = self.listing()
-            paths = rank(entries, report)
-            require(paths, "no_sources")
+            triage_paths = rank(entries, report)
+            require(triage_paths, "no_sources")
             selected = self.think(
                 "source_selection",
-                "Choose the one most relevant existing, independent TS/JS module from paths. "
-                'Return {"path":"exact/path.ts"} or hold if multiple modules are required.',
-                {"report": report, "paths": paths},
+                "Choose the smallest complete set of 1 to 4 existing independently testable TS/JS modules. Each must reproduce this defect. "
+                'Return {"paths":["exact/path.ts"]} or hold if any dependency or module cannot be covered.',
+                {"report": report, "paths": triage_paths},
             )
-            path = selected["path"]
-            src = self.read_source(entries, path)
-        context = {"report": report, "path": path, "source": src}
-        self.state.record(self.i, "target", {"path": path, "digest": digest(src)})
+            paths = selected.get("paths", [selected.get("path")])
+            require(
+                type(paths) is list
+                and 1 <= len(paths) <= 4
+                and all(allowed(p) and p in triage_paths for p in paths)
+                and len(set(paths)) == len(paths),
+                "selection",
+            )
+            sources = {p: self.read_source(entries, p) for p in paths}
+        require(sum(len(v.encode()) for v in sources.values()) <= 64000, "context")
+        multi = len(sources) > 1
+        target = {p: digest(v) for p, v in sources.items()}
+        self.state.record(
+            self.i,
+            "targets" if multi else "target",
+            target
+            if multi
+            else {"path": next(iter(target)), "digest": next(iter(target.values()))},
+        )
+        results = []
+        candidates = {}
+        baseline = []
+        passed = []
+        for index, (path, src) in enumerate(sources.items()):
+            ctx, candidate, prior, after = self.fix(
+                report,
+                path,
+                src,
+                f"_{index}" if multi else "",
+                [p for p in sources if p != path],
+            )
+            results.append(ctx)
+            candidates[path] = candidate
+            baseline.extend(prior)
+            passed.extend(after)
+        context = {"report": report, "modules": results} if multi else results[0]
+        review = self.think(
+            "independent_review",
+            "Review all edits together, including consistency across modules. You did not write the edit. Independently assess correctness, coverage, test oracle, "
+            "upstream compatibility, scope, possible regressions and whether a public draft is safe. "
+            'Only if all checks pass return {"verdict":"approve","scope":"local"}. '
+            "This is local QA for a draft only. Never assert formal browser QA.",
+            context,
+        )
+        require(review == {"verdict": "approve", "scope": "local"}, "review")
+        self.submit(
+            next(iter(candidates)), candidates if multi else candidate, baseline, passed
+        )
+
+    def fix(self, report, path, src, suffix, related):
+        context = {
+            "report": report,
+            "path": path,
+            "source": src,
+            "related_modules": related,
+        }
         plan = self.think(
-            "reproduction",
+            "reproduction" + suffix,
             "Design regression tests for one exported synchronous pure function using the expected "
             "behavior as oracle. Include a failing example and unaffected controls. Return only "
             '{"name":"exportName","cases":[{"args":[1],"expected":2},...]} with 3 to 12 distinct '
@@ -250,10 +304,10 @@ class Job:
         self.stage = "baseline"
         prior = self.runner(src, name, cases)
         require(any(prior) and not all(prior), "not_reproduced")
-        self.state.record(self.i, "baseline", prior)
+        self.state.record(self.i, "baseline" + suffix, prior)
         context.update({"tests": plan, "baseline": prior})
         change = self.think(
-            "implementation",
+            "implementation" + suffix,
             'Fix the defect with a single minimal replacement. Return {"before":"exact substring",'
             '"after":"replacement substring"}. Use the shortest unique match. Change only an existing '
             "numeric constant or logical expression. No imports, new calls, strings or files.",
@@ -264,19 +318,10 @@ class Job:
         after = self.runner(patched, name, cases)
         require(len(after) == len(prior) and all(after), "regression")
         self.state.record(
-            self.i, "local_qa", {"hash": digest(patched), "passed": after}
+            self.i, "local_qa" + suffix, {"hash": digest(patched), "passed": after}
         )
         context.update({"edit": change, "candidate_results": after})
-        review = self.think(
-            "independent_review",
-            "You did not write the edit. Independently assess correctness, coverage, test oracle, "
-            "upstream compatibility, scope, possible regressions and whether a public draft is safe. "
-            'Only if all checks pass return {"verdict":"approve","scope":"local"}. '
-            "This is local QA for a draft only. Never assert formal browser QA.",
-            context,
-        )
-        require(review == {"verdict": "approve", "scope": "local"}, "review")
-        self.submit(path, patched, prior, after)
+        return context, patched, prior, after
 
     def submit(self, path, patched, prior, after):
         self.stage = "publication"
@@ -355,6 +400,8 @@ def main():
                 return Job(ticket, intake, state, reader, connections(credentials()))
 
             result = tick(intake, state, factory)
+        if result == "idle" and intake.running():
+            poll(state.db, lambda: github_installation(observe=True))
         print("Steward automatic cycle:", result, flush=True)
 
 
