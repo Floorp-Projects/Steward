@@ -85,3 +85,33 @@ Deno.test("No retries or downstream calls after an ambiguous integration respons
   );
   if (count !== 1) throw Error();
 });
+
+Deno.test("Scoped credentials select the two product gateways without trying an alternate site", async () => {
+  const cloudId = "11111111-2222-3333-4444-555555555555";
+  const yes = { havePermission: true };
+  const send = replies("Basic ", [{ active: true, accountId: "operator" }, {
+    id: "1",
+    issueTypes: [{ id: "2", subtask: false }],
+  }, {
+    permissions: {
+      BROWSE_PROJECTS: yes,
+      CREATE_ISSUES: yes,
+      ADD_COMMENTS: yes,
+    },
+  }, { id: "4", spaceId: "3", status: "current" }]);
+  await checkTracking(
+    { ...tracker, cloudId },
+    "bot@example.com",
+    "fixture",
+    signal,
+    (req) => {
+      const product = req.url.includes("/wiki/") ? "confluence" : "jira";
+      if (
+        !req.url.startsWith(
+          "https://api.atlassian.com/ex/" + product + "/" + cloudId + "/",
+        )
+      ) throw Error();
+      return send(req);
+    },
+  );
+});

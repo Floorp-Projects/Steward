@@ -59,7 +59,7 @@ export async function checkDiscord(
 }
 
 export async function checkTracking(
-  config: Readonly<CloudSite>,
+  config: Readonly<CloudSite & { cloudId?: string }>,
   email: string,
   token: string,
   signal: AbortSignal,
@@ -75,7 +75,14 @@ export async function checkTracking(
   );
   const auth = "Basic " +
     new TextEncoder().encode(email + ":" + token).toBase64();
-  const get = reader(site, auth, signal, send);
+  const { cloudId } = config;
+  if (cloudId !== undefined) {
+    requireMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(cloudId));
+  }
+  const endpoint = (product: string) =>
+    cloudId ? "https://api.atlassian.com/ex/" + product + "/" + cloudId : site;
+  const get = reader(endpoint("jira"), auth, signal, send);
+  const wiki = reader(endpoint("confluence"), auth, signal, send);
   const me = await get("/rest/api/3/myself");
   requireMatch(me.accountId === accountId && me.active === true);
   const project = await get(
@@ -100,7 +107,7 @@ export async function checkTracking(
       grants?.[p]?.havePermission === true
     ),
   );
-  const parent = await get("/wiki/api/v2/pages/" + parentId);
+  const parent = await wiki("/wiki/api/v2/pages/" + parentId);
   requireMatch(
     parent.id === parentId && parent.spaceId === spaceId &&
       parent.status === "current",

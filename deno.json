@@ -16,7 +16,12 @@
     "receiver-restore": "deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite,./steward.sqlite-wal,./steward.sqlite-shm,./steward.sqlite-journal --allow-write=./steward.sqlite github.ts --restore",
     "receiver-restore-inventory": "deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite,./steward.sqlite-wal,./steward.sqlite-shm,./steward.sqlite-journal --allow-write=./steward.sqlite github.ts --restore-inventory",
     "receiver-restore-reviewed": "deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite,./steward.sqlite-wal,./steward.sqlite-shm,./steward.sqlite-journal --allow-write=./steward.sqlite github.ts --restore-reviewed",
-    "receive": "deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite --allow-write=./steward.sqlite github.ts"
+    "receive": "deno run --cached-only --no-prompt --unstable-no-legacy-abort --allow-net=127.0.0.1:8788 --allow-env=STEWARD_INSTALLATION_ID,STEWARD_WEBHOOK_SECRET --allow-read=./steward.sqlite --allow-write=./steward.sqlite github.ts",
+    "check-connections": "deno run --cached-only --no-prompt --allow-net=discord.com:443,api.atlassian.com:443,example-steward.atlassian.net:443,www.googleapis.com:443 --allow-env=STEWARD_DISCORD_BOT_ID,STEWARD_DISCORD_GUILD,STEWARD_DISCORD_CHANNEL,STEWARD_DISCORD_EMERGENCY,STEWARD_DISCORD_TOKEN,STEWARD_ATLASSIAN_ACCOUNT,STEWARD_JIRA_PROJECT,STEWARD_JIRA_TYPE,STEWARD_CONFLUENCE_SPACE,STEWARD_CONFLUENCE_PARENT,STEWARD_ATLASSIAN_EMAIL,STEWARD_ATLASSIAN_TOKEN,STEWARD_ATLASSIAN_ROUTE,STEWARD_GOOGLE_CLIENT_ID,STEWARD_GOOGLE_CLIENT_SECRET,STEWARD_DASHBOARD_ORIGIN deploy/check_connections.ts"
   },
-  "exclude": ["ui/dist", "ui/node_modules", "ui/package-lock.json"]
+  "exclude": [
+    "ui/dist",
+    "ui/node_modules",
+    "ui/package-lock.json"
+  ]
 }
