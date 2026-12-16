@@ -90,7 +90,13 @@ export function contributors(ledger: KnowledgeLedger, op: Readonly<Operation>) {
 }
 function wikiScope(site: CloudSite) {
   return digestOf(
-    JSON.stringify([site.origin, site.spaceId, site.parentId, site.accountId]),
+    JSON.stringify([
+      site.origin,
+      site.spaceId,
+      site.parentId,
+      site.accountId,
+      ...(site.cloudId ? [site.cloudId] : []),
+    ]),
   );
 }
 

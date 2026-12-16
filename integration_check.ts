@@ -1,8 +1,14 @@
+import {
+  atlassianEndpoint,
+  floorpSite as site,
+  productAuth,
+  type ProductTokens,
+} from "./atlassian_route.ts";
 import { discordId } from "./discord_id.ts";
 import { providerJson, type Send } from "./provider_json.ts";
 import type { CloudSite } from "./tracking_cloud.ts";
 const discord = "https://discord.com/api/v10";
-const site = "https://example-steward.atlassian.net";
+
 function requireMatch(ok: unknown): asserts ok {
   if (!ok) throw Error("Integration identity mismatch");
 }
@@ -59,30 +65,37 @@ export async function checkDiscord(
 }
 
 export async function checkTracking(
-  config: Readonly<CloudSite & { cloudId?: string }>,
+  config: Readonly<CloudSite & { cloudId: string }>,
   email: string,
-  token: string,
+  token: ProductTokens,
   signal: AbortSignal,
   send: Send = fetch,
 ) {
-  const { origin, accountId, projectId, issueTypeId, spaceId, parentId } =
-    config;
+  await checkJira(config, email, token, signal, send);
+  await checkConfluence(config, email, token, signal, send);
+  return { jira: true, parentReadable: true };
+}
+type Gateway = { origin: string; cloudId: string };
+const numeric = (x: string) => /^[1-9]\d{0,29}$/.test(x);
+export async function checkJira(
+  config: Readonly<
+    Gateway & Pick<CloudSite, "accountId" | "projectId" | "issueTypeId">
+  >,
+  email: string,
+  token: ProductTokens,
+  signal: AbortSignal,
+  send: Send = fetch,
+) {
+  const { origin, accountId, projectId, issueTypeId } = config;
   requireMatch(
-    origin === site && accountId &&
-      [projectId, issueTypeId, spaceId, parentId].every((x) =>
-        /^[1-9]\d{0,29}$/.test(x)
-      ) && /^[^\s:]+@[^\s:]+$/.test(email) && token && !/\s/.test(token),
+    origin === site && accountId && numeric(projectId) && numeric(issueTypeId),
   );
-  const auth = "Basic " +
-    new TextEncoder().encode(email + ":" + token).toBase64();
-  const { cloudId } = config;
-  if (cloudId !== undefined) {
-    requireMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(cloudId));
-  }
-  const endpoint = (product: string) =>
-    cloudId ? "https://api.atlassian.com/ex/" + product + "/" + cloudId : site;
-  const get = reader(endpoint("jira"), auth, signal, send);
-  const wiki = reader(endpoint("confluence"), auth, signal, send);
+  const get = reader(
+    atlassianEndpoint("jira", config.cloudId),
+    productAuth(email, token, "jira"),
+    signal,
+    send,
+  );
   const me = await get("/rest/api/3/myself");
   requireMatch(me.accountId === accountId && me.active === true);
   const project = await get(
@@ -96,21 +109,37 @@ export async function checkTracking(
   );
   const permissions = await get(
     "/rest/api/3/mypermissions?projectId=" + projectId +
-      "&permissions=BROWSE_PROJECTS,CREATE_ISSUES,ADD_COMMENTS",
+      "&permissions=BROWSE_PROJECTS,CREATE_ISSUES,ADD_COMMENTS,DELETE_ISSUES",
   );
   const grants = permissions.permissions as Record<
     string,
     { havePermission: boolean }
   >;
   requireMatch(
-    ["BROWSE_PROJECTS", "CREATE_ISSUES", "ADD_COMMENTS"].every((p) =>
-      grants?.[p]?.havePermission === true
-    ),
+    grants?.DELETE_ISSUES?.havePermission === false &&
+      ["BROWSE_PROJECTS", "CREATE_ISSUES", "ADD_COMMENTS"].every((p) =>
+        grants?.[p]?.havePermission === true
+      ),
+  );
+}
+export async function checkConfluence(
+  config: Readonly<Gateway & Pick<CloudSite, "spaceId" | "parentId">>,
+  email: string,
+  token: ProductTokens,
+  signal: AbortSignal,
+  send: Send = fetch,
+) {
+  const { origin, spaceId, parentId } = config;
+  requireMatch(origin === site && numeric(spaceId) && numeric(parentId));
+  const wiki = reader(
+    atlassianEndpoint("confluence", config.cloudId),
+    productAuth(email, token, "confluence"),
+    signal,
+    send,
   );
   const parent = await wiki("/wiki/api/v2/pages/" + parentId);
   requireMatch(
     parent.id === parentId && parent.spaceId === spaceId &&
       parent.status === "current",
   );
-  return { jira: true, parentReadable: true };
 }

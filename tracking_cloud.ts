@@ -1,9 +1,11 @@
+import { trackingEndpoint } from "./atlassian_route.ts";
 import { exactFields, parseUniqueJson } from "./unique_json.ts";
 import { beforeDeadline } from "./service_deadline.ts";
 import { REPO } from "./queue.ts";
 import type { Intent, RemoteVersion, Service } from "./tracking_ledger.ts";
 
 export type CloudSite = {
+  cloudId?: string;
   origin: string;
   accountId: string;
   projectId: string;
@@ -42,6 +44,7 @@ export const scopeData = (site: CloudSite) =>
     site.spaceId,
     site.parentId,
     site.accountId,
+    ...(site.cloudId ? [site.cloudId] : []),
   ]);
 export const storageText = (text: string) =>
   text.replaceAll("&", "&amp;")
@@ -129,7 +132,7 @@ export class CloudTracking {
     body: object | undefined,
     signal: AbortSignal,
   ) {
-    const request = new Request(this.site.origin + path, {
+    const request = new Request(trackingEndpoint(this.site, path), {
       method,
       headers: {
         accept: "application/json",

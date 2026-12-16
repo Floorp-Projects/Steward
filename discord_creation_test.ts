@@ -1,3 +1,4 @@
+import { floorpSite } from "./atlassian_route.ts";
 import { prepareDiscordOwnership } from "./discord_ownership.ts";
 import { DiscordInbox } from "./discord_inbox.ts";
 import { monitorServices } from "./service_monitor.ts";
@@ -272,7 +273,7 @@ Deno.test("受入01 常駐監視で新規案件を受け付け、作成中断と
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
   const deliver = await signedDelivery();
-  const cloud = new TrackingFixture(issue, "https://synthetic.atlassian.net"),
+  const cloud = new TrackingFixture(issue, floorpSite),
     remote = new DiscordFixture();
   let created: Creation | undefined, writes = 0;
   const authority: ThreadAuthority = {

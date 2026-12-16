@@ -43,10 +43,11 @@ steward-github-check.service は起動時だけ署名し、対象登録と権限
 | ---------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | Jira       | example-steward.atlassian.net、要件は KAN-153〜161                                                      | 案件作成先のプロジェクト、種類、遷移、専用サービスアカウント                                                     |
 | Confluence | [要件 v1.0](https://example-steward.atlassian.net/wiki/spaces/FI/pages/10000001) は FI、space ID 100001 | 調査ページ作成先の親ページ、閲覧範囲、専用アカウント。要件ページ自体は変更しない                                 |
-| Discord    | 旧 Bot は継続                                                                                           | 専用アプリ、サーバー、テスト用チャンネル、停止指示用チャンネル、承認ロール、旧側との排他確認                     |
+| Discord    | 既存 Bot アカウントを継承                                                                               | 旧処理の停止確認、サーバー、テスト用チャンネル、停止指示用チャンネル、承認ロール、旧側との排他確認               |
 | Workspace  | floorp.app、openid email、/auth/callback                                                                | 管理画面専用の HTTPS オリジン、社内 OAuth クライアント、所属照合と権限台帳。受信専用ホストへ画面を追加公開しない |
 
-既存の個人認証や旧 Bot の認証は流用しない。専用接続の準備と投稿許可は別に扱う。
+個人認証は流用しない。Discord は旧処理の停止と未処理分の照合が済むまで Gateway
+接続・投稿を開始しない。専用接続の準備と投稿許可は別に扱う。
 設定値の受け渡しにチャットや Git を使わない。
 
 ### 2026-12-16 の鍵更新記録
@@ -103,8 +104,22 @@ steward-opening-watch.timer を実行する。
 他の接続も最後まで検査する。実際の外部投稿、履歴の読み出し、OAuth
 ログインは行わない。
 
-| 対象      | 変数名の STEWARD_ より後の部分                                                                                                     | 確認範囲                                                                                                                                                                                              |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Discord   | DISCORD_BOT_ID、DISCORD_GUILD、DISCORD_CHANNEL、DISCORD_EMERGENCY、DISCORD_TOKEN                                                   | Bot 本人と同一サーバー内の別々のチャンネル。書き込み権限と停止ロールは別途確認                                                                                                                        |
-| Atlassian | ATLASSIAN_ACCOUNT、ATLASSIAN_EMAIL、ATLASSIAN_TOKEN、ATLASSIAN_ROUTE、JIRA_PROJECT、JIRA_TYPE、CONFLUENCE_SPACE、CONFLUENCE_PARENT | Jira のプロジェクト・課題タイプは数値 ID。専用アカウントと作成・コメント権限、親ページの所属と閲覧を確認。スコープ付きはルートにサイトの cloud ID、従来方式は direct を指定。別ルートに自動切替しない |
-| Workspace | GOOGLE_CLIENT_ID、GOOGLE_CLIENT_SECRET、DASHBOARD_ORIGIN                                                                           | 設定形式と公開署名鍵のみ。実利用は社内 OAuth、ログイン、所属・権限照合と公開経路の確認後                                                                                                              |
+| 対象      | 変数名の STEWARD_ より後の部分                                                                                                     | 確認範囲                                                                                                                                                     |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Discord   | DISCORD_BOT_ID、DISCORD_GUILD、DISCORD_CHANNEL、DISCORD_EMERGENCY、DISCORD_TOKEN                                                   | Bot 本人と同一サーバー内の別々のチャンネル。書き込み権限と停止ロールは別途確認                                                                               |
+| Atlassian | ATLASSIAN_ACCOUNT、ATLASSIAN_EMAIL、ATLASSIAN_TOKEN、ATLASSIAN_ROUTE、JIRA_PROJECT、JIRA_TYPE、CONFLUENCE_SPACE、CONFLUENCE_PARENT | Jira のプロジェクト・課題タイプは数値 ID。専用アカウントと作成・コメント権限、親ページの所属と閲覧を確認。削除権限がないことも確認。ルートは cloud ID のみ。 |
+| Workspace | GOOGLE_CLIENT_ID、GOOGLE_CLIENT_SECRET、DASHBOARD_ORIGIN                                                                           | 設定形式と公開署名鍵のみ。実利用は社内 OAuth、ログイン、所属・権限照合と公開経路の確認後                                                                     |
+
+### Atlassian の運用
+
+STEWARD_ATLASSIAN_ROUTE は Floorp の cloud ID
+`00000000-0000-4000-8000-000000000001` を指定する。 Jira と Confluence
+は個別に結果を表示する。親ページの閲覧成功はページの作成権限を保証しない。 API
+は https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3/ と
+https://api.atlassian.com/ex/confluence/{cloudId}/wiki/api/v2/ に限定する。
+サイト URL は人間向けのリンクに使用する。401 時も接続先は切り替えない。
+製品ごとにトークンを分ける場合は STEWARD_CONFLUENCE_TOKEN を追加する。
+
+現行のスコープ付きトークンは 2027-12-16 失効。2027-11-16 を目安に再発行し、
+接続確認後に旧トークンを失効させる。作成権限が不足するときは対象プロジェクトの
+ロールとスペース権限を確認し、課題削除権限は付与しない。

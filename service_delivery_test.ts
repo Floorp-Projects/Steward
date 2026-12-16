@@ -1,3 +1,4 @@
+import { floorpSite } from "./atlassian_route.ts";
 import { githubBranchClient } from "./github_branch_client.ts";
 import { inspectSnapshot, snapshotDigest } from "./snapshot.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -41,7 +42,7 @@ const sha = "a".repeat(40);
 Deno.test("受入01・08（合成）再配達と署名受付・着手照合から相互参照・既存スレッド・PRまで、各応答喪失時は再起動後も一度だけ", async () => {
   Deno.mkdirSync(".test", { recursive: true });
   const path = Deno.makeTempFileSync({ dir: ".test" });
-  const cloud = new TrackingFixture(issue, "https://synthetic.atlassian.net"),
+  const cloud = new TrackingFixture(issue, floorpSite),
     discord = new DiscordFixture();
   const open = () => {
     const q = new Queue(path),
@@ -198,7 +199,7 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
       previousReceipt: null,
       publicLinks: {
         approved: true,
-        site: "synthetic",
+        site: "floorp-projects",
         jira: "DEMO-1",
         space: "DEMO",
         page: 25,

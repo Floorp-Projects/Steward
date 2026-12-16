@@ -1,4 +1,9 @@
-import { checkDiscord, checkTracking } from "../integration_check.ts";
+import {
+  checkConfluence,
+  checkDiscord,
+  checkJira,
+} from "../integration_check.ts";
+import { floorpSite } from "../atlassian_route.ts";
 import { googleKeys, googleProvider } from "../workspace_google.ts";
 
 // Print only check names and outcomes. Never surface an exception or a response body.
@@ -18,41 +23,39 @@ const checks = {
     );
     return "bot and channel identities verified";
   },
-  atlassian: async () => {
-    const [
-      accountId,
-      projectId,
-      issueTypeId,
-      spaceId,
-      parentId,
-      email,
-      token,
-      route,
-    ] = required(
+  jira: async () => {
+    const [accountId, projectId, issueTypeId, email, token, cloudId] = required(
       "ATLASSIAN_ACCOUNT",
       "JIRA_PROJECT",
       "JIRA_TYPE",
-      "CONFLUENCE_SPACE",
-      "CONFLUENCE_PARENT",
       "ATLASSIAN_EMAIL",
       "ATLASSIAN_TOKEN",
       "ATLASSIAN_ROUTE",
     );
-    await checkTracking(
-      {
-        origin: "https://example-steward.atlassian.net",
-        accountId,
-        projectId,
-        issueTypeId,
-        spaceId,
-        parentId,
-        cloudId: route === "direct" ? undefined : route,
-      },
+    await checkJira(
+      { origin: floorpSite, accountId, projectId, issueTypeId, cloudId },
       email,
       token,
-      AbortSignal.timeout(35000),
+      AbortSignal.timeout(30000),
     );
-    return "Jira permissions and readable Confluence parent verified";
+    return "identity, issue type, browse/create/comment and absence of delete permission verified";
+  },
+  confluence: async () => {
+    const [spaceId, parentId, email, cloudId] = required(
+      "CONFLUENCE_SPACE",
+      "CONFLUENCE_PARENT",
+      "ATLASSIAN_EMAIL",
+      "ATLASSIAN_ROUTE",
+    );
+    const token = Deno.env.get("STEWARD_CONFLUENCE_TOKEN") ??
+      required("ATLASSIAN_TOKEN")[0];
+    await checkConfluence(
+      { origin: floorpSite, spaceId, parentId, cloudId },
+      email,
+      token,
+      AbortSignal.timeout(10000),
+    );
+    return "parent and space verified for reading only";
   },
   workspace: async () => {
     const [audience, secret, origin] = required(

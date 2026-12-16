@@ -1,3 +1,8 @@
+import {
+  floorpCloudId,
+  floorpSite,
+  trackingTransport,
+} from "../atlassian_route.ts";
 import { NotSent } from "../outbox.ts";
 import type { TrackingOptions } from "../tracking.ts";
 import type { Queue } from "../queue.ts";
@@ -39,20 +44,46 @@ export class TrackingFixture {
   allow = true;
   options(q: Queue): TrackingOptions {
     return {
-      site: { ...site, origin: this.origin },
+      site: {
+        ...site,
+        origin: this.origin,
+        ...(this.origin === floorpSite ? { cloudId: floorpCloudId } : {}),
+      },
       outbox: q.outbox,
       stages: { queued: "受付", working: "作業中" },
-      send: (r) => this.http(r),
+      send: this.origin === floorpSite
+        ? trackingTransport(
+          floorpCloudId,
+          "bot@example.invalid",
+          "fixture",
+          (r) => this.http(r),
+        )
+        : (r) => this.http(r),
       canWrite: () => this.allow,
     };
   }
   async http(req: Request) {
-    const url = new URL(req.url), path = url.pathname;
+    const url = new URL(req.url);
+    if (this.origin === floorpSite) {
+      const product = url.pathname.includes("/wiki/") ? "confluence" : "jira";
+      const base = "/ex/" + product + "/" + floorpCloudId;
+      check(
+        url.origin === "https://api.atlassian.com" &&
+          url.pathname.startsWith(base + "/"),
+      );
+      check(
+        req.headers.get("authorization") ===
+          "Basic " + btoa("bot@example.invalid:fixture"),
+      );
+      url.pathname = url.pathname.slice(base.length);
+    } else {
+      check(url.origin === this.origin && !req.headers.has("authorization"));
+    }
+    const path = url.pathname;
     check(
-      url.origin === this.origin && req.redirect === "error" &&
+      req.redirect === "error" &&
         req.credentials === "omit",
     );
-    check(!req.headers.has("authorization"));
     const comment = task + "/" + this.jira.id + "/comment";
     if (req.method === "GET") {
       this.reads++;
