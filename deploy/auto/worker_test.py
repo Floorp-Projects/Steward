@@ -185,6 +185,98 @@ class Test(unittest.TestCase):
         self.addCleanup(state.db.close)
         return state
 
+    def test_new_source_evidence(self):
+        self.demo.issue["body"] += " " + PATH
+        self.demo.arrange()
+        state = self.open()
+        state.take(self.demo.ticket)
+        state.record(77, "base", BASE)
+        state.begin(77, "triage")
+        state.status(77, "held:triage:hold_evidence")
+        old = self.demo.ai
+
+        def classify(role, *args):
+            if role == "source_triage":
+                self.assertEqual(args[-1]["current_module"], SOURCE)
+                return {"priority": "normal", "decision": "bug"}
+            return old(role, *args)
+
+        self.demo.ai = classify
+        self.assertEqual(self.demo.run(state), "draft_qa_pending")
+        self.assertEqual(self.demo.run(state), "idle")
+        self.assertNotIn("triage", self.demo.roles)
+
+    def test_private_hold_no_retry(self):
+        state = self.open()
+        state.take(self.demo.ticket)
+        state.record(77, "base", BASE)
+        state.begin(77, "triage")
+        state.status(77, "held:triage:hold_sensitive")
+        self.assertEqual(self.demo.run(state), "idle")
+        self.assertFalse(self.demo.roles)
+
+    def test_compare_route(self):
+        from transport import Client
+
+        client = Client("api.github.com", ROOT)
+        path = "/compare/" + BASE + "..." + HEAD
+        with patch("transport.HTTPSConnection") as https:
+            resp = https.return_value.getresponse.return_value
+            resp.status = 200
+            resp.getheader.return_value = "application/json"
+            resp.read.return_value = b"{}"
+            self.assertEqual(client(path), {})
+            for route, data in [
+                (path, {}),
+                (path + "/more", None),
+                ("/../files", None),
+            ]:
+                with self.assertRaises(Held):
+                    client(route, data)
+            https.assert_called_once()
+
+    def test_resume_before_branch(self):
+        old = self.demo.call
+
+        def fail(path, data=None):
+            if path.startswith("/compare/"):
+                raise Held("path")
+            return old(path, data)
+
+        self.demo.call = fail
+        state = self.open()
+        self.assertEqual(self.demo.run(state), "held:publication:path")
+        self.assertEqual(self.demo.run(state), "idle")
+        state.record(77, "jira", "KAN-9")
+        state.record(77, "wiki", "12")
+        roles = self.demo.roles.copy()
+
+        def resume(path, data=None):
+            if path.startswith("/contents/"):
+                return {
+                    "path": PATH,
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(
+                        (FIXED if path.endswith(HEAD) else SOURCE).encode()
+                    ).decode(),
+                }
+            if path == "/git/commits/" + HEAD:
+                return {
+                    "sha": HEAD,
+                    "tree": {"sha": "d" * 40},
+                    "parents": [{"sha": BASE}],
+                }
+            return old(path, data)
+
+        self.demo.call = resume
+        self.assertEqual(self.demo.run(self.open()), "draft_qa_pending")
+        self.assertEqual(self.demo.run(self.open()), "idle")
+        self.assertEqual(roles, self.demo.roles)
+        self.assertEqual(
+            self.demo.writes, ["/git/trees", "/git/commits", "/git/refs", "/pulls"]
+        )
+
     def test_complete(self):
         state = self.open()
         self.assertEqual(self.demo.run(state), "draft_qa_pending")

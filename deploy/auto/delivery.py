@@ -192,26 +192,42 @@ def publish(gh, job, path, code, count, failures):
         job.state.save(i, stage, value)
         return res
 
-    created = post(
-        "tree",
-        "/git/trees",
-        {
-            "base_tree": tree,
-            "tree": [{"path": path, "mode": "100644", "type": "blob", "content": code}],
-        },
-        "sha",
-    )
-    require(created["sha"] != tree, "empty")
-    new = post(
-        "commit",
-        "/git/commits",
-        {
-            "message": f"Fix reported behavior in {path} (#{i})",
-            "parents": [job.base],
-            "tree": created["sha"],
-        },
-        "sha",
-    )
+    if code is None:
+        sha = job.state.read(i, "commit")
+        require(SHA.fullmatch(sha), "resume_commit")
+        created = {"sha": job.state.read(i, "tree")}
+        require(SHA.fullmatch(created["sha"]) and created["sha"] != tree, "resume_tree")
+        new = gh("/git/commits/" + sha)
+        require(new["sha"] == sha, "resume_sha")
+        code = job.read_source_at(gh, sha, path)
+        require(
+            hashlib.sha256(code.encode()).hexdigest()
+            == job.state.read(i, "local_qa")["hash"],
+            "resume_hash",
+        )
+    else:
+        created = post(
+            "tree",
+            "/git/trees",
+            {
+                "base_tree": tree,
+                "tree": [
+                    {"path": path, "mode": "100644", "type": "blob", "content": code}
+                ],
+            },
+            "sha",
+        )
+        require(created["sha"] != tree, "empty")
+        new = post(
+            "commit",
+            "/git/commits",
+            {
+                "message": f"Fix reported behavior in {path} (#{i})",
+                "parents": [job.base],
+                "tree": created["sha"],
+            },
+            "sha",
+        )
     sha = new["sha"]
     require(
         new["tree"]["sha"] == created["sha"]

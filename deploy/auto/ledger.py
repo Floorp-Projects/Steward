@@ -82,6 +82,39 @@ class Ledger:
             == 1
         )
 
+    def resume_comparison(self, ticket):
+        return (
+            self.db.execute(
+                """UPDATE cases SET status='working',updated=?
+            WHERE issue=? AND created=? AND digest=? AND status='held:publication:path'
+              AND NOT EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage IN
+                 ('branch','draft','verified_draft','discord','comment','resume_compare'))
+              AND (SELECT count(*) FROM events WHERE issue=cases.issue AND receipt IS NOT NULL
+                 AND stage IN ('base','jira','wiki','target','baseline','implementation','local_qa',
+                               'independent_review','tree','commit'))=10
+        """,
+                (now(), *ticket),
+            ).rowcount
+            == 1
+        )
+
+    def corroborate(self, ticket):
+        # Only a completed classification hold, never a timeout, human or security hold,
+        # interrupted write, or an attempt with any external delivery.
+        return (
+            self.db.execute(
+                """UPDATE cases SET status='working',updated=?
+            WHERE issue=? AND created=? AND digest=? AND status IN
+            ('held:triage:review_hold','held:triage:hold_evidence','held:triage:hold_unclear')
+            AND NOT EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage NOT IN ('triage','base'))
+            AND EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage='triage')
+            AND EXISTS (SELECT 1 FROM events WHERE issue=cases.issue AND stage='base' AND receipt IS NOT NULL)
+            """,
+                (now(), *ticket),
+            ).rowcount
+            == 1
+        )
+
     def status(self, i, value):
         self.db.execute(
             "UPDATE cases SET status=?,updated=? WHERE issue=?", (value, now(), i)

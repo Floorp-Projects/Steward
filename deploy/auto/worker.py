@@ -5,14 +5,15 @@ import hashlib
 import json
 import re
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boundary import Held, ask, evaluate, require
 from delivery import Delivery, publish
 from ledger import Intake, Ledger
-from policy import ROOT, SHA, allowed, digest, edit, rank, source_ok, validate
-from transport import Client, connections, credentials, github_writer
+from policy import SHA, allowed, digest, edit, rank, source_ok, validate
+from transport import connections, credentials, github_installation, github_writer
 
 
 class Job:
@@ -59,12 +60,93 @@ class Job:
         self.intake.live(self.ticket)
         return value
 
+    def listing(self):
+        self.stage = "sources"
+        listing = self.github("/git/trees/" + self.base + "?recursive=1")
+        require(listing["sha"] == self.base and not listing["truncated"], "tree")
+        entries = {
+            e["path"]: e
+            for e in listing["tree"]
+            if e["type"] == "blob"
+            and e["mode"] == "100644"
+            and e.get("size", 50000) < 44000
+            and allowed(e["path"])
+        }
+        return entries
+
+    def read_source(self, entries, path):
+        require(path in entries and allowed(path), "path")
+        entry = entries[path]
+        require(SHA.fullmatch(entry["sha"]), "source_sha")
+        blob = self.github("/git/blobs/" + entry["sha"])
+        raw = base64.b64decode(blob["content"])
+        require(
+            blob["sha"] == entry["sha"]
+            and len(raw) == entry["size"]
+            and hashlib.sha1(
+                b"blob " + str(len(raw)).encode() + b"\x00" + raw
+            ).hexdigest()
+            == entry["sha"],
+            "source",
+        )
+        src = raw.decode("utf8")
+        source_ok(src)
+        return src
+
+    def read_source_at(self, gh, sha, path):
+        from urllib.parse import quote
+
+        content = gh("/contents/" + quote(path) + "?ref=" + sha)
+        require(
+            content["path"] == path
+            and content["type"] == "file"
+            and content["encoding"] == "base64",
+            "resume_path",
+        )
+        return base64.b64decode(content["content"]).decode("utf8")
+
+    def resume_comparison(self):
+        self.stage = "resume_compare"
+        self.state.record(self.i, "resume_compare", "compare-route-v2")
+        self.base = self.state.read(self.i, "base")
+        self.live()
+        target = self.state.read(self.i, "target")
+        path = target["path"]
+        require(
+            allowed(path)
+            and digest(self.read_source_at(self.github, self.base, path))
+            == target["digest"],
+            "original",
+        )
+        prior = self.state.read(self.i, "baseline")
+        after = self.state.read(self.i, "local_qa")["passed"]
+        require(
+            3 <= len(prior) == len(after) <= 12
+            and all(v is True for v in after)
+            and any(v is False for v in prior)
+            and any(v is True for v in prior),
+            "qa",
+        )
+        self.delivery = Delivery(self.i, self.state, self.live, self.services)
+        self.delivery.key = self.state.read(self.i, "jira")
+        self.delivery.page = self.state.read(self.i, "wiki")
+        require(
+            re.fullmatch(r"KAN-[1-9]\d*", self.delivery.key)
+            and self.delivery.page.isdigit(),
+            "tracking",
+        )
+        self.submit(path, None, prior, after)
+
     def run(self):
+        if self.state.read(self.i, "commit"):
+            return self.resume_comparison()
         report = self.live()
         fingerprint = re.sub(
             r"\s+", " ", report["title"] + " " + report["body"]
         ).casefold()
-        self.state.unique(self.i, digest(fingerprint))
+        previous = self.state.read(self.i, "base")
+        if not previous:
+            self.state.unique(self.i, digest(fingerprint))
         # Use the existing signed receipt and public originals, never an edited backlog item.
         self.stage = "related"
         for page in range(1, 4):
@@ -92,14 +174,31 @@ class Job:
         )
         self.base = self.github("/git/ref/heads/main")["object"]["sha"]
         require(SHA.fullmatch(self.base), "base")
-        self.state.record(self.i, "base", self.base)
+        evidence = None
+        triage_input = report
+        if previous:
+            require(previous == self.base, "changed_base")
+            entries = self.listing()
+            mentioned = [p for p in entries if p in report["body"]]
+            require(len(mentioned) == 1, "no_new_evidence")
+            target = mentioned[0]
+            source = self.read_source(entries, target)
+            evidence = (target, source)
+            self.state.record(self.i, "source_evidence", digest(source))
+            triage_input = {
+                "report": report,
+                "verified_path": target,
+                "current_module": source,
+            }
+        else:
+            self.state.record(self.i, "base", self.base)
         triage = self.think(
-            "triage",
+            "source_triage" if evidence else "triage",
             'Classify this public browser report. Respond {"decision":"bug","priority":"normal"} '
             "only for a safe, specific defect with unambiguous expected and actual behavior, including "
             "a fully specified isolated regression exercise. Otherwise hold. No product policy decisions. "
             "Choose priority low, normal or high.",
-            report,
+            triage_input,
         )
         require(
             triage.get("decision") == "bug"
@@ -110,42 +209,20 @@ class Job:
         self.stage = "tracking"
         self.delivery = Delivery(self.i, self.state, self.live, self.services)
         self.delivery.start()
-        self.stage = "sources"
-        listing = self.github("/git/trees/" + self.base + "?recursive=1")
-        require(listing["sha"] == self.base and not listing["truncated"], "tree")
-        entries = {
-            e["path"]: e
-            for e in listing["tree"]
-            if e["type"] == "blob"
-            and e["mode"] == "100644"
-            and e.get("size", 50000) < 44000
-            and allowed(e["path"])
-        }
-        paths = rank(entries, report)
-        require(paths, "no_sources")
-        selected = self.think(
-            "source_selection",
-            "Choose the one most relevant existing, independent TS/JS module from paths. "
-            'Return {"path":"exact/path.ts"} or hold if multiple modules are required.',
-            {"report": report, "paths": paths},
-        )
-        path = selected["path"]
-        require(path in paths and allowed(path), "path")
-        entry = entries[path]
-        require(SHA.fullmatch(entry["sha"]), "source_sha")
-        blob = self.github("/git/blobs/" + entry["sha"])
-        raw = base64.b64decode(blob["content"])
-        require(
-            blob["sha"] == entry["sha"]
-            and len(raw) == entry["size"]
-            and hashlib.sha1(
-                b"blob " + str(len(raw)).encode() + b"\x00" + raw
-            ).hexdigest()
-            == entry["sha"],
-            "source",
-        )
-        src = raw.decode("utf8")
-        source_ok(src)
+        if evidence:
+            path, src = evidence
+        else:
+            entries = self.listing()
+            paths = rank(entries, report)
+            require(paths, "no_sources")
+            selected = self.think(
+                "source_selection",
+                "Choose the one most relevant existing, independent TS/JS module from paths. "
+                'Return {"path":"exact/path.ts"} or hold if multiple modules are required.',
+                {"report": report, "paths": paths},
+            )
+            path = selected["path"]
+            src = self.read_source(entries, path)
         context = {"report": report, "path": path, "source": src}
         self.state.record(self.i, "target", {"path": path, "digest": digest(src)})
         plan = self.think(
@@ -199,6 +276,9 @@ class Job:
             context,
         )
         require(review == {"verdict": "approve", "scope": "local"}, "review")
+        self.submit(path, patched, prior, after)
+
+    def submit(self, path, patched, prior, after):
         self.stage = "publication"
         self.live()
         with self.writer() as gh:
@@ -237,7 +317,11 @@ def tick(intake, state, factory):
     if not intake.running():
         return "stopped"
     for ticket in intake.candidates():
-        if state.take(ticket):
+        if (
+            state.take(ticket)
+            or state.corroborate(ticket)
+            or state.resume_comparison(ticket)
+        ):
             job = factory(ticket)
             job.process()
             return state.db.execute(
@@ -260,12 +344,13 @@ def main():
             since,
         )
         state = Ledger(home / "work.sqlite")
-        github = Client("api.github.com", ROOT)
-        result = tick(
-            intake,
-            state,
-            lambda t: Job(t, intake, state, github, connections(credentials())),
-        )
+        with ExitStack() as stack:
+
+            def factory(ticket):
+                reader = stack.enter_context(github_installation())
+                return Job(ticket, intake, state, reader, connections(credentials()))
+
+            result = tick(intake, state, factory)
         print("Steward automatic cycle:", result, flush=True)
 
 

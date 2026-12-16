@@ -4,6 +4,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import runpy
 from http.client import HTTPSConnection
 from pathlib import Path
@@ -25,7 +26,13 @@ class Client:
 
     def __call__(self, path, data=None):
         require(
-            path.startswith("/") and ".." not in path and not path.startswith("//"),
+            (path.startswith("/") and ".." not in path and not path.startswith("//"))
+            or (
+                self.host == "api.github.com"
+                and self.prefix == ROOT
+                and data is None
+                and re.fullmatch(r"/compare/[a-f0-9]{40}\.\.\.[a-f0-9]{40}", path)
+            ),
             "path",
         )
         headers = {"Accept": "application/json", "User-Agent": "Floorp-Steward/1.0"}
@@ -121,7 +128,7 @@ def destinations(services):
 
 
 @contextlib.contextmanager
-def github_writer():
+def github_installation(write=False):
     gh = runpy.run_path(
         str(Path(__file__).resolve().parent.parent / "github_app_check.py")
     )
@@ -131,8 +138,8 @@ def github_writer():
     gh["verify_installation"](api("GET", path, signed, 200))
     rights = {
         "issues": "read",
-        "contents": "write",
-        "pull_requests": "write",
+        "contents": "write" if write else "read",
+        "pull_requests": "write" if write else "read",
         "metadata": "read",
     }
     grant = api(
@@ -151,3 +158,7 @@ def github_writer():
         yield Client("api.github.com", ROOT, "Bearer " + token)
     finally:
         api("DELETE", "/installation/token", token, 204)
+
+
+def github_writer():
+    return github_installation(write=True)
