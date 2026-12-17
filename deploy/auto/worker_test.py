@@ -345,6 +345,14 @@ class Test(unittest.TestCase):
 
         self.assertEqual(qa.marker(self.demo.call, BASE), "")
         self.assertEqual(qa.marker(gh, BASE), "[QA trial] ")
+
+        def previous_package(path):
+            row = gh(path)
+            if "/package.yml?ref=" in path:
+                row["sha"] = "2a2dd7faa6db9a55c496d2ed8052689150a9f80e"
+            return row
+
+        self.assertEqual(qa.marker(previous_package, BASE), "")
         self.assertEqual(qa.marker(lambda p: {**gh(p), "sha": BASE}, BASE), "")
         state = self.open()
 
