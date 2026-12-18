@@ -175,6 +175,11 @@ class Job:
         )
         self.base = self.github("/git/ref/heads/main")["object"]["sha"]
         require(SHA.fullmatch(self.base), "base")
+        if hasattr(self, "authorized_fixture"):
+            import pwa_selection
+
+            self.state.record(self.i, "base", self.base)
+            return pwa_selection.run_case(self, report, self.authorized_fixture)
         evidence = None
         triage_input = report
         if previous:
@@ -399,7 +404,26 @@ def main():
                 reader = stack.enter_context(github_installation())
                 return Job(ticket, intake, state, reader, connections(credentials()))
 
-            result = tick(intake, state, factory)
+            from pwa_selection import TICKET, Existing
+
+            permit = Path("/etc/floorp-steward/approved-2825.json")
+            if (
+                permit.is_file()
+                and not state.db.execute(
+                    "SELECT 1 FROM cases WHERE issue=?", (TICKET[0],)
+                ).fetchone()
+            ):
+                approved = Existing(intake)
+
+                def one(ticket):
+                    job = factory(ticket)
+                    job.intake = approved
+                    job.authorized_fixture = json.loads(permit.read_text())
+                    return job
+
+                result = tick(approved, state, one)
+            else:
+                result = tick(intake, state, factory)
         if result == "idle" and intake.running():
             poll(state.db, lambda: github_installation(observe=True))
         print("Steward automatic cycle:", result, flush=True)

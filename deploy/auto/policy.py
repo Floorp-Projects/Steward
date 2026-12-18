@@ -73,6 +73,12 @@ def validate(issue, ticket):
         "",
         body,
     )
+    # Strip only the numeric build marker in the version section, after binding raw input.
+    cleaned = re.sub(
+        r"(?m)(^### Browser Version\s+Version [0-9.]+)@([0-9.]+)\s*$",
+        r"\1 build \2\n",
+        cleaned,
+    )
     require(
         not SENSITIVE.search(title + "\n" + cleaned)
         and not re.search(

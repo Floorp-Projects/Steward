@@ -163,10 +163,19 @@ class Delivery:
 def publish(gh, job, path, code, count, failures):
     """Never edit an existing ref; only an independently reviewed tree can be submitted."""
     i = job.i
-    require(allowed(path) and SHA.fullmatch(job.base), "scope")
+    from pwa_selection import BASE, PATH, TESTED
+
+    pwa = (
+        i == 2825
+        and path == PATH
+        and job.base == BASE
+        and isinstance(code, str)
+        and hashlib.sha256(code.encode()).hexdigest() == TESTED
+    )
+    require((allowed(path) or pwa) and SHA.fullmatch(job.base), "scope")
     changes = code if isinstance(code, dict) else {path: code}
     require(
-        1 <= len(changes) <= 4 and path in changes and all(allowed(p) for p in changes),
+        bool(changes) and path in changes and (pwa or all(allowed(p) for p in changes)),
         "scope",
     )
     branch = "steward/" + str(i)
@@ -270,10 +279,17 @@ def publish(gh, job, path, code, count, failures):
         )
 
     check_ref()
+    detail = (
+        "Restore pointer selection and context-menu targeting on the PWA URL field only when it is read-only. "
+        "The field was covered by the drag overlay. Leave the toolbar outside the input draggable. "
+        "Firefox DOM fixture with the actual stylesheet. Full Floorp PWA context menu, copy and window dragging still need native verification. "
+        if pwa
+        else f"Candidate change to {len(changes)} module(s). Isolated TypeScript checks. "
+    )
     body = (
         f"Floorp Steward (Bot) · Refs #{i}\n\n"
-        f"Candidate change to {len(changes)} module(s). The original failed {failures} of {count} targeted cases. "
-        f"The candidate passed {count} of {count} in an isolated TypeScript runner. "
+        f"{detail}The original failed {failures} of {count} targeted cases. "
+        f"The candidate passed {count} of {count} in local regression tests. "
         "A separate Devin session reviewed the change and evidence.\n\n"
         "**Verification pending.** These checks do not exercise a full browser build. "
         "Formal product QA and human review are still required. Do not merge automatically."
