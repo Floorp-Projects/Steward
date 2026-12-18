@@ -119,13 +119,20 @@ def rank(paths, report):
 
 
 def source_ok(src):
+    from linked_modules import IMPORT
+
+    stripped = IMPORT.sub("", src)
+    require(
+        not re.search(r"\bimport\b|\bexport\s+[^;]*?\sfrom\s*['\"]", stripped),
+        "unsupported_import",
+    )
     require(
         isinstance(src, str)
         and 0 < len(src.encode()) < 44000
         and "\x00" not in src
         and not re.search(
             r"(?i)(?:\b(?:eval|fetch|Deno|process|globalThis|WebAssembly|Worker|Function|"
-            r"console|require|import)\s*\(|^import\s|^export\s+.*\sfrom\s|sourceMappingURL|"
+            r"console|require|import)\s*\(|^export\s+.*\sfrom\s|sourceMappingURL|"
             r"BEGIN [A-Z ]*PRIVATE|password|credential|api[_-]?key|authToken)",
             src,
             re.MULTILINE,

@@ -99,6 +99,85 @@ def marker(gh, base):
     return "[QA trial] " if rollout(gh, base) == "trial_ready" else ""
 
 
+def gate_evidence(gh, head, base):
+    # Combined status omits creator. The per-commit history supplies the actor.
+    history = gh("/commits/" + head + "/statuses?per_page=100")
+    require(type(history) is list and len(history) < 100, "status_history")
+    formal = "Floorp / Agentic QA"
+    for status in history:
+        if status["context"] not in (formal, formal + " (shadow)"):
+            continue
+        shadow = status["context"] != formal
+        match = re.fullmatch(
+            "https://github.com/" + REPO + "/actions/runs/([1-9][0-9]*)",
+            status.get("target_url") or "",
+        )
+        require(
+            match
+            and status["creator"]["login"] == "github-actions[bot]"
+            and status["creator"]["id"] == 41898282,
+            "status_origin",
+        )
+        link = int(match[1])
+        route = "/actions/runs/" + str(link)
+        gate = gh(route)
+        require(
+            gate["id"] == link
+            and gate["workflow_id"] == 457988575
+            and gate["path"] == PREFIX + "agentic_qa_pr.yml"
+            and gate["head_branch"] == "main"
+            and gate["event"] == "workflow_run"
+            and gate["repository"]["id"] == REPOSITORY
+            and gate["head_sha"] == base,
+            "gate_binding",
+        )
+        attempt = gate["run_attempt"]
+        page = gh(f"{route}/attempts/{attempt}/jobs?per_page=100")
+        require(page["total_count"] == len(page["jobs"]) < 100, "gate_jobs")
+        must = {
+            "qa / plan",
+            "qa / Verify every required observation",
+            "status",
+            *(
+                "qa / execute / gate / " + os
+                for os in ("linux-x64", "windows-x64", "macos-arm64")
+            ),
+        }
+        if not shadow:
+            must.add("independent-review")
+        seen = {}
+        for job in page["jobs"]:
+            name = job["name"]
+            if name not in must:
+                continue
+            require(
+                job["run_id"] == link
+                and job["run_attempt"] == attempt
+                and job["head_sha"] == base
+                and name not in seen,
+                "gate_job_binding",
+            )
+            seen[name] = job["conclusion"]
+        gaps = sorted(n for n in must if seen.get(n) != "success")
+        evidence = {
+            "gate": link,
+            "attempt": attempt,
+            "status_id": status["id"],
+            "missing": gaps,
+            "shadow": shadow,
+            "formal": "unverified",
+        }
+        if (
+            not gaps
+            and gate["conclusion"] == "success"
+            and status["state"] == "success"
+            and status["description"] == "All required observations verified"
+        ):
+            evidence["formal"] = "shadow_only" if shadow else "reported"
+        return evidence
+    return {"formal": "absent", "gate": None}
+
+
 def inspect(gh, i, pr, head, base):
     require(
         type(pr) is int and pr > 0 and SHA.fullmatch(head) and SHA.fullmatch(base),
@@ -156,37 +235,12 @@ def inspect(gh, i, pr, head, base):
         and statuses["total_count"] == len(statuses["statuses"]) < 100,
         "statuses",
     )
-    formal = "absent"
-    link = None
-    for status in statuses["statuses"]:
-        if status["context"] != "Floorp / Agentic QA":
-            continue
-        match = re.fullmatch(
-            "https://github.com/" + REPO + "/actions/runs/([1-9][0-9]*)",
-            status.get("target_url") or "",
-        )
+    audit = gate_evidence(gh, head, base)
+    if audit["gate"]:
         require(
-            match and status["creator"]["login"] == "github-actions[bot]",
-            "status_origin",
+            any(x["id"] == audit["status_id"] for x in statuses["statuses"]),
+            "status_changed",
         )
-        link = int(match[1])
-        gate = gh("/actions/runs/" + str(link))
-        require(
-            gate["id"] == link
-            and gate["path"] == PREFIX + "agentic_qa_pr.yml"
-            and gate["event"] == "workflow_run"
-            and gate["repository"]["id"] == REPOSITORY
-            and gate["head_sha"] == base,
-            "gate_binding",
-        )
-        formal = (
-            "reported"
-            if status["state"] == "success"
-            and status["description"] == "All required observations verified"
-            and gate["conclusion"] == "success"
-            else "unverified"
-        )
-        break
     gaps = {
         name: incomplete(gh, name, v[0], v[1], head)
         for name, v in evidence.items()
@@ -202,14 +256,15 @@ def inspect(gh, i, pr, head, base):
         for n in (PRODUCT, RUNNER, CANDIDATE)
     ):
         phase = (
-            "pending_independent_evidence" if formal == "reported" else "waiting_formal"
+            "pending_independent_evidence"
+            if audit["formal"] == "reported"
+            else "waiting_formal"
         )
     return {
         "phase": current() or phase,
         "runs": evidence,
         "incomplete": gaps,
-        "formal": formal,
-        "gate": link,
+        **audit,
     }
 
 

@@ -141,7 +141,10 @@ def ask(role, instructions, data):
 def evaluate(source, name, cases):
     """Only bounded JSON input and return values cross the disposable VM boundary."""
     require(re.fullmatch(r"[A-Za-z_]\w{0,60}", name, re.ASCII), "export")
-    require(2 <= len(cases) <= 16, "cases")
+    linked = name == "runContract" and source.startswith(
+        "\nasync function runContract(env, ...args){"
+    )
+    require(len(cases) == 1 if linked else 2 <= len(cases) <= 16, "cases")
     require(
         all(
             isinstance(c, dict)
@@ -152,7 +155,10 @@ def evaluate(source, name, cases):
         "inputs",
     )
     encoded = json.dumps([c["args"] for c in cases], allow_nan=False)
-    require(len(encoded) < 8000 and len(source.encode()) < 49000, "size")
+    require(
+        len(encoded) < 8000 and len(source.encode()) < (710000 if linked else 49000),
+        "size",
+    )
     program = (
         source
         + "\n;console.log(JSON.stringify(("
@@ -161,6 +167,13 @@ def evaluate(source, name, cases):
         + name
         + "(...a))));\n"
     )
+    if linked:
+        program = (
+            source
+            + "\nconsole.log(JSON.stringify([await runContract(..."
+            + encoded
+            + "[0])]));"
+        )
     with tempfile.TemporaryDirectory() as tmp:
         cfg = decode((ROOT / "config.json").read_text())
         cfg["root"] = {"path": str(ROOT / "rootfs"), "readonly": True}

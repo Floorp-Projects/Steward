@@ -314,6 +314,37 @@ class Test(unittest.TestCase):
         self.demo.call = api
         return self.demo.run(self.open())
 
+    def test_five_files_one_draft(self):
+        paths = [PATH] + [f"libs/helpers/other{i}.ts" for i in range(4)]
+        old = self.demo.call
+        model = self.demo.ai
+
+        def ai(role, *args):
+            if role == "source_selection":
+                return {"paths": paths}
+            if role == "independent_review":
+                self.assertEqual(len(args[-1]["modules"]), 5)
+            return model(role.rsplit("_", 1)[0] if role[-1].isdigit() else role, *args)
+
+        def api(path, data=None):
+            result = old(path, data)
+            for key in ("tree", "files"):
+                if isinstance(result, dict) and type(result.get(key)) is list:
+                    result[key].extend(
+                        {**result[key][0], ("path" if key == "tree" else "filename"): p}
+                        for p in paths[1:]
+                    )
+            if path == "/git/trees":
+                self.assertEqual({x["path"] for x in data["tree"]}, set(paths))
+            return result
+
+        self.demo.ai = ai
+        self.demo.call = api
+        self.assertEqual(self.demo.run(self.open()), "draft_qa_pending")
+        self.assertEqual(
+            self.demo.writes, ["/git/trees", "/git/commits", "/git/refs", "/pulls"]
+        )
+
     def test_atomic_multi(self):
         self.assertEqual(self.multi(), "draft_qa_pending")
         self.assertEqual(
@@ -420,6 +451,8 @@ class Test(unittest.TestCase):
                     for n in qa.REQUIRED[(qa.PRODUCT, qa.RUNNER, qa.CANDIDATE)[run - 1]]
                 ]
                 return {"total_count": len(jobs), "jobs": jobs}
+            if "/statuses?" in path:
+                return []
             if path.startswith("/commits/"):
                 return {
                     "sha": HEAD,
@@ -446,6 +479,69 @@ class Test(unittest.TestCase):
         self.assertEqual(phase(), "superseded")
         item["state"] = "closed"
         self.assertEqual(phase(), "closed")
+
+    def test_gate_contract(self):
+        import browser_qa as qa
+
+        ctx = "Floorp / Agentic QA"
+        status = {
+            "id": 9,
+            "creator": {"id": 41898282, "login": "github-actions[bot]"},
+            "context": ctx,
+            "state": "success",
+            "target_url": "https://github.com/" + REPO + "/actions/runs/89",
+            "description": "All required observations verified",
+        }
+        names = [
+            "qa / plan",
+            "qa / Verify every required observation",
+            "status",
+            "qa / execute / gate / linux-x64",
+            "qa / execute / gate / windows-x64",
+            "qa / execute / gate / macos-arm64",
+        ]
+
+        def gh(path):
+            if "/statuses?" in path:
+                return [status]
+            if "/jobs?" in path:
+                return {
+                    "jobs": [
+                        {
+                            "name": n,
+                            "run_id": 89,
+                            "run_attempt": 2,
+                            "head_sha": BASE,
+                            "conclusion": "success",
+                        }
+                        for n in names
+                    ],
+                    "total_count": len(names),
+                }
+            return {
+                "id": 89,
+                "workflow_id": 457988575,
+                "path": qa.PREFIX + "agentic_qa_pr.yml",
+                "head_branch": "main",
+                "head_sha": BASE,
+                "event": "workflow_run",
+                "repository": {"id": qa.REPOSITORY},
+                "run_attempt": 2,
+                "conclusion": "success",
+            }
+
+        def outcome():
+            return qa.gate_evidence(gh, HEAD, BASE)["formal"]
+
+        self.assertEqual(outcome(), "unverified")
+        status["context"] = ctx + " (shadow)"
+        self.assertEqual(outcome(), "shadow_only")
+        names.append("independent-review")
+        status["context"] = ctx
+        self.assertEqual(outcome(), "reported")
+        status["creator"]["id"] = 42
+        with self.assertRaises(Held):
+            outcome()
 
     def test_complete(self):
         state = self.open()
