@@ -346,6 +346,19 @@ class Test(unittest.TestCase):
         self.assertEqual(qa.marker(self.demo.call, BASE), "")
         self.assertEqual(qa.marker(gh, BASE), "[QA trial] ")
 
+        for filename, previous in (
+            ("agentic_qa.yml", "fed105b4c13b1672859dd812595a404ed1f00cd6"),
+            ("agentic_qa_pr.yml", "39ed9cb42a763d821053f9380651bde894b79943"),
+        ):
+
+            def mixed(path, target=filename, old=previous):
+                row = gh(path)
+                if f"/{target}?ref=" in path:
+                    row["sha"] = old
+                return row
+
+            self.assertEqual(qa.rollout(mixed, BASE), "definition_changed")
+
         def previous_package(path):
             row = gh(path)
             if "/package.yml?ref=" in path:

@@ -8,8 +8,8 @@ from boundary import require
 from policy import REPO, SHA
 
 FILES = {
-    "agentic_qa.yml": "fed105b4c13b1672859dd812595a404ed1f00cd6",
-    "agentic_qa_pr.yml": "39ed9cb42a763d821053f9380651bde894b79943",
+    "agentic_qa.yml": "cf15aca89c6cf28f8f4cd5f016bdc8df3b836053",
+    "agentic_qa_pr.yml": "82f3298cb6ca5845c6fde9cfe7cd5ef4fd7fa304",
     "agentic_qa_product.yml": "3bbc83ac4df9562b1d915da40bd87341a8b38675",
     "package.yml": "75be725ae779d5562e156f8cc5672e66d4a44163",
     "pr_qa_candidate.yml": "406286b28ff68f522e3d83ed37762ffe3c3b4de4",
