@@ -120,8 +120,9 @@ class Delivery:
         i = self.i
         url = WEB + ("/pull/" + str(pr) if pr else "/issues/" + str(i))
         summary = f"Floorp Steward (Bot) · Floorp #{i}\n{result}\n<{url}>"
+        suffix = "_draft" if pr and self.state.read(i, "discord") else ""
         mid = self.write(
-            "discord",
+            "discord" + suffix,
             self.chat,
             "/channels/" + CHANNEL + "/messages",
             {
@@ -129,7 +130,7 @@ class Delivery:
                 "allowed_mentions": {"parse": []},
                 "flags": 4,
                 "enforce_nonce": True,
-                "nonce": f"steward-case-{i}",
+                "nonce": f"steward-case-{i}{suffix}",
             },
         )
         msg = self.chat("/channels/" + CHANNEL + "/messages/" + mid)
@@ -147,7 +148,7 @@ class Delivery:
         ]
         path = "/issue/" + self.key + "/comment"
         comment = self.write(
-            "comment",
+            "comment" + suffix,
             self.jira,
             path,
             {"body": doc("Floorp Steward (Bot)", result, *refs)},

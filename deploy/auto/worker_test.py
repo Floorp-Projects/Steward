@@ -543,6 +543,47 @@ class Test(unittest.TestCase):
         with self.assertRaises(Held):
             outcome()
 
+    def test_pwa_recovery(self):
+        from pwa_selection import BASE, TICKET, eligible, resume
+
+        state = self.open()
+        state.take(TICKET)
+        state.status(2825, "held:implementation:readonly_plan")
+        self.assertFalse(eligible(state))
+        for stage in (
+            "scope",
+            "baseline",
+            "triage",
+            "priority",
+            "jira",
+            "wiki",
+            "discord",
+            "comment",
+        ):
+            state.record(2825, stage, "recorded")
+        state.record(2825, "base", BASE)
+        state.record(
+            2825,
+            "implementation",
+            digest(
+                json.dumps(
+                    {
+                        "overlay": "none",
+                        "input": "auto",
+                        "drag": "drag",
+                        "selection": "text",
+                    },
+                    sort_keys=True,
+                )
+            ),
+        )
+        self.assertTrue(eligible(state))
+        self.assertTrue(resume(state, TICKET))
+        self.assertFalse(resume(state, TICKET))
+        state.status(2825, "held:implementation:readonly_plan")
+        state.begin(2825, "branch")
+        self.assertFalse(eligible(state))
+
     def test_complete(self):
         state = self.open()
         self.assertEqual(self.demo.run(state), "draft_qa_pending")

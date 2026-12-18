@@ -62,6 +62,55 @@ class Existing:
         require(self.running() and ticket == TICKET, "authorization")
 
 
+def eligible(state):
+    import json
+
+    from policy import digest
+
+    row = state.db.execute(
+        "SELECT status FROM cases WHERE issue=? AND created=? AND digest=?", TICKET
+    ).fetchone()
+    if row is None:
+        return True
+    if row != ("held:implementation:readonly_plan",):
+        return False
+    stages = dict(
+        state.db.execute("SELECT stage,receipt FROM events WHERE issue=?", (TICKET[0],))
+    )
+    expected = {
+        "base",
+        "scope",
+        "baseline",
+        "triage",
+        "priority",
+        "jira",
+        "wiki",
+        "implementation",
+        "discord",
+        "comment",
+    }
+    first = {"overlay": "none", "input": "auto", "drag": "drag", "selection": "text"}
+    return (
+        set(stages) == expected
+        and all(stages.values())
+        and state.read(2825, "base") == BASE
+        and state.read(2825, "implementation")
+        == digest(json.dumps(first, sort_keys=True))
+    )
+
+
+def resume(state, ticket):
+    if ticket != TICKET or not eligible(state):
+        return False
+    return (
+        state.db.execute(
+            "UPDATE cases SET status='working' WHERE issue=? AND status='held:implementation:readonly_plan'",
+            (ticket[0],),
+        ).rowcount
+        == 1
+    )
+
+
 def run_case(job, report, evidence):
     import base64
     import difflib
@@ -87,9 +136,16 @@ def run_case(job, report, evidence):
 
     source = content(PATH, CSS)
     owner = content(OWNER, TSX)
-    job.state.record(
-        job.i, "scope", {"issue": job.i, "report": TICKET[2], "css": CSS, "owner": TSX}
-    )
+    resumed = job.state.read(job.i, "implementation") is not None
+    scope = {"issue": job.i, "report": TICKET[2], "css": CSS, "owner": TSX}
+    if resumed:
+        require(
+            job.state.read(job.i, "scope") == scope
+            and job.state.read(job.i, "baseline") == evidence["before"],
+            "previous_scope",
+        )
+    else:
+        job.state.record(job.i, "scope", scope)
     checks = [
         "contextmenu targets input",
         "double click selects text",
@@ -114,22 +170,40 @@ def run_case(job, report, evidence):
         and evidence["hash"] == TESTED,
         "local_evidence",
     )
-    job.state.record(job.i, "baseline", evidence["before"])
-    triage = job.think(
-        "triage",
-        'Determine whether the observed hit-testing problem is a specific UI bug. Only if justified return {"decision":"bug","priority":"normal"} or hold.',
-        data,
-    )
-    require(triage.get("decision") == "bug", "classification")
-    job.state.record(job.i, "priority", triage["priority"])
-    job.stage = "tracking"
-    job.delivery = Delivery(job.i, job.state, job.live, job.services)
-    job.delivery.start()
-    change = job.think(
-        "implementation",
-        'Choose CSS values for the existing drag overlay and the input to allow selection only when both readonly and aria-readonly=true are set. Preserve other toolbar dragging and prohibit editing. Return {"overlay":"auto or none","input":"auto or none","drag":"drag or no-drag","selection":"text or none"} using single CSS values. Hold if not justified.',
-        data,
-    )
+    if resumed:
+        job.stage = "tracking"
+        job.delivery = Delivery(job.i, job.state, job.live, job.services)
+        job.delivery.key = job.state.read(job.i, "jira")
+        job.delivery.page = job.state.read(job.i, "wiki")
+        require(
+            job.delivery.key == "KAN-166" and job.delivery.page == "10000005",
+            "prior_tracking",
+        )
+        data["prior_issue"] = (
+            "The first plan left the URL input as a window drag region. That conflicts with selecting text. Surrounding toolbar dragging must remain unchanged."
+        )
+        change = job.think(
+            "input_drag_revision",
+            'Specify the CSS values for overlay pointer-events, input pointer-events, input-only -moz-window-dragging and input user-select. The drag field applies only to the readonly input, NOT the overlay or toolbar. Return {"overlay":"auto or none","input":"auto or none","drag":"drag or no-drag","selection":"text or none"} choosing one value per field. Hold if unjustified.',
+            data,
+        )
+    else:
+        job.state.record(job.i, "baseline", evidence["before"])
+        triage = job.think(
+            "triage",
+            'Determine whether the observed hit-testing problem is a specific UI bug. Only if justified return {"decision":"bug","priority":"normal"} or hold.',
+            data,
+        )
+        require(triage.get("decision") == "bug", "classification")
+        job.state.record(job.i, "priority", triage["priority"])
+        job.stage = "tracking"
+        job.delivery = Delivery(job.i, job.state, job.live, job.services)
+        job.delivery.start()
+        change = job.think(
+            "implementation",
+            'Choose CSS values for the existing drag overlay and the input to allow selection only when both readonly and aria-readonly=true are set. Preserve other toolbar dragging and prohibit editing. Return {"overlay":"auto or none","input":"auto or none","drag":"drag or no-drag","selection":"text or none"} using single CSS values. Hold if not justified.',
+            data,
+        )
     patched = candidate(source, owner, change)
     require(digest(patched) == TESTED, "candidate")
     job.state.record(job.i, "local_qa", evidence)

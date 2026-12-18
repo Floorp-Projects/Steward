@@ -179,7 +179,10 @@ class Job:
         if hasattr(self, "authorized_fixture"):
             import pwa_selection
 
-            self.state.record(self.i, "base", self.base)
+            if previous:
+                require(previous == self.base, "base_changed")
+            else:
+                self.state.record(self.i, "base", self.base)
             return pwa_selection.run_case(self, report, self.authorized_fixture)
         evidence = None
         triage_input = report
@@ -375,6 +378,7 @@ class Job:
             if (
                 self.delivery
                 and self.state.read(self.i, "wiki")
+                and not self.state.read(self.i, "discord")
                 and self.stage not in ("publication", "notify", "tracking")
             ):
                 try:
@@ -390,11 +394,17 @@ class Job:
 def tick(intake, state, factory):
     if not intake.running():
         return "stopped"
+    import pwa_selection
+
     for ticket in intake.candidates():
         if (
             state.take(ticket)
             or state.corroborate(ticket)
             or state.resume_comparison(ticket)
+            or (
+                isinstance(intake, pwa_selection.Existing)
+                and pwa_selection.resume(state, ticket)
+            )
         ):
             try:
                 job = factory(ticket)
@@ -428,15 +438,10 @@ def main():
                 reader = stack.enter_context(github_installation())
                 return Job(ticket, intake, state, reader, connections(credentials()))
 
-            from pwa_selection import TICKET, Existing
+            from pwa_selection import Existing, eligible
 
             permit = Path("/etc/floorp-steward/approved-2825.json")
-            if (
-                permit.is_file()
-                and not state.db.execute(
-                    "SELECT 1 FROM cases WHERE issue=?", (TICKET[0],)
-                ).fetchone()
-            ):
+            if permit.is_file() and eligible(state):
                 approved = Existing(intake)
 
                 def one(ticket):
