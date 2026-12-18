@@ -122,6 +122,10 @@ def source_ok(src):
     from linked_modules import IMPORT
 
     stripped = IMPORT.sub("", src)
+    # A prose sentence in a documentation block can mention imports.
+    stripped = re.sub(
+        r"(?m)^[ \t]*\*[ \t]+[A-Za-z ,.\x60_-]+[.!?][ \t]*$", "", stripped
+    )
     require(
         not re.search(r"\bimport\b|\bexport\s+[^;]*?\sfrom\s*['\"]", stripped),
         "unsupported_import",

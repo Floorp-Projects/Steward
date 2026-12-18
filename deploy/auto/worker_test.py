@@ -584,6 +584,20 @@ class Test(unittest.TestCase):
         state.begin(2825, "branch")
         self.assertFalse(eligible(state))
 
+    def test_source_imports(self):
+        from policy import source_ok
+
+        source_ok(
+            "/**\n * The settings page can import it too.\n */\nexport const x=2;"
+        )
+        for src in [
+            'import {a} from "remote";',
+            'import("thing");',
+            'export {a} from "./other.ts";',
+        ]:
+            with self.assertRaises(Held):
+                source_ok(src)
+
     def test_complete(self):
         state = self.open()
         self.assertEqual(self.demo.run(state), "draft_qa_pending")

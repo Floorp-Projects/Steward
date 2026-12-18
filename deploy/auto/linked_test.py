@@ -98,5 +98,55 @@ def check(runner):
     )
 
 
+def check_floorp(gh):
+    """Run actual Floorp source only in the disposable runtime, with synthetic prefs."""
+    from linked_modules import suite
+    from worker import Job
+
+    revision = "37451f66f14cfb775ab8a68af6dedb1bddff3345"
+    job = Job((0,), None, None, gh, None)
+    job.base = revision
+    entries = job.listing()
+    root = "browser-features/chrome/common/designs/utils/"
+    entry = root + "vertical-tabs-observer.ts"
+    other = root + "tabbar-style-sync.ts"
+    require(
+        entries[entry]["sha"] == "5290d6ed9abb31ec8925934c1ce0be337980b2ac"
+        and entries[other]["sha"] == "1d0be70fc91efe0460b286073b5849bbee9c0feb",
+        "revision",
+    )
+    sources = closure([entry], entries, job.read_source)
+    require(set(sources) == {entry, other}, "closure")
+    key = "sidebar.verticalTabs"
+
+    def case(initial, prefs, changes, expected):
+        env = {
+            "selected": 0,
+            "tabs": [{}],
+            "prefs": prefs,
+            "observer": {"initial": initial, "changes": [[key, v] for v in changes]},
+        }
+        return {"args": [env], "expected": expected}
+
+    plan = {
+        "entry": entry,
+        "name": "addVerticalTabsObserver",
+        "cases": [
+            case(
+                "multirow",
+                {key: False},
+                [True, True, False],
+                ["vertical", "horizontal"],
+            ),
+            case("vertical", {key: True}, [], []),
+            case("horizontal", {}, [True], ["vertical"]),
+            case("multirow", {key: "bad"}, [], []),
+        ],
+    }
+    results = suite(evaluate, sources, plan)
+    print("Floorp vertical tabs and design observer", results)
+    require(all(results), "observer")
+
+
 if __name__ == "__main__":
     check(evaluate if sys.argv[1:] == ["--sandbox"] else local)

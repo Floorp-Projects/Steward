@@ -14,6 +14,12 @@ IMPORT = re.compile(
 BROWSER = re.compile(r"\b(?:gBrowser|Services|window|document)\b")
 
 
+def runtime_imports(src):
+    for match in IMPORT.finditer(src):
+        if not re.match(r"import\s+type\s+\{", match.group().strip()):
+            yield match
+
+
 def resolve(path, spec, entries):
     raw = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
     matches = [
@@ -38,7 +44,7 @@ def closure(paths, entries, read):
         src = read(entries, path)
         source_ok(src)
         modules[path] = src
-        for match in IMPORT.finditer(src):
+        for match in runtime_imports(src):
             queue.append(resolve(path, match["spec"], entries))
     return modules
 
@@ -58,7 +64,7 @@ def link(modules, entry):
         pieces = []
         last = 0
         size = len(src.encode())
-        for match in IMPORT.finditer(src):
+        for match in runtime_imports(src):
             url = visit(resolve(path, match["spec"], modules))
             size += len(url)
             require(size <= 480000, "bundle_size")
@@ -81,9 +87,34 @@ async function runContract(env, ...args){
  const prefs=new Map(Object.entries(env.prefs));
  const get=(key,fallback)=>{if(prefs.has(key))return prefs.get(key);if(fallback!==undefined)return fallback;throw Error("missing preference")};
  const gBrowser={tabs,visibleTabs:tabs.filter(t=>!t.hidden),selectedTab:tabs[env.selected]};
- const Services={prefs:{getBoolPref:get,getIntPref:get,getStringPref:get,prefHasUserValue:k=>prefs.has(k)}};
+ const subscriptions=new Map();
+ const read=(type)=>(key,fallback)=>{
+   const v=get(key,fallback);
+   if(typeof v!==type) throw Error("preference type");
+   return v;
+ };
+ const Services={prefs:{
+   getBoolPref:read("boolean"),getIntPref:read("number"),getStringPref:read("string"),
+   prefHasUserValue:k=>prefs.has(k),PREF_BOOL:128,PREF_INT:64,PREF_STRING:32,PREF_INVALID:0,
+   getPrefType:k=>({boolean:128,number:64,string:32}[typeof prefs.get(k)]??0),
+   addObserver(k,cb){if(!subscriptions.has(k))subscriptions.set(k,new Set());subscriptions.get(k).add(cb)},
+   removeObserver(k,cb){if(!subscriptions.get(k)?.delete(cb))throw Error("observer mismatch")}
+ }};
  Object.assign(globalThis,{window:globalThis,gBrowser,Services});
  const module=await import(__URL__+"#case-"+(counter++));
+ if(env.observer){
+   const writes=[];
+   let value=env.observer.initial;
+   const stop=await module[__NAME__](()=>value,v=>{value=v;writes.push(v)});
+   for(const [k,v] of env.observer.changes){
+     if(prefs.get(k)===v)continue;
+     prefs.set(k,v);
+     for(const cb of subscriptions.get(k)??[])cb(null,"nsPref:changed",k);
+   }
+   stop();
+   if([...subscriptions.values()].some(s=>s.size))throw Error("observer leak");
+   return writes;
+ }
  return await module[__NAME__](...args);
 }
 let counter=0;
@@ -117,7 +148,11 @@ def suite(runner, modules, plan):
     for case in cases:
         env = case["args"][0]
         require(
-            set(env) == {"tabs", "selected", "prefs"}
+            set(env)
+            in (
+                {"tabs", "selected", "prefs"},
+                {"tabs", "selected", "prefs", "observer"},
+            )
             and type(env["tabs"]) is list
             and type(env["selected"]) is int
             and 0 <= env["selected"] < len(env["tabs"])
@@ -134,7 +169,7 @@ def repair(job, report, sources, paths):
     context = {"report": report, "sources": sources, "editable": paths}
     plan = job.think(
         "linked_reproduction",
-        'Design one integration suite invoking the exported entry over the entire local dependency graph. Browser globals gBrowser.tabs, visibleTabs, selectedTab and read-only Services.prefs getters are fixtures. Return {"entry":"path","name":"exportName","cases":[{"args":[{"tabs":[{}],"selected":0,"prefs":{}},...function arguments],"expected":...}]}. Use 3 to 12 distinct cases with both failures and controls. No code. Hold if the contract is insufficient.',
+        'Design one integration suite invoking the exported entry over the entire local dependency graph. Browser globals gBrowser.tabs, visibleTabs, selectedTab and read-only Services.prefs getters are fixtures. For a preference observer export taking getter,setter callbacks and returning teardown, add observer:{initial:value,changes:[[prefName,value]]} to the first argument; expected is the ordered list of writes. Return {"entry":"path","name":"exportName","cases":[{"args":[{"tabs":[{}],"selected":0,"prefs":{}},...function arguments],"expected":...}]}. Use 3 to 12 distinct cases with both failures and controls. No code. Hold if the contract is insufficient.',
         context,
     )
     job.stage = "linked_baseline"
