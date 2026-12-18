@@ -55,6 +55,57 @@ REQUIRED = {
 }
 
 
+def desktop_required(gh, pr):
+    # Only allow the reduced matrix for a complete, unambiguous low-impact
+    # comparison. Missing patches, renamed files and large lists fail closed.
+    files = gh(f"/pulls/{pr}/files?per_page=100")
+    if not isinstance(files, list) or not 0 < len(files) < 100:
+        return True
+    for change in files:
+        path = change["filename"].lower()
+        if change.get("previous_filename") or change["status"] not in (
+            "added",
+            "modified",
+            "removed",
+        ):
+            return True
+        if path.endswith(".md") or path.startswith(("docs/", "i18n/", "_qa/")):
+            continue
+        if not path.startswith(
+            (
+                "browser-features/pages-",
+                "browser-features/chrome/common/",
+                "browser-features/skin/",
+                "tools/agentic_qa/",
+            )
+        ):
+            return True
+        if re.search(
+            r"macos|darwin|app[-_]?shim|web[-_]?app|pwa|windows|win32|native|runtime|signing|notari[sz]|profile[-_]token|window-drag|os[-_]api",
+            path,
+        ):
+            return True
+        if path.startswith("browser-features/"):
+            patch = change.get("patch") or ""
+            lines = [
+                line[1:] for line in patch.splitlines() if line.startswith(("+", "-"))
+            ]
+            if (
+                not lines
+                or len(lines) != change.get("changes")
+                or any(
+                    re.search(
+                        r"macos|macintel|darwin|xp_(macosx|win)|win32|winnt|ismac|iswindows|['\"]mac['\"]",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    for line in lines
+                )
+            ):
+                return True
+    return False
+
+
 def incomplete(gh, workflow, run, attempt, head, *, require_desktop=True):
     require(
         type(run) is int and run > 0 and type(attempt) is int and attempt > 0, "attempt"
@@ -323,7 +374,14 @@ def inspect(gh, i, pr, head, base):
             "status_changed",
         )
     gaps = {
-        name: incomplete(gh, name, v[0], v[1], head, require_desktop=i == 2825)
+        name: incomplete(
+            gh,
+            name,
+            v[0],
+            v[1],
+            head,
+            require_desktop=name == RUNNER and desktop_required(gh, pr),
+        )
         for name, v in evidence.items()
         if v[2] == "completed"
     }
@@ -386,7 +444,13 @@ def poll(db, connect, clock=time.time):
                 ORDER BY CAST(substr(r.stage,length('verified_revision_')+1) AS INTEGER) DESC LIMIT 1
             )
             LEFT JOIN browser_checks q ON q.issue=c.issue
-            WHERE p.receipt IS NOT NULL AND (q.issue IS NULL OR json_extract(q.result,'$.phase') NOT IN ('closed','superseded'))
+            WHERE p.receipt IS NOT NULL AND (
+                q.issue IS NULL OR json_extract(q.result,'$.phase') NOT IN ('closed','superseded')
+                OR json_extract(q.result,'$.head') IS NOT COALESCE(
+                    json_extract(v.receipt,'$.head'),json_extract(v.receipt,'$'),json_extract(h.receipt,'$'))
+                OR json_extract(q.result,'$.base') IS NOT COALESCE(
+                    json_extract(v.receipt,'$.base'),json_extract(b.receipt,'$'))
+            )
             ORDER BY COALESCE(q.observed,0),c.issue LIMIT 6
         """).fetchall():
             revision = json.loads(head)

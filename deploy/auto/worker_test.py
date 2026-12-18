@@ -412,6 +412,27 @@ class Test(unittest.TestCase):
             state.db.execute("SELECT result FROM browser_checks").fetchone()[0],
         )
 
+    def test_native_paths(self):
+        import browser_qa as qa
+
+        def required(**edit):
+            change = {
+                "filename": "browser-features/chrome/common/example/file.ts",
+                "status": "modified",
+                "patch": "+let x = 3;",
+                "changes": 1,
+            }
+            return qa.desktop_required(lambda _: [change | edit], 9)
+
+        self.assertFalse(required())
+        self.assertTrue(
+            required(filename="browser-features/chrome/common/pwa/readonlyAddress.ts")
+        )
+        self.assertTrue(required(patch="+if (isWindows) return;"))
+        self.assertTrue(required(changes=2))
+        self.assertTrue(required(previous_filename="before.ts"))
+        self.assertTrue(qa.desktop_required(lambda _: [], 9))
+
     def test_native_impact_jobs(self):
         import browser_qa as qa
 
@@ -473,6 +494,8 @@ class Test(unittest.TestCase):
         ]
 
         def gh(path):
+            if path == "/pulls/78/files?per_page=100":
+                return [{"filename": "docs/fixture.md", "status": "modified"}]
             if path == "/pulls/78":
                 return item
             if path == "/git/ref/heads/main":
@@ -704,6 +727,36 @@ class Test(unittest.TestCase):
         ]:
             with self.assertRaises(Held):
                 source_ok(src)
+
+    def test_superseded_head_is_not_a_permanent_stop(self):
+        import browser_qa as qa
+
+        state = self.open()
+        self.assertEqual(self.demo.run(state), "draft_qa_pending")
+        with patch("browser_qa.inspect", return_value={"phase": "superseded"}) as check:
+
+            def poll(t):
+                qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: t)
+
+            poll(500)
+            poll(900)
+            check.assert_called_once()
+            state.begin(77, "verified_revision")
+            poll(1300)
+            check.assert_called_once()
+            state.save(77, "verified_revision", TREE)
+            poll(1700)
+            self.assertEqual(check.call_args.args[3:], (TREE, BASE))
+            check.return_value = {"phase": "closed"}
+            state.record(77, "verified_revision_2", {"head": TREE, "base": HEAD})
+            poll(2100)
+            self.assertEqual(check.call_args.args[3:], (TREE, HEAD))
+            poll(2500)
+            self.assertEqual(check.call_count, 3)
+            state.record(77, "verified_revision_3", {"head": HEAD, "base": BASE})
+            poll(2900)
+            self.assertEqual(check.call_count, 4)
+            self.assertEqual(check.call_args.args[3:], (HEAD, BASE))
 
     def test_checked_revision(self):
         import browser_qa as qa
