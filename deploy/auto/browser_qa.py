@@ -8,12 +8,15 @@ from boundary import require
 from policy import REPO, SHA
 
 FILES = {
-    "agentic_qa.yml": "cf15aca89c6cf28f8f4cd5f016bdc8df3b836053",
-    "agentic_qa_pr.yml": "82f3298cb6ca5845c6fde9cfe7cd5ef4fd7fa304",
-    "agentic_qa_product.yml": "3bbc83ac4df9562b1d915da40bd87341a8b38675",
+    "agentic_qa.yml": "c22f0de39284859aa004ada6d74e1a82c684a347",
+    "agentic_qa_pr.yml": "a76a27d9af144bbb608439aa61e18d5370a8b094",
+    "agentic_qa_product.yml": "3d40407de47ec0044cf8c74e3ae9b78378a27b75",
     "package.yml": "75be725ae779d5562e156f8cc5672e66d4a44163",
-    "pr_qa_candidate.yml": "406286b28ff68f522e3d83ed37762ffe3c3b4de4",
+    "pr_qa_candidate.yml": "ae143539629e866742f93901dff212e9e50427b5",
+    "colocated_runner_test.yml": "058606d6b56d0971be19a41091cd386b4068749b",
+    "firefox_product_gate.yml": "27a3623db04e7df5819e2816ad7cba5f2eabe759",
 }
+TARGETS = ("windows-x64", "linux-x64", "macos-arm64")
 PREFIX = ".github/workflows/"
 PRODUCT = "firefox_product_gate.yml"
 RUNNER = "colocated_runner_test.yml"
@@ -44,10 +47,7 @@ REQUIRED = {
         "QA contract tests",
         "pr-trial / trial-plan",
         "pr-trial / verify-trial",
-        *(
-            "pr-trial / pr-trial / " + target
-            for target in ("windows-x64", "linux-x64", "macos-arm64")
-        ),
+        *("pr-trial / pr-trial / " + target for target in TARGETS),
         *(
             "package (" + target + ") / main"
             for target in ("Windows-x64", "Linux-x64", "macOS-x64")
@@ -79,9 +79,9 @@ def incomplete(gh, workflow, run, attempt, head):
 
 def rollout(gh, base):
     require(SHA.fullmatch(base), "base")
-    pr = gh("/pulls/3312")
+    pr = gh("/pulls/3363")
     require(
-        pr["number"] == 3312
+        pr["number"] == 3363
         and pr["base"]["ref"] == "main"
         and pr["base"]["repo"]["full_name"] == REPO,
         "origin",
@@ -128,23 +128,32 @@ def gate_evidence(gh, head, base):
             and gate["head_branch"] == "main"
             and gate["event"] == "workflow_run"
             and gate["repository"]["id"] == REPOSITORY
-            and gate["head_sha"] == base,
+            and SHA.fullmatch(gate["head_sha"]),
             "gate_binding",
         )
+        if gate["head_sha"] != base:
+            return {"gate": link, "status_id": status["id"], "formal": "stale_main"}
         attempt = gate["run_attempt"]
         page = gh(f"{route}/attempts/{attempt}/jobs?per_page=100")
         require(page["total_count"] == len(page["jobs"]) < 100, "gate_jobs")
         must = {
             "qa / plan",
+            "qa / Inspect diagnostic and audit follow-up",
             "qa / Verify every required observation",
+            "qa / Revalidate uploaded verdict and current candidate",
             "status",
-            *(
-                "qa / execute / gate / " + os
-                for os in ("linux-x64", "windows-x64", "macos-arm64")
-            ),
+            *("qa / execute / gate / " + os for os in TARGETS),
         }
-        if not shadow:
-            must.add("independent-review")
+        # The signed plan selects one diagnostic target. All three execute later.
+        probes = [
+            j["name"] for j in page["jobs"] if j["name"].startswith("qa / probe /")
+        ]
+        if len(probes) == 1 and probes[0] in {
+            "qa / probe / probe / " + t for t in TARGETS
+        }:
+            must.add(probes[0])
+        else:
+            must.add("exactly one supported diagnostic probe")
         seen = {}
         for job in page["jobs"]:
             name = job["name"]
@@ -173,7 +182,39 @@ def gate_evidence(gh, head, base):
             and status["state"] == "success"
             and status["description"] == "All required observations verified"
         ):
-            evidence["formal"] = "shadow_only" if shadow else "reported"
+            if rollout(gh, base) != "trial_ready":
+                evidence["missing"].append("reviewed workflow revision")
+                return evidence
+            artifacts = gh(f"{route}/artifacts?per_page=100")
+            require(
+                artifacts["total_count"] == len(artifacts["artifacts"]) < 100,
+                "artifacts",
+            )
+            ids = {}
+            for kind in ("plan", "adapt", "verdict"):
+                name = f"qa-{kind}-{link}-{attempt}"
+                matches = [a for a in artifacts["artifacts"] if a["name"] == name]
+                if len(matches) != 1:
+                    evidence["missing"].append(name)
+                    continue
+                a = matches[0]
+                binding = a["workflow_run"]
+                require(
+                    binding["id"] == link
+                    and binding["head_sha"] == base
+                    and binding["repository_id"] == REPOSITORY
+                    and type(a["id"]) is int
+                    and a["id"] > 0
+                    and a["id"] not in ids.values(),
+                    "artifact_binding",
+                )
+                if a["expired"] is not False or a["size_in_bytes"] <= 0:
+                    evidence["missing"].append(name)
+                    continue
+                ids[kind] = a["id"]
+            evidence["artifacts"] = ids
+            if not evidence["missing"]:
+                evidence["formal"] = "shadow_only" if shadow else "reported"
         return evidence
     return {"formal": "absent", "gate": None}
 
@@ -208,10 +249,9 @@ def inspect(gh, i, pr, head, base):
     evidence = {}
     for r in runs["workflow_runs"]:
         path = r["path"]
-        if (
-            path not in [PREFIX + n for n in (PRODUCT, RUNNER, CANDIDATE)]
-            or r["display_title"] == "Metadata only"
-        ):
+        if path not in [PREFIX + n for n in (PRODUCT, RUNNER, CANDIDATE)] or r[
+            "display_title"
+        ] in ("Metadata only", "Unrelated edit"):
             continue
         require(
             r["event"] == "pull_request"
@@ -235,7 +275,11 @@ def inspect(gh, i, pr, head, base):
         and statuses["total_count"] == len(statuses["statuses"]) < 100,
         "statuses",
     )
-    audit = gate_evidence(gh, head, base)
+    # A later protected main can attest the merge of an older common ancestor.
+    # Keep the original base for the candidate run. Never trust a stale main gate.
+    main = gh("/git/ref/heads/main")["object"]["sha"]
+    require(SHA.fullmatch(main), "main")
+    audit = gate_evidence(gh, head, main)
     if audit["gate"]:
         require(
             any(x["id"] == audit["status_id"] for x in statuses["statuses"]),
@@ -255,11 +299,13 @@ def inspect(gh, i, pr, head, base):
         n in evidence and evidence[n][2:] == ["completed", "success"]
         for n in (PRODUCT, RUNNER, CANDIDATE)
     ):
-        phase = (
-            "pending_independent_evidence"
-            if audit["formal"] == "reported"
-            else "waiting_formal"
-        )
+        if audit["formal"] == "reported":
+            require(gh("/git/ref/heads/main")["object"]["sha"] == main, "main_changed")
+            phase = "gate_reported"
+        elif audit["formal"] == "shadow_only":
+            phase = "shadow_only"
+        else:
+            phase = "waiting_formal"
     return {
         "phase": current() or phase,
         "runs": evidence,

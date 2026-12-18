@@ -80,9 +80,9 @@ class Demo:
     def call(self, path, data=None):
         if data:
             self.writes.append(path)
-        if path == "/pulls/3312":
+        if path == "/pulls/3363":
             return {
-                "number": 3312,
+                "number": 3363,
                 "merged": False,
                 "base": {"ref": "main", "repo": {"full_name": REPO}},
             }
@@ -365,7 +365,7 @@ class Test(unittest.TestCase):
         import browser_qa as qa
 
         def gh(path):
-            if path == "/pulls/3312":
+            if path == "/pulls/3363":
                 return {
                     **self.demo.call(path),
                     "merged": True,
@@ -438,6 +438,8 @@ class Test(unittest.TestCase):
         def gh(path):
             if path == "/pulls/78":
                 return item
+            if path == "/git/ref/heads/main":
+                return {"object": {"sha": BASE}}
             if "/attempts/" in path:
                 run = int(path.split("/")[3])
                 jobs = [
@@ -501,7 +503,33 @@ class Test(unittest.TestCase):
             "qa / execute / gate / macos-arm64",
         ]
 
+        artifacts = [
+            {
+                "id": i,
+                "name": f"qa-{kind}-89-2",
+                "expired": False,
+                "size_in_bytes": 42,
+                "workflow_run": {
+                    "id": 89,
+                    "head_sha": BASE,
+                    "repository_id": qa.REPOSITORY,
+                },
+            }
+            for i, kind in enumerate(("plan", "adapt", "verdict"), 1)
+        ]
+
         def gh(path):
+            if path == "/pulls/3363":
+                return {
+                    **self.demo.call(path),
+                    "merged": True,
+                    "merged_at": self.demo.created,
+                }
+            if path.startswith("/contents/"):
+                name = path.split("?")[0].split("/")[-1]
+                return {"type": "file", "path": qa.PREFIX + name, "sha": qa.FILES[name]}
+            if "/artifacts?" in path:
+                return {"artifacts": artifacts, "total_count": len(artifacts)}
             if "/statuses?" in path:
                 return [status]
             if "/jobs?" in path:
@@ -534,11 +562,41 @@ class Test(unittest.TestCase):
             return qa.gate_evidence(gh, HEAD, BASE)["formal"]
 
         self.assertEqual(outcome(), "unverified")
+        names.append("independent-review")
+        self.assertEqual(outcome(), "unverified")
+        names.pop()
+        names.extend(
+            [
+                "qa / Inspect diagnostic and audit follow-up",
+                "qa / Revalidate uploaded verdict and current candidate",
+                "qa / probe / probe / windows-x64",
+            ]
+        )
         status["context"] = ctx + " (shadow)"
         self.assertEqual(outcome(), "shadow_only")
-        names.append("independent-review")
         status["context"] = ctx
         self.assertEqual(outcome(), "reported")
+        for i in range(len(names)):
+            missing = names.pop(i)
+            self.assertEqual(outcome(), "unverified", missing)
+            names.insert(i, missing)
+        names.append("qa / probe / probe / linux-x64")
+        self.assertEqual(outcome(), "unverified")
+        names.pop()
+        self.assertEqual(qa.gate_evidence(gh, HEAD, TREE)["formal"], "stale_main")
+        artifacts[-1]["expired"] = True
+        self.assertEqual(outcome(), "unverified")
+        artifacts[-1]["expired"] = False
+        artifacts[-1]["name"] = "qa-verdict-89-1"
+        self.assertEqual(outcome(), "unverified")
+        artifacts[-1]["name"] = "qa-verdict-89-2"
+        artifacts[-1]["workflow_run"]["head_sha"] = HEAD
+        with self.assertRaises(Held):
+            outcome()
+        artifacts[-1]["workflow_run"]["head_sha"] = BASE
+        status["state"] = "pending"
+        self.assertEqual(outcome(), "unverified")
+        status["state"] = "success"
         status["creator"]["id"] = 42
         with self.assertRaises(Held):
             outcome()
