@@ -288,10 +288,11 @@ def poll(db, connect, clock=time.time):
         base = gh("/git/ref/heads/main")["object"]["sha"]
         save(0, {"phase": rollout(gh, base), "base": base})
         for i, pr, head, parent in db.execute("""
-            SELECT c.issue,p.receipt,h.receipt,b.receipt FROM cases c
+            SELECT c.issue,p.receipt,COALESCE(v.receipt,h.receipt),b.receipt FROM cases c
             JOIN events p ON p.issue=c.issue AND p.stage='verified_draft'
             JOIN events h ON h.issue=c.issue AND h.stage='commit'
             JOIN events b ON b.issue=c.issue AND b.stage='base'
+            LEFT JOIN events v ON v.issue=c.issue AND v.stage='verified_revision'
             LEFT JOIN browser_checks q ON q.issue=c.issue
             WHERE p.receipt IS NOT NULL AND (q.issue IS NULL OR json_extract(q.result,'$.phase') NOT IN ('closed','superseded'))
             ORDER BY COALESCE(q.observed,0),c.issue LIMIT 6
@@ -302,4 +303,5 @@ def poll(db, connect, clock=time.time):
                 )
             except Exception:  # noqa: BLE001 - discard stale observations on transport failure
                 result = {"phase": "unverified"}
+            result["head"] = json.loads(head)
             save(i, result)

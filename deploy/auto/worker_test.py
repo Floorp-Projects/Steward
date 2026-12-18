@@ -598,6 +598,20 @@ class Test(unittest.TestCase):
             with self.assertRaises(Held):
                 source_ok(src)
 
+    def test_checked_revision(self):
+        import browser_qa as qa
+
+        state = self.open()
+        self.assertEqual(self.demo.run(state), "draft_qa_pending")
+        state.record(77, "matrix_commit", "f" * 40)
+        with patch("browser_qa.inspect", return_value={"phase": "waiting_ci"}) as check:
+            qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: 500)
+            self.assertEqual(check.call_args.args[3], HEAD)
+            state.record(77, "verified_revision", "f" * 40)
+            qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: 900)
+            self.assertEqual(check.call_args.args[3], "f" * 40)
+            self.assertEqual(state.read(77, "commit"), HEAD)
+
     def test_complete(self):
         state = self.open()
         self.assertEqual(self.demo.run(state), "draft_qa_pending")

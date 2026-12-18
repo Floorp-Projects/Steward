@@ -30,10 +30,11 @@ steward-github-check.service は起動時だけ署名し、対象登録と権限
   で保持する。機密判定ポリシーと審査元がない間は未分類のままにする。
 - Floorp Projects の既存 Teams 契約を使用。ログイン状態だけで利用可能量を
   判断しない。ACP は利用者指定で残量確認による停止の対象外。追加購入は行わない。
-- [#3312](https://github.com/Floorp-Projects/Floorp/pull/3312) は未マージ。 main
-  で pr_qa_candidate.yml、agentic_qa_pr.yml、agentic_qa.yml が未確認。
-  試行結果だけで正式合格にしない。必須 CI、対象 SHA、OS 別結果と証拠、
-  回帰試験、独立レビューを照合する。正式 QA 不在時は検証保留とする。
+- [#3312](https://github.com/Floorp-Projects/Floorp/pull/3312)
+  はマージ済み。main の pr_qa_candidate.yml、agentic_qa_pr.yml、agentic_qa.yml
+  を照合する。 試行結果だけで正式合格にしない。必須 CI、対象 SHA、OS
+  別結果と証拠、 回帰試験、独立レビューを照合する。正式 QA
+  不在時は検証保留とする。
 - 一度限りの公開試験は Issue、専用ブランチ、下書き PR 各 1 件。 #3323 と #3324
   で実施済み。送信済みの記録は消さず再利用しない。
 
@@ -222,14 +223,29 @@ events を読み取り専用で確認し、interrupted や held の場合は
 
 ## 複数ファイルと #3312 の移行監視
 
-- 1〜4 個の独立した既存モジュールが対象。各モジュールで同じ案件の不具合を
-  再現し、修正前の対照例と修正後の全件成功を記録する。一部だけを公開しない。
-  全変更を別セッションでまとめてレビューし、1 つのツリーを作る。
-  比較結果の全パスと各 blob を照合してから専用ブランチを作成する。 ファイル間の
-  import が必要な変更、ブラウザ依存の再現は自動修正対象外。
+- 固定のファイル数上限は設けない。候補一覧は検索順位の上位 300 件。
+  依存先を含むソース合計は 64,000 バイト、各 ACP 入力は 96,000 バイト以内。
+  ユニットの実行時間は最大 40 分。上限を超えたら部分公開せず保留する。
+- auto/linked_modules.py は同じ base の相対 import を辿り、読み取り専用の
+  呼出元を含めて隔離環境で実行する。循環、曖昧な解決、外部依存は保留。 gBrowser
+  のタブ状態と Services.prefs の読み出しは合成データで代用する。
+  変更前の再現、対照例、変更後の全件合格、変更単位の差し戻しでの再現を
+  要求する。変更全体を別セッションでレビューし、比較結果の全パスと 各 blob
+  を照合してから専用ブランチを作成する。
+- Windows では python -I -B deploy/auto/linked_test.py を使用する。 VPS
+  では同じファイルに --sandbox を指定する。合成 5 ファイルと
+  読み取り専用の呼出元を用い、各ファイルを元に戻したときの失敗を検証する。
+- 既存案件の例外は #2825 の指定スナップショットだけ。pwa_firefox_check.py
+  で実測した変更前後の結果、CSS、所有側の TSX、候補のハッシュを確認する。 受信
+  Webhook
+  の記録は作らない。同一案件の再起動は行わない。初回の入力欄ドラッグ設定の不一致に限り、送信記録を保存し、変更案の修正から一度だけ再開した。
+  通常の新規案件では任意の CSS や TSX の変更は許可しない。
+- 正式 QA の観測ではコミット別のステータス履歴で発行者を確認し、 ワークフロー
+  ID、main の SHA、試行番号、各 OS、証拠検証、独立レビューを 照合する。shadow
+  の成功を正式合格として記録しない。
 - auto/browser_qa.py は空き時間に最短 5 分ごと、公開時にも #3312 と main
   のワークフロー 5 件を照合する。確認した版は
-  c65aceaa8240d3540b14ec2cf827fc61472c961c。
+  37451f66f14cfb775ab8a68af6dedb1bddff3345。
   定義が変わった場合は再レビューする。一致したら新規の下書きタイトルに [QA
   trial] を付け、既存の PR イベントでブラウザ試験を起動する。 既存 PR
   の書き換えやリリースの起動は行わない。
@@ -242,7 +258,30 @@ events を読み取り専用で確認し、interrupted や held の場合は
   の署名付き静的監査が必要。試験結果で代替しない。 #3312
   の手順にある監査、専用環境、手動確認、独立した証跡承認は別途必要。
   判定の代行、保護設定の解除、正式合格への自動昇格は行わない。 参考
-  [QA 手順](https://github.com/Floorp-Projects/Floorp/blob/c65aceaa8240d3540b14ec2cf827fc61472c961c/tools/agentic_qa/README.md)。
+  [QA 手順](https://github.com/Floorp-Projects/Floorp/blob/37451f66f14cfb775ab8a68af6dedb1bddff3345/tools/agentic_qa/README.md)。
 - VPS の読み取り専用観測で 49801569491 の macOS と集計の欠落、 49801569292 の
   macOS Native Runtime の未達を検出した。 実案件での複数変更公開と正式 QA
   完走の証拠は未取得。
+
+## #2825 の実案件と QA 台帳
+
+- [下書き #3362](https://github.com/Floorp-Projects/Floorp/pull/3362) の初版は
+  d98feccf2ad22f9f67fa71600752feeaa3b56624。Firefox 142.0.1 に PWA 用 CSS
+  を読み込ませた DOM 試験で、右クリックの到達とダブルクリック選択が
+  失敗から成功に変化した。読み取り専用・欄外・編集可能な入力の対照例も成功。
+  自動受信外の明示許可案件であり、専用許可ファイルは使用済みに移動した。
+- [KAN-166](https://example-steward.atlassian.net/browse/KAN-166)、
+  [FI](https://example-steward.atlassian.net/wiki/spaces/FI/pages/10000005)、
+  [Discord](https://discord.com/channels/1000000000000000001/1000000000000000002/1000000000000000005)
+  の原本を照合。処理保留と下書き作成は異なるイベント。再送しない。
+- [初版の監査](https://github.com/Floorp-Projects/Floorp/pull/3362#pullrequestreview-6405425466)
+  で実際のアプリの起動・再起動試験の欠落を確認した。
+  f4ac7419b286caaa921209326e8f6d02d85010ff に手順書と pwa.readonly-address
+  を追加。main の cases.py で既存 22 件の不変と 計 23 件の受理を確認し、別 ACP
+  セッションのレビュー後に専用ブランチを更新した。 直後の PR 照合では新しい head
+  を確認できず、再送せずにブランチ、PR、比較結果を再取得。
+  台帳に初版と観測履歴を残し、verified_revision だけを新しい監視対象にする。
+- [候補](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317852)、
+  [製品](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317831)、
+  [ランナー](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317839)
+  は新しい head で自動起動。実行結果と実機確認は別途照合する。
