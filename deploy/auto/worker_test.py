@@ -371,6 +371,8 @@ class Test(unittest.TestCase):
                     "merged": True,
                     "merged_at": self.demo.created,
                 }
+            if path.startswith("/contents/" + qa.SELECTOR + "?"):
+                return {"type": "file", "sha": qa.SELECTOR_SHA, "path": qa.SELECTOR}
             name = path.split("?")[0].split("/")[-1]
             return {"type": "file", "sha": qa.FILES[name], "path": qa.PREFIX + name}
 
@@ -409,6 +411,41 @@ class Test(unittest.TestCase):
             "waiting_merge",
             state.db.execute("SELECT result FROM browser_checks").fetchone()[0],
         )
+
+    def test_native_impact_jobs(self):
+        import browser_qa as qa
+
+        names = set(qa.REQUIRED[qa.RUNNER])
+        skipped = set()
+
+        def gh(_):
+            jobs = [
+                {
+                    "run_id": 3,
+                    "run_attempt": 1,
+                    "head_sha": HEAD,
+                    "name": name,
+                    "conclusion": "skipped" if name in skipped else "success",
+                }
+                for name in names
+            ]
+            return {"total_count": len(jobs), "jobs": jobs}
+
+        def gaps(desktop=True):
+            return qa.incomplete(gh, qa.RUNNER, 3, 1, HEAD, require_desktop=desktop)
+
+        skipped.add("macos-integration")
+        self.assertEqual(gaps(False), [])
+        self.assertIn("macos-integration", gaps())
+        skipped.clear()
+        self.assertIn("Native Runtime / windows-latest", gaps())
+        names.add("Native Runtime / windows-latest")
+        self.assertIn("Python OS API Auth / windows-latest", gaps(False))
+        names.add("Python OS API Auth / windows-latest")
+        self.assertEqual(gaps(), [])
+        names.add("Native Runtime / ubuntu-24.04-arm")
+        skipped.add("Native Runtime / ubuntu-24.04-arm")
+        self.assertEqual(gaps(), ["Native Runtime / ubuntu-24.04-arm"])
 
     def test_browser_checks(self):
         import browser_qa as qa
@@ -472,6 +509,13 @@ class Test(unittest.TestCase):
         self.assertEqual(phase(), "missing_jobs")
         skip = None
         self.assertEqual(phase(), "waiting_formal")
+        for shadow, expected in ((True, "blocked_shadow"), (False, "blocked_formal")):
+            with patch.object(
+                qa,
+                "gate_evidence",
+                return_value={"gate": None, "formal": "failed", "shadow": shadow},
+            ):
+                self.assertEqual(phase(), expected)
         runs[1]["conclusion"] = "failure"
         self.assertEqual(phase(), "blocked_ci")
         runs[1]["head_sha"] = BASE
@@ -525,6 +569,8 @@ class Test(unittest.TestCase):
                     "merged": True,
                     "merged_at": self.demo.created,
                 }
+            if path.startswith("/contents/" + qa.SELECTOR + "?"):
+                return {"type": "file", "sha": qa.SELECTOR_SHA, "path": qa.SELECTOR}
             if path.startswith("/contents/"):
                 name = path.split("?")[0].split("/")[-1]
                 return {"type": "file", "path": qa.PREFIX + name, "sha": qa.FILES[name]}
@@ -595,7 +641,10 @@ class Test(unittest.TestCase):
             outcome()
         artifacts[-1]["workflow_run"]["head_sha"] = BASE
         status["state"] = "pending"
-        self.assertEqual(outcome(), "unverified")
+        self.assertEqual(outcome(), "pending")
+        self.assertNotIn("missing", qa.gate_evidence(gh, HEAD, BASE))
+        status["state"] = "failure"
+        self.assertEqual(outcome(), "failed")
         status["state"] = "success"
         status["creator"]["id"] = 42
         with self.assertRaises(Held):
@@ -682,6 +731,10 @@ class Test(unittest.TestCase):
             state.record(77, "verified_revision_012", "d" * 40)
             qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: 2100)
             self.assertEqual(check.call_args.args[3], "a" * 40)
+            state.record(77, "verified_revision_11", {"base": TREE, "head": HEAD})
+            qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: 2500)
+            self.assertEqual(check.call_args.args[3:], (HEAD, TREE))
+            self.assertEqual(state.read(77, "base"), BASE)
             self.assertEqual(state.read(77, "verified_revision"), "f" * 40)
             self.assertEqual(state.read(77, "commit"), HEAD)
 

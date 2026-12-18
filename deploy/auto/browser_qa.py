@@ -13,11 +13,13 @@ FILES = {
     "agentic_qa_product.yml": "3d40407de47ec0044cf8c74e3ae9b78378a27b75",
     "package.yml": "75be725ae779d5562e156f8cc5672e66d4a44163",
     "pr_qa_candidate.yml": "ae143539629e866742f93901dff212e9e50427b5",
-    "colocated_runner_test.yml": "058606d6b56d0971be19a41091cd386b4068749b",
+    "colocated_runner_test.yml": "50027cdcd1f2b489e8f9680482f71512d3f83f10",
     "firefox_product_gate.yml": "27a3623db04e7df5819e2816ad7cba5f2eabe759",
 }
 TARGETS = ("windows-x64", "linux-x64", "macos-arm64")
 PREFIX = ".github/workflows/"
+SELECTOR = ".github/scripts/native_ci.py"
+SELECTOR_SHA = "395b3fcb245f5162b4bd6e2284f548fa6306d11e"
 PRODUCT = "firefox_product_gate.yml"
 RUNNER = "colocated_runner_test.yml"
 CANDIDATE = "pr_qa_candidate.yml"
@@ -33,15 +35,12 @@ REQUIRED = {
     RUNNER: {
         "smoke",
         "floorp-build",
-        *(
-            "Native Runtime / " + os
-            for os in (
-                "ubuntu-24.04",
-                "windows-latest",
-                "macos-latest",
-                "ubuntu-24.04-arm",
-            )
-        ),
+        "Native Runtime / ubuntu-24.04",
+        "Native Runtime / macos-latest",
+        "macos-integration",
+        "Python OS API Auth / ubuntu-24.04",
+        "Windows Native Token / Debug",
+        "Windows Native Token / Release",
     },
     CANDIDATE: {
         "QA contract tests",
@@ -56,15 +55,28 @@ REQUIRED = {
 }
 
 
-def incomplete(gh, workflow, run, attempt, head):
+def incomplete(gh, workflow, run, attempt, head, *, require_desktop=True):
     require(
         type(run) is int and run > 0 and type(attempt) is int and attempt > 0, "attempt"
     )
     page = gh(f"/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
     require(page["total_count"] == len(page["jobs"]) < 100, "jobs")
+    required = REQUIRED[workflow].copy()
+    if workflow == RUNNER:
+        # #3359 runs ARM Linux on full builds. On PRs smoke chooses the native
+        # matrix, and macos-latest validates the selection even when skipped.
+        names = {j["name"] for j in page["jobs"]}
+        windows = {
+            "Native Runtime / windows-latest",
+            "Python OS API Auth / windows-latest",
+        }
+        if require_desktop or names & windows:
+            required.update(windows)
+        if "Native Runtime / ubuntu-24.04-arm" in names:
+            required.add("Native Runtime / ubuntu-24.04-arm")
     seen = {}
     for j in page["jobs"]:
-        if j["name"] not in REQUIRED[workflow]:
+        if j["name"] not in required:
             continue
         require(
             j["run_id"] == run
@@ -74,7 +86,13 @@ def incomplete(gh, workflow, run, attempt, head):
             "job_binding",
         )
         seen[j["name"]] = j["conclusion"]
-    return sorted(name for name in REQUIRED[workflow] if seen.get(name) != "success")
+    if (
+        workflow == RUNNER
+        and not require_desktop
+        and seen.get("macos-integration") == "skipped"
+    ):
+        required.remove("macos-integration")
+    return sorted(name for name in required if seen.get(name) != "success")
 
 
 def rollout(gh, base):
@@ -92,6 +110,13 @@ def rollout(gh, base):
         obj = gh("/contents/" + PREFIX + name + "?ref=" + base)
         if obj["type"] != "file" or obj["sha"] != sha or obj["path"] != PREFIX + name:
             return "definition_changed"
+    selector = gh("/contents/" + SELECTOR + "?ref=" + base)
+    if (selector["type"], selector["path"], selector["sha"]) != (
+        "file",
+        SELECTOR,
+        SELECTOR_SHA,
+    ):
+        return "definition_changed"
     return "trial_ready"
 
 
@@ -134,6 +159,16 @@ def gate_evidence(gh, head, base):
         if gate["head_sha"] != base:
             return {"gate": link, "status_id": status["id"], "formal": "stale_main"}
         attempt = gate["run_attempt"]
+        # The requested event publishes its own pending status. No diagnostic
+        # job is expected until the separate completion workflow runs.
+        if status["state"] == "pending":
+            return {
+                "gate": link,
+                "attempt": attempt,
+                "status_id": status["id"],
+                "shadow": shadow,
+                "formal": "pending",
+            }
         page = gh(f"{route}/attempts/{attempt}/jobs?per_page=100")
         require(page["total_count"] == len(page["jobs"]) < 100, "gate_jobs")
         must = {
@@ -174,7 +209,9 @@ def gate_evidence(gh, head, base):
             "status_id": status["id"],
             "missing": gaps,
             "shadow": shadow,
-            "formal": "unverified",
+            "formal": "failed"
+            if status["state"] in ("failure", "error")
+            else "unverified",
         }
         if (
             not gaps
@@ -286,7 +323,7 @@ def inspect(gh, i, pr, head, base):
             "status_changed",
         )
     gaps = {
-        name: incomplete(gh, name, v[0], v[1], head)
+        name: incomplete(gh, name, v[0], v[1], head, require_desktop=i == 2825)
         for name, v in evidence.items()
         if v[2] == "completed"
     }
@@ -302,6 +339,8 @@ def inspect(gh, i, pr, head, base):
         if audit["formal"] == "reported":
             require(gh("/git/ref/heads/main")["object"]["sha"] == main, "main_changed")
             phase = "gate_reported"
+        elif audit["formal"] == "failed":
+            phase = "blocked_shadow" if audit["shadow"] else "blocked_formal"
         elif audit["formal"] == "shadow_only":
             phase = "shadow_only"
         else:
@@ -350,11 +389,21 @@ def poll(db, connect, clock=time.time):
             WHERE p.receipt IS NOT NULL AND (q.issue IS NULL OR json_extract(q.result,'$.phase') NOT IN ('closed','superseded'))
             ORDER BY COALESCE(q.observed,0),c.issue LIMIT 6
         """).fetchall():
+            revision = json.loads(head)
             try:
-                result = inspect(
-                    gh, i, json.loads(pr), json.loads(head), json.loads(parent)
-                )
+                # Later verified updates can incorporate main. The original base
+                # receipt remains immutable, as do all previously observed heads.
+                if isinstance(revision, dict):
+                    require(set(revision) == {"base", "head"}, "revision")
+                    pinned_base = revision["base"]
+                    pinned_head = revision["head"]
+                else:
+                    pinned_base, pinned_head = json.loads(parent), revision
+                result = inspect(gh, i, json.loads(pr), pinned_head, pinned_base)
+                result["base"] = pinned_base
             except Exception:  # noqa: BLE001 - discard stale observations on transport failure
                 result = {"phase": "unverified"}
-            result["head"] = json.loads(head)
+            result["head"] = (
+                revision.get("head") if isinstance(revision, dict) else revision
+            )
             save(i, result)
