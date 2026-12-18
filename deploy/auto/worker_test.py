@@ -618,6 +618,12 @@ class Test(unittest.TestCase):
             qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: 1700)
             check.assert_called_once()
             self.assertEqual(check.call_args.args[3], "e" * 40)
+            state.record(77, "verified_revision_10", "a" * 40)
+            state.record(77, "verified_revision_9", "b" * 40)
+            state.record(77, "verified_revision_11_pending", "c" * 40)
+            state.record(77, "verified_revision_012", "d" * 40)
+            qa.poll(state.db, lambda: nullcontext(self.demo.call), lambda: 2100)
+            self.assertEqual(check.call_args.args[3], "a" * 40)
             self.assertEqual(state.read(77, "verified_revision"), "f" * 40)
             self.assertEqual(state.read(77, "commit"), HEAD)
 

@@ -293,8 +293,12 @@ def poll(db, connect, clock=time.time):
             JOIN events h ON h.issue=c.issue AND h.stage='commit'
             JOIN events b ON b.issue=c.issue AND b.stage='base'
             LEFT JOIN events v ON v.rowid=(
-                SELECT MAX(r.rowid) FROM events r WHERE r.issue=c.issue
-                AND r.stage IN ('verified_revision','verified_revision_2') AND r.receipt IS NOT NULL
+                SELECT r.rowid FROM events r WHERE r.issue=c.issue AND r.receipt IS NOT NULL
+                AND (r.stage='verified_revision' OR (
+                    r.stage='verified_revision_' || CAST(substr(r.stage,length('verified_revision_')+1) AS INTEGER)
+                    AND CAST(substr(r.stage,length('verified_revision_')+1) AS INTEGER) >= 2
+                ))
+                ORDER BY CAST(substr(r.stage,length('verified_revision_')+1) AS INTEGER) DESC LIMIT 1
             )
             LEFT JOIN browser_checks q ON q.issue=c.issue
             WHERE p.receipt IS NOT NULL AND (q.issue IS NULL OR json_extract(q.result,'$.phase') NOT IN ('closed','superseded'))

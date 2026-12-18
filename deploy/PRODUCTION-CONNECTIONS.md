@@ -285,3 +285,18 @@ events を読み取り専用で確認し、interrupted や held の場合は
   [製品](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317831)、
   [ランナー](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317839)
   は新しい head で自動起動。実行結果と実機確認は別途照合する。
+- 2 版目の[静的監査](https://github.com/Floorp-Projects/Floorp/pull/3362#pullrequestreview-6405471657)
+  は合格。契約試験の 41 と 38 の不一致を手元で再現した。必須ケースの一意性、
+  手動対象 3 環境、従来の 38 件と Daylight 除外時の 24 件にそれぞれ 3 件を
+  加えた合計を検査する。独立レビュー後に専用ブランチだけを前進させた。
+- 3 版目 0be6af956a19e510c88e37d9e34f6ba3058b0dd0 の
+  [契約試験](https://github.com/Floorp-Projects/Floorp/actions/runs/50237340579/job/154941587762)
+  は GitHub で全 243 件成功。Windows の単独実行では環境変数を空にする製品試験で
+  Git の起動に失敗し 1 エラー、5 件スキップ。静的監査は版ごとに確認する。
+  [候補](https://github.com/Floorp-Projects/Floorp/actions/runs/50237340579)、
+  [製品](https://github.com/Floorp-Projects/Floorp/actions/runs/50237340636)、
+  [ランナー](https://github.com/Floorp-Projects/Floorp/actions/runs/50237340583)
+  の開始は正式合格を意味しない。
+- 初回の更新は verified_revision、以後は verified_revision_2 からの正規の連番で
+  確認済みの最大番号を監視する。未確定、末尾に文字のある記録、先頭ゼロの番号を
+  除外し、初版と過去の受領記録は残す。監視処理からはブランチを更新しない。
