@@ -243,8 +243,8 @@ events を読み取り専用で確認し、interrupted や held の場合は
 - 正式 QA の観測ではコミット別のステータス履歴で発行者を確認し、 ワークフロー
   ID、main の SHA、試行番号、各 OS、証拠検証、独立レビューを 照合する。shadow
   の成功を正式合格として記録しない。
-- #3363 以前の auto/browser_qa.py は空き時間に最短 5 分ごと、公開時にも #3312 と main
-  のワークフロー 5 件を照合した。確認した版は
+- #3363 以前の auto/browser_qa.py は空き時間に最短 5 分ごと、公開時にも #3312 と
+  main のワークフロー 5 件を照合した。確認した版は
   37451f66f14cfb775ab8a68af6dedb1bddff3345。
   定義が変わった場合は再レビューする。一致したら新規の下書きタイトルに [QA
   trial] を付け、既存の PR イベントでブラウザ試験を起動する。 既存 PR
@@ -285,7 +285,8 @@ events を読み取り専用で確認し、interrupted や held の場合は
   [製品](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317831)、
   [ランナー](https://github.com/Floorp-Projects/Floorp/actions/runs/50236317839)
   は新しい head で自動起動。実行結果と実機確認は別途照合する。
-- 2 版目の[静的監査](https://github.com/Floorp-Projects/Floorp/pull/3362#pullrequestreview-6405471657)
+- 2
+  版目の[静的監査](https://github.com/Floorp-Projects/Floorp/pull/3362#pullrequestreview-6405471657)
   は合格。契約試験の 41 と 38 の不一致を手元で再現した。必須ケースの一意性、
   手動対象 3 環境、従来の 38 件と Daylight 除外時の 24 件にそれぞれ 3 件を
   加えた合計を検査する。独立レビュー後に専用ブランチだけを前進させた。
@@ -304,22 +305,23 @@ events を読み取り専用で確認し、interrupted や held の場合は
 ## 2026-12-18　#3363 以降の PR 監視
 
 [新しい QA 手順](https://github.com/Floorp-Projects/Floorp/blob/8266e461e0bd5e501848e36d279d9334c407a37e/tools/agentic_qa/README.md)
-に合わせ、VPS に Steward の 4baee7d を配置。main の 7 定義と #3363 のマージを確認した。
-trial_ready は定義の一致だけを示す。設定の有効化や正式合格は保証しない。
+に合わせ、VPS に Steward の 4baee7d を配置。main の 7 定義と #3363
+のマージを確認した。 trial_ready
+は定義の一致だけを示す。設定の有効化や正式合格は保証しない。
 
-- 保護された main のゲートは PR ごとの設計と Mira 監査を担当する。
-  Steward は GitHub の実行元、試行、診断 1 件、追試設計、3 OS の実行、観測結果の検証、
+- 保護された main のゲートは PR ごとの設計と Mira 監査を担当する。 Steward は
+  GitHub の実行元、試行、診断 1 件、追試設計、3 OS の実行、観測結果の検証、
   最終再検証とステータスを照合する。plan、adapt、verdict の成果物は所属、名前、
   ID、サイズ、期限を照合し、内容の再検証はゲート側が担当する。
 - gate_reported は正式な成功報告と必要な CI が揃った観測状態。shadow_only、
-  stale_main、試行だけの成功は代替しない。旧環境の手動承認ジョブは #3363 で廃止。
-  通常のコードレビューと人間によるマージは維持する。
-- #3362 の旧版は Windows の別ビルド試験と Linux 製品試験で停止。
-  main と競合し、旧 manual 形式は受理されない。再実行、再送を行っていない。
+  stale_main、試行だけの成功は代替しない。旧環境の手動承認ジョブは #3363
+  で廃止。 通常のコードレビューと人間によるマージは維持する。
+- #3362 の旧版は Windows の別ビルド試験と Linux 製品試験で停止。 main
+  と競合し、旧 manual 形式は受理されない。再実行、再送を行っていない。
 - [#3367](https://github.com/Floorp-Projects/Floorp/pull/3367) は保護された
   実行器に pwa.readonly-address を追加する別の下書き。新ケースはまだ未登録。
   [契約試験](https://github.com/Floorp-Projects/Floorp/actions/runs/50299390050/job/155149266911)
   348 件は成功。ローカルの受理試験では既存 22 件を保ったまま 23 件目を browser
   として認識した。実機での証拠は未取得。隔離ゲスト上で修正前後を検証し、
-  マージ時に agentic_qa_product.yml を再照合する。実行器単独の合格で
-  #3362 の製品検証を完了扱いにしない。
+  マージ時に agentic_qa_product.yml を再照合する。実行器単独の合格で #3362
+  の製品検証を完了扱いにしない。

@@ -1,5 +1,7 @@
 # Floorp Steward
 
+[引き継ぎと公開版の注意事項](HANDOFF.md)
+
 [QA 連携先 #3312](https://github.com/Floorp-Projects/Floorp/pull/3312)
 
 Floorp の Issue を受け付け、単一の作業環境と QA
