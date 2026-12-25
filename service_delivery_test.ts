@@ -199,7 +199,7 @@ Deno.test("受入01・08（合成）再配達と署名受付・着手照合か�
       previousReceipt: null,
       publicLinks: {
         approved: true,
-        site: "floorp-projects",
+        site: "example-steward",
         jira: "DEMO-1",
         space: "DEMO",
         page: 25,

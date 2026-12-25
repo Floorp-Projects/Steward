@@ -1,4 +1,4 @@
-steward.floorp.app {
+steward.ex.invalid {
     handle /hooks/github {
         request_body {
             max_size 1MB
