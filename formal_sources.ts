@@ -21,6 +21,7 @@ export type FormalTarget = Readonly<{
   attempt: number;
   modeRevision: number;
   merged?: boolean;
+  currentSweep?: () => boolean;
   validUntil?: number;
   // Local monotonic deadline of this sweep, never sent to a provider.
   expiresAt?: number;
@@ -570,6 +571,7 @@ export async function syncFormalPlan(
       revision,
       modeRevision: mode,
       signal,
+      currentSweep: target?.currentSweep,
       expiresAt: pullWindow?.expiresAt ?? window.expiresAt,
       validUntil: pullWindow?.validUntil ?? window.validUntil,
     };
@@ -595,6 +597,7 @@ export async function syncFormalPlan(
           revision,
           mode,
           "QA policy changed",
+          target?.currentSweep,
         );
       }
       return "unavailable";
@@ -630,6 +633,7 @@ export async function syncFormalPlan(
         revision,
         mode,
         "formal checks no longer passing",
+        target?.currentSweep,
       );
     }
     if (!complete || stale) return "unavailable";
@@ -647,6 +651,7 @@ export async function syncFormalPlan(
           revision,
           mode,
           "formal evidence unavailable",
+          target?.currentSweep,
         );
       }
     }
@@ -821,6 +826,7 @@ export function formalSources(
   }
   return {
     signal,
+    currentSweep: target?.currentSweep,
     get validUntil() {
       return window.validUntil ?? Infinity;
     },

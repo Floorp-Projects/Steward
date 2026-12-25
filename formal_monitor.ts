@@ -62,10 +62,12 @@ async function inspect(
     : undefined;
   const sweep = wait ?? mergeWait;
   if (!sweep?.current()) return "stale";
+  const currentSweep = sweep.current;
+  target = { ...target, currentSweep };
   let phase: "pull" | "schedule" | "evidence" = "pull";
   let phaseRevision = revision;
   function revoke(changed = false): Outcome {
-    if (!active() || signal.aborted) return "stale";
+    if (!active() || signal.aborted || !currentSweep()) return "stale";
     if (original.stage !== "review" || !original.expected) {
       wait?.(performance.now() >= expiresAt ? "timeout" : phase, phaseRevision);
       return "unavailable";
@@ -77,6 +79,7 @@ async function inspect(
         revision,
         target.modeRevision,
         changed ? "formal approval changed" : "formal evidence unavailable",
+        currentSweep,
       )
       ? "invalidated"
       : "stale";
@@ -105,6 +108,7 @@ async function inspect(
         target.sha,
         revision,
         target.modeRevision,
+        target.currentSweep,
       );
     } else if (finding.status !== "clear") {
       const again = await readPullState(
@@ -133,6 +137,7 @@ async function inspect(
           modeRevision: target.modeRevision,
           pr: target.pr,
           window: {
+            currentSweep,
             signal: combined,
             expiresAt: target.expiresAt,
             validUntil: target.validUntil,
@@ -161,10 +166,7 @@ async function inspect(
     ) return revoke();
     if (status === "ignored") return "stale";
     if (!sweep.current()) return "stale";
-    const source = Object.assign(
-      formalSources(q, issue, options.inputs, combined, target),
-      { currentSweep: sweep.current },
-    );
+    const source = formalSources(q, issue, options.inputs, combined, target);
     if (original.stage === "qa") {
       phase = "evidence";
       const assessmentRevision = q.revision(issue);
@@ -185,6 +187,7 @@ async function inspect(
           target.sha,
           q.revision(issue),
           target.modeRevision,
+          target.currentSweep,
         );
       }
       if (result === "review" || result === "blocked") return result;
@@ -399,6 +402,7 @@ export async function confirmReviewNotice(
   let target: FormalTarget | undefined = reviewNoticeTarget(q, issue, payload);
   if (!target) return false;
   const sameSweep = q.formalWaits.watch(issue), mode = target.modeRevision;
+  target = { ...target, currentSweep: sameSweep };
   const revision = q.revision(issue), run = q.get(issue)?.expected;
   if (!run) return false;
   try {
@@ -415,6 +419,7 @@ export async function confirmReviewNotice(
         target.sha,
         revision,
         target.modeRevision,
+        target.currentSweep,
       );
       return false;
     }
@@ -425,6 +430,7 @@ export async function confirmReviewNotice(
         revision,
         target.modeRevision,
         "formal approval changed",
+        sameSweep,
       );
       return false;
     }
@@ -436,6 +442,7 @@ export async function confirmReviewNotice(
         revision,
         target.modeRevision,
         "formal evidence unavailable",
+        sameSweep,
       );
     }
     return false;
@@ -443,7 +450,7 @@ export async function confirmReviewNotice(
   const sources = formalSources(q, issue, inputs, signal, target);
   const state = await formalReviewState(q, issue, sources);
   if (
-    signal.aborted || state === "stale" ||
+    signal.aborted || !sameSweep() || state === "stale" ||
     q.modeRevision() !== target.modeRevision || revision !== q.revision(issue)
   ) return false;
   if (
@@ -476,6 +483,7 @@ export async function confirmReviewNotice(
     state === "changed"
       ? "formal approval changed"
       : "formal evidence unavailable",
+    sameSweep,
   );
   return false;
 }

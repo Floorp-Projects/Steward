@@ -3927,3 +3927,65 @@ for (const rerun of [false, true]) {
     },
   );
 }
+Deno.test("後続の正式巡回が同じ承認を確認した後は古い PR 照会で差し戻し・撤回しない", async () => {
+  for (const change of ["error", "conflict", "merged", "plan"] as const) {
+    const f = setup(), { q, source, stop } = f;
+    const run = (inputs = source) =>
+      reviewFormalPage(q, { limit: 1, inputs, timeoutMs: 4000 }, stop.signal);
+    const release = Promise.withResolvers<void>(),
+      ready = Promise.withResolvers<void>();
+    try {
+      acknowledge(q);
+      eq(await f.sync(), "scheduled");
+      await f.decide();
+      eq((await run()).review, 1);
+      const revision = q.revision(issue);
+      const pending = JSON.stringify(q.outbox.pending());
+      let reads = 0;
+      const old = run({
+        ...source,
+        async pullState(...args) {
+          const state = await source.pullState!(...args);
+          if (change === "plan") return state;
+          reads++;
+          if (change !== "conflict" || reads === 2) {
+            ready.resolve();
+            await release.promise;
+          }
+          if (change === "error") throw Error("stale read");
+          return change === "merged"
+            ? { ...target, complete: true as const, status: "merged" as const }
+            : {
+              ...target,
+              complete: true as const,
+              status: "conflict" as const,
+              eventId: 98,
+            };
+        },
+        async definition(...args) {
+          const prior = await source.definition(...args);
+          if (change !== "plan") return prior;
+          ready.resolve();
+          await release.promise;
+          throw Error("stale definition");
+        },
+      });
+      await Promise.race([
+        ready.promise,
+        old.then(() => {
+          throw Error("Missing simulated delay");
+        }),
+      ]);
+      eq((await run()).unchanged, 1);
+      eq(q.revision(issue), revision);
+      release.resolve();
+      eq((await old).stale, 1);
+      eq(q.get(issue)?.stage, "review");
+      eq(q.revision(issue), revision);
+      eq(JSON.stringify(q.outbox.pending()), pending);
+    } finally {
+      release.resolve();
+      q.close();
+    }
+  }
+});

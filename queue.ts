@@ -2781,11 +2781,13 @@ export class Queue {
     sha: string,
     revision: number,
     modeRevision: number,
+    currentSweep?: () => boolean,
   ) {
     return this.tx(() => {
       const proof = this.reviewProof(issue);
       if (
-        !proof || proof.pr !== pr || proof.sha !== sha ||
+        (currentSweep && !currentSweep()) || !proof || proof.pr !== pr ||
+        proof.sha !== sha ||
         this.revision(issue) !== revision ||
         this.modeRevision() !== modeRevision || this.mode() !== "running" ||
         this.github.restricted(issue) ||
@@ -2806,8 +2808,10 @@ export class Queue {
       | "formal checks no longer passing"
       | "formal evidence unavailable"
       | "formal approval changed",
+    currentSweep?: () => boolean,
   ) {
     return this.tx(() => {
+      if (currentSweep && !currentSweep()) return false;
       const proof = this.reviewProof(issue);
       if (
         proof?.run !== run || this.revision(issue) !== revision ||
